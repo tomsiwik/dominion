@@ -1,0 +1,31 @@
+/* The page fills the window, title bar included, in the grey of a macOS toolbar. So the app looks like one surface. */
+:root {
+	color-scheme: light dark;
+	--surface: #ececec;
+	--text: #1d1d1f;
+	--muted: #6e6e73;
+	--line: rgba(0, 0, 0, 0.1);
+	--accent: #ab0730;
+	font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+	:root { --surface: #28282a; --text: #f5f5f7; --muted: #a1a1a6; --line: rgba(255, 255, 255, 0.12); --accent: #ff7789; }
+}
+html, body { height: 100%; margin: 0; }
+body { background: var(--surface); color: var(--text); display: flex; flex-direction: column; }
+
+/* Where a title bar would be: the window is moved by it. The window's three buttons sit at its left. */
+header {
+	-webkit-app-region: drag;
+	height: 52px; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 18px;
+	padding: 0 20px 0 88px; border-bottom: 1px solid var(--line); user-select: none;
+}
+header a { -webkit-app-region: no-drag; color: var(--muted); text-decoration: none; font-size: 13px; }
+header a:hover, header a[aria-current="page"] { color: var(--text); }
+
+main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; }
+main img { width: 300px; max-width: 70%; }
+h1 { font-size: 22px; font-weight: 600; margin: 8px 0 0; }
+p { margin: 0; color: var(--muted); max-width: 46ch; }
+code { font: 13px ui-monospace, "SF Mono", Menlo, monospace; color: var(--text); }
+main a { color: var(--accent); text-decoration: none; }

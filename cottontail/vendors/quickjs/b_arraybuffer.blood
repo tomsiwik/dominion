@@ -1,0 +1,319 @@
+namespace quickjs
+
+const M_TYPED: u32 = MOD_TYPED_ARRAY << 16
+
+const ARRAY_BUFFER_FUNCS: [Def; 2] = [
+    Def { name: "isView", len: 1, id: M_TYPED | 3 },
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, id: M_TYPED | 4 },
+]
+const ARRAY_BUFFER_PROTO_FUNCS: [Def; 12] = [
+    Def { name: "byteLength", kind: DEF_GETSET, id: M_TYPED | 5, magic: 19 },
+    Def { name: "maxByteLength", kind: DEF_GETSET, id: M_TYPED | 6, magic: 19 },
+    Def { name: "resizable", kind: DEF_GETSET, id: M_TYPED | 7, magic: 19 },
+    Def { name: "detached", kind: DEF_GETSET, id: M_TYPED | 8 },
+    Def { name: "immutable", kind: DEF_GETSET, id: M_TYPED | 9 },
+    Def { name: "resize", len: 1, id: M_TYPED | 10, magic: 19 },
+    Def { name: "slice", len: 2, id: M_TYPED | 11, magic: 0 },
+    Def { name: "sliceToImmutable", len: 2, id: M_TYPED | 11, magic: 1 },
+    Def { name: "transfer", id: M_TYPED | 12, magic: 0 },
+    Def { name: "transferToImmutable", id: M_TYPED | 12, magic: 1 },
+    Def { name: "transferToFixedLength", id: M_TYPED | 12, magic: 2 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "ArrayBuffer", flags: PF_CONFIGURABLE },
+]
+const SHARED_ARRAY_BUFFER_FUNCS: [Def; 1] = [
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, id: M_TYPED | 4 },
+]
+const SHARED_ARRAY_BUFFER_PROTO_FUNCS: [Def; 6] = [
+    Def { name: "byteLength", kind: DEF_GETSET, id: M_TYPED | 5, magic: 20 },
+    Def { name: "maxByteLength", kind: DEF_GETSET, id: M_TYPED | 6, magic: 20 },
+    Def { name: "growable", kind: DEF_GETSET, id: M_TYPED | 7, magic: 20 },
+    Def { name: "grow", len: 1, id: M_TYPED | 10, magic: 20 },
+    Def { name: "slice", len: 2, id: M_TYPED | 11, magic: 2 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "SharedArrayBuffer", flags: PF_CONFIGURABLE },
+]
+
+pub fn array_buffer_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_ARRAY_BUFFER, "ArrayBuffer", M_TYPED | 1, 1, CF_CTOR, 0, UNDEFINED, ARRAY_BUFFER_FUNCS, ARRAY_BUFFER_PROTO_FUNCS, 0)
+    let _ = js_new_cconstructor(mut cx, CL_SHARED_ARRAY_BUFFER, "SharedArrayBuffer", M_TYPED | 2, 1, CF_CTOR, 0, UNDEFINED, SHARED_ARRAY_BUFFER_FUNCS, SHARED_ARRAY_BUFFER_PROTO_FUNCS, 0)
+}
+pub fn array_buffer_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_array_buffer_constructor0(mut cx, this, args, CL_ARRAY_BUFFER)?,
+        2 => js_array_buffer_constructor0(mut cx, this, args, CL_SHARED_ARRAY_BUFFER)?,
+        3 => js_array_buffer_is_view(cx, args),
+        4 => this,
+        5 => js_array_buffer_get_byte_length(mut cx, this, args.magic)?,
+        6 => js_array_buffer_get_max_byte_length(mut cx, this, args.magic)?,
+        7 => js_array_buffer_get_resizable(mut cx, this, args.magic)?,
+        8 => js_array_buffer_get_detached(mut cx, this)?,
+        9 => js_array_buffer_get_immutable(mut cx, this)?,
+        10 => js_array_buffer_resize(mut cx, this, args)?,
+        11 => js_array_buffer_slice(mut cx, this, args)?,
+        _ => js_array_buffer_transfer(mut cx, this, args)?,
+    }
+}
+
+fn check_buffer_length(mut cx: Rt, len: u64, max_len: Option<u64>) fails { Throw } {
+    // The limit is 2 GB.
+    if len > INT32_MAX.to_u64() { fail cx.range_error("invalid array buffer length") }
+    if max_len is .Some(m) && m > INT32_MAX.to_u64() { fail cx.range_error("invalid max array buffer length") }
+}
+/// A new buffer whose memory is `data`.
+pub fn js_array_buffer_constructor3(mut cx: Rt, move data: Vec<u8>, class: u16) -> Val fails { Throw } {
+    let obj = js_new_object_class(mut cx, class)
+    let len = data.len()
+    check_buffer_length(mut cx, len, .None)?
+    js_buffer_check_memory(mut cx, len)?
+    cx.charge(len + 128)
+    abuf_attach(mut cx, obj.obj(), move data, -1, class == CL_SHARED_ARRAY_BUFFER)
+    obj
+}
+/// A new buffer of `len` zero bytes. May collect garbage.
+pub fn js_array_buffer_constructor2(mut cx: Rt, new_target: Val, len: u64, max_len: Option<u64>, class: u16) -> Val needs { Host } fails { Throw } {
+    let obj = js_create_from_constructor(mut cx, new_target, class)?
+    check_buffer_length(mut cx, len, max_len)?
+    js_poll_native(mut cx, len)?
+    cx.charge(len + 128)
+    let m: i64 = if max_len is .Some(x) { x.to_i64() } else { -1 }
+    shared_flush(mut cx)
+    if class == CL_SHARED_ARRAY_BUFFER {
+        // Memory that other threads use cannot move: room for the maximum from the start.
+        let slot = Host.shared(.New { len: max_len ?? len }).to_u32()
+        if slot != 0 {
+            abuf_attach_shared(mut cx, obj.obj(), slot, len, m)
+            return obj
+        }
+    }
+    abuf_attach(mut cx, obj.obj(), Vec.zeroed_u8(len), m, class == CL_SHARED_ARRAY_BUFFER)
+    obj
+}
+/// Holds the memory of a SharedArrayBuffer for another runtime. 0: other threads cannot use it.
+pub fn js_shared_buffer_send(mut cx: Rt, v: Val) -> u64 needs { Host } fails { Throw } {
+    let b = get_abuf(mut cx, v, CL_SHARED_ARRAY_BUFFER)?
+    if cx.ext.buf.bufs[b].shm == 0 { return 0 }
+    Host.shared(.Send { slot: cx.ext.buf.bufs[b].shm })
+}
+/// A new SharedArrayBuffer on the memory that `js_shared_buffer_send` gave `ticket` for. `len` and
+/// `max_len` (-1: it cannot grow) are those of the buffer that was sent.
+pub fn js_shared_buffer_receive(mut cx: Rt, ticket: u64, len: u64, max_len: i64) -> Val needs { Host } fails { Throw } {
+    shared_flush(mut cx)
+    let slot = Host.shared(.Receive { ticket }).to_u32()
+    if slot == 0 { fail cx.type_error("invalid array buffer") }
+    let obj = js_new_object_class(mut cx, CL_SHARED_ARRAY_BUFFER)
+    cx.charge(len + 128)
+    abuf_attach_shared(mut cx, obj.obj(), slot, len, max_len)
+    obj
+}
+/// A new ArrayBuffer with a copy of `buf`.
+pub fn js_new_array_buffer_copy(mut cx: Rt, buf: [u8]) -> Val fails { Throw } {
+    js_buffer_check_memory(mut cx, buf.len)?
+    let data: Vec<u8> = []
+    data.push_bytes(buf)
+    js_array_buffer_constructor3(mut cx, move data, CL_ARRAY_BUFFER)?
+}
+pub fn js_is_array_buffer(cx: Rt, v: Val) -> bool { cx.class_of(v) == CL_ARRAY_BUFFER }
+
+fn js_array_buffer_constructor0(mut cx: Rt, new_target: Val, args: Args, class: u16) -> Val needs { Host } fails { Throw } {
+    let a0 = cx.arg(args, 0)
+    let len = js_to_index(mut cx, a0)?
+    let max_len: Option<u64> = .None
+    let options = cx.arg(args, 1)
+    if options.is_obj() {
+        let v = js_get_property(mut cx, options, A_maxByteLength)?
+        if !v.is_undef() {
+            let m = js_to_index(mut cx, v)?
+            if len > m { fail cx.range_error("invalid array buffer max length") }
+            max_len = .Some(m)
+        }
+    }
+    js_array_buffer_constructor2(mut cx, new_target, len, max_len, class)?
+}
+
+fn js_array_buffer_is_view(cx: Rt, args: Args) -> Val {
+    let class = cx.class_of(cx.arg(args, 0))
+    mk_bool(class >= CL_UINT8C_ARRAY && class <= CL_DATAVIEW)
+}
+
+pub fn js_throw_type_error_detached_array_buffer(mut cx: Rt) -> Throw { cx.type_error("ArrayBuffer is detached") }
+pub fn js_throw_type_error_immutable_array_buffer(mut cx: Rt) -> Throw { cx.type_error("ArrayBuffer is immutable") }
+pub fn js_throw_type_error_array_buffer_oob(mut cx: Rt) -> Throw { cx.type_error("ArrayBuffer is detached or resized") }
+
+/// Index in `cx.ext.buf.bufs` of a buffer of class `class`.
+fn get_abuf(mut cx: Rt, v: Val, class: u16) -> u32 fails { Throw } {
+    if cx.class_of(v) != class { fail cx.invalid_class(class) }
+    abuf_of(cx, v.obj())
+}
+/// The same for an ArrayBuffer or a SharedArrayBuffer.
+pub fn js_get_array_buffer(mut cx: Rt, v: Val) -> u32 fails { Throw } {
+    let c = cx.class_of(v)
+    if c != CL_ARRAY_BUFFER && c != CL_SHARED_ARRAY_BUFFER { fail cx.invalid_class(CL_ARRAY_BUFFER) }
+    abuf_of(cx, v.obj())
+}
+
+fn js_array_buffer_get_detached(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let b = get_abuf(mut cx, this, CL_ARRAY_BUFFER)?
+    mk_bool(cx.ext.buf.bufs[b].detached)
+}
+fn js_array_buffer_get_immutable(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let b = get_abuf(mut cx, this, CL_ARRAY_BUFFER)?
+    mk_bool(cx.ext.buf.bufs[b].immutable)
+}
+fn js_array_buffer_get_byte_length(mut cx: Rt, this: Val, class: i32) -> Val fails { Throw } {
+    let b = get_abuf(mut cx, this, class.to_u16())?
+    mk_u32(abuf_len(cx, b).to_u32())
+}
+fn js_array_buffer_get_max_byte_length(mut cx: Rt, this: Val, class: i32) -> Val fails { Throw } {
+    let b = get_abuf(mut cx, this, class.to_u16())?
+    if array_buffer_is_resizable(cx, b) { return mk_i64(cx.ext.buf.bufs[b].max_len) }
+    mk_u32(abuf_len(cx, b).to_u32())
+}
+fn js_array_buffer_get_resizable(mut cx: Rt, this: Val, class: i32) -> Val fails { Throw } {
+    let b = get_abuf(mut cx, this, class.to_u16())?
+    mk_bool(array_buffer_is_resizable(cx, b))
+}
+
+/// Detaches an ArrayBuffer; does nothing for any other value.
+pub fn js_detach_array_buffer(mut cx: Rt, v: Val) {
+    if cx.class_of(v) != CL_ARRAY_BUFFER { return }
+    detach_abuf(mut cx, abuf_of(cx, v.obj()))
+}
+fn detach_abuf(mut cx: Rt, b: u32) {
+    if cx.ext.buf.bufs[b].detached { return }
+    cx.ext.buf.bufs[b].data = []
+    cx.ext.buf.bufs[b].detached = true
+    js_array_buffer_update_typed_arrays(mut cx, b)
+}
+/// False: `v` is not an ArrayBuffer.
+pub fn js_set_immutable_array_buffer(mut cx: Rt, v: Val, immutable: bool) -> bool {
+    if cx.class_of(v) != CL_ARRAY_BUFFER { return false }
+    let b = abuf_of(cx, v.obj())
+    cx.ext.buf.bufs[b].immutable = immutable
+    true
+}
+
+/// The memory of a buffer that is not detached: index in `cx.ext.buf.bufs`.
+fn attached_buffer(mut cx: Rt, v: Val) -> u32 fails { Throw } {
+    let b = js_get_array_buffer(mut cx, v)?
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    b
+}
+/// The size in bytes of an ArrayBuffer.
+pub fn js_array_buffer_size(mut cx: Rt, v: Val) -> u64 fails { Throw } {
+    let b = attached_buffer(mut cx, v)?
+    abuf_len(cx, b)
+}
+/// Bytes `[pos, pos + len)` of an ArrayBuffer; the range is inside it.
+pub fn js_array_buffer_get(mut cx: Rt, v: Val, pos: u64, len: u64) -> Vec<u8> needs { Host } fails { Throw } {
+    let b = attached_buffer(mut cx, v)?
+    buffer_bytes(cx, b, pos, len)
+}
+/// Copies `bytes` into an ArrayBuffer at `pos`; the range is inside it.
+pub fn js_array_buffer_set(mut cx: Rt, v: Val, pos: u64, bytes: [u8]) needs { Host } fails { Throw } {
+    let b = attached_buffer(mut cx, v)?
+    buffer_put(mut cx, b, pos, bytes)
+}
+
+const ARRAY_BUFFER_TRANSFER: i32 = 0
+const ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE: i32 = 1
+
+fn js_array_buffer_transfer(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let b = get_abuf(mut cx, this, CL_ARRAY_BUFFER)?
+    let a0 = cx.arg(args, 0)
+    let new_len = abuf_len(cx, b)
+    if !a0.is_undef() { new_len = js_to_index(mut cx, a0)? }
+    if cx.ext.buf.bufs[b].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    let max_len: i64 = -1
+    if args.magic == ARRAY_BUFFER_TRANSFER && array_buffer_is_resizable(cx, b) {
+        max_len = cx.ext.buf.bufs[b].max_len
+        if new_len > max_len.to_u64() { fail cx.range_error("invalid array buffer length") }
+    }
+    check_buffer_length(mut cx, new_len, .None)?
+    let old_len = abuf_len(cx, b)
+    if new_len > old_len {
+        js_poll_native(mut cx, new_len - old_len)?
+        cx.charge(new_len - old_len)
+    }
+    let res = js_new_object_class(mut cx, CL_ARRAY_BUFFER)
+    cx.charge(128)
+    let data = std.mem.take(mut cx.ext.buf.bufs[b].data)
+    data.resize_u8(new_len, 0)
+    abuf_attach(mut cx, res.obj(), move data, max_len, false)
+    detach_abuf(mut cx, b)
+    if args.magic == ARRAY_BUFFER_TRANSFER_TO_IMMUTABLE { cx.ext.buf.bufs[abuf_of(cx, res.obj())].immutable = true }
+    res
+}
+
+fn js_array_buffer_resize(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let b = get_abuf(mut cx, this, args.magic.to_u16())?
+    if cx.ext.buf.bufs[b].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    let a0 = cx.arg(args, 0)
+    let len = js_to_index(mut cx, a0)?
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if !array_buffer_is_resizable(cx, b) { fail cx.type_error("array buffer is not resizable") }
+    let old_len = abuf_len(cx, b)
+    // A SharedArrayBuffer can only grow.
+    if len > cx.ext.buf.bufs[b].max_len.to_u64() || (cx.ext.buf.bufs[b].shared && len < old_len) {
+        fail cx.range_error("invalid array buffer length")
+    }
+    if len > old_len {
+        js_poll_native(mut cx, len - old_len)?
+        cx.charge(len - old_len)
+    }
+    if cx.ext.buf.bufs[b].shm != 0 { cx.ext.buf.bufs[b].shm_len = len.to_u32() } else { cx.ext.buf.bufs[b].data.resize_u8(len, 0) }
+    js_array_buffer_update_typed_arrays(mut cx, b)
+    UNDEFINED
+}
+
+/// Copies `n` bytes between buffers, which may be the same one. The ranges are inside them.
+pub fn buffer_copy(mut cx: Rt, dst: u32, dst_at: u64, src: u32, src_at: u64, n: u64) needs { Host } {
+    if n == 0 { return }
+    if cx.ext.buf.bufs[dst].shm != 0 || cx.ext.buf.bufs[src].shm != 0 {
+        let t = buffer_bytes(cx, src, src_at, n)
+        buffer_put(mut cx, dst, dst_at, t)
+        return
+    }
+    if dst == src {
+        cx.ext.buf.bufs[dst].data.copy_within(dst_at, src_at, n)
+        return
+    }
+    let data = std.mem.take(mut cx.ext.buf.bufs[src].data)
+    cx.ext.buf.bufs[dst].data.copy_from_slice(dst_at, data, src_at, n)
+    cx.ext.buf.bufs[src].data = move data
+}
+
+/// Magic: 1 makes the copy immutable, 2 is for SharedArrayBuffer.
+fn js_array_buffer_slice(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let immutable = (args.magic & 1) != 0
+    let class = if (args.magic & 2) != 0 { CL_SHARED_ARRAY_BUFFER } else { CL_ARRAY_BUFFER }
+    let b = get_abuf(mut cx, this, class)?
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if cx.ext.buf.bufs[b].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    let len = abuf_len(cx, b).to_i64()
+    let a0 = cx.arg(args, 0)
+    let start = js_to_int64_clamp(mut cx, a0, 0, len, len)?
+    let end = len
+    let a1 = cx.arg(args, 1)
+    if !a1.is_undef() { end = js_to_int64_clamp(mut cx, a1, 0, len, len)? }
+    let new_len = std.num.max(end - start, 0)
+    let ctor = if immutable { UNDEFINED } else { js_species_constructor(mut cx, this, UNDEFINED)? }
+    let new_obj = if ctor.is_undef() {
+        js_array_buffer_constructor2(mut cx, UNDEFINED, new_len.to_u64(), .None, class)?
+    } else {
+        js_call_constructor(mut cx, ctor, [mk_i64(new_len)])?
+    }
+    let nb = get_abuf(mut cx, new_obj, class)?
+    if cx.ext.buf.bufs[nb].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    if js_same_value(mut cx, new_obj, this) { fail cx.type_error("cannot use identical ArrayBuffer") }
+    if cx.ext.buf.bufs[nb].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if abuf_len(cx, nb).to_i64() < new_len { fail cx.type_error("new ArrayBuffer is too small") }
+    // The calls may have changed the buffer.
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if abuf_len(cx, b).to_i64() < start + new_len {
+        if immutable { fail cx.range_error("invalid array buffer length") }
+        fail js_throw_type_error_detached_array_buffer(mut cx)
+    }
+    buffer_copy(mut cx, nb, 0, b, start.to_u64(), new_len.to_u64())
+    cx.ext.buf.bufs[nb].immutable = immutable
+    new_obj
+}

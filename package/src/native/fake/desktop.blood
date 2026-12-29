@@ -1,0 +1,204 @@
+/// The fakes of everything outside windows that is mostly questions and answers. `answers` fields are what the system
+/// says. The others record what core asked for.
+namespace platform_fake
+
+pub struct ImagesState { pub decoded: platform.Decoded = platform.Decoded { status: 1 }, pub encoded: platform.Encoded = platform.Encoded { status: 1 }, pub asked: Vec<str> = [], pub first: Vec<u8> = [] }
+
+pub layer Images(st: view std.sync.Mutex<ImagesState>): platform.Images {
+    fn decode(data: [u8], max_edge: u32) -> platform.Decoded { st.with { mut s => s.asked.push("decode ${data.len} $max_edge"); s.decoded.clone() } }
+    fn encode(rgba: [u8], width: u32, height: u32, format: u32, quality: u32) -> platform.Encoded {
+        st.with { mut s =>
+            s.asked.push("encode ${width}x$height $format $quality")
+            s.first = rgba[0..4].to_vec()
+            s.encoded.clone()
+        }
+    }
+}
+
+/// Reads answer what was written last.
+pub struct ClipboardState { pub content: platform.ClipboardContent = platform.ClipboardContent {}, pub status: u32 = 0, pub writes: u64 = 0, pub raw: Option<Vec<Vec<u8>>> = .None }
+
+pub layer Clipboard(st: view std.sync.Mutex<ClipboardState>): platform.Clipboard {
+    fn write(content: platform.ClipboardContent) -> u32 {
+        st.with { mut s =>
+            if s.status == 0 { s.content = content.clone(); s.writes = s.writes + 1 }
+            s.status
+        }
+    }
+    fn read(format: u32) -> platform.ClipboardRead {
+        st.with { s =>
+            if s.status != 0 { return platform.ClipboardRead { status: s.status } }
+            if s.raw is .Some(items) { return platform.ClipboardRead { items: items.clone() } }
+            let items: Vec<Vec<u8>> = []
+            if format == 1 { if s.content.text is .Some(t) { items.push(std.bytes.of_str(t)) } }
+            if format == 2 { if s.content.html is .Some(t) { items.push(std.bytes.of_str(t)) } }
+            if format == 4 && !s.content.png.is_empty() { items.push(s.content.png.clone()) }
+            if format == 8 { for f in s.content.files { items.push(std.bytes.of_str(f)) } }
+            platform.ClipboardRead { status: if items.is_empty() { 1 } else { 0 }, items }
+        }
+    }
+    fn read_image() -> Option<Vec<u8>> { st.with { s => if s.content.png.is_empty() { Option.None } else { Option.Some(s.content.png.clone()) } } }
+    fn clear() { st.with { mut s => s.content = platform.ClipboardContent {} } }
+    fn formats() -> Vec<str> {
+        st.with { s =>
+            let out: Vec<str> = []
+            if s.content.text is .Some(_) { out.push("text") }
+            if !s.content.png.is_empty() { out.push("image") }
+            if !s.content.files.is_empty() { out.push("files") }
+            if s.content.html is .Some(_) { out.push("html") }
+            out
+        }
+    }
+}
+
+pub struct PowerState { pub supply: platform.PowerSupply = platform.PowerSupply {}, pub watching: bool = false, pub status: u32 = 0, pub held: Vec<u64> = [], pub reasons: Vec<str> = [], pub next: u64 = 1000, pub release_status: u32 = 0, pub idle: f64 = 0.0 }
+
+pub layer Power(st: view std.sync.Mutex<PowerState>): platform.Power {
+    fn supply() -> platform.PowerSupply { st.with { s => s.supply.clone() } }
+    fn idle() -> f64 { st.with { s => s.idle } }
+    fn watch(on: bool) -> u32 { st.with { mut s => if s.status == 0 { s.watching = on }; s.status } }
+    fn acquire(kind: u32, reason: str) -> (u32, u64) {
+        st.with { mut s =>
+            if s.status != 0 { return (s.status, 0) }
+            s.next = s.next + 1
+            s.held.push(s.next)
+            s.reasons.push("$kind $reason")
+            (0u32, s.next)
+        }
+    }
+    fn release(handle: u64) -> u32 { st.with { mut s => s.held.retain({ h => h != handle }); s.release_status } }
+}
+
+pub struct AppearanceState { pub look: platform.Appearance = platform.Appearance {}, pub watching: bool = false, pub status: u32 = 0, pub forced: u32 = 0 }
+
+pub layer SystemAppearance(st: view std.sync.Mutex<AppearanceState>): platform.SystemAppearance {
+    fn read() -> platform.Appearance { st.with { s => s.look.clone() } }
+    fn force(look: u32) { st.with { mut s => s.forced = look } }
+    fn watch(on: bool) -> u32 { st.with { mut s => if s.status == 0 { s.watching = on }; s.status } }
+}
+
+pub struct StoredSecret { pub scope: str, pub account: str, pub value: Vec<u8> }
+pub struct SecretsState { pub list: Vec<StoredSecret> = [], pub status: u32 = 0, pub calls: u64 = 0, pub identity: Option<(str, str)> = .None }
+
+pub layer Secrets(st: view std.sync.Mutex<SecretsState>): platform.Secrets {
+    fn perform(op: u32, service_name: str, account: str, value: [u8]) -> platform.Secret {
+        st.with { mut s =>
+            s.calls = s.calls + 1
+            if s.status != 0 { return platform.Secret { status: s.status } }
+            let found = s.list.find_index({ e => e.scope == service_name && e.account == account })
+            if op == 4 && found is .Some(_) { return platform.Secret { status: 12 } }
+            if op == 2 || op == 4 {
+                if found is .Some(i) { s.list[i].value = value.to_vec() }
+                else { s.list.push(StoredSecret { scope: service_name.clone(), account: account.clone(), value: value.to_vec() }) }
+                return platform.Secret {}
+            }
+            let .Some(i) = found else { return platform.Secret { status: 10 } }
+            if op == 1 { return platform.Secret { value: s.list[i].value.clone() } }
+            let _ = s.list.try_remove(i)
+            platform.Secret {}
+        }
+    }
+}
+
+pub layer AppIdentity(st: view std.sync.Mutex<SecretsState>): platform.AppIdentity {
+    fn installed() -> Option<(str, str)> { st.with { s => s.identity.clone() } }
+}
+
+/// `after` is the state once the app has changed it.
+pub struct LoginState { pub supported: bool = true, pub state: u32 = 0, pub after: Option<u32> = .None, pub error: i64 = 0, pub sets: u64 = 0 }
+
+pub layer LoginItem(st: view std.sync.Mutex<LoginState>): platform.LoginItem {
+    fn supported() -> bool { st.with { s => s.supported } }
+    fn state() -> u32 { st.with { s => s.state } }
+    fn set(on: bool) -> i64 {
+        st.with { mut s =>
+            s.sets = s.sets + 1
+            s.state = s.after ?? (if on { 1 } else { 0 })
+            s.error
+        }
+    }
+}
+
+pub struct ShortcutsState { pub held: Vec<str> = [], pub ids: Vec<u32> = [], pub refuse: bool = false, pub stuck: bool = false }
+
+pub layer Shortcuts(st: view std.sync.Mutex<ShortcutsState>): platform.Shortcuts {
+    fn register(id: u32, key: u32, modifiers: u32) -> bool {
+        st.with { mut s => if !s.refuse { s.held.push("$key $modifiers"); s.ids.push(id) }; !s.refuse }
+    }
+    fn unregister(id: u32) -> bool {
+        st.with { mut s =>
+            let .Some(i) = s.ids.find_index({ n => n == id }) else { return false }
+            if s.stuck { return false }
+            let _ = s.ids.try_remove(i)
+            let _ = s.held.try_remove(i)
+            true
+        }
+    }
+}
+
+pub struct NotificationsState { pub kind: u32 = 2, pub asked: u64 = 0, pub delivered: Vec<platform.Notification> = [], pub removed: Vec<str> = [] }
+
+pub layer Notifications(st: view std.sync.Mutex<NotificationsState>): platform.Notifications {
+    fn kind() -> u32 { st.with { s => s.kind } }
+    fn ask() { st.with { mut s => s.asked = s.asked + 1 } }
+    fn deliver(n: platform.Notification) { st.with { mut s => s.delivered.push(n.clone()) } }
+    fn remove(id: str) { st.with { mut s => s.removed.push(id.clone()) } }
+}
+
+pub struct ShellState {
+    pub done: Vec<str> = [], pub ok: bool = true, pub may_record: bool = false
+    pub locale: platform.Locale = platform.Locale { languages: ["en-US"], name: "en_US", country: .Some("US") }
+    pub online: Option<bool> = .Some(true)
+    pub active: bool = true, pub hidden: bool = false, pub watched: bool = false
+}
+
+pub layer Shell(st: view std.sync.Mutex<ShellState>): platform.Shell {
+    fn trash(path: str) -> bool { st.with { mut s => s.done.push("trash $path"); s.ok } }
+    fn reveal(path: str) { st.with { mut s => s.done.push("reveal $path") } }
+    fn open_url(url: str) -> bool { st.with { mut s => s.done.push("url $url"); s.ok } }
+    fn open_path(path: str) -> bool { st.with { mut s => s.done.push("path $path"); s.ok } }
+    fn beep() { st.with { mut s => s.done.push("beep") } }
+    fn may_record() -> bool { st.with { s => s.may_record } }
+    fn ask_to_record() -> bool { st.with { mut s => s.done.push("ask to record"); s.may_record } }
+    fn locale() -> platform.Locale { st.with { s => s.locale.clone() } }
+    fn online() -> Option<bool> { st.with { s => s.online } }
+    fn activate(steal: bool) { st.with { mut s => s.done.push("activate $steal"); s.active = true; s.hidden = false } }
+    fn hide() { st.with { mut s => s.active = false; s.hidden = true } }
+    fn unhide() { st.with { mut s => s.active = true; s.hidden = false } }
+    fn app_state() -> (bool, bool) { st.with { s => (s.active, s.hidden) } }
+    fn watch_app(on: bool) { st.with { mut s => s.watched = on } }
+    fn folders() -> (str, str) { ("/Users/me", "/tmp/me") }
+}
+
+pub struct DialogsState {
+    pub chosen: Vec<str> = []
+    pub button: i64 = 0
+    pub checked: bool = false
+    pub opened: Vec<platform.OpenPanel> = []
+    pub boxes: Vec<platform.MessageBox> = []
+    pub saves: Vec<platform.SavePanel> = []
+    pub tokens: Vec<u64> = []
+    pub dismissed: Vec<u64> = []
+    pub status: u32 = 0
+}
+
+pub layer Dialogs(st: view std.sync.Mutex<DialogsState>): platform.Dialogs {
+    fn open_files(p: platform.OpenPanel) -> Vec<str> { st.with { mut s => s.opened.push(p.clone()); s.chosen.clone() } }
+    fn message(m: platform.MessageBox) -> (i64, bool) { st.with { mut s => s.boxes.push(m.clone()); (s.button, s.checked) } }
+    fn save(_window: u32, p: platform.SavePanel, token: u64) -> u32 {
+        st.with { mut s => if s.status == 0 { s.saves.push(p.clone()); s.tokens.push(token) }; s.status }
+    }
+    fn dismiss(token: u64) { st.with { mut s => s.dismissed.push(token) } }
+}
+
+pub struct FileDragState { pub views: Vec<u32> = [], pub accepted: Vec<str> = [], pub started: Vec<str> = [], pub status: u32 = 0 }
+
+pub layer FileDrag(st: view std.sync.Mutex<FileDragState>): platform.FileDrag {
+    fn has_view(v: u32) -> bool { st.with { s => s.views.contains(v) } }
+    fn accept(v: u32, generation: u64, actions: u32, files: u64, bytes: u64) -> u32 {
+        st.with { mut s => if s.status == 0 { s.accepted.push("$v $generation $actions $files $bytes") }; s.status }
+    }
+    fn start(v: u32, paths: Vec<str>, actions: u32, token: u64) -> u32 {
+        st.with { mut s => if s.status == 0 { s.started.push("$v ${paths.len()} $actions $token") }; s.status }
+    }
+}

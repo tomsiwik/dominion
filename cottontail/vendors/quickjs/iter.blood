@@ -1,0 +1,370 @@
+namespace quickjs
+
+pub fn js_get_iterator2(mut cx: Rt, obj: Val, method: Val) -> Val needs { Host } fails { Throw } {
+    let r = js_call(mut cx, method, obj, [])?
+    if !r.is_obj() { fail cx.type_error("not an object") }
+    r
+}
+/// The iterator of `obj`: a new object from its `Symbol.iterator` or `Symbol.asyncIterator` method.
+pub fn js_get_iterator(mut cx: Rt, obj: Val, is_async: bool) -> Val needs { Host } fails { Throw } {
+    let method = UNDEFINED
+    if is_async {
+        method = js_get_property(mut cx, obj, A_Symbol_asyncIterator)?
+        if method.is_nullish() {
+            method = js_get_property(mut cx, obj, A_Symbol_iterator)?
+            let sync_iter = js_get_iterator2(mut cx, obj, method)?
+            return js_create_async_from_sync_iterator(mut cx, sync_iter)?
+        }
+    } else {
+        method = js_get_property(mut cx, obj, A_Symbol_iterator)?
+    }
+    if !js_is_function(cx, method) { fail cx.type_error("value is not iterable") }
+    js_get_iterator2(mut cx, obj, method)?
+}
+
+/// One step of an iterator, without looking into the result object: the value and `ITER_*`.
+/// Built-in iterators skip the result object.
+pub fn js_iterator_next3(mut cx: Rt, enum_obj: Val, method: Val, args: [Val], check_object: bool) -> (Val, u8) needs { Host } fails { Throw } {
+    if method.is_obj() && cx.objs[method.payload()].class == CL_C_FUNCTION && cx.nats[cx.objs[method.payload()].a].kind == CF_ITERATOR_NEXT {
+        let r = js_call_iterator_next(mut cx, method, enum_obj, args)?
+        return (r, cx.iter_done)
+    }
+    let obj = js_call(mut cx, method, enum_obj, args)?
+    if check_object && !obj.is_obj() { fail cx.type_error("iterator must return an object") }
+    (obj, ITER_RESULT)
+}
+pub fn js_iterator_next2(mut cx: Rt, enum_obj: Val, method: Val, args: [Val]) -> (Val, u8) needs { Host } fails { Throw } {
+    js_iterator_next3(mut cx, enum_obj, method, args, true)?
+}
+/// The next value of an iterator over the values of a fast array, when it has one; else UNINIT, and
+/// `method` must be called.
+@inline(never)
+fn array_iterator_leaf(mut cx: Rt, it: Val, method: Val) -> Val {
+    if cx.class_of(it) != CL_ARRAY_ITERATOR || cx.class_of(method) != CL_C_FUNCTION { return UNINIT }
+    let h = it.payload()
+    let arr = cx.objs[h].vals[0]
+    if cx.nats[cx.objs[method.payload()].a].id != NF_ARRAY_ITERATOR_NEXT || cx.objs[h].b != ITERATOR_KIND_VALUE.to_u32() || cx.class_of(arr) != CL_ARRAY { return UNINIT }
+    let i = cx.objs[h].a
+    if i.to_u64() >= cx.objs[arr.payload()].vals.len() { return UNINIT }
+    cx.objs[h].a = i + 1
+    cx.objs[arr.payload()].vals[i]
+}
+/// One step of an iterator: the value and "done". The value is undefined when done.
+pub fn js_iterator_next(mut cx: Rt, enum_obj: Val, method: Val) -> (Val, bool) needs { Host } fails { Throw } {
+    let v = array_iterator_leaf(mut cx, enum_obj, method)
+    if !v.is_uninit() { return (cx.keep(v), false) }
+    let r = js_iterator_next2(mut cx, enum_obj, method, [])?
+    if r.1 == ITER_VALUE { return (r.0, false) }
+    if r.1 != ITER_RESULT { return (UNDEFINED, true) }
+    let done = js_get_property(mut cx, r.0, A_done)?
+    if js_to_bool(cx, done) { return (UNDEFINED, true) }
+    (js_get_property(mut cx, r.0, A_value)?, false)
+}
+
+/// Calls the iterator's `return` method. With `is_exception_pending`, the exception in `cx.exc`
+/// stays the pending one and is thrown again: `catch { Throw {} => { js_iterator_close(.., true)? } }`.
+pub fn js_iterator_close(mut cx: Rt, enum_obj: Val, is_exception_pending: bool) needs { Host } fails { Throw } {
+    if is_exception_pending {
+        js_iterator_close_pending(mut cx, enum_obj)
+        fail Throw {}
+    }
+    let method = js_get_property(mut cx, enum_obj, A_return)?
+    if method.is_nullish() { return }
+    let r = js_call(mut cx, method, enum_obj, [])?
+    if !r.is_obj() { fail cx.type_error("not an object") }
+}
+/// The same with an exception pending, which is still in `cx.exc` afterwards.
+pub fn js_iterator_close_pending(mut cx: Rt, enum_obj: Val) needs { Host } {
+    if cx.exc_uncatchable { return }
+    let exc = cx.take_exc()
+    let _ = try {
+        let method = js_get_property(mut cx, enum_obj, A_return)?
+        if !method.is_nullish() {
+            let _ = js_call(mut cx, method, enum_obj, [])?
+        }
+    }
+    if !cx.exc_uncatchable { let _ = cx.throw(exc) }
+}
+
+/// `value` and `done` of an iterator result object.
+pub fn js_iterator_get_complete_value(mut cx: Rt, obj: Val) -> (Val, bool) needs { Host } fails { Throw } {
+    let done = js_get_property(mut cx, obj, A_done)?
+    let d = js_to_bool(cx, done)
+    (js_get_property(mut cx, obj, A_value)?, d)
+}
+/// A new `{ value, done }` object.
+pub fn js_create_iterator_result(mut cx: Rt, val: Val, done: bool) -> Val {
+    let h = cx.new_obj(cx.realms[cx.realm].iter_result_shape, CL_OBJECT)
+    set_prop_value(mut cx, h, 0, val)
+    set_prop_value(mut cx, h, 1, mk_bool(done))
+    mk_obj(h)
+}
+/// An array whose elements are all in `vals`.
+pub fn js_get_fast_array(cx: Rt, obj: Val) -> bool {
+    obj.is_obj() && cx.objs[obj.payload()].class == CL_ARRAY && (cx.objs[obj.payload()].flags & OF_FAST_ARRAY) != 0
+}
+
+/// Copies the own enumerable properties of `source` that `excluded` does not have. `setprop`:
+/// with [[Set]], else as new data properties.
+pub fn js_copy_data_properties(mut cx: Rt, target: Val, source0: Val, excluded: Val, setprop: bool) needs { Host } fails { Throw } {
+    if source0.is_nullish() { return }
+    let source = js_to_object(mut cx, source0)?
+    let p = source.payload()
+    let gpn = GPN_STRING_MASK | GPN_SYMBOL_MASK | GPN_ENUM_ONLY
+    // For a proxy, asking for the enumerable ones only would be visible.
+    let class = cx.objs[p].class
+    if class == CL_PROXY || class == CL_MODULE_NS { gpn &= ~GPN_ENUM_ONLY }
+    let tab = js_get_own_property_names_internal(mut cx, p, gpn)?
+    for i in 0..tab.len() { let _ = cx.keep_atom(tab[i].atom) }
+    let m = cx.mark()
+    for i in 0..tab.len() {
+        cx.release(m)
+        js_poll_native(mut cx, tab.len() * 8)?
+        let atom = tab[i].atom
+        if excluded.is_obj() && js_has_own_property(mut cx, excluded.payload(), atom)? { continue }
+        if (gpn & GPN_ENUM_ONLY) == 0 {
+            let .Some(d) = js_get_own_property_internal(mut cx, p, atom)? else { continue }
+            if (d.flags & PF_ENUMERABLE) == 0 { continue }
+        }
+        let v = js_get_property(mut cx, source, atom)?
+        if setprop {
+            let _ = js_set_property(mut cx, target, atom, v)?
+        } else {
+            let _ = js_define_property_value(mut cx, target, atom, v, PF_C_W_E)?
+        }
+    }
+}
+/// The elements of an array-like object, for a call.
+pub fn build_arg_list(mut cx: Rt, array_arg: Val) -> Vec<Val> needs { Host } fails { Throw } {
+    if !array_arg.is_obj() { fail cx.type_error("not a object") }
+    let len = js_get_length64(mut cx, array_arg)?
+    if len > JS_MAX_LOCAL_VARS.to_i64() { fail cx.range_error("too many arguments in function call (only $JS_MAX_LOCAL_VARS allowed)") }
+    let n = len.to_u64()
+    let o = array_arg.payload()
+    let c = cx.objs[o].class
+    let tab = Vec.with_capacity<Val>(n)
+    if (c == CL_ARRAY || c == CL_ARGUMENTS || c == CL_MAPPED_ARGUMENTS) && (cx.objs[o].flags & OF_FAST_ARRAY) != 0 && n == cx.objs[o].vals.len() {
+        for i in 0..n {
+            let v = cx.objs[o].vals[i]
+            tab.push(if v.cell_kind() == CELL_VREF { cx.vrefs[v.payload()].v } else { v })
+        }
+    } else {
+        for i in 0..n {
+            let v = js_get_property_uint32(mut cx, array_arg, i.to_u32())?
+            tab.push(cx.keep(v))
+        }
+    }
+    tab
+}
+
+// A for-in iterator object: `a` is the next index, `b` the FI_ flags, `vals` the object and then a
+// key and "enumerable" for each property. With FI_ARRAY, just the object and the element count.
+const FI_ARRAY: u32 = 1
+const FI_IN_PROTOTYPE_CHAIN: u32 = 2
+
+fn for_in_set_keys(mut cx: Rt, it: u32, tab: [PropEnum]) {
+    cx.objs[it].vals.truncate(1)
+    for i in 0..tab.len() {
+        cx.objs[it].vals.push(mk_cell(CELL_ATOM, tab[i].atom))
+        cx.objs[it].vals.push(mk_bool(tab[i].is_enumerable))
+    }
+    cx.alloc += tab.len() * 16
+    cx.objs[it].b &= ~FI_ARRAY
+}
+fn build_for_in_iterator(mut cx: Rt, obj1: Val) -> Val needs { Host } fails { Throw } {
+    let obj = obj1
+    if !obj.is_obj() && !obj.is_nullish() { obj = js_to_object(mut cx, obj)? }
+    let r = js_new_object_proto_class(mut cx, 0, CL_FOR_IN_ITERATOR)
+    let it = r.payload()
+    cx.objs[it].vals.push(obj)
+    if obj.is_nullish() { return r }
+    let p = obj.payload()
+    if (cx.objs[p].flags & OF_FAST_ARRAY) != 0 {
+        let s = cx.objs[p].shape
+        let any = false
+        for i in 0..cx.shapes[s].props.len() {
+            if (cx.shapes[s].props[i].flags & PF_ENUMERABLE) != 0 { any = true }
+        }
+        if !any {
+            let n = fast_count(cx, p)
+            cx.objs[it].b = FI_ARRAY
+            cx.objs[it].vals.push(mk_u32(n))
+            return r
+        }
+    }
+    let tab = js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SET_ENUM)?
+    for_in_set_keys(mut cx, it, tab)
+    r
+}
+/// `obj -> enum_obj`
+fn js_for_in_start(mut cx: Rt) needs { Host } fails { Throw } {
+    let r = build_for_in_iterator(mut cx, cx.top(1))?
+    cx.set_top(1, r)
+}
+/// True: nothing enumerable in the prototypes, so the enumeration is finished.
+fn js_for_in_prepare_prototype_chain_enum(mut cx: Rt, enum_obj: Val) -> bool needs { Host } fails { Throw } {
+    let it = enum_obj.payload()
+    let o = cx.objs[it].vals[0]
+    let slow = false
+    while !slow {
+        o = js_get_prototype(mut cx, o)?
+        if o.is_null() { return true }
+        let tab = js_get_own_property_names_internal(mut cx, o.payload(), GPN_STRING_MASK | GPN_ENUM_ONLY)?
+        slow = tab.len() != 0
+        if !slow { js_poll_interrupts(mut cx)? }
+    }
+    // Record the visited properties, also those that are not enumerable.
+    if (cx.objs[it].b & FI_ARRAY) != 0 {
+        let tab = js_get_own_property_names_internal(mut cx, cx.objs[it].vals[0].payload(), GPN_STRING_MASK | GPN_SET_ENUM)?
+        for_in_set_keys(mut cx, it, tab)
+        cx.objs[it].a = tab.len().to_u32()
+    }
+    for i in 0..(cx.objs[it].vals.len() - 1) / 2 {
+        let _ = js_define_property_value(mut cx, enum_obj, cx.objs[it].vals[1 + 2 * i].payload(), NULL, PF_ENUMERABLE)?
+    }
+    false
+}
+/// The next key as an atom.
+fn for_in_step(mut cx: Rt, enum_obj: Val) -> Option<u32> needs { Host } fails { Throw } {
+    if cx.class_of(enum_obj) != CL_FOR_IN_ITERATOR { return .None }
+    let it = enum_obj.payload()
+    while true {
+        let is_array = (cx.objs[it].b & FI_ARRAY) != 0
+        let idx = cx.objs[it].a
+        let count = if is_array { cx.objs[it].vals[1].num().to_u32() } else { ((cx.objs[it].vals.len() - 1) / 2).to_u32() }
+        if idx >= count {
+            if cx.objs[it].vals[0].is_nullish() { return .None }
+            if (cx.objs[it].b & FI_IN_PROTOTYPE_CHAIN) == 0 {
+                if js_for_in_prepare_prototype_chain_enum(mut cx, enum_obj)? { return .None }
+                cx.objs[it].b |= FI_IN_PROTOTYPE_CHAIN
+            }
+            let p = js_get_prototype(mut cx, cx.objs[it].vals[0])?
+            cx.objs[it].vals[0] = p
+            if p.is_null() { return .None }
+            js_poll_interrupts(mut cx)?
+            let tab = js_get_own_property_names_internal(mut cx, p.payload(), GPN_STRING_MASK | GPN_SET_ENUM)?
+            for_in_set_keys(mut cx, it, tab)
+            cx.objs[it].a = 0
+            continue
+        }
+        cx.objs[it].a = idx + 1
+        let prop: u32 = 0
+        if is_array {
+            prop = atom_from_u32(idx)
+        } else {
+            let at = 1 + 2 * idx.to_u64()
+            prop = cx.objs[it].vals[at].payload()
+            let is_enumerable = cx.objs[it].vals[at + 1] == TRUE
+            if (cx.objs[it].b & FI_IN_PROTOTYPE_CHAIN) != 0 {
+                if js_has_own_property(mut cx, it, prop)? { continue }
+                let _ = js_define_property_value(mut cx, enum_obj, prop, NULL, PF_ENUMERABLE)?
+            }
+            if !is_enumerable { continue }
+        }
+        // It may have been deleted.
+        if js_has_own_property(mut cx, cx.objs[it].vals[0].payload(), prop)? { return .Some(prop) }
+    }
+    .None
+}
+/// `enum_obj -> enum_obj value done`
+fn js_for_in_next(mut cx: Rt) needs { Host } fails { Throw } {
+    if for_in_step(mut cx, cx.top(1))? is .Some(a) {
+        let v = cx.atom_value(a)
+        cx.push(v)
+        cx.push(FALSE)
+    } else {
+        cx.push(UNDEFINED)
+        cx.push(TRUE)
+    }
+}
+
+/// `obj -> iterator next catch_offset`
+fn js_for_of_start(mut cx: Rt, is_async: bool) needs { Host } fails { Throw } {
+    let it = js_get_iterator(mut cx, cx.top(1), is_async)?
+    cx.set_top(1, it)
+    let method = js_get_property(mut cx, it, A_next)?
+    cx.push(method)
+    cx.push(mk_cell(CELL_CATCH, 0))
+}
+/// `iterator next catch_offset .. -> iterator next catch_offset .. value done`, with the iterator at
+/// stack slot `at`. It becomes undefined when it is done or throws.
+fn js_for_of_next(mut cx: Rt, at: u32) needs { Host } fails { Throw } {
+    let it = cx.stack[at]
+    if it.is_undef() {
+        cx.push(UNDEFINED)
+        cx.push(TRUE)
+        return
+    }
+    let r = try js_iterator_next(mut cx, it, cx.stack[at + 1])
+    match r {
+        .Ok(x) => {
+            if x.1 { cx.stack[at] = UNDEFINED }
+            cx.push(x.0)
+            cx.push(mk_bool(x.1))
+        },
+        .Err(_) => {
+            cx.stack[at] = UNDEFINED
+            fail Throw {}
+        },
+    }
+}
+/// `iterator next catch_offset -> iterator next undefined result`
+fn js_for_await_of_next(mut cx: Rt) needs { Host } fails { Throw } {
+    // Without the catch offset an exception does not close the iterator.
+    cx.set_top(1, UNDEFINED)
+    let r = js_call(mut cx, cx.top(2), cx.top(3), [])?
+    cx.push(r)
+}
+/// `iterator next undefined result -> iterator next catch_offset value done`
+fn js_iterator_get_value_done(mut cx: Rt) needs { Host } fails { Throw } {
+    let o = cx.top(1)
+    if !o.is_obj() { fail cx.type_error("iterator must return an object") }
+    let r = js_iterator_get_complete_value(mut cx, o)?
+    cx.set_top(2, mk_cell(CELL_CATCH, 0))
+    cx.set_top(1, r.0)
+    // An exhausted iterator is not closed at the end of the loop.
+    if r.1 { cx.set_top(4, UNDEFINED) }
+    cx.push(mk_bool(r.1))
+}
+
+/// `array pos enumobj -> array pos enumobj`: appends everything `enumobj` iterates over.
+fn js_append_enumerate(mut cx: Rt) needs { Host } fails { Throw } {
+    if !cx.top(2).is_int() { fail cx.internal_error("invalid index for append") }
+    let arr = cx.top(3)
+    let src = cx.top(1)
+    let pos = cx.top(2).as_int().to_u32()
+    let iterator = js_get_property(mut cx, src, A_Symbol_iterator)?
+    let is_array_iterator = js_is_cfunction(cx, iterator, NF_CREATE_ARRAY_ITERATOR, ITERATOR_KIND_VALUE)
+    let enumobj = js_get_iterator2(mut cx, src, iterator)?
+    let method = js_get_property(mut cx, enumobj, A_next)?
+    if is_array_iterator && js_is_cfunction(cx, method, NF_ARRAY_ITERATOR_NEXT, 0) && js_get_fast_array(cx, src)
+        && prop_value(cx, src.payload(), 0).num() == cx.objs[src.payload()].vals.len().to_f64() {
+        let a = arr.payload()
+        let s = src.payload()
+        let n = cx.objs[s].vals.len()
+        if js_get_fast_array(cx, arr) && cx.objs[a].vals.len() == pos.to_u64() {
+            for i in 0..n { cx.objs[a].vals.push(cx.objs[s].vals[i]) }
+            cx.alloc += n * 8
+            pos += n.to_u32()
+            set_prop_value(mut cx, a, 0, mk_u32(pos))
+        } else {
+            for i in 0..n {
+                js_poll_native(mut cx, 0)?
+                let _ = js_define_property_value_uint32(mut cx, arr, pos, cx.objs[s].vals[i], PF_C_W_E)?
+                pos += 1
+            }
+        }
+    } else {
+        let m = cx.mark()
+        while true {
+            cx.release(m)
+            let r = js_iterator_next(mut cx, enumobj, method)?
+            if r.1 { break }
+            js_poll_native(mut cx, 0)?
+            let d = try js_define_property_value_uint32(mut cx, arr, pos, r.0, PF_C_W_E)
+            if d is .Err(_) { js_iterator_close(mut cx, enumobj, true)? }
+            pos += 1
+        }
+    }
+    cx.set_top(2, mk_u32(pos))
+}

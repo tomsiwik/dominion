@@ -1,0 +1,271 @@
+namespace cottontail
+
+/// The engine's questions, answered from the state.
+layer NativeHost(st: view std.sync.Mutex<State>): engine.Host needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn wall_ns() -> i64 { std.sys.Clock.wall().ns }
+    fn tz_offset(ms: f64) -> i32 { ((std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) ?? 0) / 60).to_i32() }
+    fn time_zone() -> str { "UTC" }
+    fn random_seed() -> u64 { std.sys.Clock.now() | 1 }
+    fn sleep_ns(ns: u64) { std.sys.Clock.sleep(std.time.nanos(ns)) }
+    fn native(id: u32, move args: Vec<engine.Value>) -> engine.Reply fails { engine.JsError } {
+        let list = move args
+        st.with { mut s => native_call(mut s, id, mut list)? }
+    }
+    fn resolve(base: str, name: str) -> str fails { engine.JsError } { st.with { mut s => resolve_module(s, base, name)? } }
+    fn load(name: str) -> str fails { engine.JsError } { load_module(name)? }
+    fn meta(name: str) -> engine.Meta { module_meta(st.with({ mut s => s.cwd.clone() }), name) }
+}
+
+/// What a turn leaves to do.
+@derive(Copy, Eq)
+pub enum Turn {
+    /// The program has ended, or called `exit`: see `Runtime.exit_code`.
+    Done
+    /// Call `turn` again when `Runtime.wait_fd` is readable, and at this time of `std.sys.Clock.now` if there is one.
+    Wait(Option<u64>)
+}
+
+/// A program and its event loop. JavaScript runs on the thread that calls `turn`, and nowhere else.
+pub linear struct Runtime {
+    engine: engine.Engine
+    st: std.sync.Mutex<State>
+    inbox: Inbox
+    threads: Vec<std.sys.Thread<()>>
+    /// The main module, once it runs.
+    main: Option<engine.Running> = .None
+}
+
+/// `bootstrap` has run afterwards: the globals exist.
+pub fn Runtime.new(move o: Options) -> Runtime needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let kq = Sys.kqueue() catch { std.os.Errno { .. } => -1 }
+    let _ = try watch(kq, Kev { ident: WAKE, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR })
+    let st = State { kq, extended: o.extended, exec_path: executable(), cwd: current_dir(), start: std.sys.Clock.now(), env: read_env(), args: std.mem.take(mut o.args) }
+    let rt = Runtime { engine: engine.Engine.new(natives()), st: std.sync.Mutex.new(move st), inbox: Inbox.new(kq), threads: Vec.new_linear<std.sys.Thread<()>>() }
+    let r = provide { NativeHost(rt.st) } { try rt.engine.run("cottontail:bootstrap", false) }
+    match move r {
+        .Ok(p) => {
+            rt.drain()
+            if provide { NativeHost(rt.st) } { rt.engine.progress(p) } is .Failed(t) { rt.report("Bootstrap failed: ", t) }
+        }
+        .Err(t) => rt.report("Uncaught ", t)
+    }
+    rt
+}
+/// Starts the program in the file `path`. `turn` runs it.
+pub fn Runtime.start_file(mut rt: Runtime, path: str) needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    rt.st.with { mut s => s.life = s.life.after(.Start) }
+    if rt.exiting() { return }
+    let .Some(full) = rt.st.with({ mut s => resolve_file(s, path) }) else {
+        rt.report("Uncaught ", engine.Thrown { text: "Error: Cannot find module '$path'", is_error: true })
+        return
+    }
+    rt.st.with { mut s => s.main_path = full.clone() }
+    let r = provide { NativeHost(rt.st) } { try rt.engine.run(full, true) }
+    rt.started(r)
+}
+/// Starts `source` as a program.
+pub fn Runtime.start_source(mut rt: Runtime, source: str) needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    rt.st.with { mut s => s.life = s.life.after(.Start) }
+    if rt.exiting() { return }
+    let r = provide { NativeHost(rt.st) } { try rt.engine.run_text("<eval>", source) }
+    rt.started(r)
+}
+fn Runtime.started(mut rt: Runtime, r: Result<engine.Running, engine.Thrown>) needs { Sys, objc.BlockRuntime } {
+    match r {
+        .Ok(p) => { rt.main = .Some(p) }
+        .Err(t) => { if !rt.exiting() { rt.report("Uncaught ", t) } }
+    }
+}
+
+/// The program called `exit`, instead of running out of work.
+pub fn Runtime.exiting(rt: Runtime) -> bool { rt.st.with { mut s => s.life is .Exited(_) } }
+pub fn Runtime.exit_code(rt: Runtime) -> u8 { rt.st.with { mut s => match s.life { .Exited(code) => code, _ => 0 } } }
+/// Readable when a background operation is done or a watched descriptor is ready.
+pub fn Runtime.wait_fd(rt: Runtime) -> i32 { rt.inbox.kq }
+
+/// Prints what nobody caught, and ends the program.
+fn Runtime.report(mut rt: Runtime, prefix: str, t: engine.Thrown) needs { Sys, objc.BlockRuntime } {
+    let line = "${if t.is_error { prefix.clone() } else { "" }}${t.text}\n"
+    let _ = try write_all(2, std.bytes.of_str(line))
+    rt.st.with { mut s => s.exit(1) }
+}
+
+/// Runs the pending jobs.
+fn Runtime.drain(mut rt: Runtime) needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    while !rt.exiting() {
+        let r = provide { NativeHost(rt.st) } { try rt.engine.run_job() }
+        match r {
+            .Ok(more) => { if !more { break } }
+            .Err(t) => { if !rt.exiting() { rt.report("Uncaught ", t) } }
+        }
+    }
+    let gone = rt.st.with { mut s => std.mem.take(mut s.released) }
+    for f in gone { rt.engine.release(f) }
+}
+fn Runtime.call(mut rt: Runtime, f: engine.Callback, args: Vec<engine.Value>) needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let r = provide { NativeHost(rt.st) } { try rt.engine.call(f, args) }
+    if r is .Err(t) && !rt.exiting() { rt.report("Uncaught ", t) }
+    rt.drain()
+}
+
+/// Steps in one turn. A program that always has something to do still returns to a foreign loop.
+const TURN_STEPS: u64 = 64
+
+/// Runs what is due, without waiting.
+pub fn Runtime.turn(mut rt: Runtime) -> Turn needs { Sys, objc.BlockRuntime, std.sys.Clock, std.sys.Threads, Extension } {
+    // A program that has ended has nothing more to say: asking again does not end it again.
+    if rt.st.with({ mut s => s.life == Life.Ended }) { return .Done }
+    for _ in 0..TURN_STEPS {
+        if !rt.alive() { return .Done }
+        if rt.deliver_events() { continue }
+        if !rt.st.with({ mut s => s.has_work() }) {
+            rt.finish()
+            rt.st.with { mut s => s.life = s.life.after(.OutOfWork) }
+            return .Done
+        }
+        // Timers do not skip the rest of the step: one that is due again each time would keep every other result away.
+        let fired = rt.fire_timers()
+        if fired && !rt.alive() { return .Done }
+        rt.start_jobs()
+        rt.collect_events()
+        if !rt.settle_all() && !fired { return .Wait(rt.st.with({ mut s => s.next_deadline() })) }
+    }
+    .Wait(.Some(std.sys.Clock.now()))
+}
+/// Runs what JavaScript left to do. False: the program has exited, or a promise failed that nobody handles.
+fn Runtime.alive(mut rt: Runtime) -> bool needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    rt.drain()
+    if rt.exiting() { return false }
+    let lost = provide { NativeHost(rt.st) } { rt.engine.rejection() }
+    if lost is .Some(t) { rt.report("Uncaught (in promise) ", t); return false }
+    true
+}
+/// Waits until `turn` has something to do. For programs without a loop of their own.
+pub fn Runtime.wait(rt: Runtime, until: Option<u64>) needs { Sys, objc.BlockRuntime, std.sys.Clock } {
+    let timeout: Option<std.os.Timespec> = .None
+    if until is .Some(t) {
+        let now = std.sys.Clock.now()
+        let left = if t > now { t - now } else { 0 }
+        timeout = .Some(std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() })
+    }
+    // The queue itself is watched, so that its events stay for `turn`.
+    let outer = Sys.kqueue() catch { std.os.Errno { .. } => { return } }
+    let out: Vec<Kev> = [Kev {}]
+    let _ = try Sys.kevent(outer, [Kev { ident: rt.inbox.kq.to_u64(), filter: EVFILT_READ, flags: EV_ADD }], 1, mut out, 1, timeout)
+    close_quiet(outer)
+}
+
+fn Runtime.finish(mut rt: Runtime) needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let .Some(p) = rt.main else { return }
+    let state = provide { NativeHost(rt.st) } { rt.engine.progress(p) }
+    if state is .Pending { rt.report("Uncaught ", engine.Thrown { text: "Error: Module evaluation is pending with no active work", is_error: true }) }
+}
+fn Runtime.deliver_events(mut rt: Runtime) -> bool needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let any = false
+    loop {
+        let .Some(f) = rt.st.with({ mut s => s.on_event }) else { break }
+        if rt.exiting() { break }
+        let .Some(e) = Extension.next_event() else { break }
+        any = true
+        rt.call(f, [engine.Value.Text(e)])
+    }
+    any
+}
+fn Runtime.fire_timers(mut rt: Runtime) -> bool needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let any = false
+    let now = std.sys.Clock.now()
+    while !rt.exiting() {
+        let .Some(due) = rt.st.with({ mut s => s.due_timer(now) }) else { break }
+        any = true
+        rt.st.with { mut s => s.life = s.life.after(.TimerDue) }
+        rt.call(due.0, [])
+        rt.st.with { mut s => s.life = s.life.after(.TimerOver) }
+        if due.1 { rt.engine.release(due.0) }
+    }
+    any
+}
+/// Starts threads for the jobs that wait, and joins those that have ended. How many may run is the pool's count, not the
+/// number of threads: one that has left its result may not have ended yet.
+fn Runtime.start_jobs(mut rt: Runtime) needs { Sys, objc.BlockRuntime, std.sys.Threads } {
+    let live = Vec.new_linear<std.sys.Thread<()>>()
+    while (try rt.threads.pop_linear()) is .Ok(t) { if t.is_finished() { std.sys.Thread.join(move t) } else { live.push_linear(move t) } }
+    std.mem.swap(mut rt.threads, mut live)
+    live.drain_with { move t => std.sys.Thread.join(move t) }
+    loop {
+        let .Some(job) = rt.st.with({ mut s => s.jobs.start() }) else { break }
+        let task = Task { job: move job, inbox: rt.inbox.share() }
+        match move std.sys.Thread.spawn(move task, std.sys.Thread.Options { stack_bytes: .Some(THREAD_STACK) }, { move t => task_main(move t) }) {
+            .Ok(t) => rt.threads.push_linear(move t)
+            // No thread: do it here.
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; task_main(move arg) }
+        }
+    }
+}
+/// Takes the events of the queue, and what the threads left.
+fn Runtime.collect_events(mut rt: Runtime) needs { Sys, objc.BlockRuntime } {
+    let events = Vec.filled<Kev>(32, Kev {})
+    let none: Vec<Kev> = []
+    let n = Sys.kevent(rt.inbox.kq, none, 0, mut events, 32, .Some(std.os.Timespec { sec: 0, nsec: 0 })) catch { std.os.Errno { .. } => 0 }
+    rt.st.with { mut s =>
+        for i in 0..n.to_u64() {
+            let k = events[i]
+            if k.filter == EVFILT_PROC { s.reap(k.ident.to_i32()) }
+            else if k.filter == EVFILT_READ && k.ident == s.net.read.to_u64() { s.net_events() }
+            else if k.filter == EVFILT_READ || k.filter == EVFILT_WRITE { s.pipe_ready(k.ident.to_i32(), k) }
+        }
+    }
+    let more = rt.inbox.take()
+    rt.st.with { mut s =>
+        for x in move more {
+            s.jobs.back()
+            s.settle(x.op, x.result)
+        }
+    }
+}
+/// Settles the promises whose results are there. False: there were none.
+fn Runtime.settle_all(mut rt: Runtime) -> bool needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } {
+    let list = rt.st.with { mut s => std.mem.take(mut s.settled) }
+    if list.is_empty() { return false }
+    for x in list {
+        rt.st.with { mut s => let _ = s.step_op(x.op, .Deliver) }
+        if rt.exiting() { continue }
+        provide { NativeHost(rt.st) } { rt.engine.settle(x.op, x.result) }
+        rt.drain()
+    }
+    true
+}
+/// Frees everything. Waits for threads that are still at work.
+pub fn Runtime.close(move rt: Runtime) needs { Sys, objc.BlockRuntime } {
+    // The pipe of the network callbacks stays open: a late one must not write into a file that got its number.
+    rt.st.with { mut s =>
+        while s.net.conns.len() > 0 { s.drop_conn(s.net.conns.len() - 1) }
+        for c in 0..s.children.len() { for which in 0u64..3 { s.close_pipe(c, which) } }
+    }
+    let Runtime { engine: js, st, inbox, threads, .. } = move rt
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    engine.Engine.close(move js)
+    let _ = std.sync.Mutex.into_inner(move st)
+    close_quiet(inbox.kq)
+    Inbox.release(move inbox)
+}
+
+/// Ends the process now, with threads still at work.
+pub fn quit(code: u8) needs { Sys } { Sys.exit(code.to_i32()) }
+/// The build's identity as JSON.
+pub fn build_info() -> str {
+    std.json.encode(BuildInfo { version: VERSION, engine: engine.Engine.version() })
+}
+
+@derive(std.Json)
+struct BuildInfo {
+    schemaVersion: u32 = 1
+    version: str
+    revision: str = "dev"
+    target: str = "macos-arm64"
+    engine: str
+}
+
+/// For the whole process: writing to a closed pipe is an error instead of a signal.
+pub fn ignore_sigpipe() needs { Sys } { let _ = Sys.signal(SIGPIPE, 1) }

@@ -1,0 +1,37 @@
+/// What the rest of the app calls. The launcher provides `std.Unsafe`, `ui_gfx.Kept` and `ui_gfx.Live`, and passes `attach_hook()` to
+/// `ui_mac.rig_open`. In a test without a GPU, provide `Kept` and the fakes instead of `Live`.
+namespace ui_gfx
+
+pub extern service Kept {
+    @objc_class("CATransaction") fn class_() -> Obj
+    fn key(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn put_(o: Obj, key: u64, v: u64, policy: u64) = "objc_setAssociatedObject"
+    fn get_(o: Obj, key: u64) -> u64 = "objc_getAssociatedObject"
+    @c_symbol("dm_gfx_cb_attach") fn cb_attach() -> std.ffi.CFn<fn(u32, Option<Obj>) -> ()>
+}
+/// The Root, 0 before the first window. Policy 0 only keeps the number.
+priv fn root_now() -> u64 needs { Kept } { Kept.get_(Kept.class_(), Kept.key(c"dm_gfx_root")) }
+
+/// Adds `gfx` to the `__dominion` of a window's JSGlobalContextRef. `ctx` is any number that is that window's own. Main thread only.
+pub fn install(ctx: u64, js: u64) needs { Plain, Kept } { install_with(Jsc.cb_call(), ctx, js) }
+pub fn install_with(call: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>, ctx: u64, js: u64) needs { Plain, Kept } {
+    let root = root_now()
+    if root == 0 {
+        root = new_root(call)
+        Kept.put_(Kept.class_(), Kept.key(c"dm_gfx_root"), root, 0)
+        // Before the loop sleeps, and when it ends, ahead of CoreAnimation, which commits at 2000000
+        let o = Cf.observer(0, 0xa0, true, 1000000, Cf.cb_sleep(), [0, root, 0, 0, 0])
+        Cf.observe(Cf.main_loop(), o, constant(c"kCFRunLoopCommonModes"))
+        let r = get<Root>(root)
+        r.observer = o.raw
+        put(root, r)
+    }
+    add_window(root, ctx, Js { raw: js })
+}
+/// Frees everything a window's canvases have. Before its JavaScript context goes away.
+pub fn drop(ctx: u64) needs { All, Kept } { let root = root_now(); if root != 0 { drop_window(root, ctx) } }
+/// The address of a C function `void (uint32_t canvas, CALayer *or_null)`: the layer that shows a canvas from now on, or that none does.
+pub fn attach_hook() -> u64 needs { Kept } { Kept.cb_attach().raw() }
+@c_fn("dm_gfx_cb_attach") pub fn on_attach(canvas: u32, layer: Option<Obj>) {
+    provide { Cf, std.Unsafe, Kept } { let root = root_now(); if root != 0 { attach_to(root, canvas, layer) } }
+}

@@ -1,0 +1,109 @@
+/// The C library: memory, files, threads and locks. Threads and JavaScriptCore share plain addresses, so these are numbers here.
+namespace ui_js
+
+pub extern service Sys {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, to: u64, n: u64) -> i64 = "read"
+    fn errno() -> std.ffi.Ptr<i32> = "__error"
+    fn write(fd: i32, @ptr b: [u8], n: u64) -> i64 = "write"
+    fn stat(fd: i32, @ptr mut out: [u8]) -> i32 = "fstat"
+    fn attributes(fd: i32, @ptr want: [u32], @ptr mut out: [u8], size: u64, options: u32) -> i32 = "fgetattrlist"
+    fn random(@ptr mut to: [u8], n: u64) = "arc4random_buf"
+    fn uptime(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    fn symbol(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn lock_init(m: u64, a: u64) -> i32 = "pthread_mutex_init"
+    fn lock(m: u64) -> i32 = "pthread_mutex_lock"
+    fn unlock(m: u64) -> i32 = "pthread_mutex_unlock"
+    fn cond_init(c: u64, a: u64) -> i32 = "pthread_cond_init"
+    fn cond_destroy(c: u64) -> i32 = "pthread_cond_destroy"
+    fn cond_signal(c: u64) -> i32 = "pthread_cond_signal"
+    fn cond_wait(c: u64, m: u64) -> i32 = "pthread_cond_wait"
+    fn cond_wait_for(c: u64, m: u64, t: Span) -> i32 = "pthread_cond_timedwait_relative_np"
+    fn key_create(mut key: u64, drop: u64) -> i32 = "pthread_key_create"
+    fn key_set(key: u64, v: u64) -> i32 = "pthread_setspecific"
+    fn key_get(key: u64) -> u64 = "pthread_getspecific"
+    fn attr_init(@ptr mut a: [u64]) -> i32 = "pthread_attr_init"
+    fn attr_detached(@ptr mut a: [u64], state: i32) -> i32 = "pthread_attr_setdetachstate"
+    fn attr_stack(@ptr mut a: [u64], n: u64) -> i32 = "pthread_attr_setstacksize"
+    fn attr_destroy(@ptr mut a: [u64]) -> i32 = "pthread_attr_destroy"
+    fn thread(mut t: u64, @ptr a: [u64], f: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create"
+    fn thread_name(name: std.ffi.CStr) -> i32 = "pthread_setname_np"
+    fn nap(micros: u32) -> i32 = "usleep"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+}
+/// struct timespec
+@repr(C) @derive(Copy) pub struct Span { seconds: i64, nanos: i64 }
+
+/// A line for the developer.
+fn note(line: str) needs { Sys } {
+    let b = std.bytes.of_str("$line\n")
+    let _ = Sys.write(2, b.view_of(), b.len())
+}
+
+priv const NONBLOCK: i32 = 4
+priv const DIRECTORY: i32 = 1048576
+priv const CLOEXEC: i32 = 16777216
+
+/// Opens for reading. -1 when it can't.
+fn open_file(path: str, flags: i32) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => return -1 }
+        Sys.open(p, flags | CLOEXEC)
+    }
+}
+/// The path of what is open, without links. Asked of the descriptor, so that nobody can swap a link in between.
+fn path_of(fd: i32) -> Option<str> needs { Sys } {
+    // struct attrlist with ATTR_CMN_FULLPATH. The answer: its size, then the offset and length of the text.
+    let out: Vec<u8> = Vec.filled(1100, 0)
+    if Sys.attributes(fd, [5u32, 134217728u32, 0u32, 0u32, 0u32, 0u32], mut out.view_of_mut(), 1100, 0) != 0 { return .None }
+    let from = 4 + word(out.view_of(), 4)
+    let n = word(out.view_of(), 8)
+    if n < 2 || from + n > 1100 { return .None }
+    let s = std.text.from_utf8_slice(out.view_of()[from..from + n - 1]) catch { _ => return .None }
+    .Some(s)
+}
+priv fn word(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24 }
+
+/// The size of an open file. None when it isn't a regular one and `regular` asks for that.
+fn size_of(fd: i32, regular: bool) -> Option<u64> needs { Sys } {
+    let st: Vec<u8> = Vec.filled(256, 0) // struct stat: the mode is at 4, the size at 96
+    if Sys.stat(fd, mut st.view_of_mut()) != 0 { return .None }
+    let mode = st[4].to_u64() | st[5].to_u64() << 8
+    if regular && mode & 61440 != 32768 { return .None }
+    .Some(word(st.view_of(), 96) | word(st.view_of(), 100) << 32)
+}
+/// A file of the app: its descriptor, real path and size. None when there is none, or it is outside of the directory `app`.
+fn app_open(app: str, path: str) -> Option<(i32, str, u64)> needs { Sys } {
+    if app.is_empty() || path.is_empty() || path.starts_with("/") || path.contains("\0") { return .None }
+    let fd = open_file("$app/$path", NONBLOCK)
+    if fd < 0 { return .None }
+    if path_of(fd) is .Some(real) { if real.starts_with("$app/") { if size_of(fd, true) is .Some(n) { return .Some((fd, real, n)) } } }
+    let _ = Sys.close(fd)
+    .None
+}
+/// The real path of a directory, "" when it isn't one.
+fn real_dir(path: str) -> str needs { Sys } {
+    let fd = open_file(path, DIRECTORY)
+    if fd < 0 { return "" }
+    let real = path_of(fd) ?? ""
+    let _ = Sys.close(fd)
+    real
+}
+/// The rest of a file, from malloc and with a NUL after it. Closes `fd`. 0 when it can't be read.
+fn read_all(fd: i32, size: u64) -> u64 needs { Sys, std.Unsafe } {
+    let b = Sys.calloc(size + 1, 1)
+    let at: u64 = 0
+    while b != 0 && at < size {
+        let got = Sys.read(fd, b + at, size - at)
+        if got < 0 && Sys.errno().read() == 4i32 { continue } // EINTR
+        if got <= 0 { Sys.free(b); let _ = Sys.close(fd); return 0 }
+        at += got.to_u64()
+    }
+    let _ = Sys.close(fd)
+    b
+}

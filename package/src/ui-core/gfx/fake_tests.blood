@@ -1,0 +1,172 @@
+/// A GPU that writes down what it is asked, and pages for the tests. Nothing here or in what uses it can reach the real one: the functions
+/// that scripts call go through `on_test_call`, which provides the fakes.
+namespace ui_gfx
+
+pub struct Page { root: u64, js: Js }
+
+/// What the fake keeps. Its address is the handle of the device, which the window's Root holds.
+@derive(Copy) @repr(C) priv struct Fake { next: u64, text: u64, size: u64, memory: Table, broken: u64, data: u64, size_of_data: i64 } // memory: buffer to address
+priv const ROOM: u64 = 16000000
+
+pub extern service FakeCall {
+    @c_symbol("dm_gfx_cb_test_call") fn cb_test_call() -> std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_gfx_cb_test_unmap") fn cb_test_unmap() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+@c_fn("dm_gfx_cb_test_call") pub fn on_test_call(js: Js, f: Val, this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<u64>>, exc: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } {
+        let cell = Jsc.private(f)
+        if cell == 0 { return Jsc.undefined(js) }
+        let root = get<Function>(cell).root
+        provide { FakeGl(root), FakeMetal(root) } { called(js, f, n, args) }
+    }
+}
+@c_fn("dm_gfx_cb_test_unmap") pub fn on_test_unmap(bytes: u64, info: u64) {}
+
+priv fn note(at: u64, line: str) needs { Heap, std.Unsafe } {
+    let f = get<Fake>(at)
+    if f.size + line.len() + 1 > ROOM { f.size = 0 }
+    for i in 0..line.len() { put(f.text + f.size + i, line.byte(i)) }
+    put(f.text + f.size + line.len(), 10u8)
+    f.size += line.len() + 1
+    put(at, f)
+}
+/// What was asked since the last time, a line each.
+pub fn heard(root: u64) -> str needs { Heap, std.Unsafe } {
+    let at = get<Root>(root).device
+    if at == 0 { return "" }
+    let f = get<Fake>(at)
+    let out: Vec<u8> = Vec.with_capacity(f.size)
+    for i in 0..f.size { out.push(get<u8>(f.text + i)) }
+    f.size = 0
+    put(at, f)
+    std.text.from_utf8_lossy(out)
+}
+pub fn count_from(root: u64, n: u64) needs { std.Unsafe } { let at = get<Root>(root).device; let f = get<Fake>(at); f.next = n; put(at, f) }
+pub fn break_next(root: u64, how: u64) needs { std.Unsafe } { let at = get<Root>(root).device; let f = get<Fake>(at); f.broken = how; put(at, f) } // 1: no buffers, 2: an exception, 3: busy. GL: 4 a uniform block, 5 no context, 6 programs that aren't linked, 7 no memory
+
+/// An OpenGL whose programs all have the attributes a0 and a1 (four floats each) and, after break_next(root, 4), one block of 64 bytes. Its
+/// new names count up from 1, or from where count_from() says. What only asks isn't written down.
+pub layer FakeGl(move root: u64): Gl needs { Heap, std.Unsafe } {
+    fn run(f: G, a: [i64]) -> i64 {
+        let r = get<Root>(root)
+        if r.device == 0 { r.device = new_fake(); put(root, r) }
+        let at = r.device
+        let k = get<Fake>(at)
+        let to = if a.len() > 0 { a[a.len() - 1].to_u64() } else { 0 } // where most answers go
+        match f {
+            .NewContext => return if k.broken == 5 { 0 } else { 77 }
+            .UseContext | .GetError => return 0
+            .IsEnabled | .GetBooleanv | .GetFloatv => return 0
+            .GetInteger64v => {
+                put(to, match a[0] { 0x8B4D => 80i64, 0x0D33 | 0x851C | 0x84E8 => 16384i64, 0x8073 | 0x88FF => 2048i64, 0x8A2F => 70i64, 0x8D57 => 4i64, 0x8CDF => 8i64, 0x8A34 => 256i64, _ => 0i64 })
+                return 0
+            }
+            .GetBufferParameteri64v => { put(to, k.size_of_data); return 0 }
+            .GetProgramiv => {
+                put(to, match a[1] { 0x8B82 => if k.broken == 6 { 0i32 } else { 1i32 }, 0x8B89 => 2i32, 0x8A36 => if k.broken == 4 { 1i32 } else { 0i32 }, 0x8B84 => 6i32, 0x8B86 => 1i32, _ => 0i32 })
+                return 0
+            }
+            .GetShaderiv => { put(to, if a[1] == 0x8B84 { 6i32 } else { 1i32 }); return 0 }
+            .GetProgramInfoLog | .GetShaderInfoLog => { let _ = Heap.fill(to, 104, 5); return 0 }
+            .GetActiveAttrib | .GetActiveUniform => { put(a[4].to_u64(), 1i32); put(a[5].to_u64(), 0x8B52u32); put(a[6].to_u64(), 97u8); put(a[6].to_u64() + 1, 48u8 + a[1].to_u8()); return 0 }
+            .GetAttribLocation | .GetUniformLocation => return get<u8>(to + 1).to_i64() - 48
+            .GetActiveUniformBlockiv => { put(to, if a[2] == 0x8A40 { 64i32 } else { 2i32 }); return 0 }
+            .GetString => return 0
+            .GetDoublev => { put(to, 5.0f64); return 0 }
+            .GetTexParameterfv | .GetSamplerParameterfv => { put(to, 1.5f32); return 0 }
+            .GetInternalformativ => { put(to, if a[2] == 0x9380 { 1i32 } else { 4i32 }); return 0 }
+            .MapBufferRange => return (k.data + a[1].to_u64()).to_i64()
+            .UnmapBuffer => return 1
+            .CheckFramebufferStatus => return 0x8CD5
+            _ => {}
+        }
+        if f == .BufferData {
+            k.size_of_data = if k.broken == 7 { 0 } else { a[1] }
+            if a[0] == 0x8893 && a[1] <= 65536 { let _ = Heap.copy(k.data, a[2].to_u64(), a[1].to_u64()) }
+            put(at, k)
+        }
+        let name = "$f".replace("G.", "")
+        let line = name
+        for x in a { line = if x > 4294967295 || x < -4294967295 { "$line m" } else { "$line $x" } } // an address, which differs from run to run
+        if f == .TexImage2D || f == .TexSubImage2D { if a[8] > 4294967295 && a[7] == 0x1401 { line = "$line ${get<u32>(a[8].to_u64())}" } }
+        note(at, line)
+        if name.contains("Gen") && f != .GenerateMipmap || f == .CreateProgram || f == .CreateShader || f == .FenceSync { let n = get<Fake>(at); n.next += 1; put(at, n); return n.next.to_i64() }
+        0
+    }
+}
+priv fn new_fake() -> u64 needs { Heap, std.Unsafe } {
+    let at = room<Fake>()
+    put(at, Fake { next: 0, text: Heap.calloc(ROOM, 1), size: 0, memory: Table { slots: 0, size: 0, used: 0 }, broken: 0, data: Heap.calloc(1, 65536), size_of_data: 0 })
+    at
+}
+
+pub layer FakeMetal(move root: u64): Metal needs { Heap, Cf, Cg, std.Unsafe, FakeCall } {
+    fn unmapper() -> std.ffi.CFn<fn(u64, u64) -> ()> { FakeCall.cb_test_unmap() }
+    fn guarded(at: u64) -> Option<bool> { if get<Fake>(get<Root>(root).device).broken == 2 { .Some(false) } else { .None } }
+    fn run(c: Cmd) -> u64 {
+        if c is .Device {
+            return new_fake()
+        }
+        let at = get<Root>(root).device
+        match c {
+            .Facts { to, .. } => { let v = [100000000.0f64, 1.0, 1.0, 32768.0, 1024.0, 1.0, 1024.0, 1024.0]; for i in 0..8 { put(to + i * 8, v[i]) }; return 0 }
+            .Contents { buffer } => return table_get(get<Fake>(at).memory, buffer)
+            .Name { .. } => return cf_text("Fake").raw
+            .MostThreads { .. } => return 1024
+            .Finished { .. } => return if get<Fake>(at).broken == 3 { 0 } else { 1 } // 3: busy
+            .SurfaceUsed { .. } => return 0
+            .Surface { .. } => return Cf.data_new(0, 0).raw // anything that can be released
+            _ => {}
+        }
+        // Without what differs from run to run.
+        note(at, match c {
+            .Buffer { size, shared, .. } => "Buffer $size $shared"
+            .Texture { format, kind, w, h, depth, layers, mips, samples, usage, surface, .. } => "Texture f$format k$kind $w $h $depth $layers $mips $samples u$usage ${surface != 0}"
+            .Queue { .. } => "Queue"
+            .Function { source, kind, .. } => "Function $kind ${text_of(Obj { raw: source }).len()}"
+            .ComputePipeline { .. } => "ComputePipeline"
+            .RenderPipeline { spec, .. } => { let s = get<PipeSpec>(spec); "RenderPipeline ${s.colors[0].format} ${s.colors[0].mask} ${s.colors[0].blend} ${s.depth} ${s.stencil} ${s.topology} ${s.samples}" }
+            .DepthState { spec, .. } => { let s = get<DepthSpec>(spec); "DepthState ${s.compare} ${s.write} ${s.stencil} ${s.sides[0].compare} ${s.sides[1].pass_} ${s.sides[0].read}" }
+            .Sampler { u, v, w, mag, min, mip, low: a, high: b, compare, anisotropy, .. } => "Sampler $u $v $w $mag $min $mip $a $b $compare $anisotropy"
+            .Render { commands: q, spec } => { let s = get<PassSpec>(spec); let k = s.colors[0]; "Render c$q t${k.texture} r${k.resolve} ${k.mip} ${k.layer} ${k.plane} ${k.load} ${k.store} ${k.r} d${s.depth} ${s.dload} ${s.dstore} ${s.dclear} s${s.stencil} ${s.sload} q${s.queries}" }
+            .SetBytes { e, stage, at: p, size, slot } => "SetBytes $e $stage $size $slot ${get<u32>(p)} ${get<u32>(p + 4)}"
+            .Notify { commands: q, .. } => "Notify $q"
+            _ => "$c"
+        })
+        let f = get<Fake>(at)
+        if c is .Function { source, error, .. } { if text_of(Obj { raw: source }) == "broken" { put(error, cf_text("1:1 broken").raw); return 0 } }
+        if c is .Buffer { size, .. } {
+            if f.broken == 1 { return 0 }
+            f.next += 1
+            table_set(mut f.memory, f.next, Heap.calloc(1, size))
+            put(at, f)
+            let _ = Heap.fill(table_get(f.memory, f.next), 171, size) // new memory of the GPU is not zeroed
+            return f.next
+        }
+        f.next += 1
+        put(at, f)
+        f.next
+    }
+}
+
+pub fn open() -> Page needs { Plain, FakeCall } {
+    let js = Jsc.context_new(0)
+    js_set(js, Jsc.global_object(js), c"__dominion", Jsc.object(js, 0, 0))
+    let root = new_root(FakeCall.cb_test_call())
+    add_window(root, 7, js)
+    Page { root, js }
+}
+pub fn close(p: Page) needs { All } {
+    drop_window(p.root, 7)
+    assert table_count(get<Root>(p.root).canvases) == 0 && table_count(get<Root>(p.root).windows) == 0
+    Jsc.context_release(p.js)
+}
+/// The result of a script as text. The script calls the installed functions, so JavaScript's own path into them is tested too.
+pub fn run(p: Page, script: str) -> str needs { Plain } {
+    let o = cf_text(script)
+    let s = Jsc.string_cf(o)
+    let v = Jsc.evaluate(p.js, s, 0, 0, 1, 0)
+    Jsc.string_release(s)
+    Cf.release(o)
+    match v { .Some(x) => str_in(p.js, x), .None => "threw" }
+}

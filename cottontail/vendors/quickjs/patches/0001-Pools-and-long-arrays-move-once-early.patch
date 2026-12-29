@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 02:14:52 +0100
+Subject: [PATCH] Pools and long arrays move once, early
+
+macOS malloc keeps freed large blocks in the process's footprint. A pool that
+grows by doubling leaves a dirty block of every size behind. Now it moves once,
+at 1,024 entries, to a block with room for 4 million: untouched memory is free.
+Long arrays grow 32 times from 4,096 elements.
+---
+ runtime.blood | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/runtime.blood b/runtime.blood
+index 44361dd..f2794b0 100644
+--- a/runtime.blood
++++ b/runtime.blood
+@@ -581,18 +581,19 @@ pub fn Rt.new_nat(mut cx: Rt, r: NatInfo) -> u32 {
+     (cx.nats.len() - 1).to_u32()
+ }
+ 
+-/// Makes room in a pool that is full. A big one gets much more room than it uses: memory that is
+-/// never touched costs nothing, and every move to a larger block costs its size twice.
++/// Makes room in a pool that is full. It moves once, while it is small, to a block with room for
++/// 4 million entries: memory that is never touched costs nothing, but the block that a pool leaves
++/// stays with the allocator, which does not give it back to the system.
+ @inline(never)
+ fn pool_grow<T: ?Discard>(mut v: Vec<T>) {
+     let n = v.len()
+-    if n >= 16384 { v.reserve(if n < 131072 { n * 7 } else if n < 4194304 { n * 31 } else { n }) }
++    if n >= 1024 { v.reserve(if n < 4194304 { 4194304 - n } else { n }) }
+ }
+ /// The same for the elements of one array: a program can have many of them.
+ @inline(never)
+ fn vals_grow(mut v: Vec<Val>) {
+     let n = v.len()
+-    if n >= 16384 { v.reserve(if n < 8388608 { n * 7 } else { n }) }
++    if n >= 4096 { v.reserve(if n < 4194304 { n * 31 } else { n }) }
+ }
+ 
+ /// Appends an element to an array.

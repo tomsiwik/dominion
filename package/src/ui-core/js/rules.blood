@@ -1,0 +1,235 @@
+/// The rules of the Fetch standard, https://fetch.spec.whatwg.org. Pages and workers are held to them here, never in JavaScript: a page
+/// can replace any script it runs. Their origin is https://dominion.invalid, so every http(s) URL is cross-origin to them.
+/// Main (home 0) is trusted code and has no CORS.
+namespace ui_js
+
+pub const ORIGIN: str = "https://dominion.invalid"
+
+/// The parts of a URL that the rules ask for. The system parses it.
+pub struct Url {
+    scheme: str
+    /// In lower case, like the scheme.
+    host: str
+    /// Before %-decoding. None when there is no host.
+    raw_host: Option<str>
+    port: Option<i64>
+    /// It has a user name or password.
+    user: bool
+    whole: str
+}
+/// A header, its name in lower case.
+pub struct Header { name: str, value: str }
+
+fn one_of(s: str, spaced: str) -> bool { spaced.split(" ").contains(s) }
+/// Only ASCII letters change.
+fn lower(s: str) -> str { recase(s, 'A', 32) }
+fn upper(s: str) -> str { recase(s, 'a', 224) }
+priv fn recase(s: str, first: u8, add: u8) -> str {
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() { if b[i] >= first && b[i] < first + 26 { b[i] = std.u8.wrapping_add(b[i], add) } }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// "https://host:port" without a default port. None unless the scheme is one of `schemes` and the URL names a host.
+fn origin_of(u: Url, schemes: str) -> Option<str> {
+    let scheme = u.scheme
+    let host = u.host
+    if host.is_empty() || !one_of(scheme, schemes) { return .None }
+    let usual: i64 = if one_of(scheme, "https wss") { 443 } else { 80 }
+    if u.port is .Some(p) { if p != usual { return .Some("$scheme://$host:$p") } }
+    .Some("$scheme://$host")
+}
+/// Why no request may go to this host. Asked for every request, redirect and socket, main's too, before anything can look the name up.
+fn bad_host(u: Url) -> Option<str> {
+    // The runtime's URL never has a %. Here it could spell the app's own host in another way.
+    let .Some(raw) = u.raw_host else { return .Some("The host is invalid") }
+    if raw.contains("%") { return .Some("The host is invalid") }
+    if std.text.trim_bytes(u.host, { b => b == '.' }) == "dominion.invalid" { return .Some("dominion.invalid is the app itself, which has no server") }
+    .None
+}
+fn bad_port(u: Url) -> bool {
+    let .Some(p) = u.port else { return false }
+    let blocked: Vec<i64> = [0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119,
+        123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
+        2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]
+    blocked.contains(p)
+}
+priv fn alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn all(s: str, ok: |u8| -> bool) -> bool {
+    for i in 0..s.len() { if !ok(s.byte(i)) { return false } }
+    true
+}
+priv fn among(b: u8, set: str) -> bool { for i in 0..set.len() { if set.byte(i) == b { return true } }; false }
+
+fn is_token(s: str) -> bool { s.len() > 0 && all(s, { b => alnum(b) || among(b, "!#$%&'*+-.^_`|~") }) }
+fn is_value(s: str) -> bool {
+    for c in s.chars() { if c == 0 || c == 13 || c == 10 || c > 255 { return false } }
+    true
+}
+fn forbidden_method(m: str) -> bool { one_of(upper(m), "CONNECT TRACE TRACK") }
+
+/// Main may send some that pages may not.
+fn forbidden_header(h: Header, page: bool) -> bool {
+    let name = h.name
+    if one_of(name, "connection content-length expect host keep-alive te trailer transfer-encoding upgrade") { return true }
+    if !page { return false }
+    if one_of(name, "accept-charset accept-encoding access-control-request-headers access-control-request-method access-control-request-private-network cookie cookie2 date dnt origin referer set-cookie via") { return true }
+    if name.starts_with("proxy-") || name.starts_with("sec-") { return true }
+    if one_of(name, "x-http-method x-http-method-override x-method-override") {
+        for m in h.value.split(",") { if forbidden_method(blank_trim(m)) { return true } }
+    }
+    false
+}
+fn blank_trim(s: str) -> str { std.text.trim_bytes(s, { b => b == ' ' || b == 9 }) }
+
+/// Whether a header needs no preflight.
+fn safelisted(h: Header) -> bool {
+    let v = h.value
+    let units: u64 = 0
+    for c in v.chars() { units += if c > 65535 { 2 } else { 1 } }
+    if units > 128 { return false }
+    let plain = all(v, { b => !((b < 32 && b != 9) || b == 127 || among(b, "\"():<>?@[\\]{}")) })
+    match h.name {
+        "accept" => plain
+        "accept-language" | "content-language" => all(v, { b => alnum(b) || among(b, " *,-.;=") })
+        "content-type" => plain && one_of(lower(blank_trim(v.split(";")[0])), "application/x-www-form-urlencoded multipart/form-data text/plain")
+        // "bytes=5-" and "bytes=5-9", but not "bytes=-5"
+        "range" => {
+            let parts = v.split("-")
+            v.starts_with("bytes=") && parts.len() == 2 && parts[0].len() > 6 && all(parts[0][6..], { b => b >= '0' && b <= '9' }) && all(parts[1], { b => b >= '0' && b <= '9' })
+        }
+        _ => false
+    }
+}
+/// The names of the headers that need a preflight, sorted.
+fn unsafe_names(headers: Vec<Header>) -> Vec<str> {
+    let out: Vec<str> = []
+    let safe: Vec<str> = []
+    let size: u64 = 0
+    for h in headers { if safelisted(h) { safe.push(h.name.clone()); for _ in h.value.chars() { size += 1 } } else { out.push(h.name.clone()) } }
+    if size > 1024 { for n in safe { out.push(n.clone()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+/// The parts of a header that is a list.
+fn list_of(value: Option<str>, in_lower: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in (value ?? "").split(",") {
+        let t = blank_trim(s)
+        if t.len() > 0 { out.push(if in_lower { lower(t) } else { t }) }
+    }
+    out
+}
+
+/// What the answer to a request says about CORS.
+pub struct Answer {
+    status: i64
+    allow_origin: Option<str>
+    allow_methods: Option<str>
+    allow_headers: Option<str>
+}
+/// Why the response may not be read by `origin`.
+fn cors_error(origin: str, a: Answer) -> Option<str> {
+    let .Some(allow) = a.allow_origin else { return .Some("Blocked by CORS: the response has no Access-Control-Allow-Origin") }
+    if allow == "*" || allow == origin { return .None }
+    .Some("Blocked by CORS: Access-Control-Allow-Origin is \"$allow\", not \"$origin\"")
+}
+fn preflight_error(origin: str, method: str, headers: Vec<Header>, a: Answer) -> Option<str> {
+    if cors_error(origin, a) is .Some(why) { return .Some(why) }
+    if a.status < 200 || a.status > 299 { return .Some("Blocked by CORS: the preflight got status ${a.status}") }
+    let methods = list_of(a.allow_methods.clone(), false)
+    let allowed = list_of(a.allow_headers.clone(), true)
+    if !one_of(method, "GET HEAD POST") && !methods.contains(method) && !methods.contains("*") {
+        return .Some("Blocked by CORS: the preflight does not allow the method $method")
+    }
+    for n in unsafe_names(headers) {
+        if !allowed.contains(n) && (!allowed.contains("*") || n == "authorization") { return .Some("Blocked by CORS: the preflight does not allow the header $n") }
+    }
+    .None
+}
+/// Whether a page may read this header of a response. `exposed` is None when CORS doesn't apply.
+fn readable(name: str, page: bool, exposed: Option<Vec<str>>) -> bool {
+    if page && one_of(name, "set-cookie set-cookie2") { return false }
+    let .Some(names) = exposed else { return true }
+    names.contains(name) || names.contains("*") || one_of(name, "cache-control content-language content-length content-type expires last-modified pragma")
+}
+fn is_redirect(status: i64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+/// Whether a redirect turns the request into a GET without a body.
+fn becomes_get(status: i64, method: str) -> bool { ((status == 301 || status == 302) && method == "POST") || (status == 303 && !one_of(method, "GET HEAD")) }
+/// Whether a header goes along with a redirect.
+fn goes_along(name: str, get: bool, same_origin: bool) -> bool {
+    if get && one_of(name, "content-encoding content-language content-location content-type") { return false }
+    same_origin || !one_of(name, "authorization cookie proxy-authorization")
+}
+
+/// What `fetch` was asked for.
+pub struct Ask {
+    url: str
+    method: str
+    redirect: str
+    /// Mode no-cors: a page may send it, but not read the answer.
+    blind: bool
+    headers: Vec<Header>
+}
+/// Reads the JSON of a request. Fails with what fetch throws.
+fn ask_of(json: str, home: u64, body: bool) -> Result<Ask, str> {
+    let wrong = "The request is not JSON with a url"
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    // Reading it once as a whole finds errors behind the parts used here.
+    let whole = c
+    whole.skip_value() catch { _ => return .Err(wrong) }
+    if !whole.at_end() { return .Err(wrong) }
+    let url = text_field(c, "url")
+    let .Some(url) = url else { return .Err(wrong) }
+    let method = text_field(c, "method") ?? "GET"
+    if one_of(upper(method), "DELETE GET HEAD OPTIONS POST PUT") { method = upper(method) }
+    if !is_token(method) || forbidden_method(method) { return .Err("The method $method is not allowed") }
+    if body && one_of(method, "GET HEAD") { return .Err("GET and HEAD requests have no body") }
+    let mode = if home != 0 { text_field(c, "mode") ?? "cors" } else { "cors" }
+    let redirect = text_field(c, "redirect") ?? "follow"
+    if !one_of(mode, "cors no-cors") { return .Err("The mode $mode does not allow a request to another origin") }
+    if !one_of(redirect, "follow error manual") { return .Err("The redirect mode is invalid") }
+    let blind = mode == "no-cors"
+    if blind && (!one_of(method, "GET HEAD POST") || redirect != "follow") { return .Err("The mode no-cors allows only GET, HEAD and POST, and follows redirects") }
+    let headers: Vec<Header> = []
+    let pairs = header_pairs(c) catch { _ => Option<Vec<(str, str)>>.None }
+    let .Some(pairs) = pairs else { return .Err("Headers are [name, value] pairs") }
+    for (raw, v) in pairs {
+        let h = Header { name: lower(raw), value: std.text.trim_bytes(v, { b => b == ' ' || b == 9 || b == 13 || b == 10 }) }
+        if !is_token(h.name) || !is_value(h.value) { return .Err("The header ${h.name} is invalid") }
+        if blind && (!safelisted(h) || h.name == "range") { continue }
+        if !forbidden_header(h, home != 0) { headers.push(h) } // browsers leave these out without a word
+    }
+    .Ok(Ask { url, method, redirect, blind, headers })
+}
+/// A field that is a string.
+priv fn text_field(c: std.json.Cursor, key: str) -> Option<str> {
+    try { match c.get_field(key)? { .Some(f) => if f.kind()? == .Str { .Some(f.as_str()?) } else { Option<str>.None }, .None => Option<str>.None } } catch { _ => Option<str>.None }
+}
+/// None when it isn't a list of pairs of strings. No headers at all is fine.
+priv fn header_pairs(c: std.json.Cursor) -> Option<Vec<(str, str)>> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let .Some(list) = c.get_field("headers")? else { return .Some(out) }
+    if list.kind()? != .Array { return .Some(out) }
+    while list.next_elem()? is .Some(item) {
+        let h = item
+        if h.kind()? != .Array { return .None }
+        let two: Vec<str> = []
+        while h.next_elem()? is .Some(s) { if s.kind()? != .Str { return .None }; two.push(s.as_str()?) }
+        if two.len() != 2 { return .None }
+        out.push((two[0].clone(), two[1].clone()))
+    }
+    .Some(out)
+}
+/// The strings of `connect` in dominion.json: more servers that pages may read without CORS.
+fn connect_of(json: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        if std.json.Cursor.new(json).get_field("connect")? is .Some(found) { let list = found; if list.kind()? == .Array {
+            while list.next_elem()? is .Some(s) { if s.kind()? == .Str { out.push(s.as_str()?) } }
+        } }
+    } catch { _ => {} }
+    out
+}

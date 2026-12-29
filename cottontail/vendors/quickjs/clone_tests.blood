@@ -1,0 +1,92 @@
+namespace quickjs
+
+priv fn clone_error_text(mut cx: Rt) -> str needs { Host } {
+    let e = cx.take_exc()
+    let s = js_to_string(mut cx, e) ?? cx.empty()
+    cx.text(s)
+}
+/// Copies the value of `src` to another runtime as `r` and returns the text of `check` there, or
+/// the error of the copy.
+priv fn copy(src: str, check: str, stress: bool) -> str {
+    let a = js_new_runtime()
+    let _ = js_new_context(mut a)
+    let b = js_new_runtime()
+    let _ = js_new_context(mut b)
+    a.gc_stress = stress
+    b.gc_stress = stress
+    provide { Host.Null } {
+        let bytes = try write_copy(mut a, src)
+        match bytes {
+            .Err(_) => clone_error_text(mut a),
+            .Ok(x) => {
+                let r = try read_copy(mut b, x, check)
+                if r is .Ok(t) { t.clone() } else { "error: ${clone_error_text(mut b)}" }
+            },
+        }
+    }
+}
+priv fn write_copy(mut a: Rt, src: str) -> Vec<u8> needs { Host } fails { Throw } {
+    let v = js_eval(mut a, src, "<test>", EVAL_TYPE_GLOBAL)?
+    js_write_object(mut a, v, WRITE_OBJ_REFERENCE)?
+}
+priv fn read_copy(mut b: Rt, x: Vec<u8>, check: str) -> str needs { Host } fails { Throw } {
+    let v = js_read_object(mut b, x, READ_OBJ_REFERENCE)?
+    let g = b.realms[b.realm].global_obj
+    let _ = js_define_property_value_str(mut b, g, "r", v, PF_C_W_E)?
+    let c = js_eval(mut b, check, "<test>", EVAL_TYPE_GLOBAL)?
+    let s = js_to_string(mut b, c)?
+    b.text(s)
+}
+priv fn copies(src: str, check: str, want: str) {
+    for stress in [false, true] {
+        let r = copy(src, check, stress)
+        if r != want { let _ = dbg("$src\nstress $stress\n GOT $r\nWANT $want") }
+        assert r == want
+    }
+}
+
+test "clone: primitives" {
+    copies("[1, -2147483648, 1.5, -0, 'ab', '\\u20ac', '', null, undefined, true, false, -(1n << 70n), 5n]",
+        "r.map(x => Object.is(x, -0) ? '-0' : typeof x + ':' + String(x)).join()",
+        "number:1,number:-2147483648,number:1.5,-0,string:ab,string:€,string:,object:null,undefined:undefined,boolean:true,boolean:false,bigint:-1180591620717411303424,bigint:5")
+}
+test "clone: references" {
+    copies("var o = { a: [1, , 3], 5: 1 }; o.self = o; o.b = o.a; Object.defineProperty(o, 'h', { value: 1 }); o[Symbol('s')] = 1; o",
+        "[r.self === r, r.a === r.b, Object.keys(r), r.a.length, 1 in r.a, 'h' in r, Object.getOwnPropertySymbols(r).length].join()",
+        "true,true,5,a,self,b,3,true,false,0")
+}
+test "clone: objects of other classes" {
+    copies("var u = new Uint16Array([1, 2, 3]); ({ d: new Date(5), n: new Number(4), s: Object('x'), u: u.subarray(1), b: u.buffer, z: new ArrayBuffer(2, { maxByteLength: 8 }) })",
+        "[r.d.getTime(), r.n + 1, typeof r.s, r.u.length, r.u[1], r.u.byteOffset, r.u.buffer === r.b, r.z.maxByteLength, r.z.resizable, r.b.resizable].join()",
+        "5,5,object,2,3,2,true,8,true,false")
+}
+test "clone: values that cannot be copied" {
+    copies("() => 1", "", "TypeError: unsupported object class")
+    copies("[Symbol('x')]", "", "InternalError: unsupported tag (-6)")
+    copies("({ get a() { return 1 } })", "", "TypeError: only value properties are supported")
+    copies("new SharedArrayBuffer(1)", "", "InternalError: unsupported tag (-1)")
+    copies("var a = []; for (var i = 0; i < 4000; i++) a = [a]; a", "", "InternalError: stack overflow")
+}
+test "clone: damaged bytes" {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    provide { Host.Null } {
+        let r = try write_copy(mut cx, "({ a: [1, 'x', 2n], d: new Date(1), u: new Uint8Array(3) })")
+        assert r.is_ok()
+        let .Ok(good) = r else { return }
+        assert good.len() > 30
+        for i in 0..good.len() {
+            assert (try js_read_object(mut cx, good.slice(0, i), READ_OBJ_REFERENCE)).is_err()
+            let bad = good.clone()
+            bad[i] = 255
+            let _ = try js_read_object(mut cx, bad, READ_OBJ_REFERENCE)
+        }
+    }
+}
+test "zone_time keeps the calendar" {
+    assert zone_time(0.0) == 0.0
+    assert zone_time(-8.0e15) == -9.0e12
+    // 2300 starts on a Monday, as 2210
+    assert zone_time(10_413_792_000_000.0) == 7_573_651_200_000.0
+    assert zone_time(8.64e15) < 8.5e12
+}

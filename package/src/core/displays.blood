@@ -1,0 +1,67 @@
+/// Screens, the mouse and screen capture, with Electrobun's names.
+namespace core
+
+pub struct Displays {
+    /// What JavaScript last heard of, while it listens.
+    pub known: Option<Vec<platform.Display>> = .None
+}
+
+priv fn cursor_json() -> str needs { platform.Displays } { std.json.encode(platform.Displays.cursor()) }
+
+priv fn primary() -> str needs { platform.Displays } {
+    for d in platform.Displays.all() { if d.isPrimary { return std.json.encode(d) } }
+    "{}"
+}
+
+priv fn rect_answer(r: Option<platform.Rect>) -> str {
+    match r { .Some(v) => std.json.encode(v), .None => failure(.InvalidArgument, "Invalid display or rectangle") }
+}
+
+pub fn displays(mut st: Displays, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Displays } fails { std.json.Bad } {
+    match name {
+        "getAllDisplays" => .Some(std.json.encode(platform.Displays.all()))
+        "getPrimaryDisplay" => .Some(primary())
+        "electrobunCopyDisplayJSON" => .Some(if args.bool_or("primaryOnly", false)? { primary() } else { std.json.encode(platform.Displays.all()) })
+        "getCursorScreenPoint" => .Some(cursor_json())
+        "getMouseButtons" => .Some("${platform.Displays.mouse_buttons()}")
+        "electrobunSetDisplayChangeHandler" => {
+            let on = args.field("enabled")?.as_bool()?
+            st.known = if on { .Some(platform.Displays.all()) } else { .None }
+            platform.Displays.watch(on)
+            .Some("null")
+        }
+        // `displays` is one answer of getAllDisplays, and the result an index into it.
+        "electrobunBestDisplay" => {
+            let all: Vec<platform.Display> = args.field("displays")?.decode()?
+            let r: platform.Rect = args.field("rect")?.decode()?
+            if !sound(r) { return .Some(failure(.InvalidArgument, "Invalid rectangle")) }
+            if all.len() == 0 { return .Some(failure(.Unavailable, "No displays")) }
+            .Some(match best_display(all, r) { .Some(i) => "$i", .None => failure(.InvalidArgument, "No valid display") })
+        }
+        "electrobunLogicalToPhysical" => .Some(rect_answer(to_physical(args.field("display")?.decode()?, args.field("rect")?.decode()?)))
+        "electrobunPhysicalToLogical" => .Some(rect_answer(to_logical(args.field("display")?.decode()?, args.field("rect")?.decode()?)))
+        _ => .None
+    }
+}
+
+/// captureScreenRegion: `x`, `y`, `width`, `height` in points. The answer is RGBA, one pixel a point, rows from the top.
+pub fn displays_bytes(mut error: str, name: str, args: std.json.Cursor) -> Option<Vec<u8>> needs { platform.Displays } fails { std.json.Bad } {
+    if name != "captureScreenRegion" { return .None }
+    let r: platform.Rect = args.decode()?
+    let whole = r.width.to_u32().to_f64() == r.width && r.height.to_u32().to_f64() == r.height
+    if !sound(r) || !whole || r.width * r.height > 268435456.0 { error = "Invalid screen region"; return .Some([]) }
+    let want = r.width.to_u64() * r.height.to_u64() * 4
+    if platform.Displays.capture(r) is .Some(v) { if v.len() == want { return .Some(v.clone()) } }
+    error = "Screen capture failed or was denied"
+    .Some([])
+}
+
+/// The system also reports changes that leave every display as it was. Those stop here.
+pub fn displays_event(mut st: Displays, json: str) -> Seen needs { platform.Displays } {
+    if event_type(json) != "displayChange" { return .NotMine }
+    let Option.Some(known) = st.known else { return .Drop }
+    let now = platform.Displays.all()
+    if known == now { return .Drop }
+    st.known = .Some(now)
+    .Deliver(json.clone())
+}

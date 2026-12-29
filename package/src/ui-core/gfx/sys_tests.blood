@@ -1,0 +1,17 @@
+namespace ui_gfx
+
+test "text crosses in both directions, and objects are not converted" {
+    provide { Jsc, Cf, Heap, std.Unsafe } {
+        let js = Jsc.context_new(0)
+        assert str_in(js, js_text(js, "héllo 😀")) == "héllo 😀"
+        assert str_in(js, Jsc.number(js, 1.5)) == "1.5"
+        let o = Jsc.object(js, 0, 0)
+        assert str_in(js, o) == ""
+        assert !finite(num(js, o))
+        js_set(js, o, c"a", js_list(js, [1.0, 2.0, 3.0]))
+        let a = js_get(js, o, c"a") ?? o
+        assert num(js, Jsc.at(js, a, 2, 0) ?? o) == 3.0
+        assert memory_of(js, a).at == 0
+        Jsc.context_release(js)
+    }
+}

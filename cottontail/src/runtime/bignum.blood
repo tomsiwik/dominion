@@ -1,0 +1,149 @@
+namespace cottontail
+
+// Arithmetic modulo an odd number, in Montgomery form. Numbers are 32-bit digits, least significant first, so that a
+// product with two carries fits 64 bits. No branch or index depends on a digit.
+
+const LOW: u64 = 0xffff_ffff
+
+struct Modulus {
+    m: Vec<u64>
+    /// -1/m modulo 2^32.
+    inverse: u64
+    /// R and R^2 modulo m.
+    one: Vec<u64>
+    square: Vec<u64>
+}
+
+fn digits_of(b: [u8], n: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(n, 0)
+    for i in 0..b.len { if i / 4 < n { out[i / 4] = out[i / 4] | (b[b.len - 1 - i].to_u64() << (8 * (i % 4))) } }
+    out
+}
+fn bytes_of(a: Vec<u64>, len: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(len, 0)
+    for i in 0..len { if i / 4 < a.len() { out[len - 1 - i] = ((a[i / 4] >> (8 * (i % 4))) & 255).to_u8() } }
+    out
+}
+fn hex_digits(s: str) -> Vec<u64> {
+    let b: Vec<u8> = []
+    for i in 0..s.len() / 2 { b.push((hex_value(s.byte(2 * i)) ?? 0) * 16 + (hex_value(s.byte(2 * i + 1)) ?? 0)) }
+    digits_of(b, s.len() / 8)
+}
+/// `t` minus `m` when `t`, with the digit `over` above it, is not less.
+fn reduce_once(t: Vec<u64>, over: u64, m: Vec<u64>) -> Vec<u64> {
+    let n = m.len()
+    let r = Vec.filled<u64>(n, 0)
+    let borrow: u64 = 0
+    for i in 0..n {
+        let d = t[i] + (1u64 << 32) - m[i] - borrow
+        r[i] = d & LOW
+        borrow = 1 - (d >> 32)
+    }
+    let mask = (over | (1 - borrow)) * LOW
+    for i in 0..n { r[i] = (r[i] & mask) | (t[i] & (LOW ^ mask)) }
+    r
+}
+/// 1 if `a` is less than `b`.
+fn less(a: Vec<u64>, b: Vec<u64>) -> bool {
+    let borrow: u64 = 0
+    for i in 0..a.len() { borrow = 1 - ((a[i] + (1u64 << 32) - b[i] - borrow) >> 32) }
+    borrow == 1
+}
+fn is_zero(a: Vec<u64>) -> bool { let any: u64 = 0; for d in a { any |= d }; any == 0 }
+
+fn Modulus.new(m: Vec<u64>) -> Modulus {
+    let inv: u64 = 1
+    // Newton: each step doubles the correct bits.
+    for _ in 0u64..5 { inv = (inv * ((2 + (1u64 << 32) - ((m[0] * inv) & LOW)) & LOW)) & LOW }
+    let n = m.len()
+    let x = Vec.filled<u64>(n, 0)
+    x[0] = 1
+    let r = Modulus { m: m.clone(), inverse: ((1u64 << 32) - inv) & LOW, one: [], square: [] }
+    for _ in 0..32 * n { x = r.add(x, x) }
+    r.one = x.clone()
+    for _ in 0..32 * n { x = r.add(x, x) }
+    r.square = x
+    r
+}
+fn Modulus.add(p: Modulus, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = p.m.len()
+    let t = Vec.filled<u64>(n, 0)
+    let c: u64 = 0
+    for i in 0..n { let v = a[i] + b[i] + c; t[i] = v & LOW; c = v >> 32 }
+    reduce_once(t, c, p.m)
+}
+fn Modulus.sub(p: Modulus, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = p.m.len()
+    let t = Vec.filled<u64>(n, 0)
+    let borrow: u64 = 0
+    for i in 0..n { let d = a[i] + (1u64 << 32) - b[i] - borrow; t[i] = d & LOW; borrow = 1 - (d >> 32) }
+    let mask = borrow * LOW
+    let c: u64 = 0
+    for i in 0..n { let v = t[i] + (p.m[i] & mask) + c; t[i] = v & LOW; c = v >> 32 }
+    t
+}
+fn Modulus.mul(p: Modulus, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = p.m.len()
+    let t = Vec.filled<u64>(n + 2, 0)
+    for i in 0..n {
+        let c: u64 = 0
+        let bi = b[i]
+        for j in 0..n { let v = t[j] + a[j] * bi + c; t[j] = v & LOW; c = v >> 32 }
+        let v = t[n] + c
+        t[n] = v & LOW
+        t[n + 1] = v >> 32
+        let q = (t[0] * p.inverse) & LOW
+        c = (t[0] + q * p.m[0]) >> 32
+        for j in 1..n { let w = t[j] + q * p.m[j] + c; t[j - 1] = w & LOW; c = w >> 32 }
+        let w = t[n] + c
+        t[n - 1] = w & LOW
+        t[n] = t[n + 1] + (w >> 32)
+    }
+    reduce_once(t, t[n], p.m)
+}
+/// To and from Montgomery form.
+fn Modulus.enter(p: Modulus, a: Vec<u64>) -> Vec<u64> { p.mul(a, p.square) }
+fn Modulus.leave(p: Modulus, a: Vec<u64>) -> Vec<u64> { let x = Vec.filled<u64>(p.m.len(), 0); x[0] = 1; p.mul(a, x) }
+/// `a` to the power `e`, a big-endian number whose length alone shows in the time; `a` is in Montgomery form.
+fn Modulus.pow(p: Modulus, a: Vec<u64>, e: [u8]) -> Vec<u64> {
+    let table: Vec<Vec<u64>> = [p.one.clone()]
+    for i in 1u64..16 { table.push(p.mul(table[i - 1], a)) }
+    let r = p.one.clone()
+    for i in 0..2 * e.len {
+        for _ in 0u64..4 { r = p.mul(r, r) }
+        let byte = e[i / 2].to_u64()
+        r = p.mul(r, pick(table, if i % 2 == 0 { byte >> 4 } else { byte & 15 }))
+    }
+    r
+}
+/// Entry `at` of a table of 16, having read all of them.
+fn pick(table: Vec<Vec<u64>>, at: u64) -> Vec<u64> {
+    let n = table[0].len()
+    let r = Vec.filled<u64>(n, 0)
+    for k in 0u64..16 {
+        // 1 when k is `at`: only then is (k ^ at) - 1 negative.
+        let mask = (((k ^ at) + LOW) >> 32 ^ 1) * LOW
+        for i in 0..n { r[i] = r[i] | (table[k][i] & mask) }
+    }
+    r
+}
+
+/// `x` to the power `e` modulo `n`, all big-endian, for RSA.
+fn mod_pow(n: Vec<u8>, e: Vec<u8>, x: Vec<u8>, secret: bool) -> Vec<u8> fails { engine.JsError } {
+    let size = (n.len() + 3) / 4
+    if n.is_empty() || n[n.len() - 1] & 1 == 0 || n.len() > 1024 { fail engine.coded("OperationError", "InvalidModulus") }
+    let m = digits_of(n, size)
+    let v = digits_of(x, size)
+    if x.len() > 4 * size || !less(v, m) || (size == 1 && m[0] == 1) { fail engine.coded("OperationError", "NonCanonical") }
+    let p = Modulus.new(m)
+    let a = p.enter(v)
+    if secret { return bytes_of(p.leave(p.pow(a, e)), n.len()) }
+    // A public exponent is short and may show.
+    let r = p.one.clone()
+    let started = false
+    for b in e { for bit in 0u64..8 {
+        if started { r = p.mul(r, r) }
+        if (b.to_u64() >> (7 - bit)) & 1 == 1 { r = p.mul(r, a); started = true }
+    } }
+    bytes_of(p.leave(r), n.len())
+}

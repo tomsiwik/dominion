@@ -1,0 +1,15 @@
+/* Block and flex layout is set explicitly: neither side uses CSS table layout. */
+body { margin: 0; }
+.app { display: flex; flex-direction: column; height: 100vh; font-family: system-ui; font-size: 14px; color: #333333; }
+.bar { display: flex; flex-direction: row; gap: 8px; padding: 12px; }
+.btn { box-sizing: border-box; height: 30px; padding: 6px 10px; border: 1px solid #cccccc; border-radius: 4px; background: #ffffff; color: #222222; font-size: 13px; }
+.scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.table { display: block; }
+.body { display: flex; flex-direction: column; }
+.row { box-sizing: border-box; display: flex; flex-direction: row; flex-shrink: 0; height: 37px; align-items: center; border-bottom: 1px solid #dddddd; }
+.danger { background: #f2dede; }
+.cell { box-sizing: border-box; display: block; padding: 0 8px; }
+.id { width: 80px; }
+.label { width: 400px; }
+.del { width: 40px; }
+.link { color: #337ab7; cursor: pointer; }

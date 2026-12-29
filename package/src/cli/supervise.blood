@@ -1,0 +1,79 @@
+/// Waits for processes that aren't this program's children, without looking again and again.
+namespace cli
+
+/// Darwin's EVFILT_PROC and NOTE_EXIT, which std doesn't name.
+const PROCESS: i16 = -5
+const ON_EXIT: u32 = 2147483648
+
+/// Which of the processes ended first. None when `timeout_ms` ran out; 0 waits as long as it takes.
+/// One that is gone already counts as ended.
+pub fn wait_any(pids: Vec<u64>, timeout_ms: u64) -> Option<u64> needs { std.os.KqueueSys, std.sys.Fs } fails { Trouble } {
+    let trouble = Trouble { text: "Could not wait for the app to end" }
+    let queue = try std.os.KqueueSys.kqueue()
+    let kq = match queue { .Ok(fd) => fd, .Err(_) => fail trouble }
+    let out = std.os.Kevent64.zero()
+    for p in pids {
+        let change = std.os.Kevent64 { ident: p, filter: PROCESS, flags: std.os.EV_ADD | std.os.EV_ONESHOT, fflags: ON_EXIT, udata: 0 }
+        let added = try std.os.KqueueSys.kevent64_one(kq, change, 1, mut out, 0, 0, .None)
+        if added is .Err(e) { if e.code == NO_SUCH_PROCESS { return .Some(p) } else { fail trouble } }
+    }
+    let limit: Option<std.os.Timespec> = if timeout_ms == 0 { .None } else { .Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000 * 1000000).to_i64() }) }
+    loop {
+        match try std.os.KqueueSys.kevent64_one(kq, std.os.Kevent64.zero(), 0, mut out, 1, 0, limit) {
+            .Ok(n) => return if n == 0 { .None } else { .Some(out.ident) }
+            // A signal woke it up.
+            .Err(e) => if e.code != 4 { fail trouble }
+        }
+    }
+}
+
+const NO_SUCH_PROCESS: i32 = 3
+
+/// How far the watch over a sidecar is.
+pub enum Watch {
+    /// The app and its child run.
+    Both,
+    /// The app is gone, and the child was asked to end. It gets two seconds.
+    Asked,
+    /// The child has ended, by itself or because it was asked.
+    Ended,
+    /// The child did not end in time, and was killed.
+    Killed,
+}
+
+/// Who a wait found gone.
+pub enum Gone { Child, App, Nobody }
+
+/// A pair that is not here doesn't happen, and changes nothing.
+pub fn Watch.after(move s: Watch, move g: Gone) -> Watch {
+    match (s, g) {
+        (.Both, .Child) => .Ended,
+        (.Both, .App) => .Asked,
+        (.Asked, .Child) => .Ended,
+        (.Asked, .Nobody) => .Killed,
+        (same, _) => same,
+    }
+}
+
+/// Ends `child` when `app` ends first, so a killed app leaves no helper behind.
+/// A child gets two seconds after the polite signal.
+pub fn supervise(app: u64, child: u64) needs { std.os.KqueueSys, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let _ = watch(app, child)?
+}
+
+/// Does what each state asks for, and returns the end: `Ended` or `Killed`.
+fn watch(app: u64, child: u64) -> Watch needs { std.os.KqueueSys, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let s = Watch.Both
+    loop {
+        let gone = match s {
+            .Both => if wait_any([child, app], 0)? == .Some(app) { Gone.App } else { Gone.Child },
+            .Asked => {
+                let _ = try std.sys.Process.kill(child, 15)
+                if wait_any([child], 2000)? is .None { Gone.Nobody } else { Gone.Child }
+            },
+            .Ended => return s,
+            .Killed => { let _ = try std.sys.Process.kill(child, 9); return s },
+        }
+        s = Watch.after(move s, move gone)
+    }
+}

@@ -1,0 +1,137 @@
+/// Printing, PDF and PNG of one committed document. Ported from Electrobun (MIT, see NOTICE.md): core/webview_output.zig.
+/// Pages never see the path or the token.
+namespace core
+
+const PRINT: u32 = 1
+const PDF: u32 = 2
+const PNG: u32 = 4
+const MAX_JOBS: u64 = 16
+const MAX_OUTPUT: u64 = 67108864
+
+@derive(Copy, Eq)
+pub enum OutputState { WouldBlock, Ok, Problem(Status) }
+pub struct Job { token: u64, owner: u32, kind: u32, path: str, status: OutputState = .WouldBlock }
+pub struct Outputs { jobs: Vec<Job> = [], next: u64 = 1 }
+
+/// None when the settings are wrong. An empty list means the system's own page.
+pub fn page_settings(json: str) -> Option<Vec<f64>> {
+    if json.is_empty() { return .Some([]) }
+    if json.len() > 2048 || !valid_json(json) { return .None }
+    let v = try { std.json.Value.parse(json)? } catch { _ => return .None }
+    if !v.is_object() { return .None }
+    if v.len() == 0 { return .Some([]) }
+    if v.len() != 6 { return .None }
+    let out: Vec<f64> = []
+    for key in ["width", "height", "marginTop", "marginRight", "marginBottom", "marginLeft"] {
+        let .Some(field) = v.get_view(key) else { return .None }
+        if !field.is_number() { return .None }
+        let n = field.as_f64() ?? return .None
+        if !n.is_finite() || n < 0.0 || n > 14400.0 { return .None }
+        out.push(n)
+    }
+    if out[0] < 36.0 || out[1] < 36.0 || out[3] + out[5] > out[0] - 1.0 || out[2] + out[4] > out[1] - 1.0 { return .None }
+    .Some(out)
+}
+
+pub fn output_path_ok(kind: u32, path: str) -> bool {
+    if kind == PRINT { return path.is_empty() }
+    if !absolute_path(path, 131072) || !lower(path).ends_with(if kind == PDF { ".pdf" } else { ".png" }) { return false }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.len() <= 4 { return false }
+    for c in std.bytes.of_str(name) { if c == 58 || c < 32 || c == 127 { return false } }
+    true
+}
+
+pub fn output_ok(kind: u32, b: Vec<u8>) -> bool {
+    if b.len() < 45 && kind == PNG { return false }
+    if b.is_empty() || b.len() > MAX_OUTPUT { return false }
+    if kind == PDF {
+        let end = b.len()
+        while end > 0 && (b[end - 1] == 10 || b[end - 1] == 13 || b[end - 1] == 32 || b[end - 1] == 9) { end = end - 1 }
+        return end >= 10 && b.slice(0, 5) == b"%PDF-".to_vec() && b.slice(end - 5, end) == b"%%EOF".to_vec()
+    }
+    let sig: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    kind == PNG && b.slice(0, 8) == sig && b.slice(12, 16) == b"IHDR".to_vec() && b.slice(b.len() - 8, b.len() - 4) == b"IEND".to_vec()
+}
+
+priv fn webview_output(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    let known = match name {
+        "electrobunWebviewOutputCapabilities" | "electrobunGetWebviewOutputDocument" | "electrobunStartWebviewOutput" | "electrobunStartWebviewOutputWithWake" | "electrobunStartWebviewOutputForDocument"
+        | "electrobunStartWebviewOutputForDocumentWithWake" | "electrobunReadWebviewOutput" | "electrobunCancelWebviewOutput" | "electrobunReleaseWebviewOutput" => true
+        _ => false
+    }
+    if !known { return .None }
+    let id = id_arg(args, "id")?
+    let .Some(i) = view_index(w, id) else { return .Some(missing_view(id)) }
+    let token = args.u64_or("token", 0)?
+    match name {
+        // Printing, PDF, PNG and page settings for print.
+        "electrobunWebviewOutputCapabilities" => return .Some("15")
+        "electrobunGetWebviewOutputDocument" => return .Some(match w.views[i].load { .Finished(n) => "$n", _ => status_answer(name, .Some(.WouldBlock)) })
+        "electrobunReadWebviewOutput" | "electrobunCancelWebviewOutput" | "electrobunReleaseWebviewOutput" => {
+            let .Some(j) = (w.outputs.jobs.find_index { j => j.token == token && j.owner == id }) else { return .Some(status_answer(name, .Some(.InvalidHandle))) }
+            if name == "electrobunCancelWebviewOutput" { cancel_output(mut w, j); return .Some("null") }
+            if w.outputs.jobs[j].status == .WouldBlock { return .Some(status_answer(name, .Some(.WouldBlock))) }
+            let answer = match w.outputs.jobs[j].status { .Problem(s) if name == "electrobunReadWebviewOutput" => status_answer(name, .Some(s)), _ => "null" }
+            if name == "electrobunReleaseWebviewOutput" { let _ = try w.outputs.jobs.remove(j) }
+            return .Some(answer)
+        }
+        _ => {}
+    }
+    let kind = id_arg(args, "kind")?
+    if kind != PRINT && kind != PDF && kind != PNG { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+    let path = args.str_or("path", "")?
+    let page = match page_settings(args.str_or("options", "")?) {
+        .Some(p) if output_path_ok(kind, path) && (p.is_empty() || kind != PNG) => p
+        _ => return .Some(status_answer(name, .Some(.InvalidArgument)))
+    }
+    if !page.is_empty() && kind == PDF { return .Some(status_answer(name, .Some(.Unavailable))) }
+    if name == "electrobunStartWebviewOutputForDocument" || name == "electrobunStartWebviewOutputForDocumentWithWake" {
+        let document = args.u64_or("document", 0)?
+        if document == 0 { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+        if document != w.views[i].load.document() { return .Some(status_answer(name, .Some(.Cancelled))) }
+    }
+    if !w.views[i].load.shown() || w.views[i].load.loading() || w.outputs.jobs.len() >= MAX_JOBS || (w.outputs.jobs.any { j => j.owner == id }) { return .Some(status_answer(name, .Some(.WouldBlock))) }
+    if kind != PRINT {
+        if platform.WebviewHost.resolve(path) is .Some(_) { return .Some(status_answer(name, .Some(.Denied))) }
+    }
+    let job = w.outputs.next
+    w.outputs.next = job + 1
+    w.outputs.jobs.push(Job { token: job, owner: id, kind, path })
+    if !platform.Webviews.output(id, job, kind, page) {
+        w.outputs.jobs.retain { j => j.token != job }
+        return .Some(status_answer(name, .Some(.Unavailable)))
+    }
+    .Some("$job")
+}
+
+priv fn cancel_output(mut w: Webviews, j: u64) needs { platform.Webviews, platform.Events } {
+    if w.outputs.jobs[j].status != .WouldBlock { return }
+    platform.Webviews.cancel_output(w.outputs.jobs[j].token)
+    end_output(mut w, j, .Problem(.Cancelled))
+}
+
+priv fn end_output(mut w: Webviews, j: u64, s: OutputState) needs { platform.Events } {
+    w.outputs.jobs[j].status = s
+    platform.Events.push("{\"type\":\"webviewOutput\",\"id\":${w.outputs.jobs[j].owner},\"token\":${w.outputs.jobs[j].token}}")
+}
+
+/// A navigation ends the output of the page it leaves.
+priv fn leave_document(mut w: Webviews, id: u32) needs { platform.Webviews, platform.Events } {
+    if (w.outputs.jobs.find_index { j => j.owner == id }) is .Some(j) { cancel_output(mut w, j) }
+}
+
+/// The system is done. The file appears only now, whole, and never over another one.
+priv fn output_event(mut w: Webviews, token: u64, status: str) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    let body = platform.Webviews.output_data(token)
+    let .Some(j) = (w.outputs.jobs.find_index { j => j.token == token }) else { return }
+    if w.outputs.jobs[j].status != .WouldBlock { return }
+    let kind = w.outputs.jobs[j].kind
+    let s: OutputState = if status == "cancelled" { .Problem(.Cancelled) }
+        else if status != "ok" { .Problem(.Failed) }
+        else if kind == PRINT { .Ok }
+        else if !output_ok(kind, body) { .Problem(.Failed) }
+        else { match platform.WebviewHost.create_file(w.outputs.jobs[j].path, body) { .Done => .Ok, .Exists => .Problem(.Denied), .Failed => .Problem(.Failed) } }
+    end_output(mut w, j, s)
+}

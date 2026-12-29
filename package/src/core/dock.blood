@@ -1,0 +1,27 @@
+/// Ported from Electrobun (native/macos/dock.h). Copyright Blackboard Technologies Inc., MIT license; see NOTICE.md.
+namespace core
+
+/// Answers None when `name` belongs to another feature.
+pub fn dock(images: Images, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Dock } fails { std.json.Bad } {
+    match name {
+        "setDockMenu" => {
+            let .Some(items) = menu_items(images, args, menu_head("dock-menu-clicked", 0))? else { return .Some(bad_menu(name)) }
+            platform.Dock.set_menu(items)
+            .Some("null")
+        }
+        "setDockBadge" => { platform.Dock.set_badge(args.str_or("text", "")?); .Some("null") }
+        "setDockProgress" => {
+            let p = args.field("progress")?.as_f64()?
+            if !std.f64.is_finite(p) || (p != -1.0 && (p < 0.0 || p > 1.0)) {
+                return .Some(failure(.InvalidArgument, "$name: progress must be -1 or from 0 to 1"))
+            }
+            platform.Dock.set_progress(p)
+            .Some("null")
+        }
+        "setDockIconVisible" => { platform.Dock.set_visible(args.bool_or("visible", true)?); .Some("null") }
+        "isDockIconVisible" => .Some(if platform.Dock.visible() { "true" } else { "false" })
+        _ => .None
+    }
+}
+
+pub fn bad_menu(name: str) -> str { failure(.InvalidArgument, "$name: invalid menu items") }

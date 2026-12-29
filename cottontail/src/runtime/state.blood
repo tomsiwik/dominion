@@ -1,0 +1,212 @@
+namespace cottontail
+
+pub const VERSION: str = "0.8.0-canary.1"
+
+/// How a program starts.
+pub struct Options {
+    /// The command line: the program, then the script and its arguments.
+    pub args: Vec<str> = []
+    /// The embedding program has an `Extension`: `dominion:core` exists, and imports find TypeScript files.
+    pub extended: bool = false
+}
+
+/// How often a timer fires: once, or again each time after so many nanoseconds.
+@derive(Copy, Eq)
+enum Repeat { Once, Every(u64) }
+@derive(Copy)
+struct Timer {
+    id: u32
+    deadline: u64
+    repeat: Repeat
+    callback: engine.Callback
+    referenced: bool = true
+}
+/// A promise to settle on this turn.
+struct Settled { op: u32, result: Result<engine.Value, engine.JsError> }
+
+/// Where the promise of a number stands. It ends by leaving the table.
+@derive(Copy, Eq)
+enum Promised {
+    /// JavaScript waits for it, and nothing is known yet.
+    Open
+    /// Its result is known and waits in `settled` for the next turn.
+    Due
+}
+/// What happens to a promise.
+@derive(Copy, Eq)
+enum Answer {
+    /// Its result is there.
+    Settle
+    /// JavaScript got the result.
+    Deliver
+    /// It was never given out.
+    Withdraw
+}
+/// The one place that says which step belongs to which state; none: it leaves the table. Any other pair changes nothing:
+/// a promise gets one result, and only a result that is there is delivered.
+fn Promised.after(p: Promised, a: Answer) -> Option<Promised> {
+    match (p, a) {
+        (.Open, .Settle) => .Some(.Due)
+        (.Due, .Deliver) => .None
+        (.Open, .Withdraw) => .None
+        (same, _) => .Some(same)
+    }
+}
+
+/// Threads at a time. More jobs wait.
+const THREADS: u64 = 16
+/// The work for other threads. A job waits here, then it is at work, and then its result is back. A place is free when a
+/// result is back, not when its thread has ended: a thread leaves its result first, and nothing wakes the loop afterwards.
+struct Pool {
+    waiting: Vec<Job> = []
+    at_work: u64 = 0
+}
+/// The next job, when a place is free for it. It is at work afterwards.
+fn Pool.start(mut p: Pool) -> Option<Job> {
+    if p.at_work >= THREADS || p.waiting.is_empty() { return .None }
+    let job = (try p.waiting.remove(0)).ok()
+    if job.is_some() { p.at_work += 1 }
+    job
+}
+/// The result of a job is back.
+fn Pool.back(mut p: Pool) { if p.at_work > 0 { p.at_work -= 1 } }
+
+/// Where the program stands.
+@derive(Copy, Eq)
+enum Life {
+    /// It runs, or waits to be started.
+    Running
+    /// It runs a timer callback, or the promise jobs that one left.
+    InTimer
+    /// It ran out of work.
+    Ended
+    /// It called `exit` or failed, with this code. None of it runs any more.
+    Exited(u8)
+}
+/// What happens to a program.
+@derive(Copy, Eq)
+enum Moment { Start, TimerDue, TimerOver, OutOfWork, Exit(u8) }
+/// The one place that says which moment belongs to which state. Any other pair changes nothing: so the first `exit` keeps
+/// its code, a program that has exited neither ends nor starts again, and one that has ended ends once.
+fn Life.after(l: Life, m: Moment) -> Life {
+    match (l, m) {
+        (.Ended, .Start) => .Running
+        (.Running, .TimerDue) => .InTimer
+        (.InTimer, .TimerOver) => .Running
+        (.Running, .OutOfWork) => .Ended
+        (.Running, .Exit(code)) => .Exited(code)
+        (.InTimer, .Exit(code)) => .Exited(code)
+        (.Ended, .Exit(code)) => .Exited(code)
+        (same, _) => same
+    }
+}
+
+/// What the natives work on. JavaScript never runs while it is locked.
+struct State {
+    args: Vec<str> = []
+    exec_path: str = ""
+    cwd: str = ""
+    main_path: str = ""
+    extended: bool = false
+    start: u64 = 0
+    /// The process environment, as it was at the start.
+    env: Vec<EnvVar> = []
+
+    timers: Vec<Timer> = []
+    next_timer: u32 = 1
+    /// Handles that keep the loop alive without an operation.
+    refs: u64 = 0
+    /// The promises that JavaScript has not got the result of, by number.
+    ops: Map<u32, Promised> = Map.new()
+    next_op: u32 = 1
+    settled: Vec<Settled> = []
+    /// Functions that nobody needs any more, for the engine to let go of.
+    released: Vec<engine.Callback> = []
+    /// JavaScript's handler of the embedder's events.
+    on_event: Option<engine.Callback> = .None
+
+    jobs: Pool = Pool {}
+
+    net: NetState = NetState {}
+    children: Vec<Child> = []
+    next_child: u32 = 1
+
+    life: Life = .Running
+    kq: i32 = -1
+}
+struct EnvVar { name: str, value: str }
+/// The first of the environment variables `names` that is set.
+fn State.getenv(s: State, names: Vec<str>) -> Option<str> {
+    for n in names { for e in s.env { if e.name == n { return .Some(e.value.clone()) } } }
+    .None
+}
+/// The number of a new promise.
+fn State.new_op(mut s: State) -> u32 {
+    // After the numbers have gone round, one may still be in use.
+    while s.ops.contains(s.next_op) { s.next_op = if s.next_op == std.u32.MAX { 1 } else { s.next_op + 1 } }
+    let id = s.next_op
+    s.next_op = if id == std.u32.MAX { 1 } else { id + 1 }
+    s.ops.insert(id, .Open)
+    id
+}
+/// Takes the step for promise `op`. False: it does not belong to where the promise stands, or nobody has that number.
+fn State.step_op(mut s: State, op: u32, a: Answer) -> bool {
+    let .Some(was) = s.ops.get_cloned(op) else { return false }
+    let next = was.after(a)
+    if next == .Some(was) { return false }
+    match next { .Some(p) => { s.ops.insert(op, p) }, .None => { let _ = s.ops.remove(op) } }
+    true
+}
+fn State.settle(mut s: State, op: u32, move result: Result<engine.Value, engine.JsError>) {
+    if s.step_op(op, .Settle) { s.settled.push(Settled { op, result: move result }) }
+}
+/// A promise that is already fulfilled with `v`.
+fn State.resolved(mut s: State, move v: engine.Value) -> engine.Reply {
+    let op = s.new_op()
+    s.settle(op, .Ok(move v))
+    .Value(.Later(op))
+}
+fn State.exit(mut s: State, code: u8) { s.life = s.life.after(.Exit(code)) }
+
+/// Unlike upstream, which waits 1 ms at least, a one-shot timer under 1 ms fires on the next turn, as in browsers: macOS can
+/// sign with RSA in less, and upstream tests that a timer fires before a signature is there. Set by a timer callback it
+/// keeps the 1 ms, so that a timer that sets itself again cannot use up a core.
+fn State.add_timer(mut s: State, callback: engine.Callback, ms: f64, again: bool, now: u64) -> u32 {
+    let wait = ((if ms != ms || ms < 1.0 { if again || s.life == Life.InTimer { 1.0 } else { 0.0 } } else { std.num.min(ms, 2147483647.0) }) * 1.0e6).to_u64()
+    let id = s.next_timer
+    s.next_timer = if id == std.u32.MAX { 1 } else { id + 1 }
+    s.timers.push(Timer { id, deadline: now + wait, repeat: if again { .Every(wait) } else { .Once }, callback })
+    id
+}
+fn State.clear_timer(mut s: State, id: u32) {
+    for i in 0..s.timers.len() {
+        if s.timers[i].id == id {
+            s.released.push(s.timers[i].callback)
+            let _ = try s.timers.remove(i)
+            return
+        }
+    }
+}
+/// The deadline of the first timer.
+fn State.next_deadline(s: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    for t in s.timers { if t.deadline < (best ?? std.u64.MAX) { best = .Some(t.deadline) } }
+    best
+}
+/// Takes the first timer that is due: its function, and whether that was its last time.
+fn State.due_timer(mut s: State, now: u64) -> Option<(engine.Callback, bool)> {
+    let at: u64 = 0
+    let deadline = std.u64.MAX
+    for i in 0..s.timers.len() { if s.timers[i].deadline < deadline { at = i; deadline = s.timers[i].deadline } }
+    if deadline > now { return .None }
+    let t = s.timers[at]
+    if t.repeat is .Every(wait) { s.timers[at].deadline = now + wait; return .Some((t.callback, false)) }
+    let _ = try s.timers.remove(at)
+    .Some((t.callback, true))
+}
+/// Something can still happen that JavaScript waits for.
+fn State.has_work(s: State) -> bool {
+    if !s.ops.is_empty() || s.refs > 0 || s.on_event.is_some() { return true }
+    for t in s.timers { if t.referenced { return true } }
+    false
+}

@@ -1,0 +1,275 @@
+namespace quickjs
+
+// DisposableStack and AsyncDisposableStack objects: `a` is 1 once disposed, `vals` has three
+// values for each resource: the value, its dispose method (undefined: none) and `DISPOSE_HINT_*`.
+
+/// Call(method, value)
+const DISPOSE_HINT_SYNC: i32 = 0
+/// Call(method, undefined, [value])
+const DISPOSE_HINT_ADOPT: i32 = 1
+/// Call(method, undefined)
+const DISPOSE_HINT_DEFER: i32 = 2
+
+const M_GEN: u32 = MOD_GENERATOR << 16
+const ID_DISPOSABLE_STACK: u32 = M_GEN | 1
+const DS: i32 = CL_DISPOSABLE_STACK.to_i32()
+const ADS: i32 = CL_ASYNC_DISPOSABLE_STACK.to_i32()
+
+const DISPOSABLE_STACK_PROTO_FUNCS: [Def; 8] = [
+    Def { name: "adopt", len: 2, id: M_GEN | 2, magic: DS },
+    Def { name: "defer", len: 1, id: M_GEN | 3, magic: DS },
+    Def { name: "dispose", len: 0, id: M_GEN | 4, magic: DS },
+    Def { name: "move", len: 0, id: M_GEN | 5, magic: DS },
+    Def { name: "use", len: 1, id: M_GEN | 6, magic: DS },
+    Def { name: "disposed", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_GEN | 7, magic: DS },
+    Def { name: "[Symbol.dispose]", kind: DEF_ALIAS, s: "dispose" },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "DisposableStack", flags: PF_CONFIGURABLE },
+]
+const ASYNC_DISPOSABLE_STACK_PROTO_FUNCS: [Def; 8] = [
+    Def { name: "adopt", len: 2, id: M_GEN | 2, magic: ADS },
+    Def { name: "defer", len: 1, id: M_GEN | 3, magic: ADS },
+    Def { name: "disposeAsync", len: 0, id: M_GEN | 4, magic: ADS },
+    Def { name: "move", len: 0, id: M_GEN | 5, magic: ADS },
+    Def { name: "use", len: 1, id: M_GEN | 6, magic: ADS },
+    Def { name: "disposed", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_GEN | 7, magic: ADS },
+    Def { name: "[Symbol.asyncDispose]", kind: DEF_ALIAS, s: "disposeAsync" },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "AsyncDisposableStack", flags: PF_CONFIGURABLE },
+]
+const ID_ASYNC_DISPOSE_TO_UNDEF: u32 = M_GEN | 8
+const ID_ASYNC_DISPOSE_RETHROW: u32 = M_GEN | 9
+const ID_ASYNC_DISPOSE_STEP: u32 = M_GEN | 10
+const ID_SYNC_DISPOSE_WRAPPER: u32 = M_GEN | 11
+
+pub fn b_disposable_stack_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_DISPOSABLE_STACK, "DisposableStack", ID_DISPOSABLE_STACK, 0, CF_CTOR_OR_FUNC, DS, UNDEFINED, [], DISPOSABLE_STACK_PROTO_FUNCS, 0)
+}
+/// Part of the promise objects' set-up.
+fn b_async_disposable_stack_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_ASYNC_DISPOSABLE_STACK, "AsyncDisposableStack", ID_DISPOSABLE_STACK, 0, CF_CTOR_OR_FUNC, ADS, UNDEFINED, [], ASYNC_DISPOSABLE_STACK_PROTO_FUNCS, 0)
+}
+pub fn b_generator_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_disposable_stack_constructor(mut cx, this, args)?,
+        2 => js_disposable_stack_adopt(mut cx, this, args)?,
+        3 => js_disposable_stack_defer(mut cx, this, args)?,
+        4 => js_disposable_stack_dispose(mut cx, this, args)?,
+        5 => js_disposable_stack_move(mut cx, this, args)?,
+        6 => js_disposable_stack_use(mut cx, this, args)?,
+        7 => {
+            check_stack_class(mut cx, this, args)?
+            mk_bool(cx.objs[this.payload()].a != 0)
+        },
+        8 => UNDEFINED,
+        9 => js_async_dispose_rethrow(mut cx, args)?,
+        10 => js_async_dispose_step(mut cx, args)?,
+        11 => {
+            let _ = js_call(mut cx, cx.func_data(args, 0), this, [])?
+            UNDEFINED
+        },
+        _ => { fail cx.internal_error("unknown native function $i") },
+    }
+}
+
+/// A SuppressedError with properties `error` and `suppressed`.
+pub fn js_new_suppressed_error(mut cx: Rt, error: Val, suppressed: Val) -> Val {
+    // The intrinsic prototype: SuppressedError.prototype.constructor can be changed.
+    let p = cx.realms[cx.realm].native_error_proto[ERR_SUPPRESSED_ERROR].obj()
+    let o = js_new_object_proto_class(mut cx, p, CL_ERROR)
+    js_init_property(mut cx, o, A_error, error, PF_WRITABLE | PF_CONFIGURABLE)
+    js_init_property(mut cx, o, A_suppressed, suppressed, PF_WRITABLE | PF_CONFIGURABLE)
+    build_backtrace(mut cx, o, BACKTRACE_SKIP_FIRST_LEVEL)
+    o
+}
+
+/// Calls a resource's dispose method.
+priv fn call_dispose(mut cx: Rt, value: Val, method: Val, hint: i32) -> Val needs { Host } fails { Throw } {
+    match hint {
+        DISPOSE_HINT_ADOPT => js_call(mut cx, method, UNDEFINED, [value])?,
+        DISPOSE_HINT_DEFER => js_call(mut cx, method, UNDEFINED, [])?,
+        _ => js_call(mut cx, method, value, [])?,
+    }
+}
+/// Takes resource `i` out of stack object `o`: value, method, hint.
+priv fn take_resource(mut cx: Rt, o: u32, i: u64) -> (Val, Val, i32) {
+    let r = (cx.keep(cx.objs[o].vals[i * 3]), cx.keep(cx.objs[o].vals[i * 3 + 1]), cx.objs[o].vals[i * 3 + 2].as_int())
+    cx.objs[o].vals.truncate(i * 3)
+    r
+}
+
+/// Disposes the resources of stack object `o`, last one first. Throws the error of a method; a
+/// second error wraps the first in a SuppressedError.
+fn js_dispose_resources(mut cx: Rt, o: u32) needs { Host } fails { Throw } {
+    cx.objs[o].a = 1
+    let error = UNINIT
+    let i = cx.objs[o].vals.len() / 3
+    let m = cx.mark()
+    while i > 0 {
+        i -= 1
+        cx.release(m)
+        if !error.is_uninit() { let _ = cx.keep(error) }
+        let (value, method, hint) = take_resource(mut cx, o, i)
+        if method.is_undef() { continue }
+        let r = try call_dispose(mut cx, value, method, hint)
+        if r is .Err(_) {
+            let e = js_catch(mut cx)?
+            error = if error.is_uninit() { e } else { js_new_suppressed_error(mut cx, e, error) }
+        }
+    }
+    if !error.is_uninit() { fail cx.throw(error) }
+}
+
+priv fn js_disposable_stack_add(mut cx: Rt, stack: Val, value: Val, method: Val, hint: i32) {
+    let o = stack.payload()
+    cx.alloc += 24
+    for v in [value, method, mk_int(hint)] { cx.objs[o].vals.push(v) }
+}
+
+/// The method that disposes `value`. For an async stack that is its `Symbol.asyncDispose`, or its
+/// `Symbol.dispose` in a function that drops the result, which must not be awaited.
+fn js_get_dispose_method(mut cx: Rt, value: Val, is_async: bool) -> Val needs { Host } fails { Throw } {
+    if is_async {
+        let f = js_get_property(mut cx, value, A_Symbol_asyncDispose)?
+        if !f.is_nullish() {
+            if !js_is_function(cx, f) { fail cx.type_error("property is not a function") }
+            return f
+        }
+    }
+    let method = js_get_property(mut cx, value, A_Symbol_dispose)?
+    if !js_is_function(cx, method) { fail cx.type_error("property is not a function") }
+    if is_async { js_new_cfunction_data(mut cx, ID_SYNC_DISPOSE_WRAPPER, 0, 0, [method]) } else { method }
+}
+
+// The magic number of the constructors and methods is the class.
+
+fn js_disposable_stack_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if new_target.is_undef() { fail cx.type_error("Constructor requires 'new'") }
+    js_create_from_constructor(mut cx, new_target, args.magic.to_u16())?
+}
+priv fn check_stack_class(mut cx: Rt, this: Val, args: Args) fails { Throw } {
+    if cx.class_of(this) != args.magic.to_u16() { fail cx.invalid_class(args.magic.to_u16()) }
+}
+priv fn check_stack(mut cx: Rt, this: Val, args: Args) fails { Throw } {
+    check_stack_class(mut cx, this, args)?
+    if cx.objs[this.payload()].a != 0 { fail cx.reference_error("DisposableStack has been disposed") }
+}
+
+fn js_disposable_stack_use(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    check_stack(mut cx, this, args)?
+    let value = cx.arg(args, 0)
+    if value.is_nullish() {
+        // disposeAsync awaits undefined for it.
+        if args.magic == ADS { js_disposable_stack_add(mut cx, this, UNDEFINED, UNDEFINED, DISPOSE_HINT_SYNC) }
+        return value
+    }
+    if !value.is_obj() { fail cx.type_error("not an object") }
+    let method = js_get_dispose_method(mut cx, value, args.magic == ADS)?
+    js_disposable_stack_add(mut cx, this, value, method, DISPOSE_HINT_SYNC)
+    value
+}
+fn js_disposable_stack_adopt(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    check_stack(mut cx, this, args)?
+    let value = cx.arg(args, 0)
+    let on_dispose = cx.arg(args, 1)
+    check_function(mut cx, on_dispose)?
+    js_disposable_stack_add(mut cx, this, value, on_dispose, DISPOSE_HINT_ADOPT)
+    value
+}
+fn js_disposable_stack_defer(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    check_stack(mut cx, this, args)?
+    let on_dispose = cx.arg(args, 0)
+    check_function(mut cx, on_dispose)?
+    js_disposable_stack_add(mut cx, this, UNDEFINED, on_dispose, DISPOSE_HINT_DEFER)
+    UNDEFINED
+}
+/// A new stack with the resources of `this`, which counts as disposed.
+fn js_disposable_stack_move(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    check_stack(mut cx, this, args)?
+    let r = js_new_object_class(mut cx, args.magic.to_u16())
+    let o = this.payload()
+    cx.objs[r.payload()].vals = std.mem.replace(mut cx.objs[o].vals, [])
+    cx.objs[o].a = 1
+    r
+}
+
+/// Rejected-promise handler: throws the error in the data. Magic 1: wrapped with the argument.
+fn js_async_dispose_rethrow(mut cx: Rt, args: Args) -> Val fails { Throw } {
+    let prev_err = cx.func_data(args, 0)
+    if args.magic == 0 { fail cx.throw(prev_err) }
+    let se = js_new_suppressed_error(mut cx, cx.arg(args, 0), prev_err)
+    fail cx.throw(se)
+}
+/// Disposes one resource after the promise of the one before it has settled. Data: value, method,
+/// hint. Magic 1: the argument is the error so far.
+fn js_async_dispose_step(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let has_prev_err = args.magic == 1
+    let prev_err = cx.arg(args, 0)
+    let method = cx.func_data(args, 1)
+    if method.is_undef() {
+        if has_prev_err { fail cx.throw(prev_err) }
+        return UNDEFINED
+    }
+    let r = try call_dispose(mut cx, cx.func_data(args, 0), method, cx.func_data(args, 2).as_int())
+    let .Ok(ret) = r else {
+        if !has_prev_err { fail Throw {} }
+        let e = js_catch(mut cx)?
+        let se = js_new_suppressed_error(mut cx, e, prev_err)
+        fail cx.throw(se)
+    }
+    if !has_prev_err { return ret }
+    let promise = js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, ret, false)?
+    let on_resolve = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_RETHROW, 0, 0, [prev_err])
+    let on_reject = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_RETHROW, 1, 1, [prev_err])
+    js_invoke(mut cx, promise, A_then, [on_resolve, on_reject])?
+}
+
+fn js_disposable_stack_dispose(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let is_async = args.magic == ADS
+    let promise_ctor = cx.realms[cx.realm].promise_ctor
+    let c = try check_stack_class(mut cx, this, args)
+    if c is .Err(_) {
+        if !is_async { fail Throw {} }
+        let e = js_catch(mut cx)?
+        return js_promise_resolve(mut cx, promise_ctor, e, true)?
+    }
+    let o = this.payload()
+    if cx.objs[o].a != 0 { return if is_async { js_promise_resolve(mut cx, promise_ctor, UNDEFINED, false)? } else { UNDEFINED } }
+    if is_async {
+        let r = try js_disposable_stack_dispose_async(mut cx, o)
+        cx.objs[o].vals.clear()
+        if r is .Ok(v) { return v }
+        fail Throw {}
+    }
+    js_dispose_resources(mut cx, o)?
+    UNDEFINED
+}
+/// The first call happens at once; each of the others when the promise of the one before it has
+/// settled.
+priv fn js_disposable_stack_dispose_async(mut cx: Rt, o: u32) -> Val needs { Host } fails { Throw } {
+    let promise_ctor = cx.realms[cx.realm].promise_ctor
+    cx.objs[o].a = 1
+    let i = cx.objs[o].vals.len() / 3
+    if i == 0 { return js_promise_resolve(mut cx, promise_ctor, UNDEFINED, false)? }
+    i -= 1
+    let first = take_resource(mut cx, o, i)
+    let ret = UNDEFINED
+    let is_reject = false
+    if !first.1.is_undef() {
+        let r = try call_dispose(mut cx, first.0, first.1, first.2)
+        is_reject = r.is_err()
+        ret = if r is .Ok(v) { v } else { js_catch(mut cx)? }
+    }
+    let chain = js_promise_resolve(mut cx, promise_ctor, ret, is_reject)?
+    let m = cx.mark()
+    while i > 0 {
+        i -= 1
+        let (value, method, hint) = take_resource(mut cx, o, i)
+        let data = [value, method, mk_int(hint)]
+        let on_resolve = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_STEP, 0, 0, data)
+        let on_reject = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_STEP, 1, 1, data)
+        chain = js_invoke(mut cx, chain, A_then, [on_resolve, on_reject])?
+        cx.release(m)
+        let _ = cx.keep(chain)
+    }
+    let undef_fn = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_TO_UNDEF, 0, 0, [])
+    js_invoke(mut cx, chain, A_then, [undef_fn])?
+}

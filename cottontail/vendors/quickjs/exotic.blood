@@ -1,0 +1,37 @@
+namespace quickjs
+
+pub fn js_typed_array_is_bigint(class: u16) -> bool { class == CL_BIG_INT64_ARRAY || class == CL_BIG_UINT64_ARRAY }
+
+pub fn js_string_obj_get_length(cx: Rt, obj: Val) -> u32 {
+    let v = js_object_data(cx, obj.payload())
+    if v.is_str() { cx.str_len(v) } else { 0 }
+}
+pub fn js_string_get_own_property(mut cx: Rt, obj: Val, atom: u32) -> Option<PropDesc> {
+    if !atom_is_int(atom) || atom_to_u32(atom) >= js_string_obj_get_length(cx, obj) { return .None }
+    let c = cx.sv(js_object_data(cx, obj.payload())).at(atom_to_u32(atom).to_u64())
+    .Some(PropDesc { flags: PF_ENUMERABLE, value: cx.str_char(c) })
+}
+pub fn js_string_define_own_property(mut cx: Rt, obj: Val, atom: u32, v: Val, getter: Val, setter: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    if js_string_get_own_property(mut cx, obj, atom) is .Some(d) {
+        let ok = check_define_prop_flags(PF_ENUMERABLE, flags)
+        if ok && (flags & PF_HAS_VALUE) != 0 {
+            ok = v.is_str() && cx.str_len(v) == 1
+            if ok {
+                let _ = cx.flat(v)
+                ok = sv_eq(cx.sv(v), cx.sv(d.value))
+            }
+        }
+        if !ok { return js_throw_type_error_or_false(mut cx, flags, "property is not configurable")? }
+        return true
+    }
+    js_define_property(mut cx, obj, atom, v, getter, setter, flags | PF_NO_EXOTIC)?
+}
+
+pub fn js_arguments_define_own_property(mut cx: Rt, obj: Val, atom: u32, v: Val, getter: Val, setter: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    let o = obj.payload()
+    // An element that is redefined becomes an ordinary property.
+    if (cx.objs[o].flags & OF_FAST_ARRAY) != 0 && js_atom_is_array_index(cx, atom) is .Some(idx) && idx.to_u64() < cx.objs[o].vals.len() {
+        convert_fast_array_to_array(mut cx, o)
+    }
+    js_define_property(mut cx, obj, atom, v, getter, setter, flags | PF_NO_EXOTIC)?
+}

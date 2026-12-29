@@ -1,0 +1,200 @@
+namespace platform_fake
+
+pub struct FakeView {
+    pub id: u32
+    pub window: u32
+    pub frame: Vec<f64>
+    pub masks: Vec<f64> = []
+    pub scripts: Vec<str>
+    pub sandbox: bool
+    pub partition: str
+    pub hidden: bool = false
+    pub transparent: bool = false
+    pub passthrough: bool = false
+    pub focused: bool = false
+    pub spell: bool = false
+    pub devtools: bool = false
+    pub zoom: f64 = 1.0
+    pub history: Vec<str> = []
+    pub at: u64 = 0
+    pub html: str = ""
+    pub reloads: u32 = 0
+    pub ran: Vec<str> = []
+    pub hidden_script: str = ""
+    pub world: str = ""
+    pub schemes: Vec<str> = []
+    pub ran_isolated: Vec<str> = []
+    pub challenge: str = ""
+}
+pub struct FakeCookie { pub partition: str, pub name: str, pub domain: str, pub path: str, pub json: str }
+pub struct WebviewState {
+    pub views: Vec<FakeView> = []
+    /// Windows that don't exist.
+    pub gone: Vec<u32> = [0]
+    /// What core answered, as text: `allow 3 1`, `serve 4 text/html <p>`.
+    pub answers: Vec<str> = []
+    pub cookies: Vec<FakeCookie> = []
+    pub cleared: Vec<str> = []
+    pub proxies: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub output: Vec<u8> = []
+    pub downloads: Vec<str> = []
+    /// The system can't install a policy.
+    pub no_restrict: bool = false
+}
+
+priv fn on(st: view std.sync.Mutex<WebviewState>, id: u32, f: (mut FakeView) -> ()) {
+    st.with { mut s => for i in 0..s.views.len() { if s.views[i].id == id { f(mut s.views[i]) } } }
+}
+
+/// What WebKit was answered since the last time.
+pub fn webview_answers(st: view std.sync.Mutex<WebviewState>) -> Vec<str> { st.with { mut s => std.mem.take(mut s.answers) } }
+
+priv fn note(st: view std.sync.Mutex<WebviewState>, text: str) { st.with { mut s => s.answers.push(text.clone()) } }
+
+pub layer Webviews(st: view std.sync.Mutex<WebviewState>): platform.Webviews {
+    fn create(v: platform.Webview, scripts: Vec<str>) -> bool {
+        st.with { mut s =>
+            let there = !s.gone.contains(v.window)
+            if there {
+                s.views.push(FakeView { id: v.id, window: v.window, frame: [v.x, v.y, v.width, v.height], scripts: scripts.clone(), sandbox: v.sandbox, partition: v.partition.clone(), transparent: v.transparent, passthrough: v.passthrough, schemes: v.schemes.clone() })
+            }
+            there
+        }
+    }
+    fn remove(id: u32) { st.with { mut s => s.views.retain { v => v.id != id } } }
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64) { on(st, id) { mut v => v.frame = [x, y, width, height] } }
+    fn set_masks(id: u32, rects: Vec<f64>) { on(st, id) { mut v => v.masks = rects.clone() } }
+    fn set_hidden(id: u32, on_: bool) { on(st, id) { mut v => v.hidden = on_ } }
+    fn set_transparent(id: u32, on_: bool) { on(st, id) { mut v => v.transparent = on_ } }
+    fn set_passthrough(id: u32, on_: bool) { on(st, id) { mut v => v.passthrough = on_ } }
+    fn focus(id: u32) { on(st, id) { mut v => v.focused = true } }
+    fn load(id: u32, url: str) { on(st, id) { mut v => v.history.truncate(if v.history.is_empty() { 0 } else { v.at + 1 }); v.history.push(url.clone()); v.at = v.history.len() - 1 } }
+    fn load_html(id: u32, html: str) { on(st, id) { mut v => v.html = html.clone() } }
+    fn can_go(id: u32, back: bool) -> bool {
+        st.with { s => s.views.any { v => v.id == id && (if back { v.at > 0 } else { v.at + 1 < v.history.len() }) } }
+    }
+    fn go(id: u32, back: bool) { on(st, id) { mut v => if back && v.at > 0 { v.at = v.at - 1 } else if !back && v.at + 1 < v.history.len() { v.at = v.at + 1 } } }
+    fn reload(id: u32) { on(st, id) { mut v => v.reloads = v.reloads + 1 } }
+    fn evaluate(id: u32, js: str) { on(st, id) { mut v => v.ran.push(js.clone()) } }
+    fn set_scripts(id: u32, scripts: Vec<str>) { on(st, id) { mut v => v.scripts = scripts.clone() } }
+    fn set_zoom(id: u32, level: f64) { on(st, id) { mut v => v.zoom = level } }
+    fn zoom(id: u32) -> f64 { st.with { s => { let z = 1.0; for v in s.views { if v.id == id { z = v.zoom } }; z } } }
+    fn set_spell_check(id: u32, on_: bool) -> bool { on(st, id) { mut v => v.spell = on_ }; true }
+    fn devtools(id: u32, open: bool) { on(st, id) { mut v => v.devtools = open } }
+    fn devtools_open(id: u32) -> bool { st.with { s => s.views.any { v => v.id == id && v.devtools } } }
+    fn allow(token: u64, answer: u32) { note(st, "allow $token $answer") }
+    fn serve(token: u64, mime: str, body: [u8]) { note(st, "serve $token $mime ${std.text.from_utf8_lossy(body)}") }
+    fn begin_scheme(token: u64, status: u32, headers: Vec<(str, str)>) -> bool {
+        let text = "begin $token $status"
+        for h in headers { text.push(" ${h.0}=${h.1}") }
+        note(st, text)
+        token < 100
+    }
+    fn write_scheme(token: u64, body: [u8]) -> bool { note(st, "write $token ${std.text.from_utf8_lossy(body)}"); token < 100 }
+    fn end_scheme(token: u64, ok: bool) -> bool { note(st, "end $token $ok"); token < 100 }
+    fn refuse(token: u64) { note(st, "refuse $token") }
+    fn reply(token: u64, json: str) { note(st, "reply $token $json") }
+    fn reject(token: u64, why: str) { note(st, "reject $token $why") }
+    fn restrict(id: u32, hidden: str, page: str) -> bool {
+        let no = st.with { s => s.no_restrict }
+        if no { return false }
+        on(st, id) { mut v => v.hidden_script = "$hidden$page" }
+        true
+    }
+    fn isolate(id: u32, script: str) -> bool {
+        st.with { mut s => for i in 0..s.views.len() { if s.views[i].id == id && s.views[i].world.is_empty() { s.views[i].world = script.clone(); return true } }; false }
+    }
+    fn evaluate_isolated(id: u32, js: str) { on(st, id) { mut v => v.ran_isolated.push(js.clone()) } }
+    fn bootstrap(id: u32, challenge: str) { on(st, id) { mut v => v.challenge = challenge.clone() } }
+    fn output(id: u32, token: u64, kind: u32, page: Vec<f64>) -> bool { st.with { mut s => s.outputs.push("start $id $kind ${page.len()}") }; token > 0 }
+    fn output_data(token: u64) -> Vec<u8> { st.with { s => if token > 0 { s.output.clone() } else { [] } } }
+    fn cancel_output(token: u64) { st.with { mut s => s.outputs.push("cancel $token") } }
+    fn download(id: u32, download: u32, action: u32, path: str) -> bool { st.with { mut s => s.downloads.push("$id $download $action $path") }; true }
+    fn cookies(partition: str) -> Option<str> {
+        st.with { s =>
+            let out = "["
+            for c in s.cookies { if c.partition == partition { if out.len() > 1 { out.push(",") }; out.push(c.json) } }
+            out.push("]")
+            .Some(out)
+        }
+    }
+    fn set_cookie(partition: str, cookie: str) -> bool {
+        let c = std.json.Cursor.new(std.bytes.of_str(cookie))
+        let made = try { FakeCookie { partition: partition.clone(), name: c.str_or("name", "")?, domain: c.str_or("domain", "")?, path: c.str_or("path", "/")?, json: cookie.clone() } } catch { _ => return false }
+        st.with { mut s =>
+            s.cookies.retain { o => !(o.partition == made.partition && o.name == made.name && o.domain == made.domain && o.path == made.path) }
+            s.cookies.push(made.clone())
+        }
+        true
+    }
+    fn remove_cookie(partition: str, name: str, domain: str, path: str) -> bool {
+        st.with { mut s =>
+            let before = s.cookies.len()
+            s.cookies.retain { o => !(o.partition == partition && o.name == name && o.domain == domain && o.path == path) }
+            s.cookies.len() < before
+        }
+    }
+    fn clear_storage(partition: str, kinds: Vec<str>) {
+        st.with { mut s =>
+            for k in kinds { s.cleared.push("$partition $k") }
+            if kinds.contains("cookies") || kinds.contains("all") { s.cookies.retain { o => o.partition != partition } }
+        }
+    }
+    fn set_proxy(partition: str, host: str, port: u32) -> bool { st.with { mut s => s.proxies.push("$partition $host $port") }; true }
+}
+
+pub struct FakeFile { pub path: str, pub body: Vec<u8> }
+pub struct FakeLink { pub from: str, pub to: str }
+pub struct FakeConn { pub id: u32, pub inbox: Vec<u8> = [], pub sent: Vec<u8> = [], pub open: bool = true }
+pub struct WebviewHostState {
+    pub files: Vec<FakeFile> = []
+    /// Symbolic links to a file or a folder.
+    pub links: Vec<FakeLink> = []
+    pub conns: Vec<FakeConn> = []
+    pub busy_ports: Vec<u32> = []
+    pub listening: u32 = 0
+    pub seed: u8 = 0
+}
+
+priv fn followed(s: WebviewHostState, path: str) -> str {
+    for l in s.links {
+        if path == l.from { return l.to.clone() }
+        if path.starts_with("${l.from}/") { return "${l.to}${path[l.from.len()..path.len()]}" }
+    }
+    path.clone()
+}
+
+pub layer WebviewHost(st: view std.sync.Mutex<WebviewHostState>): platform.WebviewHost {
+    fn resolve(path: str) -> Option<str> {
+        st.with { s =>
+            let real = followed(s, path)
+            if (s.files.any { f => f.path == real || f.path.starts_with("$real/") }) { .Some(real) } else { .None }
+        }
+    }
+    fn read(path: str) -> Option<Vec<u8>> {
+        st.with { s => { let real = followed(s, path); for f in s.files { if f.path == real { return .Some(f.body.clone()) } }; .None } }
+    }
+    fn create_file(path: str, body: [u8]) -> platform.Stored {
+        st.with { mut s =>
+            if (s.files.any { f => f.path == path }) { return .Exists }
+            s.files.push(FakeFile { path: path.clone(), body: body.to_vec() })
+            .Done
+        }
+    }
+    fn views_folder() -> str { "/app/views" }
+    fn app_data_folder() -> str { "/data" }
+    fn downloads_folder() -> str { "/Downloads" }
+    /// Different on every call, and the same in every run.
+    fn random(n: u64) -> Vec<u8> {
+        st.with { mut s => { let out: Vec<u8> = []; for _i in 0..n { s.seed = s.seed.wrapping_add(1); out.push(s.seed) }; out } }
+    }
+    fn listen(port: u32) -> bool { st.with { mut s => { if s.busy_ports.contains(port) { return false }; s.listening = port; true } } }
+    fn receive(conn: u32) -> Vec<u8> {
+        st.with { mut s => { for i in 0..s.conns.len() { if s.conns[i].id == conn { return std.mem.take(mut s.conns[i].inbox) } }; [] } }
+    }
+    fn send(conn: u32, data: [u8]) -> bool {
+        st.with { mut s => { for i in 0..s.conns.len() { if s.conns[i].id == conn && s.conns[i].open { s.conns[i].sent.append_copy(data.to_vec()); return true } }; false } }
+    }
+    fn hang_up(conn: u32) { st.with { mut s => for i in 0..s.conns.len() { if s.conns[i].id == conn { s.conns[i].open = false } } } }
+}

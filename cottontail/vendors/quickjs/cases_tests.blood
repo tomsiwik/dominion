@@ -1,0 +1,104 @@
+namespace quickjs
+
+fn case_value(mut cx: Rt, t: str) -> Val fails { Throw } {
+    if t == "undefined" { return UNDEFINED }
+    if t == "null" { return NULL }
+    if t == "true" { return TRUE }
+    if t == "false" { return FALSE }
+    let b = std.bytes.of_str(t)
+    if b[0] == '"' {
+        let out = StrBuf {}
+        let i: u64 = 1
+        while i < b.len() - 1 {
+            if b[i] == '\\' {
+                let c: u32 = 0
+                for k in i + 2..i + 6 { c = c * 16 + to_digit(b[k]).to_u32() }
+                out.put16(c)
+                i += 6
+            } else {
+                out.put16(b[i].to_u32())
+                i += 1
+            }
+        }
+        return out.end(mut cx)
+    }
+    if b[b.len() - 1] == 'n' { return js_bigint_from_string(mut cx, b[0..b.len() - 1], 10)? }
+    if t == "-0" { return mk_f64(-0.0) }
+    let v = cx.str(t)
+    js_string_to_number(mut cx, v)?
+}
+fn case_show(mut cx: Rt, v: Val) -> str needs { Host } {
+    if v.is_str() {
+        let _ = cx.flat(v)
+        let s = cx.sv(v)
+        let out = std.bytes.Bytes.new()
+        out.push_byte('"')
+        for i in 0..s.len() {
+            let c = s.at(i)
+            if c < 32 || c > 126 || c == 34 || c == 92 || c == 36 {
+                out.push_str("\\u")
+                for k in 0u32..4 { out.push_byte(BIG_DIGITS[(c >> (12 - 4 * k)) & 15]) }
+            } else {
+                out.push_byte(c.to_u8())
+            }
+        }
+        out.push_byte('"')
+        return out.to_str() ?? "?"
+    }
+    if v.is_bigint() { return "${cx.text(js_bigint_to_string(mut cx, v, 10))}n" }
+    if v == mk_f64(-0.0) { return "-0" }
+    if v.is_obj() {
+        let out = "["
+        for i in 0..cx.objs[v.payload()].vals.len() {
+            if i > 0 { out.push(",") }
+            let x = cx.objs[v.payload()].vals[i]
+            out.push(case_show(mut cx, x))
+        }
+        out.push("]")
+        return out
+    }
+    let s = js_to_string(mut cx, v) catch { Throw {} => cx.empty() }
+    cx.text(s)
+}
+/// Runs lines of `function TAB this TAB arguments.. TAB => result`; the first differences.
+fn test_cases(text: str) -> str {
+    let bad = ""
+    provide { Host.Null } {
+        let cx = test_rt()
+        let g = cx.realms[cx.realm].global_obj
+        let count: u64 = 0
+        for line in text.lines() {
+            let f = line.split("\t")
+            let n = f.len()
+            let got = try {
+                let fun = g
+                for name in f[0].split(".") {
+                    let a = cx.atom(name)
+                    fun = js_get_property(mut cx, fun, a)?
+                }
+                let this = case_value(mut cx, f[1])?
+                let args: Vec<Val> = []
+                for i in 2..n - 1 { args.push(case_value(mut cx, f[i])?) }
+                let r = js_call(mut cx, fun, this, args)?
+                case_show(mut cx, r)
+            } catch {
+                Throw {} => {
+                    let e = cx.take_exc()
+                    let name = try { js_get_property(mut cx, e, A_name)? } catch { Throw {} => UNDEFINED }
+                    let msg = try { js_get_property(mut cx, e, A_message)? } catch { Throw {} => UNDEFINED }
+                    "${if name.is_str() { cx.text(name) } else { "?" }}: ${if msg.is_str() { cx.text(msg) } else { "?" }}"
+                }
+            }
+            if "=> $got" != f[n - 1] {
+                count += 1
+                if count <= 40 { bad.push("$line   GOT $got\n") }
+            }
+            cx.tmp.clear()
+        }
+        if count > 0 {
+            bad.push("$count different\n")
+            for line in bad.lines() { let _ = dbg(line.clone()) }
+        }
+    }
+    bad
+}

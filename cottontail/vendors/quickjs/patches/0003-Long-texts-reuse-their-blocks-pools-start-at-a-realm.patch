@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 02:26:58 +0100
+Subject: [PATCH] Long texts reuse their blocks, pools start at a realm's size
+
+malloc keeps large freed blocks in the footprint and reuses them when it likes,
+so the peak of a JSON loop was 15 to 19 MB from run to run. Long texts are now
+built in 16 MB blocks, of which only touched pages count, and the collector
+hands the block of a dead text to the next one (long_take, long_give). Blocks
+that nobody took between two collections are freed.
+Rt.bare reserves what a realm needs instead of doubling up to it. The first
+collection comes after 256 KB.
+---
+ b_json.blood   | 16 +++++++++++++---
+ b_regexp.blood |  5 ++++-
+ gc.blood       | 10 ++++++++--
+ runtime.blood  | 11 +++++++++++
+ string.blood   | 48 ++++++++++++++++++++++++++++++++++++++++--------
+ 5 files changed, 76 insertions(+), 14 deletions(-)
+
+diff --git a/b_json.blood b/b_json.blood
+index 7914689..0e5608f 100644
+--- a/b_json.blood
++++ b/b_json.blood
+@@ -192,6 +192,8 @@ fn js_parse_json5(mut cx: Rt, move s: Parser, ext: bool, mut rs: JSONRecords) ->
+     s.ext_json = ext
+     let r = try js_parse_json4(mut cx, mut s, mut rs)
+     cx.depth = depth
++    let Parser { src, .. } = move s
++    long_give(mut cx, std.bytes.Bytes.from_vec(move src))
+     r?
+ }
+ fn js_parse_json4(mut cx: Rt, mut s: Parser, mut rs: JSONRecords) -> Val needs { Host } fails { Throw } {
+@@ -270,11 +272,19 @@ fn put_cesu8(mut b: StrBuf, t: [u8]) {
+     }
+ }
+ 
++/// The text as UTF-8, with room for the parser's 0 at the end.
++fn json_source(mut cx: Rt, text: Val) -> std.bytes.Bytes {
++    let n = cx.sv(text).b.len()
++    if n < LONG_MIN || cx.sv(text).wide { return sv_to_utf8(cx.sv(text), false) }
++    let b = long_take(mut cx, n * 2 + 1)
++    sv_put_utf8(mut b, cx.sv(text), false)
++    b
++}
+ fn js_json_parse(mut cx: Rt, text1: Val, reviver: Val) -> Val needs { Host } fails { Throw } {
+     let text = js_to_string(mut cx, text1)?
+     // Objects take some times the memory of their text.
+     gc_before(mut cx, cx.str_len(text).to_u64() * 5)
+-    let src = sv_to_utf8(cx.sv(text), false)
++    let src = json_source(mut cx, text)
+     // Make room while collecting is still possible.
+     if cx.mem_limit != 0 && cx.alloc > 0 && js_mem_left(cx) / 32 < src.len() { js_run_gc(mut cx) }
+     let rs = JSONRecords {}
+@@ -410,7 +420,7 @@ fn js_json_object_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val: Val, le
+             js_json_to_str(mut cx, mut jsc, if v.is_undef() { NULL } else { v }, level + 1)?
+             i += 1
+             cx.release(m)
+-            jsc.b.room()
++            long_room(mut cx, mut jsc.b)
+             js_poll_strbuf(mut cx, jsc.b)?
+         }
+         if len > 0 { json_new_line(mut cx, mut jsc, level)? }
+@@ -449,7 +459,7 @@ fn js_json_object_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val: Val, le
+                 has_content = true
+             }
+             cx.release(m)
+-            jsc.b.room()
++            long_room(mut cx, mut jsc.b)
+             js_poll_strbuf(mut cx, jsc.b)?
+         }
+         if has_content { json_new_line(mut cx, mut jsc, level)? }
+diff --git a/b_regexp.blood b/b_regexp.blood
+index 77a2d00..bb2fb3c 100644
+--- a/b_regexp.blood
++++ b/b_regexp.blood
+@@ -17,6 +17,10 @@ pub fn js_mem_left(cx: Rt) -> u64 {
+ /// The text of a string as UTF-8. With `cesu8`, surrogate pairs stay two characters.
+ fn sv_to_utf8(s: SV, cesu8: bool) -> std.bytes.Bytes {
+     let b = std.bytes.Bytes.with_capacity(s.len() + 1)
++    sv_put_utf8(mut b, s, cesu8)
++    b
++}
++fn sv_put_utf8(mut b: std.bytes.Bytes, s: SV, cesu8: bool) {
+     let i: u64 = 0
+     if !s.wide {
+         // The part that is the same in both.
+@@ -28,7 +32,6 @@ fn sv_to_utf8(s: SV, cesu8: bool) -> std.bytes.Bytes {
+         if cesu8 { i += 1 }
+         put_utf8(mut b, c)
+     }
+-    b
+ }
+ 
+ fn re_flag_mask(c: u32) -> u32 {
+diff --git a/gc.blood b/gc.blood
+index cd0d789..dedbed2 100644
+--- a/gc.blood
++++ b/gc.blood
+@@ -205,7 +205,7 @@ pub fn js_run_gc(mut cx: Rt) {
+ }
+ 
+ /// Bytes that are allocated before the first collection, and at least before each other one.
+-pub const GC_FIRST: u64 = 524288
++pub const GC_FIRST: u64 = 262144
+ 
+ /// Bytes to allocate before another collection is worth its time.
+ pub fn gc_step(cx: Rt) -> u64 { 65536 + cx.live_bytes / 8 }
+@@ -331,6 +331,9 @@ fn gc_sweep_strs(mut cx: Rt) -> u64 {
+ fn gc_sweep_texts(mut cx: Rt) -> u64 {
+     cx.pre_text = 0
+     cx.pre_next = 0
++    // Nobody needed these since the last collection.
++    let idle = cx.texts_long.len() != 0
++    cx.texts_long.clear()
+     let used: u64 = 0
+     let dead: u64 = 0
+     let shared: u64 = 0
+@@ -340,7 +343,9 @@ fn gc_sweep_texts(mut cx: Rt) -> u64 {
+         if n == 0 { continue }
+         if cx.texts[c].own {
+             if end == 0 {
+-                cx.texts[c] = Text {}
++                let t = std.mem.replace(mut cx.texts[c], Text {})
++                let Text { b, .. } = move t
++                long_give(mut cx, move b)
+                 cx.texts_free.push(c.to_u32())
+                 continue
+             }
+@@ -385,6 +390,7 @@ fn gc_sweep_texts(mut cx: Rt) -> u64 {
+         cx.texts[c] = Text {}
+         cx.texts_free.push(c)
+     }
++    if idle { let _ = std.mem.trim_heap() }
+     used + (if go { shared - dead } else { shared })
+ }
+ fn gc_move_texts(mut cx: Rt) {
+diff --git a/runtime.blood b/runtime.blood
+index f2794b0..3b6ca9e 100644
+--- a/runtime.blood
++++ b/runtime.blood
+@@ -337,6 +337,8 @@ pub struct Rt {
+     /// Entries of `texts` without a buffer, and empty shared blocks.
+     pub texts_free: Vec<u32> = []
+     pub texts_spare: Vec<u32> = []
++    /// Large empty blocks for long texts: what the last collection freed and nobody took yet.
++    pub texts_long: Vec<std.bytes.Bytes> = []
+     /// The shared block that gets new text.
+     pub text_cur: u32 = 0
+     /// The last string that `str_prepend` made: its block and offset, and where the free room in
+@@ -651,6 +653,15 @@ pub fn Rt.unroot(mut cx: Rt, id: u32) {
+ /// A runtime with the predefined atoms and no realm.
+ pub fn Rt.bare() -> Rt {
+     let cx = Rt {}
++    // What a realm and a small program need. Pages that stay unused cost nothing, a block that was
++    // too small does.
++    cx.objs.reserve(1024)
++    cx.strs.reserve(2048)
++    cx.slots.reserve(4096)
++    cx.nats.reserve(2048)
++    cx.atoms.reserve(2048)
++    cx.autoinits.reserve(1024)
++    cx.shapes.reserve(512)
+     cx.objs.push(Obj {})
+     cx.strs.push(Str {})
+     cx.texts.push(Text {})
+diff --git a/string.blood b/string.blood
+index c43fa34..95c3cb4 100644
+--- a/string.blood
++++ b/string.blood
+@@ -97,8 +97,16 @@ pub fn Rt.str_of(mut cx: Rt, b: [u8], wide: bool) -> Val {
+ fn str_from(mut cx: Rt, move b: std.bytes.Bytes, wide: bool) -> Val {
+     let n = b.len()
+     if n <= TEXT_LONG { return cx.str_of(b.view_of(), wide) }
+-    // The rest of a long block that has much room is untouched memory.
+-    if n < 16384 && b.cap() > n + n / 4 { return cx.str_of(b.view_of(), wide) }
++    if b.cap() >= LONG_ROOM {
++        // A string that keeps the block needs address space, too much for thousands of them.
++        if n < LONG_ROOM / 64 {
++            let v = cx.str_of(b.view_of(), wide)
++            long_give(mut cx, move b)
++            return v
++        }
++    } else if n < 1048576 && b.cap() > n + n / 4 {
++        return cx.str_of(b.view_of(), wide)
++    }
+     cx.alloc += n
+     let a = text_add(mut cx, Text { b: move b, own: true })
+     cx.new_str(Str { a, len: (if wide { n / 2 } else { n }).to_u32(), wide })
+@@ -130,6 +138,36 @@ pub fn Rt.str_char(mut cx: Rt, c: u32) -> Val {
+     cx.str_of(two, true)
+ }
+ 
++/// Texts from this size are built in a large block, see `long_take`.
++const LONG_MIN: u64 = 16384
++/// Its size: untouched memory costs nothing.
++const LONG_ROOM: u64 = 16777216
++/// A block with room for `n` bytes and much more. Freed ones are used again here, because malloc
++/// keeps large blocks that are freed in the footprint of the process, and may not reuse them soon.
++fn long_take(mut cx: Rt, n: u64) -> std.bytes.Bytes {
++    if n <= LONG_ROOM {
++        if cx.texts_long.try_pop() is .Some(b) { return move b }
++    }
++    std.bytes.Bytes.with_capacity(if n <= LONG_ROOM { LONG_ROOM } else { n })
++}
++/// Keeps an empty large block for `long_take`; at most a few.
++fn long_give(mut cx: Rt, move b: std.bytes.Bytes) {
++    if b.cap() < LONG_ROOM || b.cap() > LONG_ROOM + LONG_ROOM / 8 || cx.texts_long.len() >= 4 { return }
++    b.clear()
++    cx.texts_long.push(move b)
++}
++/// Moves a text that is getting long to a large block, once, instead of growing it by doubling.
++@inline(always)
++fn long_room(mut cx: Rt, mut s: StrBuf) {
++    if s.b.len() >= LONG_MIN && s.b.cap() < LONG_ROOM { long_move(mut cx, mut s) }
++}
++@inline(never)
++fn long_move(mut cx: Rt, mut s: StrBuf) {
++    let b = long_take(mut cx, s.b.len())
++    b.push_bytes(s.b.view_of())
++    s.b = move b
++}
++
+ /// Builds a string; switches to 16-bit units when one needs it.
+ pub struct StrBuf {
+     pub b: std.bytes.Bytes = std.bytes.Bytes.new()
+@@ -137,12 +175,6 @@ pub struct StrBuf {
+     /// Length in bytes at which `js_poll_units` looks again.
+     pub polled: u64 = 0
+ }
+-/// Room for the next pieces of a text that is getting long: once, much more than it may need, and
+-/// what is not touched costs nothing. Growing by doubling leaves a block of each size behind.
+-@inline(always)
+-pub fn StrBuf.room(mut s: StrBuf) {
+-    if s.b.len() >= 16384 && s.b.cap() - s.b.len() < 4096 { s.b.reserve(s.b.len() * 31) }
+-}
+ pub fn StrBuf.widen(mut s: StrBuf) {
+     if s.wide { return }
+     let w = std.bytes.Bytes.with_capacity(s.b.len() * 2 + 16)

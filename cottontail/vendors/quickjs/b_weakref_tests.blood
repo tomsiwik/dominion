@@ -1,0 +1,38 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "weakref 1" {
+    same_as_c("var t = {}; var w = new WeakRef(t); log(w.deref() === t, Object.prototype.toString.call(w), tr(() => WeakRef({})), tr(() => new WeakRef(1)), tr(() => new WeakRef(Symbol.for(\"a\"))), tr(() => WeakRef.prototype.deref.call({})), new WeakRef(Symbol.iterator).deref() === Symbol.iterator);",
+        "true [object WeakRef] TypeError: constructor requires 'new' TypeError: invalid target TypeError: invalid target TypeError: WeakRef object expected true")
+}
+test "weakref 2" {
+    same_as_c("var f = new FinalizationRegistry(() => { }); var k = {}, u = {}; log(f.register(k, 1), f.register(k, 2, u), f.register(k, 3, u), f.unregister(u), f.unregister(u), tr(() => f.register(1)), tr(() => f.register(k, k)), tr(() => f.register(k, 1, 1)), tr(() => f.unregister()), tr(() => FinalizationRegistry(() => { })), tr(() => new FinalizationRegistry(1)), tr(() => f.register.call({}, k)), Object.prototype.toString.call(f), f.register.length, FinalizationRegistry.length);",
+        "undefined undefined undefined true false TypeError: invalid target TypeError: held value cannot be the target TypeError: invalid unregister token TypeError: invalid unregister token TypeError: constructor requires 'new' TypeError: argument must be a function TypeError: FinalizationRegistry object expected [object FinalizationRegistry] 2 1")
+}
+
+test "weakref: cleared when the target dies" {
+    let r = run_with_gc(["var a = {}; var w = new WeakRef(a), v = new WeakRef({}), s = new WeakRef(Symbol('x')), y = Symbol('y'), z = new WeakRef(y); 0",
+        "log(w.deref() === a, v.deref(), s.deref(), z.deref() === y); a = null; 0",
+        "log(w.deref()); 0"])
+    assert r == "true undefined undefined true; undefined"
+}
+test "finalization registry: callbacks run as jobs" {
+    let r = run_with_gc(["var f = new FinalizationRegistry(h => log('dead', h)); var a = {}, b = {}, t = {}; f.register(a, 'a'); f.register({}, 'x', a); f.register(b, 'b', t); f.register(Symbol(), 'sym'); 0",
+        "log('1'); f.unregister(t); a = b = null; 0",
+        "log('2'); 0",
+        "f.register({}, 'never'); f = null; 0",
+        "log('3'); 0"])
+    assert r == "dead x; dead sym; 1; dead a; 2; 3"
+}
+test "finalization registry: held values stay alive, tokens do not" {
+    let r = run_with_gc(["var f = new FinalizationRegistry(h => log(h.v, w.deref())); var w; var a = {}; (function() { var tok = {}; w = new WeakRef(tok); f.register(a, { v: 7 }, tok) })(); 0",
+        "log(w.deref()); a = null; 0", "0"])
+    assert r == "undefined; 7 undefined"
+}
+
+test "weakref: a caller does not hold what it has dropped" {
+    // The call collects.
+    let r = run_collections_program("var o = { a: [] }; var w = new WeakRef(o), v = new WeakRef(o.a); w.deref().a; o = null; (function() { })(); log(w.deref(), v.deref());", true)
+    assert r == "undefined undefined"
+}

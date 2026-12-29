@@ -1,0 +1,26 @@
+namespace quickjs
+
+test "atoms that are numbers" {
+    let cx = Rt.bare()
+    for t in ["0", "17", "1.5", "-1", "-0", "Infinity", "-Infinity", "NaN", "4294967295", "1e+21", "1e-7"] {
+        assert js_atom_is_numeric_index(mut cx, cx.atom(t))
+    }
+    for t in ["", "foo", "01", "1e3", "+1", "1.50", " 1", "0x10", "-", "infinity"] {
+        assert !js_atom_is_numeric_index(mut cx, cx.atom(t))
+    }
+    assert js_atom_is_array_index(cx, cx.atom("4294967294")) is .Some(i) && i == 4294967294
+    assert js_atom_is_array_index(cx, cx.atom("4294967295")) is .None
+    assert js_atom_is_array_index(cx, cx.atom("12345678901")) is .None
+    assert js_atom_is_array_index(cx, cx.atom("7")) is .Some(i) && i == 7
+}
+test "quoted strings" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let b = StrBuf {}
+        for c in [97u32, 34, 92, 10, 9, 13, 8, 12, 1, 0xe9, 0xd83d, 0xde00, 0xdc00, 0x20ac] { b.put16(c) }
+        let v = b.end(mut cx)
+        let q = StrBuf {}
+        js_to_quoted_string(mut cx, mut q, v)?
+        assert cx.text(q.end(mut cx)) == "\"a\\\"\\\\\\n\\t\\r\\b\\f\\u0001é😀\\udc00€\""
+    }
+}

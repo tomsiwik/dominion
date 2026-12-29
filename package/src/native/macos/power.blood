@@ -1,0 +1,101 @@
+/// Power sources, sleep and what keeps the Mac awake, after Electrobun's native/macos/power.h. Copyright Blackboard
+/// Technologies Inc., MIT license; see NOTICE.md. Main thread only.
+namespace platform_mac
+
+pub extern service PowerSys {
+    @c_symbol("dm_power_source") fn source_ptr() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_power_sleep") fn sleep_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_power_wake") fn wake_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    fn cf_release(o: Id) = "CFRelease"
+    fn sources_info() -> Option<Id> = "IOPSCopyPowerSourcesInfo"
+    fn sources_list(info: Id) -> Option<Id> = "IOPSCopyPowerSourcesList"
+    fn description(info: Id, source: Id) -> Option<Id> = "IOPSGetPowerSourceDescription"
+    fn providing(info: Id) -> Option<Id> = "IOPSGetProvidingPowerSourceType"
+    fn changes(f: std.ffi.CFn<fn(u64) -> ()>, context: u64) -> Option<Id> = "IOPSNotificationCreateRunLoopSource"
+    fn main_loop() -> Id = "CFRunLoopGetMain"
+    fn add_source(l: Id, s: Id, mode: Id) = "CFRunLoopAddSource"
+    fn end_source(s: Id) = "CFRunLoopSourceInvalidate"
+    fn assertion(kind: Id, level: u32, reason: Id, mut out: u32) -> u32 = "IOPMAssertionCreateWithName"
+    fn end_assertion(id: u32) -> u32 = "IOPMAssertionRelease"
+    fn since_event(source: i32, kind: u32) -> f64 = "CGEventSourceSecondsSinceLastEventType"
+}
+
+@c_fn("dm_power_source") pub fn on_power_source(_context: u64) { provide { Rt } { post("{\"type\":\"power\",\"event\":0}") } }
+@c_fn("dm_power_sleep") pub fn on_power_sleep(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"power\",\"event\":1}") } }
+@c_fn("dm_power_wake") pub fn on_power_wake(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"power\",\"event\":2}") } }
+
+priv fn power_target() -> Id needs { Rt, PowerSys } {
+    if kept_object(c"dm_power_target") is .Some(t) { return t }
+    let c = Rt.allocate(Rt.object_class(), c"DominionPowerTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"dmSleep:"), PowerSys.sleep_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmWake:"), PowerSys.wake_ptr(), c"v@:@")
+    Rt.register(c)
+    let t = Rt.new_of(c)
+    keep_object(c"dm_power_target", .Some(t))
+    t
+}
+
+/// IOReturn as Electrobun's status.
+fn power_status(code: u32) -> u32 { match code { 0 => 0, 0xe00002c7 => 1, 0xe00002c1 | 0xe00002e2 => 2, _ => 4 } }
+
+pub layer Power: platform.Power needs { Rt, DeskSys, PowerSys } {
+    fn supply() -> platform.PowerSupply {
+        let .Some(info) = PowerSys.sources_info() else { return platform.PowerSupply {} }
+        defer PowerSys.cf_release(info)
+        let providing = match PowerSys.providing(info) { .Some(s) => Rt.utf8(s) ?? "", .None => "" }
+        let .Some(list) = PowerSys.sources_list(info) else { return platform.PowerSupply { providing } }
+        let all: Vec<platform.PowerSource> = []
+        for i in 0..Rt.array_count(list) {
+            let s = platform.PowerSource {}
+            if PowerSys.description(info, Rt.array_at(list, i)) is .Some(d) {
+                if DeskSys.dict_get(d, nsstring("Type")) is .Some(v) { s.kind = Rt.utf8(v) }
+                if DeskSys.dict_get(d, nsstring("Is Present")) is .Some(v) { s.present = .Some(DeskSys.as_bool(v)) }
+                if DeskSys.dict_get(d, nsstring("Is Charging")) is .Some(v) { s.charging = .Some(DeskSys.as_bool(v)) }
+                if DeskSys.dict_get(d, nsstring("Current Capacity")) is .Some(v) { s.now = .Some(DeskSys.as_double(v)) }
+                if DeskSys.dict_get(d, nsstring("Max Capacity")) is .Some(v) { s.max = .Some(DeskSys.as_double(v)) }
+            }
+            all.push(s)
+        }
+        PowerSys.cf_release(list)
+        platform.PowerSupply { providing, sources: .Some(all) }
+    }
+    /// Real input only (kCGEventSourceStateHIDSystemState), and any kind of it.
+    fn idle() -> f64 { PowerSys.since_event(1, 0xffffffff) }
+    fn watch(on: bool) -> u32 {
+        let t = power_target()
+        let center = DeskSys.workspace_center(DeskSys.workspace(DeskSys.workspace_class()))
+        DeskSys.unobserve(center, t)
+        if kept_object(c"dm_power_changes") is .Some(old) { PowerSys.end_source(old); keep_object(c"dm_power_changes", .None) }
+        if !on { return 0 }
+        let .Some(s) = PowerSys.changes(PowerSys.source_ptr(), 0) else { return 4 }
+        PowerSys.add_source(PowerSys.main_loop(), s, nsstring("kCFRunLoopCommonModes"))
+        keep_object(c"dm_power_changes", .Some(s))
+        PowerSys.cf_release(s)
+        DeskSys.observe(center, t, Rt.sel(c"dmSleep:"), nsstring("NSWorkspaceWillSleepNotification"), .None)
+        DeskSys.observe(center, t, Rt.sel(c"dmWake:"), nsstring("NSWorkspaceDidWakeNotification"), .None)
+        0
+    }
+    /// The handle is the display's assertion above the system's.
+    fn acquire(kind: u32, reason: str) -> (u32, u64) {
+        let system = 0u32
+        let code = PowerSys.assertion(nsstring("PreventUserIdleSystemSleep"), 255, nsstring(reason), mut system)
+        if code != 0 { return (power_status(code), 0) }
+        if system == 0 { return (4, 0) }
+        if kind != 2 { return (0, system.to_u64()) }
+        let display = 0u32
+        let second = PowerSys.assertion(nsstring("PreventUserIdleDisplaySleep"), 255, nsstring(reason), mut display)
+        if second != 0 || display == 0 {
+            let _ = PowerSys.end_assertion(system)
+            return (if second == 0 { 4 } else { power_status(second) }, 0)
+        }
+        (0, display.to_u64() << 32 | system.to_u64())
+    }
+    fn release(handle: u64) -> u32 {
+        let system = (handle & 0xffffffff).to_u32()
+        let display = (handle >> 32).to_u32()
+        if system == 0 { return 6 }
+        let first = if display == 0 { 0u32 } else { PowerSys.end_assertion(display) }
+        let second = PowerSys.end_assertion(system)
+        power_status(if first != 0 { first } else { second })
+    }
+}

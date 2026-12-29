@@ -1,0 +1,1427 @@
+/// Turns boxes into layers: one per node that paints something, one per block of lines, one per clip and one per group.
+/// Only layers near the visible part exist. All of them use the page's coordinates; scrolling moves what a clip layer shows.
+namespace ui_view
+
+/// What a layer was last told, by its number in page.m.
+struct Live { key: u64, seen: u32, frame: Quad, at: (f64, f64), sig: u64, sig2: u64, kids: Vec<u32> }
+
+struct Painter {
+    /// Layers by node slot * 256 + part.
+    slots: Map<u64, u32> = Map.new()
+    live: Vec<Live> = Vec.new()
+    free: Vec<u32> = Vec.new()
+    pass: u32 = 0u32
+    cmds: Vec<f64> = Vec.new()
+    text: Vec<u8> = Vec.new()
+    scale: f64 = 2.0
+    /// Behind selected text.
+    tint: u32 = 0u32
+    /// Id of the node with the keyboard.
+    focus: u64 = 0
+    /// Which kind of scroll bars the system wants, the one under the pointer as its node and whether it is upright, and the time in seconds.
+    classic: bool = false
+    hot: Option<(u64, bool)> = .None
+    now: f64 = 0.0
+}
+
+const BOX: u64 = 0u64
+const CLIP: u64 = 1u64
+const GROUP: u64 = 2u64
+/// What a layer blurs behind itself, and an svg's or image's picture.
+const BEHIND: u64 = 3u64
+const PICTURE: u64 = 4u64
+const OUTLINE: u64 = 5u64
+/// Around a group that is turned in 3D. Core Animation lets siblings in 3D cut through each other, CSS doesn't.
+const FLAT: u64 = 6u64
+/// Border and inset shadows, over a background that is a layer of its own.
+const FRAME: u64 = 7u64
+/// Backgrounds of a cell's column, row group and row, where cells are spaced.
+const UNDER: u64 = 13u64
+const SHADOW: u64 = 16u64
+const INK: u64 = 64u64
+
+/// Layers that go together in painting order. rank: below the flow, floats (-1), the flow, positioned, above.
+struct Entry { rank: i64, slots: Vec<u32> }
+
+/// Shows the page. Call it after `layout`, and after scrolling.
+pub fn Page.show(mut p: Page) needs { Native } {
+    if !p.t.has_root { return }
+    let r = p.t.root.to_u64()
+    p.ink.scale = p.scale
+    p.ink.focus = p.focus
+    if p.pick is .Some(_) { p.ink.tint = Screen.tint(p.win, if style_of(p.t, p.styles, r).dark { 1u32 } else { 0u32 }) }
+    p.ink.pass += 1u32
+    p.ink.now = Screen.clock()
+    p.ink.cmds.clear()
+    p.ink.text.clear()
+    let see = p.seen()
+    let (sx, sy) = (see.win_x, see.win_y)
+    let entries: Vec<Entry> = []
+    let root = layer(mut p.ink, r * 256 + CLIP, 0.0)
+    set_frame(mut p.ink, root, Quad { a: 0.0, b: 0.0, c: p.w, d: p.h })
+    scroll(mut p.ink, root, sx, sy)
+    canvas(mut p, r, mut entries)
+    p.t.nodes[r].px = 0.0
+    p.t.nodes[r].py = 0.0
+    show(mut p.t, p.styles, mut p.ink, r, see, mut entries)
+    let kids = in_order(mut entries)
+    children(mut p.ink, root, kids)
+    // The root layer holds the scrolled one.
+    let top: Vec<u32> = [root]
+    paint_bars(p.t, p.styles, mut p.ink, r, 0.0, 0.0, mut top)
+    children(mut p.ink, 0u32, top)
+    // Whatever wasn't visited is gone or far away.
+    for i in 1..p.ink.live.len() {
+        if p.ink.live[i].key != 0 && p.ink.live[i].seen != p.ink.pass {
+            let _ = p.ink.slots.remove(p.ink.live[i].key - 1)
+            p.ink.live[i].key = 0
+            p.ink.free.push(i.to_u32())
+            p.ink.cmds.push(2.0)
+            p.ink.cmds.push(i.to_f64())
+        }
+    }
+    Screen.commit(p.win, p.w, p.h, p.ink.cmds.view_of(), p.ink.text.view_of())
+}
+
+fn Page.seen(p: Page) -> Seen {
+    let r = p.t.root.to_u64()
+    let (x, y) = (p.t.nodes[r].scroll_x, p.t.nodes[r].scroll_y)
+    let extra = p.h / 2.0
+    Seen { near: Quad { a: x - extra, b: y - extra, c: x + p.w + extra, d: y + p.h + extra }, shown: Quad { a: x, b: y, c: x + p.w, d: y + p.h }, win_x: x, win_y: y }
+}
+
+/// For a new page in the same window: every layer goes with the next commit.
+fn Painter.forget(mut p: Painter) {
+    p.slots.clear()
+    for i in 1..p.live.len() { if p.live[i].key != 0 { p.live[i].key = 0xffffffffffffffffu64 } }
+    if !p.live.is_empty() { p.live[0].kids.clear() }
+}
+
+/// What a subtree is painted for: the part of the page worth having layers for, the part that shows, and the window's scroll position.
+@derive(Copy)
+struct Seen { near: Quad, shown: Quad, win_x: f64, win_y: f64 }
+
+fn layer(mut p: Painter, key: u64, kind: f64) -> u32 {
+    if p.live.is_empty() { p.live.push(blank_live(0)) }
+    if p.slots.lookup(key) is .Some(s) { p.live[s.to_u64()].seen = p.pass; return s }
+    let s: u32 = 0u32
+    if (try p.free.pop()).ok() is .Some(f) { s = f; p.live[s.to_u64()] = blank_live(key + 1) } else { s = p.live.len().to_u32(); p.live.push(blank_live(key + 1)) }
+    p.live[s.to_u64()].seen = p.pass
+    p.slots.insert(key, s)
+    for x in [1.0f64, s.to_f64(), kind] { p.cmds.push(x) }
+    s
+}
+priv fn blank_live(key: u64) -> Live { Live { key, seen: 0u32, frame: Quad { a: NAN }, at: (0.0, 0.0), sig: 0, sig2: 0, kids: Vec.new() } }
+
+fn set_frame(mut p: Painter, s: u32, q: Quad) {
+    let was = p.live[s.to_u64()].frame
+    if was.a == q.a && was.b == q.b && was.c == q.c && was.d == q.d { return }
+    p.live[s.to_u64()].frame = q
+    for x in [3.0f64, s.to_f64(), q.a, q.b, q.c, q.d] { p.cmds.push(x) }
+}
+priv fn scroll(mut p: Painter, s: u32, x: f64, y: f64) {
+    let was = p.live[s.to_u64()].at
+    if was.0 == x && was.1 == y { return }
+    p.live[s.to_u64()].at = (x, y)
+    for v in [7.0f64, s.to_f64(), x, y] { p.cmds.push(v) }
+}
+fn children(mut p: Painter, s: u32, kids: Vec<u32>) {
+    let i = s.to_u64()
+    if p.live[i].kids.len() == kids.len() {
+        let same = true
+        for q in 0..kids.len() { if kids[q] != p.live[i].kids[q] { same = false; break } }
+        if same { return }
+    }
+    p.cmds.push(6.0)
+    p.cmds.push(s.to_f64())
+    p.cmds.push(kids.len().to_f64())
+    for k in kids { p.cmds.push(k.to_f64()) }
+    p.live[i].kids = kids.clone()
+}
+/// True when the layer's content is not what `sig` stands for yet.
+fn stale_ink(mut p: Painter, s: u32, sig: u64) -> bool {
+    if p.live[s.to_u64()].sig == sig { return false }
+    p.live[s.to_u64()].sig = sig
+    true
+}
+fn stale_ink2(mut p: Painter, s: u32, sig: u64) -> bool {
+    if p.live[s.to_u64()].sig2 == sig { return false }
+    p.live[s.to_u64()].sig2 = sig
+    true
+}
+/// What to tell a group's layer about blend, filter, clip-path and mask.
+pub enum Dress { Keep, Put, Strip }
+
+/// A group's layer was told of none of them (0), or of those of a style and size, by their hash. `want` is what it should have now.
+/// Every way from one to the next, and what the layer has to hear for it.
+pub fn dress_after(was: u64, want: Option<u64>) -> (u64, Dress) {
+    match (was, want) {
+        (0, .None) => (0, .Keep),
+        (_, .None) => (0, .Strip),
+        (old, .Some(new)) => if old == new { (old, .Keep) } else { (new, .Put) },
+    }
+}
+
+priv fn set_effects(mut p: Painter, l: u32, blend: u32, e: Effects) {
+    for v in [10.0f64, l.to_f64(), blend.to_f64(), e.blur] { p.cmds.push(v) }
+    // Only the last drop shadow: a layer has one.
+    if e.shadow.is_empty() { for _ in 0..4 { p.cmds.push(0.0) } } else { let q: view Shadow = e.shadow[e.shadow.len() - 1]; for v in [q.x, q.y, q.blur, q.color.to_f64()] { p.cmds.push(v) } }
+    p.cmds.push(if e.matrix.is_empty() { 0.0 } else { 1.0 })
+    for i in 0..20 { p.cmds.push(if e.matrix.is_empty() { 0.0 } else { e.matrix[i] }) }
+}
+
+/// Paints what of the box shows: clip-path, and mask layers on top.
+priv fn mask_program(mut o: Vec<f64>, mut text: Vec<u8>, s: Style, w: f64, h: f64) needs { Native } {
+    let c: view Clip = s.clip
+    if c.k == 0u8 && s.mask.is_empty() { return }
+    let round: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    match c.k {
+        0u8 => { o.push(1.0); rect12(mut o, 0.0, 0.0, w, h, round, 0.0) }
+        1u8 => {
+            let (t, r, b, l) = (s.len(c.lens[0], h), s.len(c.lens[1], w), s.len(c.lens[2], h), s.len(c.lens[3], w))
+            if !c.rad.is_empty() { for i in 0..8 { round[i] = s.len(c.rad[i], if i % 2 == 0 { w } else { h }) } }
+            o.push(1.0)
+            rect12(mut o, l, t, w - l - r, h - t - b, round, 0.0)
+        }
+        2u8 | 3u8 => {
+            let (x, y) = (s.len(c.at_x, w), s.len(c.at_y, h))
+            let far = c.extent == "farthest-side"
+            let rx = if far { std.f64.max(x, w - x) } else { std.f64.min(x, w - x) }
+            let ry = if far { std.f64.max(y, h - y) } else { std.f64.min(y, h - y) }
+            if c.k == 2u8 {
+                rx = if !c.lens.is_empty() { s.len(c.lens[0], std.f64.hypot(w, h) / std.f64.sqrt(2.0)) } else if far { std.f64.max(rx, ry) } else { std.f64.min(rx, ry) }
+                ry = rx
+            } else if c.lens.len() == 2 { rx = s.len(c.lens[0], w); ry = s.len(c.lens[1], h) }
+            for i in 0..8 { round[i] = if i % 2 == 0 { rx } else { ry } }
+            o.push(1.0)
+            rect12(mut o, x - rx, y - ry, 2.0 * rx, 2.0 * ry, round, 0.0)
+        }
+        4u8 => {
+            let d: str = "M"
+            for i in 0..c.lens.len() / 2 { d.push(if i == 0 { "" } else { "L" }); d.push("${s.len(c.lens[2 * i], w)} ${s.len(c.lens[2 * i + 1], h)}") }
+            for v in [18.0f64, 0.0, std.bytes.of_str(d).len().to_f64()] { o.push(v) }
+            text.push_str(d)
+        }
+        _ => { for v in [18.0f64, 0.0, std.bytes.of_str(c.path).len().to_f64()] { o.push(v) }; text.push_str(c.path) }
+    }
+    if s.mask.is_empty() { for v in [19.0f64, 255.0, if c.evenodd { 1.0 } else { 0.0 }] { o.push(v) }; return }
+    o.push(if c.evenodd { 24.0 } else { 3.0 })
+    let i = s.mask.len()
+    while i > 0 { i -= 1; image_program(mut o, mut text, s, s.mask[i], Quad { c: w, d: h }, w, h) }
+}
+
+fn mix(h: u64, x: u64) -> u64 { let v = (h ^ x).wrapping_mul(0x9e3779b97f4a7c15u64); v ^ (v >> 29u64) }
+
+priv fn in_order(mut entries: Vec<Entry>) -> Vec<u32> {
+    entries.sort_by_key { e => e.rank }
+    let out: Vec<u32> = []
+    for e in entries { for s in e.slots { out.push(s) } }
+    out
+}
+
+/// Whole device pixels, as Chromium snaps boxes.
+fn Painter.snap(p: Painter, x: f64, y: f64, w: f64, h: f64) -> Quad {
+    let k = p.scale
+    let (a, b) = (std.f64.round(x * k) / k, std.f64.round(y * k) / k)
+    Quad { a, b, c: std.f64.round((x + w) * k) / k - a, d: std.f64.round((y + h) * k) / k - b }
+}
+
+priv fn meets(q: Quad, near: Quad) -> bool { q.a < near.c && q.c > near.a && q.b < near.d && q.d > near.b }
+
+/// Paints node n, whose holder already knows its place, and everything in it.
+priv fn show(mut t: Tree, ss: Vec<Style>, mut p: Painter, n: u64, see: Seen, mut out: Vec<Entry>) needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    if s.disp == .None { return }
+    let text = t.nodes[n].kind == .Text
+    let inline = !text && s.disp == .Inline && !t.nodes[n].blocky && t.nodes[n].kind == .View && t.nodes[n].line
+    if inline {
+        // Its boxes and text are in the container's ink; only what is laid out by itself is left.
+        for i in 0..t.nodes[n].kids.len() { visit(mut t, ss, mut p, t.nodes[n].kids[i].to_u64(), see, mut out) }
+        return
+    }
+    let (x, y) = (t.nodes[n].px, t.nodes[n].py)
+    let o = t.nodes[n].over
+    // Its own box may be transformed into view, which only the holder's `over` accounts for.
+    if !turns(t, s, n) && t.nodes[n].runs.is_empty() && !meets(Quad { a: x + o.a, b: y + o.b, c: x + o.c, d: y + o.d }, see.near) { return }
+    let effects = s.blend != 0u32 || s.filter.on || s.clip.k != 0u8 || !s.mask.is_empty()
+    let grouped = groups(t, s, n)
+    let (rank, context) = rank_of(t, s, n)
+    let mine: Vec<Entry> = []
+    if !s.hidden {
+        if t.nodes[n].rim.a >= 0.0 && s.bw.any({ b => b > 0.0 }) {
+            // The table draws the borders that it decided.
+            let plain: Style = copy_style(s)
+            plain.bw = [0.0, 0.0, 0.0, 0.0]
+            paint_box(t, ss, mut p, n, plain, x, y, mut mine)
+        } else { paint_box(t, ss, mut p, n, s, x, y, mut mine) }
+    }
+
+    let clips = n != t.root.to_u64() && n != t.body && s.clips()
+    let inside: Vec<Entry> = []
+    let look = see
+    if clips {
+        let e = edge_of(t, ss, n, 0.0)
+        let (sx, sy) = (t.nodes[n].scroll_x, t.nodes[n].scroll_y)
+        let pad = Quad { a: x + e.bl, b: y + e.bt, c: x + t.nodes[n].w - e.br, d: y + t.nodes[n].h - e.bb }
+        look = Seen { near: cut_to(see.near, pad, sx, sy), shown: cut_to(see.shown, pad, sx, sy), win_x: see.win_x, win_y: see.win_y }
+    }
+    if !s.hidden { paint_lines(t, ss, mut p, n, x, y, look.near, mut inside) }
+    for i in 0..t.nodes[n].kids.len() { visit(mut t, ss, mut p, t.nodes[n].kids[i].to_u64(), look, mut inside) }
+    if s.collapse && !s.hidden { paint_rules(t, mut p, n, x, y, look.near, mut inside) }
+
+    if clips {
+        let e = edge_of(t, ss, n, 0.0)
+        let c = layer(mut p, n * 256 + CLIP, 0.0)
+        set_frame(mut p, c, p.snap(x + e.bl, y + e.bt, t.nodes[n].w - e.bl - e.br, t.nodes[n].h - e.bt - e.bb))
+        scroll(mut p, c, p.live[c.to_u64()].frame.a + t.nodes[n].scroll_x, p.live[c.to_u64()].frame.b + t.nodes[n].scroll_y)
+        let r = corner_radii(s, t.nodes[n].w, t.nodes[n].h)
+        if stale_ink(mut p, c, mix(mix(t.nodes[n].style.to_u64() + 1, t.nodes[n].w.to_bits()), t.nodes[n].h.to_bits())) {
+            let edge = std.f64.max(e.bl, e.bt)
+            for v in [4.0f64, c.to_f64(), 0.0, at_least(r[0] - edge, 0.0), at_least(r[2] - edge, 0.0), at_least(r[4] - edge, 0.0), at_least(r[6] - edge, 0.0), 0.0, 0.0, 1.0] { p.cmds.push(v) }
+        }
+        children(mut p, c, in_order(mut inside))
+        let with: Vec<u32> = [c]
+        if !s.hidden { paint_bars(t, ss, mut p, n, x, y, mut with) }
+        mine.push(Entry { rank: 0i64, slots: move with })
+    } else { for e in inside { mine.push(e.clone()) } }
+
+    if grouped {
+        let up = t.nodes[n].parent
+        let deep_up = up != 0u32 && style_of(t, ss, up.to_u64() - 1).preserve3d
+        // What needs the subtree as one picture flattens it, as in CSS.
+        let deep = s.preserve3d && !effects && s.opacity >= 1.0 && !s.clips()
+        let g = layer(mut p, n * 256 + GROUP, if deep { 3.0 } else { 0.0 })
+        set_frame(mut p, g, p.snap(x, y, t.nodes[n].w, t.nodes[n].h))
+        scroll(mut p, g, p.live[g.to_u64()].frame.a, p.live[g.to_u64()].frame.b)
+        let m = node_matrix(t, ss, n)
+        let alpha = if t.nodes[n].fast is .Some(f) && f.opacity >= 0.0 { f.opacity } else { s.opacity }
+        let sig = mix(alpha.to_bits(), 1)
+        for v in m { sig = mix(sig, v.to_bits()) }
+        if stale_ink(mut p, g, mix(mix(sig, t.nodes[n].w.to_bits()), t.nodes[n].h.to_bits())) {
+            for v in [8.0f64, g.to_f64(), alpha, s.len(s.org_x, t.nodes[n].w), s.len(s.org_y, t.nodes[n].h)] { p.cmds.push(v) }
+            for v in m { p.cmds.push(v) }
+            p.cmds.push(if s.hide_back { 1.0 } else { 0.0 })
+        }
+        let (dressed, dress) = dress_after(p.live[g.to_u64()].sig2, if effects { .Some(mix(mix(t.nodes[n].style.to_u64() + 1, t.nodes[n].w.to_bits()), t.nodes[n].h.to_bits())) } else { .None })
+        p.live[g.to_u64()].sig2 = dressed
+        if dress is .Put {
+            set_effects(mut p, g, s.blend, s.filter)
+            let prog: Vec<f64> = []
+            let text: Vec<u8> = []
+            mask_program(mut prog, mut text, s, t.nodes[n].w, t.nodes[n].h)
+            let fine = if s.clip.k == 0u8 && !s.mask.is_empty() { grain(s, s.mask, t.nodes[n].w, t.nodes[n].h) } else { 0.0 }
+            for v in [11.0f64, g.to_f64(), if fine > 1.0 { 1.0 / fine } else { p.scale }, p.text.len().to_f64(), text.len().to_f64(), prog.len().to_f64()] { p.cmds.push(v) }
+            p.cmds.append_copy(prog)
+            p.text.append_copy(text)
+        }
+        // The layer stays for another reason, such as an opacity. What it had would stay with it.
+        if dress is .Strip {
+            set_effects(mut p, g, 0u32, Effects {})
+            for v in [11.0f64, g.to_f64(), p.scale, 0.0, 0.0, 0.0] { p.cmds.push(v) }
+        }
+        for name in t.nodes[n].halts { p.cmds.push(13.0); p.cmds.push(g.to_f64()); span(mut p, name) }
+        t.nodes[n].halts.clear()
+        for (name, json) in t.nodes[n].starts {
+            let prog = animation(json, s, t.nodes[n].w, t.nodes[n].h) catch { _ => [] }
+            if prog.is_empty() { continue }
+            for v in [12.0f64, g.to_f64(), t.nodes[n].id.to_f64()] { p.cmds.push(v) }
+            span(mut p, name)
+            p.cmds.append_copy(prog)
+        }
+        t.nodes[n].starts.clear()
+        children(mut p, g, in_order(mut mine))
+        if deep_up || t.nodes[n].runs.is_empty() && m[2] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 { out.push(Entry { rank, slots: [g] }) } else {
+            let flat = layer(mut p, n * 256 + FLAT, 0.0)
+            let q = p.live[g.to_u64()].frame
+            set_frame(mut p, flat, q)
+            scroll(mut p, flat, q.a, q.b)
+            children(mut p, flat, [g])
+            out.push(Entry { rank, slots: [flat] })
+        }
+    } else if context || rank != 0i64 {
+        // What is positioned without a z-index paints as a unit too, except for children that have one.
+        if context { out.push(Entry { rank, slots: in_order(mut mine) }) } else {
+            let own: Vec<u32> = []
+            mine.sort_by_key { e => e.rank }
+            for e in mine { if e.rank < -1i64 || e.rank > 1i64 || rank < 0i64 && e.rank > 0i64 { out.push(e.clone()) } else { for q in e.slots { own.push(q) } } }
+            out.push(Entry { rank, slots: move own })
+        }
+    } else { for e in mine { out.push(e.clone()) } }
+}
+
+priv fn span(mut p: Painter, text: str) {
+    p.cmds.push(p.text.len().to_f64())
+    p.text.push_str(text)
+    p.cmds.push(std.bytes.of_str(text).len().to_f64())
+}
+
+/// Whether a node has a transform of its own, from its style, an `f` op or an animation.
+fn turns(t: Tree, s: Style, n: u64) -> bool { if t.nodes[n].fast is .Some(f) { !f.tf.is_empty() } else { !s.tf.is_empty() } }
+/// The matrix of a node around its transform-origin, with the perspective that its parent gives it. Needs px and py.
+fn node_matrix(t: Tree, ss: Vec<Style>, n: u64) -> Vec<f64> {
+    let s: view Style = style_of(t, ss, n)
+    let (w, h) = (t.nodes[n].w, t.nodes[n].h)
+    let m = if t.nodes[n].fast is .Some(f) { matrix_of(f.tf, s, w, h) } else { matrix_of(s.tf, s, w, h) }
+    if t.nodes[n].parent == 0u32 { return m }
+    let k = t.nodes[n].parent.to_u64() - 1
+    let up: view Style = style_of(t, ss, k)
+    if up.persp <= 0.0 { return m }
+    let dx = t.nodes[k].px + up.len(up.persp_x, t.nodes[k].w) - t.nodes[n].px - s.len(s.org_x, w)
+    let dy = t.nodes[k].py + up.len(up.persp_y, t.nodes[k].h) - t.nodes[n].py - s.len(s.org_y, h)
+    let (to, eye, back) = (identity(), identity(), identity())
+    to[12] = -dx
+    to[13] = -dy
+    eye[11] = -1.0 / up.persp
+    back[12] = dx
+    back[13] = dy
+    times(times(times(m, to), eye), back)
+}
+/// Whether a node's subtree is one layer that the compositor changes as a whole.
+priv fn groups(t: Tree, s: Style, n: u64) -> bool {
+    s.opacity < 1.0 || s.preserve3d || s.hide_back || !s.tf.is_empty() || s.blend != 0u32 || s.filter.on || s.clip.k != 0u8 || !s.mask.is_empty() || t.nodes[n].fast is .Some(_) || !t.nodes[n].runs.is_empty() || !t.nodes[n].halts.is_empty()
+}
+/// Place in the painting order of the surrounding stacking context, and whether the node is a stacking context itself.
+fn rank_of(t: Tree, s: Style, n: u64) -> (i64, bool) {
+    let grouped = groups(t, s, n)
+    let z = s.has_z && s.pos != .Static || s.has_z && t.nodes[n].parent != 0u32 && t.nodes[n].item
+    let rank = if z { if s.z < 0i64 { s.z * 2i64 } else { s.z * 2i64 + 1i64 } } else if s.pos != .Static || grouped { 1i64 } else if s.float != 0u8 && !t.nodes[n].item { -1i64 } else { 0i64 }
+    (rank, grouped || z || s.pos == .Fixed || s.pos == .Sticky || s.isolate)
+}
+
+fn cut_to(q: Quad, pad: Quad, sx: f64, sy: f64) -> Quad {
+    Quad { a: at_least(q.a, pad.a) + sx, b: at_least(q.b, pad.b) + sy, c: std.f64.min(q.c, pad.c) + sx, d: std.f64.min(q.d, pad.d) + sy }
+}
+
+/// Finds a child's place and paints it.
+priv fn visit(mut t: Tree, ss: Vec<Style>, mut p: Painter, k: u64, see: Seen, mut out: Vec<Entry>) needs { Native } {
+    if t.nodes[k].kind == .Missing { return }
+    let s: view Style = style_of(t, ss, k)
+    if t.nodes[k].kind == .Text && t.nodes[k].frags.is_empty() { return }
+    if s.disp == .Contents && t.nodes[k].kind == .View {
+        for i in 0..t.nodes[k].kids.len() { visit(mut t, ss, mut p, t.nodes[k].kids[i].to_u64(), see, mut out) }
+        return
+    }
+    put_in_page(mut t, ss, k, see)
+    t.nodes[k].pass = p.pass
+    show(mut t, ss, mut p, k, see, mut out)
+}
+
+/// px and py of a node whose holder has them.
+fn put_in_page(mut t: Tree, ss: Vec<Style>, k: u64, see: Seen) {
+    let s: view Style = style_of(t, ss, k)
+    let h = t.nodes[k].holder.to_u64()
+    t.nodes[k].px = t.nodes[h].px + t.nodes[k].x
+    t.nodes[k].py = t.nodes[h].py + t.nodes[k].y
+    if s.pos == .Fixed { t.nodes[k].px += see.win_x; t.nodes[k].py += see.win_y }
+    if s.pos == .Sticky {
+        // Moves with the scrolled part's edge, but not out of its container.
+        let y = t.nodes[k].py
+        let bottom = t.nodes[h].py + t.nodes[h].h - edge_of(t, ss, h, 0.0).b
+        if s.inset[0].k == .Len { y = at_least(y, std.f64.min(see.shown.b + s.len(s.inset[0].len, 0.0), bottom - t.nodes[k].h)) }
+        else if s.inset[2].k == .Len { y = std.f64.min(y, at_least(see.shown.d - s.len(s.inset[2].len, 0.0) - t.nodes[k].h, t.nodes[h].py)) }
+        t.nodes[k].py = y
+    }
+}
+
+/// The transform as one column-major matrix for CATransform3D, around the origin that page.m sets.
+fn matrix_of(tf: Vec<Tf>, s: Style, w: f64, h: f64) -> Vec<f64> {
+    let m = identity()
+    for f in tf {
+        let o = identity()
+        match f.k {
+            "translate" => { o[12] = s.len(f.a, w); o[13] = s.len(f.b, h); o[14] = at_or(f.n, 0, 0.0) }
+            "scale" => { o[0] = at_or(f.n, 0, 1.0); o[5] = at_or(f.n, 1, 1.0); o[10] = at_or(f.n, 2, 1.0) }
+            "rotate" => rotate(mut o, at_or(f.n, 0, 0.0), at_or(f.n, 1, 0.0), at_or(f.n, 2, 1.0), at_or(f.n, 3, 0.0))
+            "skew" => { o[4] = tan(at_or(f.n, 0, 0.0)); o[1] = tan(at_or(f.n, 1, 0.0)) }
+            "perspective" => { let d = at_or(f.n, 0, 0.0); if d > 0.0 { o[11] = -1.0 / d } }
+            _ => if f.n.len() == 6 { o[0] = f.n[0]; o[1] = f.n[1]; o[4] = f.n[2]; o[5] = f.n[3]; o[12] = f.n[4]; o[13] = f.n[5] } else { for i in 0..16 { o[i] = at_or(f.n, i, o[i]) } }
+        }
+        m = times(o, m)
+    }
+    m
+}
+priv fn at_or(v: Vec<f64>, i: u64, d: f64) -> f64 { if i < v.len() { v[i] } else { d } }
+priv fn tan(deg: f64) -> f64 { let (a, b) = std.f64.sin_cos(deg * std.f64.PI / 180.0); a / b }
+fn identity() -> Vec<f64> { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+priv fn rotate(mut o: Vec<f64>, x0: f64, y0: f64, z0: f64, deg: f64) {
+    let l = std.f64.sqrt(x0 * x0 + y0 * y0 + z0 * z0)
+    if l == 0.0 { return }
+    let (x, y, z) = (x0 / l, y0 / l, z0 / l)
+    let (s, c) = std.f64.sin_cos(deg * std.f64.PI / 180.0)
+    let k = 1.0 - c
+    o[0] = x * x * k + c; o[1] = y * x * k + z * s; o[2] = x * z * k - y * s
+    o[4] = x * y * k - z * s; o[5] = y * y * k + c; o[6] = y * z * k + x * s
+    o[8] = x * z * k + y * s; o[9] = y * z * k - x * s; o[10] = z * z * k + c
+}
+/// First a, then b, for row vectors.
+fn times(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let o: Vec<f64> = Vec.filled(16, 0.0)
+    for i in 0..4 { for j in 0..4 { for k in 0..4 { o[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j] } } }
+    o
+}
+
+/// Horizontal and vertical radius of each corner, scaled down together where they would overlap.
+fn corner_radii(s: Style, w: f64, h: f64) -> Vec<f64> {
+    if s.rad.is_empty() { return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    let r: Vec<f64> = [at_least(s.len(s.rad[i], if i % 2 == 0 { w } else { h }), 0.0) for i in 0..8]
+    let f = 1.0f64
+    for (sum, side) in [(r[0] + r[2], w), (r[4] + r[6], w), (r[3] + r[5], h), (r[7] + r[1], h)] { if sum > side && sum > 0.0 { f = std.f64.min(f, side / sum) } }
+    for i in 0..8 { r[i] *= f }
+    r
+}
+
+/// The matrix that puts an svg's box into w by h, as preserveAspectRatio says.
+fn fit_box(b: Quad, aspect: str, w: f64, h: f64) -> Vec<f64> {
+    if b.c <= 0.0 || b.d <= 0.0 { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+    let (kx, ky) = (w / b.c, h / b.d)
+    if aspect.starts_with("none") { return [kx, 0.0, 0.0, ky, -b.a * kx, -b.b * ky] }
+    let k = if aspect.contains("slice") { std.f64.max(kx, ky) } else { std.f64.min(kx, ky) }
+    let ax = if aspect.contains("xMin") { 0.0 } else if aspect.contains("xMax") { 1.0 } else { 0.5 }
+    let ay = if aspect.contains("YMin") { 0.0 } else if aspect.contains("YMax") { 1.0 } else { 0.5 }
+    [k, 0.0, 0.0, k, (w - b.c * k) * ax - b.a * k, (h - b.d * k) * ay - b.b * k]
+}
+
+priv fn uniform(s: Style) -> bool {
+    let w = s.bw[0]
+    let c = s.bc[0]
+    for i in 1..4 { if s.bw[i] != w || s.bc[i] != c { return false } }
+    w == 0.0 || !s.bs.any({ x => x != "solid" })
+}
+
+/// Shadows, background and border of a box.
+priv fn paint_box(t: Tree, ss: Vec<Style>, mut p: Painter, n: u64, s: Style, x: f64, y: f64, mut out: Vec<Entry>) needs { Native } {
+    let q = p.snap(x, y, t.nodes[n].w, t.nodes[n].h)
+    if s.is_table() && t.tables.lookup(n) is .Some(g) && g.above + g.below > 0.0 { q = p.snap(x, y + g.above, t.nodes[n].w, t.nodes[n].h - g.above - g.below) }
+    if q.c <= 0.0 || q.d <= 0.0 { return }
+    let slots: Vec<u32> = []
+    if s.disp == .Cell && t.nodes[n].rim.a < 0.0 && t.nodes[n].rim.c > 0.0 { paint_under(t, ss, mut p, n, q, mut slots) }
+    if s.hide_empty && t.nodes[n].rim.a < 0.0 && t.nodes[n].flow.is_empty() { return }
+    let bg = if t.nodes[n].spaced || n == t.root.to_u64() || n == t.canvas_of || s.bg_clip == "text" { 0u32 } else if t.nodes[n].fast is .Some(f) && f.has_bg { f.bg } else { s.bg }
+    let layers = n != t.root.to_u64() && n != t.canvas_of && !s.layers.is_empty() && s.bg_clip != "text"
+    let r = corner_radii(s, q.c, q.d)
+    let size = mix(mix(mix(t.nodes[n].style.to_u64() + 1, q.c.to_bits()), q.d.to_bits()), p.scale.to_bits())
+    let i = s.shadow.len()
+    while i > 0 {
+        i -= 1
+        let sh: view Shadow = s.shadow[i]
+        if sh.inset { continue }
+        let reach = sh.blur * 1.5 + at_least(sh.spread, 0.0) + 2.0
+        let l = layer(mut p, n * 256 + SHADOW + i, 1.0)
+        let area = Quad { a: q.a + sh.x - reach, b: q.b + sh.y - reach, c: q.c + 2.0 * reach, d: q.d + 2.0 * reach }
+        set_frame(mut p, l, area)
+        if stale_ink(mut p, l, size) {
+            // Past the corners and the blur, an edge is the same all along.
+            let most = std.f64.ceil(2.0 * reach + largest_of(r) + std.f64.max(std.f64.abs(sh.x), std.f64.abs(sh.y))) + 1.0
+            let e: Vec<f64> = [most, most, most, most]
+            let (pw, ph) = nine(mut e, area.c, area.d)
+            let (w, h) = (pw - 2.0 * reach, ph - 2.0 * reach)
+            let prog: Vec<f64> = [16.0]
+            rect12(mut prog, reach - sh.spread, reach - sh.spread, w + 2.0 * sh.spread, h + 2.0 * sh.spread, r, -sh.spread)
+            rect12(mut prog, reach - sh.x, reach - sh.y, w, h, r, 0.0)
+            prog.push(sh.blur)
+            prog.push(sh.color.to_f64())
+            // A blurred edge needs no more than one pixel per point.
+            let scale = if sh.blur >= 4.0 { 1.0 } else { p.scale }
+            if pw == area.c && ph == area.d { bare(mut p, l); draw(mut p, l, prog, [], scale) } else { cheap(mut p, l, 1.0, e, scale, prog) }
+        }
+        slots.push(l)
+    }
+    if s.backdrop.on {
+        let l = layer(mut p, n * 256 + BEHIND, 2.0)
+        set_frame(mut p, l, q)
+        if stale_ink(mut p, l, size) {
+            set_effects(mut p, l, 0u32, s.backdrop)
+            for v in [4.0f64, l.to_f64(), 0.0, r[0], r[2], r[4], r[6], 0.0, 0.0, 1.0] { p.cmds.push(v) }
+        }
+        slots.push(l)
+    }
+    let inset = s.shadow.any({ x => x.inset })
+    let border = s.bw.any({ b => b > 0.0 })
+    if bg & 255u32 != 0u32 || layers || inset || border {
+        let round = r[0] == r[1] && r[2] == r[3] && r[4] == r[5] && r[6] == r[7]
+        let largest = std.f64.max(std.f64.max(r[0], r[2]), std.f64.max(r[4], r[6]))
+        for i in 0..4 { if r[2 * i] != 0.0 && r[2 * i] != largest { round = false } }
+        let plain = round && uniform(s) && !layers && !inset
+        let apart = layers && round && q.c * q.d > 10000.0 && (grain(s, s.layers, q.c, q.d) * p.scale > 1.5 || tile(s, q.c, q.d, p.scale) is .Some(_))
+        let l = layer(mut p, n * 256 + BOX, 0.0)
+        set_frame(mut p, l, q)
+        if stale_ink(mut p, l, mix(mix(size, t.nodes[n].ink.to_u64()), bg.to_u64())) {
+            if plain {
+                let bw = std.f64.round(s.bw[0] * p.scale) / p.scale
+                for v in [4.0f64, l.to_f64(), bg.to_f64(), r[0], r[2], r[4], r[6], bw, s.bc[0].to_f64(), 0.0] { p.cmds.push(v) }
+            } else if apart {
+                for v in [4.0f64, l.to_f64(), 0.0, r[0], r[2], r[4], r[6], 0.0, 0.0, 1.0] { p.cmds.push(v) }
+                ground(mut p, l, s, s.layers, q.c, q.d, bg)
+            } else if layers {
+                bare(mut p, l)
+                let prog: Vec<f64> = []
+                let text: Vec<u8> = []
+                box_program(mut prog, mut text, s, Quad { a: 0.0, b: 0.0, c: q.c, d: q.d }, r, bg, true)
+                draw(mut p, l, prog, text, enough(s, !border && s.rad.is_empty() && !inset, p.scale, q.c * q.d * p.scale * p.scale))
+            } else { edges(mut p, l, s, q.c, q.d, r, bg) }
+        }
+        slots.push(l)
+        if apart && (border || inset) {
+            let f = layer(mut p, n * 256 + FRAME, 0.0)
+            set_frame(mut p, f, q)
+            if stale_ink(mut p, f, size) {
+                if uniform(s) && !inset {
+                    for v in [4.0f64, f.to_f64(), 0.0, r[0], r[2], r[4], r[6], std.f64.round(s.bw[0] * p.scale) / p.scale, s.bc[0].to_f64(), 0.0] { p.cmds.push(v) }
+                } else { edges(mut p, f, s, q.c, q.d, r, 0u32) }
+            }
+            slots.push(f)
+        }
+    }
+    if t.nodes[n].kind == .Svg && !t.nodes[n].prog.is_empty() {
+        let e = s.edge(q.c)
+        let (w, h) = (q.c - e.l - e.r, q.d - e.t - e.b)
+        let l = layer(mut p, n * 256 + PICTURE, 1.0)
+        let area = p.snap(x + e.l, y + e.t, w, h)
+        set_frame(mut p, l, area)
+        if w > 0.0 && h > 0.0 && stale_ink(mut p, l, mix(size, t.nodes[n].ink.to_u64())) {
+            let prog: Vec<f64> = [21.0]
+            for v in fit_box(t.nodes[n].box, t.nodes[n].aspect, w, h) { prog.push(v) }
+            prog.append_copy(t.nodes[n].prog)
+            draw(mut p, l, prog, t.nodes[n].prog_text, p.scale)
+        }
+        slots.push(l)
+    }
+    let kind = t.nodes[n].kind
+    let e = s.edge(q.c)
+    let inner = p.snap(x + e.l, y + e.t, t.nodes[n].w - e.l - e.r, t.nodes[n].h - e.t - e.b)
+    if inner.c > 0.0 && inner.d > 0.0 && (kind == .Image && t.nodes[n].nat_w > 0.0 || kind == .Canvas && t.nodes[n].canvas != 0u32) {
+        let l = layer(mut p, n * 256 + PICTURE, 0.0)
+        set_frame(mut p, l, inner)
+        if stale_ink(mut p, l, mix(size, t.nodes[n].ink.to_u64())) {
+            let small: Vec<f64> = [at_least(r[0] - e.l, 0.0), at_least(r[2] - e.r, 0.0), at_least(r[4] - e.r, 0.0), at_least(r[6] - e.l, 0.0)]
+            for v in [4.0f64, l.to_f64(), 0.0, small[0], small[1], small[2], small[3], 0.0, 0.0, 1.0] { p.cmds.push(v) }
+            if kind == .Canvas { for v in [15.0f64, l.to_f64(), t.nodes[n].canvas.to_f64()] { p.cmds.push(v) } } else {
+                let (kx, ky) = (inner.c / t.nodes[n].nat_w, inner.d / t.nodes[n].nat_h)
+                let k = match s.fit { 1u8 => std.f64.min(kx, ky), 2u8 => std.f64.max(kx, ky), 3u8 => 1.0, _ => std.f64.min(1.0, std.f64.min(kx, ky)) }
+                let (w, h) = if s.fit == 0u8 { (inner.c, inner.d) } else { (t.nodes[n].nat_w * k, t.nodes[n].nat_h * k) }
+                p.cmds.push(14.0)
+                p.cmds.push(l.to_f64())
+                span(mut p, t.nodes[n].src)
+                for v in [s.len(s.fit_x, inner.c - w), s.len(s.fit_y, inner.d - h), w, h] { p.cmds.push(v) }
+            }
+        }
+        slots.push(l)
+    }
+    // AppKit's text view shows the text of the field with the focus.
+    if (kind == .Input || kind == .Area) && inner.c > 0.0 && inner.d > 0.0 {
+        let blank = t.nodes[n].text.is_empty()
+        let text: Vec<u8> = []
+        if blank { text.append_copy(t.nodes[n].placeholder) } else if t.nodes[n].password { for b in t.nodes[n].text { if b & 0xc0u8 != 0x80u8 { for d in b"\xe2\x80\xa2" { text.push(d) } } } } else { text.append_copy(t.nodes[n].text) }
+        if !text.is_empty() && (blank || p.focus != t.nodes[n].id) {
+            let l = layer(mut p, n * 256 + PICTURE, 0.0)
+            // A text area's text scrolls under its padding too.
+            let area = kind == .Area
+            let e = if area { edge_of(t, ss, n, q.c) } else { e }
+            let inner = if area { p.snap(x + e.bl, y + e.bt, t.nodes[n].w - e.bl - e.br, t.nodes[n].h - e.bt - e.bb) } else { inner }
+            set_frame(mut p, l, inner)
+            if stale_ink(mut p, l, mix(mix(mix(size, t.nodes[n].ink.to_u64()), t.nodes[n].scroll_y.to_bits()), inner.c.to_bits())) {
+                let lh = s.line_height()
+                let top = if area { e.t - e.bt - t.nodes[n].scroll_y } else { std.f64.round((inner.d - lh) / 2.0) }
+                let (left, wide, high) = if area { (e.l - e.bl, inner.c - (e.l - e.bl) - (e.r - e.br), at_least(t.nodes[n].tall, inner.d)) } else { (0.0f64, inner.c, inner.d) }
+                let color = if !blank { s.fg } else if t.nodes[n].faint != 0u32 { t.nodes[n].faint } else { s.fg & 0xffffff00u32 | (s.fg & 255u32) / 2u32 }
+                let prog: Vec<f64> = [27.0, s.font.to_f64(), color.to_f64(), left, top, wide, high, lh, s.ls, s.ta.to_f64(), if kind == .Input { 1.0 } else { 0.0 }, 0.0, text.len().to_f64()]
+                draw(mut p, l, prog, text, p.scale)
+            }
+            slots.push(l)
+        }
+    }
+    if s.outline_w > 0.0 {
+        let grow = s.outline_w + s.outline_off
+        let area = p.snap(x - grow, y - grow, t.nodes[n].w + 2.0 * grow, t.nodes[n].h + 2.0 * grow)
+        let l = layer(mut p, n * 256 + OUTLINE, 0.0)
+        set_frame(mut p, l, area)
+        if stale_ink(mut p, l, size) {
+            for v in [4.0f64, l.to_f64(), 0.0, grown(r[0], grow), grown(r[2], grow), grown(r[4], grow), grown(r[6], grow), s.outline_w, s.outline_c.to_f64(), 0.0] { p.cmds.push(v) }
+        }
+        out.push(Entry { rank: 0i64, slots: [l] })
+    }
+    if !slots.is_empty() { out.push(Entry { rank: -1000000000i64, slots: move slots }) }
+}
+
+/// The colors of a cell's column, row group and row, in that order, where space between the cells interrupts them.
+priv fn paint_under(t: Tree, ss: Vec<Style>, mut p: Painter, n: u64, q: Quad, mut slots: Vec<u32>) {
+    let (row, group) = (NOBODY, NOBODY)
+    let up = t.nodes[n].parent
+    while up != 0u32 {
+        let k = up.to_u64() - 1
+        match style_of(t, ss, k).disp { .Row => row = k, .RowGroup | .Head | .Foot => group = k, .Contents => {}, _ => break }
+        up = t.nodes[k].parent
+    }
+    let col = if t.nodes[n].rim.b < t.nodes.len().to_f64() { t.nodes[n].rim.b.to_u64() } else { NOBODY }
+    let part = UNDER
+    for k in [col, group, row] {
+        part += 1
+        if k == NOBODY { continue }
+        let bg = if t.nodes[k].fast is .Some(f) && f.has_bg { f.bg } else { style_of(t, ss, k).bg }
+        if bg & 255u32 == 0u32 || style_of(t, ss, k).hidden { continue }
+        let l = layer(mut p, n * 256 + part - 1, 0.0)
+        set_frame(mut p, l, q)
+        if stale_ink(mut p, l, bg.to_u64()) { for v in [4.0f64, l.to_f64(), bg.to_f64(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { p.cmds.push(v) } }
+        slots.push(l)
+    }
+}
+
+/// Collapsed borders, over all cells. A plain line needs no picture, however long it is.
+priv fn paint_rules(t: Tree, mut p: Painter, n: u64, x: f64, y: f64, near: Quad, mut out: Vec<Entry>) needs { Native } {
+    let .Some(g) = t.tables.lookup(n) else { return }
+    let slots: Vec<u32> = []
+    for i in 0..g.rules.len() {
+        let r = g.rules[i]
+        let w = r.rim.w
+        let q = if r.across { Quad { a: x + g.xs[r.from] - r.e0, b: y + row_line(g, r.line) - w / 2.0, c: g.xs[r.to] - g.xs[r.from] + r.e0 + r.e1, d: w } }
+            else { Quad { a: x + g.xs[r.line] - w / 2.0, b: y + row_line(g, r.from) - r.e0, c: w, d: row_line(g, r.to) - row_line(g, r.from) + r.e0 + r.e1 } }
+        if !meets(Quad { a: q.a, b: q.b, c: q.a + q.c, d: q.b + q.d }, near) { continue }
+        q = p.snap(q.a, q.b, q.c, q.d)
+        // Past the keys of nodes and their parts.
+        let l = layer(mut p, 1u64 << 62u64 | n << 32u64 | i, 0.0)
+        set_frame(mut p, l, q)
+        let plain = r.rim.k != 5u8 && r.rim.k != 6u8 && r.rim.k != 8u8
+        if stale_ink(mut p, l, mix(mix(mix(r.rim.color.to_u64(), r.rim.k.to_u64() + if r.across { 16 } else { 32 }), if plain { 0 } else { q.c.to_bits() }), if plain { 0 } else { q.d.to_bits() })) {
+            if plain { for v in [4.0f64, l.to_f64(), r.rim.color.to_f64(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { p.cmds.push(v) } } else {
+                let kind = if r.rim.k == 8u8 { "double" } else if r.rim.k == 6u8 { "dashed" } else { "dotted" }
+                let c = r.rim.color
+                let s = Style { bw: if r.across { [w, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, w] }, bc: [c, c, c, c], bs: [kind.clone(), kind.clone(), kind.clone(), kind.clone()] }
+                edges(mut p, l, s, q.c, q.d, Vec.filled(8, 0.0), 0u32)
+            }
+        }
+        slots.push(l)
+    }
+    if !slots.is_empty() { out.push(Entry { rank: 0i64, slots: move slots }) }
+}
+
+/// A box's background colour, or what it is in an animation.
+priv fn ground_color(t: Tree, s: Style, n: u64) -> u32 { if t.nodes[n].fast is .Some(f) && f.has_bg { f.bg } else { s.bg } }
+/// The window's background: the root's, or else the body's.
+priv fn canvas(mut p: Page, r: u64, mut out: Vec<Entry>) needs { Native } {
+    let root: view Style = style_of(p.t, p.styles, r)
+    let from = r
+    if ground_color(p.t, root, r) & 255u32 == 0u32 && root.layers.is_empty() && p.t.body != 0xffffffffffffffffu64 { from = p.t.body }
+    p.t.canvas_of = from
+    let s: view Style = style_of(p.t, p.styles, from)
+    let bg = ground_color(p.t, s, from)
+    if bg & 255u32 == 0u32 && s.layers.is_empty() { return }
+    // The root's box positions the images, and they repeat over all that can be scrolled to. JS gives a scrolling view as the root,
+    // with the html element in it.
+    let area = Quad { c: at_least(p.t.nodes[r].w, 0.0), d: at_least(p.t.nodes[r].h, 0.0) }
+    if root.clips() && !p.t.nodes[r].kids.is_empty() { let k = p.t.nodes[r].kids[0].to_u64(); area = Quad { c: p.t.nodes[k].w, d: p.t.nodes[k].h } }
+    let q = Quad { a: 0.0, b: 0.0, c: at_least(at_least(p.t.nodes[r].w, p.w), p.t.nodes[r].reach_w), d: at_least(at_least(p.t.nodes[r].h, p.h), p.t.nodes[r].reach_h) }
+    let l = layer(mut p.ink, r * 256 + BOX, 0.0)
+    set_frame(mut p.ink, l, q)
+    if stale_ink(mut p.ink, l, mix(mix(mix(mix(p.t.nodes[from].style.to_u64() + 7, p.t.nodes[from].ink.to_u64() ^ (bg.to_u64() << 32)), mix(q.c.to_bits(), area.c.to_bits())), mix(q.d.to_bits(), area.d.to_bits())), scale_bits(p))) {
+        bare(mut p.ink, l)
+        if s.layers.is_empty() { for v in [4.0f64, l.to_f64(), bg.to_f64(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { p.ink.cmds.push(v) } } else if area.c == q.c && area.d == q.d && grain(s, s.layers, q.c, q.d) * p.ink.scale > 1.5 {
+            let none: Style = Style { calcs: s.calcs.clone(), layers: s.layers.clone() }
+            ground(mut p.ink, l, none, none.layers, q.c, q.d, bg)
+        } else {
+            let prog: Vec<f64> = []
+            let text: Vec<u8> = []
+            // Its color and nothing else, then the images from the last to the first.
+            box_program(mut prog, mut text, Style {}, q, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], bg, false)
+            let i = s.layers.len()
+            while i > 0 { i -= 1; image_program(mut prog, mut text, s, s.layers[i], area, q.c, q.d) }
+            let size = q.c * q.d * p.ink.scale * p.ink.scale
+            draw(mut p.ink, l, prog, text, enough(s, true, p.ink.scale, size))
+        }
+    }
+    out.push(Entry { rank: -2000000000i64, slots: [l] })
+}
+priv fn scale_bits(p: Page) -> u64 { p.ink.scale.to_bits() }
+
+/// Sends a drawing program and the text it uses.
+fn draw(mut p: Painter, l: u32, prog: Vec<f64>, text: Vec<u8>, scale: f64) {
+    for v in [5.0f64, l.to_f64(), scale, p.text.len().to_f64(), text.len().to_f64(), prog.len().to_f64()] { p.cmds.push(v) }
+    p.cmds.append_copy(prog)
+    p.text.append_copy(text)
+}
+
+/// A rounded rectangle, with radii made smaller by `less`.
+fn rect12(mut out: Vec<f64>, x: f64, y: f64, w: f64, h: f64, r: Vec<f64>, less: f64) {
+    out.push(x)
+    out.push(y)
+    out.push(at_least(w, 0.0))
+    out.push(at_least(h, 0.0))
+    // Sharp corners stay sharp.
+    for v in r { out.push(if v == 0.0 { 0.0 } else { at_least(v - less, 0.0) }) }
+}
+
+/// Background, inset shadows and border, in the order CSS paints them.
+fn box_program(mut o: Vec<f64>, mut text: Vec<u8>, s: Style, q: Quad, r: Vec<f64>, bg: u32, layers: bool) needs { Native } {
+    let (w, h) = (q.c, q.d)
+    let (bt, br, bb, bl) = (s.bw[0], s.bw[1], s.bw[2], s.bw[3])
+    let inner: Vec<f64> = [at_least(r[0] - bl, 0.0), at_least(r[1] - bt, 0.0), at_least(r[2] - br, 0.0), at_least(r[3] - bt, 0.0), at_least(r[4] - br, 0.0), at_least(r[5] - bb, 0.0), at_least(r[6] - bl, 0.0), at_least(r[7] - bb, 0.0)]
+    o.push(1.0)
+    rect12(mut o, 0.0, 0.0, w, h, r, 0.0)
+    if bg & 255u32 != 0u32 { o.push(2.0); o.push(bg.to_f64()) }
+    if layers {
+        o.push(4.0)
+        o.push(3.0)
+        let i = s.layers.len()
+        while i > 0 {
+            i -= 1
+            let l: view Layer = s.layers[i]
+            image_program(mut o, mut text, s, l, image_area(s, l, w, h), w, h)
+        }
+        o.push(5.0)
+    }
+    let i = s.shadow.len()
+    if s.shadow.any({ x => x.inset }) {
+        o.push(4.0)
+        o.push(1.0)
+        rect12(mut o, bl, bt, w - bl - br, h - bt - bb, inner, 0.0)
+        o.push(3.0)
+        while i > 0 {
+            i -= 1
+            let sh: view Shadow = s.shadow[i]
+            if !sh.inset { continue }
+            for v in [11.0f64, sh.x, sh.y, sh.blur, sh.color.to_f64()] { o.push(v) }
+            rect12(mut o, bl + sh.spread, bt + sh.spread, w - bl - br - 2.0 * sh.spread, h - bt - bb - 2.0 * sh.spread, inner, sh.spread)
+        }
+        o.push(5.0)
+    }
+    if !s.bw.any({ b => b > 0.0 }) { return }
+    o.push(1.0)
+    rect12(mut o, 0.0, 0.0, w, h, r, 0.0)
+    if uniform(s) {
+        o.push(10.0)
+        rect12(mut o, bl, bt, w - bl - br, h - bt - bb, inner, 0.0)
+        o.push(s.bc[0].to_f64())
+        return
+    }
+    for side in 0..4 {
+        let b = s.bw[side]
+        if b == 0.0 || s.bc[side] & 255u32 == 0u32 { continue }
+        let kind = if side < s.bs.len() { s.bs[side].clone() } else { "solid" }
+        if kind == "none" { continue }
+        if kind == "dashed" || kind == "dotted" {
+            let on = if kind == "dotted" { b / 1000.0 } else { b * 2.0 }
+            let off = if kind == "dotted" { b * 2.0 } else { b * 2.0 }
+            let (x0, y0, x1, y1) = match side { 0 => (0.0f64, b / 2.0, w, b / 2.0), 1 => (w - b / 2.0, 0.0f64, w - b / 2.0, h), 2 => (0.0f64, h - b / 2.0, w, h - b / 2.0), _ => (b / 2.0, 0.0f64, b / 2.0, h) }
+            for v in [12.0f64, x0, y0, x1, y1, b, s.bc[side].to_f64(), on, off] { o.push(v) }
+            continue
+        }
+        if kind == "double" && b >= 3.0 {
+            // Two lines a third as wide each, and what lies behind the box in between.
+            let line = std.f64.round(b / 3.0 * 2.0) / 2.0
+            let thin: Vec<f64> = [bt, br, bb, bl]
+            for i in 0..4 { thin[i] = std.f64.round(thin[i] / 3.0 * 2.0) / 2.0 }
+            for outer in [true, false] {
+                let far: Vec<f64> = if outer { [0.0, 0.0, 0.0, 0.0] } else { [bt - thin[0], br - thin[1], bb - thin[2], bl - thin[3]] }
+                let q: (f64, f64, f64, f64) = match side {
+                    0 => (far[3], far[0], w - far[1] - far[3], line)
+                    1 => (w - far[1] - line, far[0], line, h - far[0] - far[2])
+                    2 => (far[3], h - far[2] - line, w - far[1] - far[3], line)
+                    _ => (far[3], far[0], line, h - far[0] - far[2])
+                }
+                o.push(1.0)
+                rect12(mut o, q.0, q.1, q.2, q.3, Vec.filled(8, 0.0), 0.0)
+                o.push(2.0)
+                o.push(s.bc[side].to_f64())
+            }
+            o.push(1.0)
+            rect12(mut o, 0.0, 0.0, w, h, r, 0.0)
+            continue
+        }
+        // One side's part of the ring: sides meet on the diagonals.
+        o.push(4.0)
+        o.push(14.0)
+        o.push(4.0)
+        let (ax, ay) = (at_least(bl, r[0]), at_least(bt, r[1]))
+        let pts: Vec<f64> = match side {
+            0 => [0.0, 0.0, w, 0.0, w - at_least(br, r[2]), at_least(bt, r[3]), ax, ay]
+            1 => [w, 0.0, w, h, w - at_least(br, r[4]), h - at_least(bb, r[5]), w - at_least(br, r[2]), at_least(bt, r[3])]
+            2 => [w, h, 0.0, h, at_least(bl, r[6]), h - at_least(bb, r[7]), w - at_least(br, r[4]), h - at_least(bb, r[5])]
+            _ => [0.0, h, 0.0, 0.0, ax, ay, at_least(bl, r[6]), h - at_least(bb, r[7])]
+        }
+        for v in pts { o.push(v) }
+        o.push(10.0)
+        rect12(mut o, bl, bt, w - bl - br, h - bt - bb, inner, 0.0)
+        o.push(s.bc[side].to_f64())
+        o.push(5.0)
+    }
+}
+
+priv fn largest_of(v: Vec<f64>) -> f64 { let most = 0.0f64; for x in v { most = at_least(most, x) }; most }
+/// A layer without what op 4 gives it.
+fn bare(mut p: Painter, l: u32) { for v in [4.0f64, l.to_f64(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { p.cmds.push(v) } }
+
+priv fn cheap(mut p: Painter, l: u32, kind: f64, e: Vec<f64>, scale: f64, prog: Vec<f64>) {
+    for v in [16.0f64, l.to_f64(), kind, e[0], e[1], e[2], e[3], scale, p.scale, p.text.len().to_f64(), 0.0, prog.len().to_f64()] { p.cmds.push(v) }
+    p.cmds.append_copy(prog)
+}
+
+/// Background color and images of a box, without its corners. For a box that has a `grain` or a `tile`.
+priv fn ground(mut p: Painter, l: u32, s: Style, ls: Vec<Layer>, w: f64, h: f64, bg: u32) needs { Native } {
+    let prog: Vec<f64> = []
+    let text: Vec<u8> = []
+    let sharp: Vec<f64> = Vec.filled(8, 0.0)
+    if tile(s, w, h, p.scale) is .Some(x) {
+        // Several of them in one picture, so that a page of small ones isn't thousands of copies.
+        let (tw, th) = (x.c * at_least(std.f64.floor(128.0 / x.c), 1.0), x.d * at_least(std.f64.floor(128.0 / x.d), 1.0))
+        prog.push(1.0)
+        rect12(mut prog, 0.0, 0.0, tw, th, sharp, 0.0)
+        prog.push(2.0)
+        prog.push(bg.to_f64())
+        let i = ls.len()
+        while i > 0 {
+            i -= 1
+            let one: Vec<f64> = []
+            gradient(mut one, s, ls[i], 0.0, 0.0, x.c, x.d)
+            for v in [30.0f64, 0.0, 0.0, x.c, x.d, one.len().to_f64()] { prog.push(v) }
+            prog.append_copy(one)
+        }
+        cheap(mut p, l, 2.0, [x.a - std.f64.ceil(x.a / tw) * tw, x.b - std.f64.ceil(x.b / th) * th, tw, th], p.scale, prog)
+        return
+    }
+    prog.push(1.0)
+    rect12(mut prog, 0.0, 0.0, w, h, sharp, 0.0)
+    prog.push(2.0)
+    prog.push(bg.to_f64())
+    let i = ls.len()
+    while i > 0 { i -= 1; image_program(mut prog, mut text, s, ls[i], image_area(s, ls[i], w, h), w, h) }
+    let o = image_area(s, ls[0], w, h)
+    cheap(mut p, l, 0.0, [o.b, w - o.a - o.c, h - o.b - o.d, o.a], 1.0 / grain(s, ls, w, h), prog)
+}
+
+/// Border, inset shadows and a flat color. Between its edges such a box is the same all along.
+priv fn edges(mut p: Painter, l: u32, s: Style, w: f64, h: f64, r: Vec<f64>, bg: u32) needs { Native } {
+    bare(mut p, l)
+    let deep = 0.0f64
+    for x in s.shadow { if x.inset { deep = at_least(deep, x.blur * 1.5 + std.f64.abs(x.spread) + std.f64.max(std.f64.abs(x.x), std.f64.abs(x.y))) } }
+    let e: Vec<f64> = [std.f64.ceil(std.f64.max(std.f64.max(r[1], r[3]), s.bw[0] + deep)) + 1.0, std.f64.ceil(std.f64.max(std.f64.max(r[2], r[4]), s.bw[1] + deep)) + 1.0
+        std.f64.ceil(std.f64.max(std.f64.max(r[5], r[7]), s.bw[2] + deep)) + 1.0, std.f64.ceil(std.f64.max(std.f64.max(r[0], r[6]), s.bw[3] + deep)) + 1.0]
+    let (pw, ph) = if s.bs.any({ x => x == "dashed" || x == "dotted" }) { (w, h) } else { nine(mut e, w, h) }
+    let prog: Vec<f64> = []
+    let text: Vec<u8> = []
+    box_program(mut prog, mut text, s, Quad { a: 0.0, b: 0.0, c: pw, d: ph }, r, bg, false)
+    if pw == w && ph == h { draw(mut p, l, prog, text, p.scale) } else { cheap(mut p, l, 1.0, e, p.scale, prog) }
+}
+/// Size of the picture for a box of w by h that is the same between its edges. An axis where that saves little keeps its size.
+priv fn nine(mut e: Vec<f64>, w: f64, h: f64) -> (f64, f64) {
+    let (pw, ph) = (e[1] + e[3] + 1.0, e[0] + e[2] + 1.0)
+    if pw > w * 0.8 { pw = w; e[1] = -1.0; e[3] = -1.0 }
+    if ph > h * 0.8 { ph = h; e[0] = -1.0; e[2] = -1.0 }
+    (pw, ph)
+}
+
+/// Where a background image starts.
+priv fn image_area(s: Style, l: Layer, w: f64, h: f64) -> Quad {
+    let e = s.edge(w)
+    if l.origin == 0u8 { Quad { c: w, d: h } } else if l.origin == 2u8 { Quad { a: e.l, b: e.t, c: w - e.l - e.r, d: h - e.t - e.b } } else { Quad { a: s.bw[3], b: s.bw[0], c: w - s.bw[3] - s.bw[1], d: h - s.bw[0] - s.bw[2] } }
+}
+
+/// How many points one pixel may cover without a visible difference, when all of these are gradients that change slowly enough. Or 0.
+priv fn grain(s: Style, ls: Vec<Layer>, w: f64, h: f64) -> f64 {
+    let steepest = 0.25f64
+    for l in ls {
+        if l.k != .Linear && l.k != .Radial || l.stops.is_empty() || l.repeating || l.size != 0u8 || l.origin != ls[0].origin || l.stops.any({ x => x.hint }) { return 0.0 }
+        let area = image_area(s, l, w, h)
+        let g: Vec<f64> = []
+        gradient(mut g, s, l, 0.0, 0.0, area.c, area.d)
+        let length = if l.k == .Linear { std.f64.hypot(g[3] - g[1], g[4] - g[2]) } else { std.f64.min(g[3], g[4]) }
+        for i in 1..g[5].to_u64() {
+            let (a, b) = (g[5 + 2 * i].to_u64().to_u32(), g[7 + 2 * i].to_u64().to_u32())
+            let step = 0.0f64
+            for k in 0..4u32 { step = at_least(step, std.f64.abs(weight(a, k) - weight(b, k))) }
+            if step > 0.0 { steepest = at_least(steepest, step / at_least((g[6 + 2 * i] - g[4 + 2 * i]) * length, 0.000001)) }
+        }
+    }
+    // Two steps of 255 a pixel: where the gradient bends, the stretched one is off by a quarter of that.
+    2.0 / steepest
+}
+/// A channel of a color times its alpha, or the alpha for 3.
+priv fn weight(rgba: u32, k: u32) -> f64 { let a = (rgba & 255u32).to_f64(); if k == 3u32 { a } else { (rgba >> (24u32 - 8u32 * k) & 255u32).to_f64() * a / 255.0 } }
+
+/// Place and size of one tile, when a box shows nothing but gradients that repeat all together. A grid of lines is that.
+priv fn tile(s: Style, w: f64, h: f64, scale: f64) -> Option<Quad> {
+    let first: view Layer = s.layers[0]
+    let o = image_area(s, first, w, h)
+    if first.size != 3u8 || none(first.w.px) || none(first.h.px) { return .None }
+    let (tw, th) = (s.len(first.w, o.c), s.len(first.h, o.d))
+    if tw < 1.0 || th < 1.0 || !whole(tw * scale) || !whole(th * scale) || w * h < 4.0 * tw * th { return .None }
+    let at = Quad { a: o.a + s.len(first.px, o.c - tw), b: o.b + s.len(first.py, o.d - th), c: tw, d: th }
+    for l in s.layers {
+        if l.k == .Url || l.stops.is_empty() || l.size != 3u8 || l.rep_x != 0u8 || l.rep_y != 0u8 || l.origin != first.origin || none(l.w.px) || none(l.h.px) { return .None }
+        if s.len(l.w, o.c) != tw || s.len(l.h, o.d) != th || o.a + s.len(l.px, o.c - tw) != at.a || o.b + s.len(l.py, o.d - th) != at.b { return .None }
+    }
+    .Some(at)
+}
+
+/// Pixels per point for a box that takes `size` pixels. A large smooth gradient looks the same with half of them.
+priv fn enough(s: Style, plain: bool, scale: f64, size: f64) -> f64 {
+    if plain && size > 1000000.0 && scale > 1.0 && !s.layers.any({ l => l.k == .Url || l.repeating || l.size == 3u8 || sharp(l) }) { return scale / 2.0 }
+    if size > 16000000.0 { scale * std.f64.sqrt(16000000.0 / size) } else { scale }
+}
+/// Whether two stops are, or may be, in one place.
+priv fn sharp(l: Layer) -> bool {
+    for i in 1..l.stops.len() { let (a, b) = (l.stops[i - 1], l.stops[i]); if a.has_at && b.has_at && a.at.calc == 0u32 && b.at.calc == 0u32 && b.at.px <= a.at.px && b.at.pct <= a.at.pct { return true } }
+    false
+}
+
+priv fn whole(x: f64) -> bool { std.f64.abs(x - std.f64.round(x)) < 0.001 }
+
+/// One background layer, repeated over the box.
+priv fn image_program(mut o: Vec<f64>, mut text: Vec<u8>, s: Style, l: Layer, area: Quad, w: f64, h: f64) needs { Native } {
+    if l.k != .Url && l.stops.is_empty() { return }
+    let (iw, ih) = (area.c, area.d)
+    let src = std.bytes.of_str(l.url)
+    if l.k == .Url {
+        if Images.image_size(src.view_of(), mut iw, mut ih) == 0i32 || iw <= 0.0 || ih <= 0.0 { return }
+        let (kx, ky) = (area.c / iw, area.d / ih)
+        let k = if l.size == 1u8 { std.f64.max(kx, ky) } else if l.size == 2u8 { std.f64.min(kx, ky) } else { 1.0 }
+        // One side alone keeps the picture's shape.
+        if l.size == 3u8 {
+            if none(l.w.px) && !none(l.h.px) { iw *= s.len(l.h, area.d) / ih }
+            if none(l.h.px) && !none(l.w.px) { ih *= s.len(l.w, area.c) / iw }
+        }
+        iw *= k
+        ih *= k
+    }
+    if l.size == 3u8 {
+        if !none(l.w.px) { iw = s.len(l.w, area.c) }
+        if !none(l.h.px) { ih = s.len(l.h, area.d) }
+    }
+    if iw <= 0.0 || ih <= 0.0 { return }
+    let (x0, y0) = (area.a + s.len(l.px, area.c - iw), area.b + s.len(l.py, area.d - ih))
+    let (nx0, nx1) = if l.rep_x == 1u8 { (0.0f64, 1.0f64) } else { let first = -std.f64.ceil(x0 / iw); (first, std.f64.ceil((w - x0) / iw)) }
+    let (ny0, ny1) = if l.rep_y == 1u8 { (0.0f64, 1.0f64) } else { let first = -std.f64.ceil(y0 / ih); (first, std.f64.ceil((h - y0) / ih)) }
+    if (nx1 - nx0) * (ny1 - ny0) > 20000.0 { return }
+    let one = nx1 - nx0 == 1.0 && ny1 - ny0 == 1.0 && x0 <= 0.0 && y0 <= 0.0 && x0 + iw >= w && y0 + ih >= h
+    if (nx1 - nx0) * (ny1 - ny0) > 4.0 && l.rep_x != 1u8 && l.rep_y != 1u8 && whole(iw * 2.0) && whole(ih * 2.0) {
+        let tile: Vec<f64> = []
+        if l.k == .Url {
+            for v in [26.0f64, 0.0, 0.0, iw, ih, text.len().to_f64(), src.len().to_f64()] { tile.push(v) }
+            text.push_bytes(src.view_of())
+        } else { gradient(mut tile, s, l, 0.0, 0.0, iw, ih) }
+        for v in [30.0f64, x0, y0, iw, ih, tile.len().to_f64()] { o.push(v) }
+        o.append_copy(tile)
+        return
+    }
+    let ty = ny0
+    while ty < ny1 {
+        let tx = nx0
+        while tx < nx1 {
+            let (x, y) = (x0 + tx * iw, y0 + ty * ih)
+            if !one {
+                o.push(4.0)
+                for v in [14.0f64, 4.0, x, y, x + iw, y, x + iw, y + ih, x, y + ih] { o.push(v) }
+            }
+            if l.k == .Url {
+                for v in [26.0f64, x, y, iw, ih, text.len().to_f64(), src.len().to_f64()] { o.push(v) }
+                text.push_bytes(src.view_of())
+            } else { gradient(mut o, s, l, x, y, iw, ih) }
+            if !one { o.push(5.0) }
+            tx += 1.0
+        }
+        ty += 1.0
+    }
+}
+
+/// Stops as (position, color) along a line of the given length, positions filled in and never going back.
+priv fn placed_stops(s: Style, l: Layer, length: f64) -> Vec<(f64, u32)> {
+    let at: Vec<f64> = []
+    let colors: Vec<u32> = []
+    for x in l.stops {
+        if x.hint { continue }
+        colors.push(x.color)
+        at.push(if !x.has_at { NAN } else if l.k == .Conic { if x.at.pct != 0.0 { x.at.pct / 100.0 } else { x.at.px / 360.0 } } else { s.len(x.at, length) / at_least(length, 0.0001) })
+    }
+    let n = at.len()
+    if n == 0 { return [] }
+    if none(at[0]) { at[0] = 0.0 }
+    if none(at[n - 1]) { at[n - 1] = 1.0 }
+    let i: u64 = 1
+    let top = at[0]
+    while i < n {
+        if none(at[i]) {
+            let j = i
+            while none(at[j]) { j += 1 }
+            let step = (at_least(at[j], top) - top) / (j - i + 1).to_f64()
+            while i < j { top += step; at[i] = top; i += 1 }
+        }
+        at[i] = at_least(at[i], top)
+        top = at[i]
+        i += 1
+    }
+    let out: Vec<(f64, u32)> = [(at[i], colors[i]) for i in 0..n]
+    let period = at[n - 1] - at[0]
+    if l.repeating && period > 0.0001 {
+        let more: Vec<(f64, u32)> = []
+        let turn = -std.f64.ceil(at[0] / period)
+        while at[0] + turn * period < 1.0 && more.len() < 4000 {
+            // Never back, not even by a rounding error: Core Graphics loses the edge then.
+            for q in out { more.push((if more.is_empty() { q.0 + turn * period } else { at_least(q.0 + turn * period, more[more.len() - 1].0) }, q.1)) }
+            turn += 1.0
+        }
+        return more
+    }
+    out
+}
+
+priv fn gradient(mut o: Vec<f64>, s: Style, l: Layer, x: f64, y: f64, w: f64, h: f64) {
+    if l.k == .Linear {
+        let (dx, dy) = if l.corner == 0u8 { let (a, b) = std.f64.sin_cos(l.deg * std.f64.PI / 180.0); (a, -b) } else {
+            // The line's middle crosses the other two corners.
+            let d = std.f64.sqrt(w * w + h * h)
+            (if l.corner == 1u8 || l.corner == 4u8 { -h / d } else { h / d }, if l.corner <= 2u8 { -w / d } else { w / d })
+        }
+        let length = std.f64.abs(w * dx) + std.f64.abs(h * dy)
+        let stops = placed_stops(s, l, length)
+        let (from, to) = (stops[0].0, stops[stops.len() - 1].0)
+        let span = at_least(to - from, 0.0001)
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+        for v in [6.0f64, cx + dx * length * (from - 0.5), cy + dy * length * (from - 0.5), cx + dx * length * (from + span - 0.5), cy + dy * length * (from + span - 0.5), stops.len().to_f64()] { o.push(v) }
+        for q in stops { o.push((q.0 - from) / span); o.push(q.1.to_f64()) }
+        return
+    }
+    let (cx, cy) = (s.len(l.cx, w), s.len(l.cy, h))
+    if l.k == .Conic {
+        let stops = placed_stops(s, l, 1.0)
+        for v in [8.0f64, x + cx, y + cy, l.deg, stops.len().to_f64()] { o.push(v) }
+        for q in stops { o.push(std.f64.clamp(q.0, 0.0, 1.0)); o.push(q.1.to_f64()) }
+        return
+    }
+    let (left, right, top, bottom) = (std.f64.abs(cx), std.f64.abs(w - cx), std.f64.abs(cy), std.f64.abs(h - cy))
+    let (rx, ry) = (0.0f64, 0.0f64)
+    if l.extent == 4u8 { rx = s.len(l.rx, w); ry = s.len(l.ry, h) } else {
+        let far = l.extent >= 2u8
+        rx = if far { std.f64.max(left, right) } else { std.f64.min(left, right) }
+        ry = if far { std.f64.max(top, bottom) } else { std.f64.min(top, bottom) }
+        if l.extent % 2u8 == 1u8 {
+            let k = if l.circle { std.f64.hypot(rx, ry) } else { 0.0 }
+            if l.circle { rx = k; ry = k } else { rx *= std.f64.sqrt(2.0); ry *= std.f64.sqrt(2.0) }
+        } else if l.circle { rx = if far { std.f64.max(rx, ry) } else { std.f64.min(rx, ry) }; ry = rx }
+    }
+    let stops = placed_stops(s, l, rx)
+    let last = at_least(stops[stops.len() - 1].0, 0.0001)
+    for v in [7.0f64, x + cx, y + cy, rx * last, ry * last, stops.len().to_f64()] { o.push(v) }
+    for q in stops { o.push(std.f64.clamp(q.0 / last, 0.0, 1.0)); o.push(q.1.to_f64()) }
+}
+
+/// Lines of a block: inline boxes and text, in layers of at most about a thousand points.
+priv fn paint_lines(t: Tree, ss: Vec<Style>, mut p: Painter, n: u64, x: f64, y: f64, near: Quad, mut out: Vec<Entry>) needs { Native } {
+    let count = t.nodes[n].frags.len()
+    let i: u64 = 0
+    let part: u64 = 0
+    let marked = t.nodes[n].sel.b > t.nodes[n].sel.a
+    while i < count {
+        let from = i
+        let (l, top, r, b) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+        let shows = false
+        while i < count {
+            let f = t.nodes[n].frags[i]
+            if i > from && f.y - top > 1000.0 && f.text { break }
+            let c: view Style = frag_style(t, ss, f)
+            let over = if marked { at_least(c.fs * 0.35 + 2.0, c.line_height()) } else { c.fs * 0.35 + 2.0 }
+            if f.text || c.bg & 255u32 != 0u32 || c.bw.any({ b => b > 0.0 }) || !c.layers.is_empty() {
+                shows = shows || !c.hidden
+                l = std.f64.min(l, f.x - over)
+                r = std.f64.max(r, f.x + f.w + over)
+                top = std.f64.min(top, f.y - over)
+                b = std.f64.max(b, f.y + f.h + over)
+            }
+            i += 1
+        }
+        let at = part
+        part += 1
+        if !shows || at >= 192 || !meets(Quad { a: x + l, b: y + top, c: x + r, d: y + b }, near) { continue }
+        let s = layer(mut p, n * 256 + INK + at, 1.0)
+        let k = p.scale
+        let fx = std.f64.floor((x + l) * k) / k
+        let fy = std.f64.floor((y + top) * k) / k
+        set_frame(mut p, s, Quad { a: fx, b: fy, c: std.f64.ceil((r - l) * k) / k + 1.0, d: std.f64.ceil((b - top) * k) / k + 1.0 })
+        // The place inside a pixel decides how letters are drawn.
+        let sig = mix(mix(mix(t.nodes[n].ink.to_u64() + 1, k.to_bits()), (x - fx).to_bits()), (y - fy).to_bits())
+        if marked { sig = mix(mix(sig, t.nodes[n].sel.a.to_u64() << 32u64 | t.nodes[n].sel.b.to_u64()), p.tint.to_u64()) }
+        if stale_ink(mut p, s, sig) {
+            let prog: Vec<f64> = []
+            let text: Vec<u8> = []
+            for q in from..i {
+                let f = t.nodes[n].frags[q]
+                let sel: Option<Quad> = if marked { highlight(t, ss, n, q, x - fx, y - fy, k) } else { .None }
+                let .Some(z) = sel else { frag_program(t, ss, n, f, x - fx, y - fy, k, mut prog, mut text); continue }
+                let c: view Style = frag_style(t, ss, f)
+                let sharp: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                let back = c.sel_bg ?? p.tint
+                if back & 255u32 != 0u32 { prog.push(1.0); rect12(mut prog, z.a, z.b, z.c, z.d, sharp, 0.0); prog.push(2.0); prog.push(back.to_f64()) }
+                let .Some(fg) = c.sel_fg else { frag_program(t, ss, n, f, x - fx, y - fy, k, mut prog, mut text); continue }
+                // Around the selection in one color, and inside it in the other.
+                for v in [4.0f64, 1.0] { prog.push(v) }
+                rect12(mut prog, z.a - 10000.0, z.b - 10000.0, z.c + 20000.0, z.d + 20000.0, sharp, 0.0)
+                prog.push(1.0)
+                rect12(mut prog, z.a, z.b, z.c, z.d, sharp, 0.0)
+                prog.push(24.0)
+                frag_program(t, ss, n, f, x - fx, y - fy, k, mut prog, mut text)
+                for v in [5.0f64, 4.0, 1.0] { prog.push(v) }
+                rect12(mut prog, z.a, z.b, z.c, z.d, sharp, 0.0)
+                prog.push(3.0)
+                glyphs(t, ss, n, f, x - fx, y - fy, k, fg, mut prog, mut text)
+                prog.push(5.0)
+            }
+            for owner in clip_owners(t, ss, n, from, i) {
+                let o: view Style = style_of(t, ss, owner)
+                let area = Quad { a: std.f64.INFINITY, b: std.f64.INFINITY, c: std.f64.NEG_INFINITY, d: std.f64.NEG_INFINITY }
+                for q in from..i {
+                    let f = t.nodes[n].frags[q]
+                    if f.node.to_u64() == owner { area = Quad { a: std.f64.min(area.a, f.x), b: std.f64.min(area.b, f.y), c: std.f64.max(area.c, f.x + f.w), d: std.f64.max(area.d, f.y + f.h) } }
+                }
+                if owner == n { area = Quad { a: 0.0, b: 0.0, c: t.nodes[n].w, d: t.nodes[n].h } }
+                let (w, h) = (area.c - area.a, area.d - area.b)
+                if !(w > 0.0 && h > 0.0) { continue }
+                // Text outside the box has nothing to show through it.
+                for v in [4.0f64, 1.0] { prog.push(v) }
+                rect12(mut prog, x - fx + area.a, y - fy + area.b, w, h, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0)
+                for v in [3.0f64, 22.0, 1.0] { prog.push(v) }
+                for q in from..i {
+                    let f = t.nodes[n].frags[q]
+                    if f.text && inside_of(t, f.node.to_u64(), owner) { glyphs(t, ss, n, f, x - fx, y - fy, k, 255u32, mut prog, mut text) }
+                }
+                for v in [28.0f64, 18.0, 17.0, x - fx + area.a, y - fy + area.b] { prog.push(v) }
+                let fill: Style = Style { calcs: o.calcs.clone(), layers: o.layers.clone() }
+                box_program(mut prog, mut text, fill, Quad { c: w, d: h }, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], o.bg, true)
+                for v in [28.0f64, 0.0, 23.0, 5.0] { prog.push(v) }
+            }
+            draw(mut p, s, prog, text, k)
+        }
+        out.push(Entry { rank: 0i64, slots: [s] })
+    }
+}
+
+fn frag_style(t: Tree, ss: Vec<Style>, f: Frag) -> view Style from { ss } {
+    let k = f.node.to_u64()
+    if f.text && t.nodes[k].parent != 0u32 { style_of(t, ss, t.nodes[k].parent.to_u64() - 1) } else { style_of(t, ss, k) }
+}
+
+priv fn frag_program(t: Tree, ss: Vec<Style>, n: u64, f: Frag, dx: f64, dy: f64, k: f64, mut o: Vec<f64>, mut text: Vec<u8>) needs { Native } {
+    let s: view Style = frag_style(t, ss, f)
+    if s.hidden { return }
+    if !f.text {
+        let part: Style = copy_style(s)
+        // A box that goes on over several lines is open where it was cut.
+        if !f.first { part.bw[3] = 0.0; if !part.rad.is_empty() { for i in [0u64, 1, 6, 7] { part.rad[i] = Len {} } } }
+        if !f.last { part.bw[1] = 0.0; if !part.rad.is_empty() { for i in 2..6 { part.rad[i] = Len {} } } }
+        if part.bg_clip == "text" || part.bg & 255u32 == 0u32 && part.layers.is_empty() && !part.bw.any({ b => b > 0.0 }) { return }
+        let (x0, y0) = (std.f64.round((f.x + dx) * k) / k, std.f64.round((f.y + dy) * k) / k)
+        let (w, h) = (std.f64.round((f.x + f.w + dx) * k) / k - x0, std.f64.round((f.y + f.h + dy) * k) / k - y0)
+        let part_o: Vec<f64> = []
+        box_program(mut part_o, mut text, part, Quad { a: 0.0, b: 0.0, c: w, d: h }, corner_radii(part, w, h), part.bg, !part.layers.is_empty())
+        for v in [4.0f64, 17.0, x0, y0] { o.push(v) }
+        o.append_copy(part_o)
+        o.push(5.0)
+        return
+    }
+    glyphs(t, ss, n, f, dx, dy, k, s.fg, mut o, mut text)
+}
+
+/// Whether node k is `up` or lies in it.
+fn inside_of(t: Tree, k: u64, up: u64) -> bool {
+    let n = k
+    loop {
+        if n == up { return true }
+        if t.nodes[n].parent == 0u32 { return false }
+        n = t.nodes[n].parent.to_u64() - 1
+    }
+}
+/// Nodes whose background shows through these pieces of text only.
+priv fn clip_owners(t: Tree, ss: Vec<Style>, n: u64, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if style_of(t, ss, n).bg_clip == "text" { out.push(n) }
+    for i in from..to { let f = t.nodes[n].frags[i]; if !f.text && style_of(t, ss, f.node.to_u64()).bg_clip == "text" && !out.any({ x => x == f.node.to_u64() }) { out.push(f.node.to_u64()) } }
+    out
+}
+
+/// One piece of text with its shadows and lines.
+priv fn glyphs(t: Tree, ss: Vec<Style>, n: u64, f: Frag, dx: f64, dy: f64, k: f64, fg: u32, mut o: Vec<f64>, mut text: Vec<u8>) {
+    let s: view Style = frag_style(t, ss, f)
+    let from = text.len()
+    for i in f.a.to_u64()..f.b.to_u64() { let b = t.nodes[n].txt[i]; if b != 10u8 { text.push(b) } }
+    if f.dots { for b in b"\xe2\x80\xa6" { text.push(b) } }
+    o.push(25.0)
+    o.push(if s.thin { 0.0 } else { 1.0 })
+    // Baselines sit on whole points in Chromium.
+    let (x, base) = (f.x + dx, std.f64.round((f.base + dy) * k) / k)
+    for d in s.deco { if d.under || d.over { deco_line(mut o, s, d, x, base, f.w, k) } }
+    let i = s.text_shadow.len()
+    if i > 0 {
+        o.push(4.0)
+        while i > 0 {
+            i -= 1
+            let sh: view Shadow = s.text_shadow[i]
+            for v in [15.0f64, sh.x, sh.y, sh.blur, sh.color.to_f64()] { o.push(v) }
+            for v in [9.0f64, s.font.to_f64(), fg.to_f64(), x, base, s.ls, from.to_f64(), (text.len() - from).to_f64()] { o.push(v) }
+        }
+        o.push(5.0)
+    }
+    for v in [9.0f64, s.font.to_f64(), fg.to_f64(), x, base, s.ls, from.to_f64(), (text.len() - from).to_f64()] { o.push(v) }
+    for d in s.deco { if d.through { deco_line(mut o, s, d, x, base, f.w, k) } }
+}
+
+priv fn deco_line(mut o: Vec<f64>, s: Style, d: Deco, x: f64, base: f64, w: f64, k: f64) {
+    let thick = std.f64.max(std.f64.round((if d.thick > 0.0 { d.thick } else { s.fs / 12.0 }) * k) / k, 1.0 / k)
+    for (on, up, through) in [(d.under, false, false), (d.over, true, false), (d.through, false, true)] {
+        if !on { continue }
+        let y = std.f64.round((at_line(s, d, base, thick, up, through) - thick / 2.0) * k) / k + thick / 2.0
+        let (a, b) = if d.style == "dashed" { (thick * 3.0, thick * 2.0) } else if d.style == "dotted" { (thick / 1000.0, thick * 2.0) } else { (0.0f64, 0.0f64) }
+        for v in [12.0f64, x, y, x + w, y, thick, d.color.to_f64(), a, b] { o.push(v) }
+    }
+}
+priv fn at_line(s: Style, d: Deco, base: f64, thick: f64, up: bool, through: bool) -> f64 {
+    if through { base - s.x_height / 2.0 } else if up { base - s.asc } else { base + (if d.has_offset { d.offset } else { s.fs / 12.0 }) + thick / 2.0 }
+}
+
+/// Finds how far each subtree reaches and how much each box can scroll. Call it after layout.
+/// `order` is one node and everything in it, outer ones first. Returns whether some box moves on its own or is transformed.
+fn measure(mut t: Tree, ss: Vec<Style>, order: Vec<u32>) -> bool {
+    let odd = false
+    for i in 0..order.len() {
+        let n = order[i].to_u64()
+        let s: view Style = style_of(t, ss, n)
+        let out = 0.0f64
+        for sh in s.shadow { if !sh.inset { out = at_least(out, sh.blur * 1.5 + at_least(sh.spread, 0.0) + std.f64.max(std.f64.abs(sh.x), std.f64.abs(sh.y))) } }
+        out = at_least(out, s.outline_w + s.outline_off)
+        t.nodes[n].over = Quad { a: -out, b: -out, c: t.nodes[n].w + out, d: t.nodes[n].h + out }
+        t.nodes[n].reach_w = 0.0
+        t.nodes[n].reach_h = 0.0
+        if t.nodes[n].kind == .Area {
+            let e = edge_of(t, ss, n, t.nodes[n].w)
+            t.nodes[n].reach_h = e.bt + (e.t - e.bt) + t.nodes[n].tall + (e.b - e.bb)
+        }
+        for f in 0..t.nodes[n].frags.len() {
+            let g = t.nodes[n].frags[f]
+            reach(mut t.nodes[n], Quad { a: g.x - g.h, b: g.y - g.h, c: g.x + g.w + g.h, d: g.y + g.h * 2.0 }, g.x + g.w, g.y + g.h)
+        }
+    }
+    let i = order.len()
+    while i > 1 {
+        i -= 1
+        let n = order[i].to_u64()
+        let s: view Style = style_of(t, ss, n)
+        let h = t.nodes[n].holder.to_u64()
+        if h == n || t.nodes[n].line { continue }
+        let (x, y) = (t.nodes[n].x, t.nodes[n].y)
+        let o = t.nodes[n].over
+        let q = Quad { a: x + o.a, b: y + o.b, c: x + o.c, d: y + o.d }
+        let (rw, rh) = (x + at_least(t.nodes[n].w, if s.clips() { 0.0 } else { t.nodes[n].reach_w }), y + at_least(t.nodes[n].h, if s.clips() { 0.0 } else { t.nodes[n].reach_h }))
+        // What moves can be anywhere.
+        if s.pos == .Fixed || s.pos == .Sticky || t.nodes[n].fast is .Some(_) || !t.nodes[n].runs.is_empty() { q = Quad { a: -1.0e9, b: -1.0e9, c: 1.0e9, d: 1.0e9 }; odd = true } else if turns(t, s, n) {
+            odd = true
+            let m = turn(t, ss, n, x, y)
+            let z = Quad { a: std.f64.INFINITY, b: std.f64.INFINITY, c: std.f64.NEG_INFINITY, d: std.f64.NEG_INFINITY }
+            for (u, v) in [(q.a, q.b), (q.c, q.b), (q.a, q.d), (q.c, q.d)] {
+                let (u, v) = m.at(u, v)
+                z = Quad { a: std.f64.min(z.a, u), b: std.f64.min(z.b, v), c: std.f64.max(z.c, u), d: std.f64.max(z.d, v) }
+            }
+            q = z
+        }
+        if s.pos == .Fixed { rw = 0.0; rh = 0.0 }
+        if s.is_abs() == false && style_of(t, ss, h).clips() {
+            // Padding and margin at the end can be scrolled to as well.
+            let e = edge_of(t, ss, h, t.nodes[h].w)
+            if rh > 0.0 { rh += e.b - e.bb + at_least(s.mar(2, t.nodes[h].w), 0.0) }
+        }
+        reach(mut t.nodes[h], if style_of(t, ss, h).clips() && h != t.root.to_u64() && h != t.body && q.d < 1.0e8 { Quad {} } else { q }, rw, rh)
+    }
+    odd
+}
+/// What a box that stays in place adds to its parent's `over` and reach.
+fn adds(t: Tree, ss: Vec<Style>, n: u64) -> (Quad, f64, f64) {
+    let clips = style_of(t, ss, n).clips()
+    (t.nodes[n].over, at_least(t.nodes[n].w, if clips { 0.0 } else { t.nodes[n].reach_w }), at_least(t.nodes[n].h, if clips { 0.0 } else { t.nodes[n].reach_h }))
+}
+priv fn reach(mut n: Node, q: Quad, w: f64, h: f64) {
+    n.over = Quad { a: std.f64.min(n.over.a, q.a), b: std.f64.min(n.over.b, q.b), c: std.f64.max(n.over.c, q.c), d: std.f64.max(n.over.d, q.d) }
+    n.reach_w = at_least(n.reach_w, w)
+    n.reach_h = at_least(n.reach_h, h)
+}
+
+priv fn copy_style(s: Style) -> Style { s.clone() }
+priv fn grown(r: f64, by: f64) -> f64 { if r == 0.0 { 0.0 } else { at_least(r + by, 0.0) } }
+
+/// An Animation of the protocol as page.m's command takes it, from `ms` on. Sampled about 60 times a second, because the compositor only knows
+/// matrices, and a full turn as a matrix is no turn at all.
+priv fn animation(json: str, s: Style, w: f64, h: f64) -> Vec<f64> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let ms = c.f64_or("ms", 0.0)?
+    let count = match c.get_field("iterations")? { .Some(v) => if v.kind()? == .Number { v.as_f64()? } else { -1.0 }, .None => 1.0 }
+    let dir = c.str_or("direction", "normal")?
+    let fill = c.str_or("fill", "none")?
+    let o: Vec<f64> = [ms, c.f64_or("delay", 0.0)?, count, if dir.contains("reverse") && dir != "alternate" { 1.0 } else { 0.0 }, if dir.starts_with("alternate") { 1.0 } else { 0.0 }, match fill { "forwards" => 1.0, "backwards" => 2.0, "both" => 3.0, _ => 0.0 }]
+    let at: Vec<f64> = []
+    let looks: Vec<Fast> = []
+    let eases: Vec<Vec<f64>> = []
+    let items = c.field("frames")?
+    let (moves, fades) = (false, false)
+    while items.next_elem()? is .Some(f) {
+        let q = parse_fast(f)?
+        if f.get_field("tf")? is .Some(_) || f.get_field("m")? is .Some(_) { moves = true }
+        if q.opacity >= 0.0 { fades = true }
+        at.push(f.f64_or("offset", 0.0)?)
+        let e: Vec<f64> = if f.get_field("ease")? is .Some(e) { if e.kind()? == .Array { e.decode<Vec<f64>>()? } else { [] } } else { [] }
+        eases.push(move e)
+        looks.push(move q)
+    }
+    if looks.len() < 2 || ms <= 0.0 { return [] }
+    let steps = std.num.clamp((ms / 16.0).to_u64(), 2, 240)
+    let back = o[3] != 0.0
+    for part in 0..2 {
+        if if part == 0 { !moves } else { !fades } { o.push(0.0); continue }
+        o.push((steps + 1).to_f64())
+        for i in 0..steps + 1 {
+            let q = i.to_f64() / steps.to_f64()
+            let time = if back { 1.0 - q } else { q }
+            let k: u64 = 0
+            while k + 2 < at.len() && time >= at[k + 1] { k += 1 }
+            let part_time = std.f64.clamp((time - at[k]) / at_least(at[k + 1] - at[k], 0.000001), 0.0, 1.0)
+            let e = if eases[k].len() == 4 { bezier(eases[k], part_time) } else { part_time }
+            o.push(q)
+            if part == 1 {
+                let (a, b) = (if looks[k].opacity < 0.0 { s.opacity } else { looks[k].opacity }, if looks[k + 1].opacity < 0.0 { s.opacity } else { looks[k + 1].opacity })
+                o.push(a + (b - a) * e)
+            } else { for v in between(looks[k].tf, looks[k + 1].tf, s, e, w, h) { o.push(v) } }
+        }
+    }
+    o
+}
+
+/// The transform between two, function by function when both have the same ones, as CSS does it.
+priv fn between(a: Vec<Tf>, b: Vec<Tf>, s: Style, e: f64, w: f64, h: f64) -> Vec<f64> {
+    let alike = a.len() == b.len()
+    if alike { for i in 0..a.len() { if a[i].k != b[i].k { alike = false } } }
+    if !alike {
+        let (p, q) = (matrix_of(a, s, w, h), matrix_of(b, s, w, h))
+        return [p[i] + (q[i] - p[i]) * e for i in 0..16]
+    }
+    let mixed: Vec<Tf> = []
+    for i in 0..a.len() {
+        let (p, q) = (a[i].clone(), b[i].clone())
+        let one = Tf { k: p.k.clone() }
+        if p.k == "translate" {
+            one.a = Len { px: s.len(p.a, w) + (s.len(q.a, w) - s.len(p.a, w)) * e }
+            one.b = Len { px: s.len(p.b, h) + (s.len(q.b, h) - s.len(p.b, h)) * e }
+        }
+        for j in 0..std.num.max(p.n.len(), q.n.len()) {
+            let rest = if p.k == "scale" { 1.0 } else { 0.0 }
+            let (u, v) = (at_or(p.n, j, rest), at_or(q.n, j, rest))
+            // Both turn around the same axis, or one of them doesn't turn.
+            one.n.push(u + (v - u) * e)
+        }
+        mixed.push(move one)
+    }
+    matrix_of(mixed, s, w, h)
+}
+
+/// y of a cubic-bezier() timing function at x.
+priv fn bezier(p: Vec<f64>, x: f64) -> f64 {
+    let (lo, hi) = (0.0f64, 1.0f64)
+    let t = x
+    for _ in 0..24 {
+        let v = 3.0 * (1.0 - t) * (1.0 - t) * t * p[0] + 3.0 * (1.0 - t) * t * t * p[2] + t * t * t
+        if v < x { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    3.0 * (1.0 - t) * (1.0 - t) * t * p[1] + 3.0 * (1.0 - t) * t * t * p[3] + t * t * t
+}

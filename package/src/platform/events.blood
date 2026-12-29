@@ -1,0 +1,7 @@
+namespace platform
+
+/// Events from the system, in the order they happened. Each is one JSON object with a `type`.
+pub service Events {
+    fn push(json: str)
+    fn next() -> Option<str>
+}

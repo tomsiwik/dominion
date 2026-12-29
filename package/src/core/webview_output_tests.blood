@@ -1,0 +1,67 @@
+/// After the tests in Electrobun's webview_output.zig (MIT, see NOTICE.md).
+namespace core
+
+priv fn out_load(m: view platform_fake.Machine, mut c: State, phase: str) { fake_push(m, mut c, "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"$phase\",\"url\":\"views://a\"}"); while fake_next(m, mut c) != "none" {} }
+
+test "page settings are complete or refused, and paths match their kind" {
+    assert page_settings("") == .Some([]) && page_settings("{ }") == .Some([])
+    assert page_settings("{\"height\":612,\"width\":792,\"marginTop\":20.5,\"marginBottom\":0,\"marginLeft\":72,\"marginRight\":36}") == .Some([792.0, 612.0, 20.5, 36.0, 0.0, 72.0])
+    for bad in ["[]", "{\"width\":612}", "{\"width\":612,\"height\":792,\"marginTop\":-1,\"marginBottom\":0,\"marginLeft\":0,\"marginRight\":0}", "{\"width\":612,\"height\":792,\"marginTop\":0,\"marginBottom\":0,\"marginLeft\":600,\"marginRight\":12}"
+        "{\"width\":612,\"height\":\"792\",\"marginTop\":0,\"marginBottom\":0,\"marginLeft\":0,\"marginRight\":0}", "{\"width\":612,\"height\":792,\"marginTop\":0,\"marginBottom\":0,\"marginLeft\":0,\"marginRight\":0,\"unknown\":1}"] { assert page_settings(bad) is .None }
+    assert output_path_ok(PRINT, "") && output_path_ok(PNG, "/tmp/shot.PNG")
+    for bad in ["relative.pdf", "", "/tmp/report.pdf.exe", "/tmp/.pdf", "/tmp/a:b.pdf"] { assert !output_path_ok(PDF, bad) }
+    assert !output_path_ok(PRINT, "/tmp/report.pdf")
+}
+
+test "electrobunStartWebviewOutput writes a new file for the document it was asked for" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "configureWebviewRuntime", "{}")
+    let _ = fake_call(m, mut c, "createWebview", "{\"windowId\":1}")
+    assert fake_call(m, mut c, "electrobunWebviewOutputCapabilities", "{\"id\":1}") == "15"
+    assert fake_call(m, mut c, "electrobunWebviewOutputCapabilities", "{\"id\":2}").contains("invalid_handle")
+    let pdf = "{\"id\":1,\"kind\":2,\"path\":\"/out/a.pdf\"}"
+    assert fake_call(m, mut c, "electrobunStartWebviewOutput", pdf).contains("would_block")
+    assert fake_call(m, mut c, "electrobunGetWebviewOutputDocument", "{\"id\":1}").contains("would_block")
+    out_load(m, mut c, "started"); out_load(m, mut c, "committed"); out_load(m, mut c, "finished")
+    let document = fake_call(m, mut c, "electrobunGetWebviewOutputDocument", "{\"id\":1}")
+    assert document == "1"
+    let token = fake_call(m, mut c, "electrobunStartWebviewOutput", pdf)
+    assert token == "1"
+    assert fake_call(m, mut c, "electrobunStartWebviewOutputWithWake", pdf).contains("would_block")
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":1}").contains("would_block")
+    assert fake_call(m, mut c, "electrobunReleaseWebviewOutput", "{\"id\":1,\"token\":1}").contains("would_block")
+    m.webviews.with { mut s => s.output = b"%PDF-1.4\nx\n%%EOF\n".to_vec() }
+    fake_push(m, mut c, "{\"type\":\"webview.output\",\"token\":1,\"status\":\"ok\"}")
+    assert fake_next(m, mut c) == "{\"type\":\"webviewOutput\",\"id\":1,\"token\":1}"
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":1}") == "null"
+    assert m.webview_host.with { s => s.files[0].path == "/out/a.pdf" }
+    assert fake_call(m, mut c, "electrobunReleaseWebviewOutput", "{\"id\":1,\"token\":1}") == "null"
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":1}").contains("invalid_handle")
+    // Never over a file that exists.
+    assert fake_call(m, mut c, "electrobunStartWebviewOutput", pdf).contains("denied")
+    // Bytes that are no picture are not written.
+    assert fake_call(m, mut c, "electrobunStartWebviewOutputWithWake", "{\"id\":1,\"kind\":4,\"path\":\"/out/a.png\"}") == "2"
+    fake_push(m, mut c, "{\"type\":\"webview.output\",\"token\":2,\"status\":\"ok\"}")
+    let _ = fake_next(m, mut c)
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":2}").contains("\"failed\"")
+    let _ = fake_call(m, mut c, "electrobunReleaseWebviewOutput", "{\"id\":1,\"token\":2}")
+    // Cancelling is final, even when the system finishes later.
+    let guarded = "{\"id\":1,\"document\":$document,\"kind\":2,\"path\":\"/out/b.pdf\"}"
+    assert fake_call(m, mut c, "electrobunStartWebviewOutputForDocument", guarded) == "3"
+    assert fake_call(m, mut c, "electrobunCancelWebviewOutput", "{\"id\":1,\"token\":3}") == "null"
+    fake_push(m, mut c, "{\"type\":\"webview.output\",\"token\":3,\"status\":\"ok\"}")
+    while fake_next(m, mut c) != "none" {}
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":3}").contains("cancelled")
+    assert m.webview_host.with { s => s.files.len() } == 1
+    let _ = fake_call(m, mut c, "electrobunReleaseWebviewOutput", "{\"id\":1,\"token\":3}")
+    // A reload is a new document, so the old ticket is worth nothing and running output ends.
+    assert fake_call(m, mut c, "electrobunStartWebviewOutputForDocumentWithWake", guarded) == "4"
+    out_load(m, mut c, "started")
+    assert fake_call(m, mut c, "electrobunReadWebviewOutput", "{\"id\":1,\"token\":4}").contains("cancelled")
+    let _ = fake_call(m, mut c, "electrobunReleaseWebviewOutput", "{\"id\":1,\"token\":4}")
+    out_load(m, mut c, "committed"); out_load(m, mut c, "finished")
+    assert fake_call(m, mut c, "electrobunStartWebviewOutputForDocumentWithWake", guarded).contains("cancelled")
+    assert m.webviews.with { s => s.outputs.clone() } == ["start 1 2 0", "start 1 4 0", "start 1 2 0", "cancel 3", "start 1 2 0", "cancel 4"]
+    m.drop()
+}

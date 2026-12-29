@@ -1,0 +1,249 @@
+namespace quickjs
+
+const GLOBAL_ID: u32 = MOD_GLOBAL << 16
+
+/// The ASCII text of a string value from the first unit that is not white space up to the first
+/// one that is not ASCII.
+fn number_text(mut cx: Rt, v: Val) -> Vec<u8> needs { Host } fails { Throw } {
+    let x = js_to_string(mut cx, v)?
+    let s = cx.sv(x)
+    let i: u64 = 0
+    while i < s.len() && lre_is_space(s.at(i)) { i += 1 }
+    let out: Vec<u8> = []
+    while i < s.len() && s.at(i) < 128 {
+        out.push(s.at(i).to_u8())
+        i += 1
+    }
+    out
+}
+fn js_parse_int(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let t = number_text(mut cx, cx.arg(args, 0))?
+    let radix = js_to_int32(mut cx, cx.arg(args, 1))?
+    if radix != 0 && (radix < 2 || radix > 36) { return mk_f64(std.f64.NAN) }
+    let (v, _) = js_atof(mut cx, t, 0, radix, ATOD_INT_ONLY | ATOD_ACCEPT_PREFIX_AFTER_SIGN)?
+    v
+}
+fn js_parse_float(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let t = number_text(mut cx, cx.arg(args, 0))?
+    let (v, _) = js_atof(mut cx, t, 0, 10, 0)?
+    v
+}
+fn js_global_is_nan(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let d = js_to_float64(mut cx, cx.arg(args, 0))?
+    mk_bool(d != d)
+}
+fn js_global_is_finite(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let d = js_to_float64(mut cx, cx.arg(args, 0))?
+    mk_bool(std.f64.is_finite(d))
+}
+
+/// The value of `n` hexadecimal digits at `k`, -1 when one is not a digit. They must be in range.
+fn string_get_hex(s: SV, k: u64, n: u64) -> i32 {
+    let c: i32 = 0
+    for i in k..k + n {
+        let u = s.at(i)
+        let h = if u < 128 { to_digit(u.to_u8()) } else { 36 }
+        if h >= 16 { return -1 }
+        c = (c << 4) | h
+    }
+    c
+}
+fn byte_in(c: u32, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i).to_u32() == c { return true } }
+    false
+}
+fn is_uri_reserved(c: u32) -> bool { byte_in(c, ";/?:@&=+$$,#") }
+fn js_throw_uri_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_URI_ERROR, msg) }
+/// The byte `%XX` at `k`.
+fn hex_decode(mut cx: Rt, str: Val, k: u64) -> u32 fails { Throw } {
+    let s = cx.sv(str)
+    let n = s.len()
+    if k >= n || s.at(k) != '%' { fail js_throw_uri_error(mut cx, "expecting %") }
+    let c = if k + 2 >= n { -1i32 } else { string_get_hex(s, k + 1, 2) }
+    if c < 0 { fail js_throw_uri_error(mut cx, "expecting hex digit") }
+    c.to_u32()
+}
+/// decodeURI, or decodeURIComponent with magic number 1.
+fn js_global_decode_uri(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string(mut cx, cx.arg(args, 0))?
+    let b = StrBuf {}
+    let n = cx.str_len(str).to_u64()
+    let k: u64 = 0
+    while k < n {
+        let c = cx.sv(str).at(k)
+        if c != '%' {
+            k += 1
+            b.put16(c)
+            continue
+        }
+        c = hex_decode(mut cx, str, k)?
+        k += 3
+        if c < 0x80 {
+            if args.magic == 0 && is_uri_reserved(c) {
+                c = '%'
+                k -= 2
+            }
+        } else {
+            let more: u32 = 0
+            let c_min: u32 = 1
+            if c >= 0xc0 && c <= 0xdf {
+                more = 1
+                c_min = 0x80
+                c = c & 0x1f
+            } else if c >= 0xe0 && c <= 0xef {
+                more = 2
+                c_min = 0x800
+                c = c & 0xf
+            } else if c >= 0xf0 && c <= 0xf7 {
+                more = 3
+                c_min = 0x10000
+                c = c & 7
+            } else {
+                c = 0
+            }
+            while more > 0 {
+                more -= 1
+                let c1 = hex_decode(mut cx, str, k)?
+                k += 3
+                if (c1 & 0xc0) != 0x80 {
+                    c = 0
+                    break
+                }
+                c = (c << 6) | (c1 & 0x3f)
+            }
+            if c < c_min || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { fail js_throw_uri_error(mut cx, "malformed UTF-8") }
+        }
+        b.putc(c)
+    }
+    b.end(mut cx)
+}
+
+fn is_alnum(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+fn is_unescaped(c: u32) -> bool { is_alnum(c) || byte_in(c, "@*_+-./") }
+fn is_uri_unescaped(c: u32, is_component: bool) -> bool {
+    is_alnum(c) || byte_in(c, "-_.!~*'()") || (!is_component && is_uri_reserved(c))
+}
+priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
+/// `%XX`, or `%uXXXX` from 256.
+fn encode_uri_hex(mut b: StrBuf, c: u32) {
+    b.put16('%')
+    if c >= 256 {
+        b.put16('u')
+        b.put16(HEX_UPPER[(c >> 12) & 15].to_u32())
+        b.put16(HEX_UPPER[(c >> 8) & 15].to_u32())
+    }
+    b.put16(HEX_UPPER[(c >> 4) & 15].to_u32())
+    b.put16(HEX_UPPER[c & 15].to_u32())
+}
+/// encodeURI, or encodeURIComponent with magic number 1.
+fn js_global_encode_uri(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string(mut cx, cx.arg(args, 0))?
+    let b = StrBuf {}
+    let n = cx.str_len(str).to_u64()
+    let k: u64 = 0
+    while k < n {
+        js_poll_units(mut cx, mut b)?
+        let c = cx.sv(str).at(k)
+        k += 1
+        if is_uri_unescaped(c, args.magic != 0) {
+            b.put16(c)
+            continue
+        }
+        if quickjs.unicode.is_lo_surrogate(c) { fail js_throw_uri_error(mut cx, "invalid character") }
+        if quickjs.unicode.is_hi_surrogate(c) {
+            let c1: u32 = if k < n { cx.sv(str).at(k) } else { 0 }
+            k += 1
+            if !quickjs.unicode.is_lo_surrogate(c1) { fail js_throw_uri_error(mut cx, "expecting surrogate pair") }
+            c = quickjs.unicode.from_surrogate(c, c1)
+        }
+        if c < 0x80 {
+            encode_uri_hex(mut b, c)
+            continue
+        }
+        if c < 0x800 {
+            encode_uri_hex(mut b, (c >> 6) | 0xc0)
+        } else {
+            if c < 0x10000 {
+                encode_uri_hex(mut b, (c >> 12) | 0xe0)
+            } else {
+                encode_uri_hex(mut b, (c >> 18) | 0xf0)
+                encode_uri_hex(mut b, ((c >> 12) & 0x3f) | 0x80)
+            }
+            encode_uri_hex(mut b, ((c >> 6) & 0x3f) | 0x80)
+        }
+        encode_uri_hex(mut b, (c & 0x3f) | 0x80)
+    }
+    b.end(mut cx)
+}
+fn js_global_escape(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string(mut cx, cx.arg(args, 0))?
+    let b = StrBuf {}
+    for i in 0..cx.sv(str).len() {
+        js_poll_units(mut cx, mut b)?
+        let c = cx.sv(str).at(i)
+        if is_unescaped(c) { b.put16(c) } else { encode_uri_hex(mut b, c) }
+    }
+    b.end(mut cx)
+}
+fn js_global_unescape(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string(mut cx, cx.arg(args, 0))?
+    let b = StrBuf {}
+    let s = cx.sv(str)
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.at(i)
+        if c == '%' {
+            let h = if i + 6 <= n && s.at(i + 1) == 'u' { string_get_hex(s, i + 2, 4) } else { -1i32 }
+            if h >= 0 {
+                c = h.to_u32()
+                i += 5
+            } else {
+                h = if i + 3 <= n { string_get_hex(s, i + 1, 2) } else { -1i32 }
+                if h >= 0 {
+                    c = h.to_u32()
+                    i += 2
+                }
+            }
+        }
+        b.put16(c)
+        i += 1
+    }
+    b.end(mut cx)
+}
+
+priv const JS_GLOBAL_FUNCS: [Def; 15] = [
+    Def { name: "parseInt", id: GLOBAL_ID + 0, len: 2 },
+    Def { name: "parseFloat", id: GLOBAL_ID + 1, len: 1 },
+    Def { name: "isNaN", id: GLOBAL_ID + 2, len: 1 },
+    Def { name: "isFinite", id: GLOBAL_ID + 3, len: 1 },
+    Def { name: "decodeURI", id: GLOBAL_ID + 4, len: 1 },
+    Def { name: "decodeURIComponent", id: GLOBAL_ID + 5, len: 1, magic: 1 },
+    Def { name: "encodeURI", id: GLOBAL_ID + 6, len: 1 },
+    Def { name: "encodeURIComponent", id: GLOBAL_ID + 7, len: 1, magic: 1 },
+    Def { name: "escape", id: GLOBAL_ID + 8, len: 1 },
+    Def { name: "unescape", id: GLOBAL_ID + 9, len: 1 },
+    Def { name: "Infinity", kind: DEF_NUM, flags: 0, num: std.f64.INFINITY },
+    Def { name: "NaN", kind: DEF_NUM, flags: 0, num: std.f64.NAN },
+    Def { name: "undefined", kind: DEF_UNDEFINED, flags: 0 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "global" },
+    Def { name: "eval", id: GLOBAL_ID + 10, len: 1 },
+]
+
+/// Functions of the global object.
+pub fn b_global_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_parse_int(mut cx, this, args)?,
+        1 => js_parse_float(mut cx, this, args)?,
+        2 => js_global_is_nan(mut cx, this, args)?,
+        3 => js_global_is_finite(mut cx, this, args)?,
+        4 | 5 => js_global_decode_uri(mut cx, this, args)?,
+        6 | 7 => js_global_encode_uri(mut cx, this, args)?,
+        8 => js_global_escape(mut cx, this, args)?,
+        9 => js_global_unescape(mut cx, this, args)?,
+        10 => js_eval_object(mut cx, cx.realms[cx.realm].global_obj, cx.arg(args, 0), EVAL_TYPE_INDIRECT, -1)?,
+        _ => { fail cx.internal_error("unknown native function") },
+    }
+}
+
+pub fn b_global_init(mut cx: Rt) { js_set_property_function_list(mut cx, cx.realms[cx.realm].global_obj, JS_GLOBAL_FUNCS) }

@@ -1,0 +1,197 @@
+/// CSS filters on the CPU. CoreImage would open a Metal device, also for its software renderer's setup. Pure.
+/// Pixels are red, green, blue and alpha from 0 to 1, premultiplied, top row first.
+namespace ui_gfx
+
+priv fn unit(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+priv fn number_of(parts: Vec<str>, i: u64) -> f64 {
+    if i >= parts.len() { return 0.0 }
+    or_zero(std.num.parse_f64(parts[i]) ?? 0.0)
+}
+
+/// Rows of three factors and an amount to add, for colors that aren't premultiplied.
+priv fn recolor(mut px: Vec<f32>, m: [f64; 12], alpha: f64) {
+    let f: Vec<f32> = [v.to_f32() for v in m]
+    let k = alpha.to_f32()
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let a = px[i + 3]
+        if a > 0.0 {
+            let r = px[i] / a
+            let g = px[i + 1] / a
+            let b = px[i + 2] / a
+            let to = unit(a * k)
+            px[i] = unit(f[0] * r + f[1] * g + f[2] * b + f[3]) * to
+            px[i + 1] = unit(f[4] * r + f[5] * g + f[6] * b + f[7]) * to
+            px[i + 2] = unit(f[8] * r + f[9] * g + f[10] * b + f[11]) * to
+            px[i + 3] = to
+        }
+        i += 4
+    }
+}
+
+/// How far a blur reaches.
+pub fn reach(sigma: f64) -> u64 { if sigma < 2.0 { (sigma * 3.0).to_u64() + 1 } else { (box_of(sigma) + 2) * 3 / 2 + 1 } }
+/// The odd width of the narrower boxes, whose spread together with that of boxes two pixels wider comes nearest to sigma's.
+priv fn box_of(sigma: f64) -> u64 {
+    let n: u64 = 1
+    while (n + 2).to_f64() * (n + 2).to_f64() <= 4.0 * sigma * sigma + 1.0 { n += 2 }
+    n
+}
+/// How many of the three boxes are of that width.
+priv fn narrow_of(sigma: f64, n: u64) -> u64 {
+    let w = n.to_f64()
+    ((3.0 * w * w + 12.0 * w + 9.0 - 12.0 * sigma * sigma) / (4.0 * w + 4.0) + 0.5).to_u64()
+}
+
+/// Blurs one line with room at both ends. Narrow blurs with the curve itself, wide ones with three boxes.
+priv fn blur_line(mut line: Vec<f32>, mut other: Vec<f32>, kernel: Vec<f32>, wide: u64, narrow: u64) {
+    let n = line.len()
+    if wide == 0 {
+        let r = kernel.len() - 1
+        for i in 0..n {
+            let sum = line[i] * kernel[0]
+            for k in 1..=r {
+                if i >= k { sum += line[i - k] * kernel[k] }
+                if i + k < n { sum += line[i + k] * kernel[k] }
+            }
+            other[i] = sum
+        }
+        std.mem.swap(mut line, mut other)
+        return
+    }
+    for pass in 0..3 {
+        let size = if pass < narrow { wide } else { wide + 2 }
+        let before = size / 2
+        let after = before
+        let sum: f64 = 0.0
+        for i in 0..std.num.min(after, n) { sum += line[i].to_f64() }
+        for i in 0..n {
+            if i + after < n { sum += line[i + after].to_f64() }
+            if i > before { sum -= line[i - before - 1].to_f64() }
+            other[i] = (if sum > 0.0 { sum } else { 0.0 } / size.to_f64()).to_f32()
+        }
+        std.mem.swap(mut line, mut other)
+    }
+}
+priv fn exponential(x: f64) -> f64 { // of a number from -5 to 0
+    let y = x / 64.0
+    let e = 1.0 + y * (1.0 + y / 2.0 * (1.0 + y / 3.0 * (1.0 + y / 4.0 * (1.0 + y / 5.0))))
+    for _ in 0..6 { e = e * e }
+    e
+}
+/// `parts` numbers for each pixel.
+pub fn blur(mut px: Vec<f32>, w: u64, h: u64, parts: u64, sigma: f64) {
+    if !(sigma > 0.0) || w == 0 || h == 0 { return }
+    let s = low(sigma, 1000.0)
+    let kernel: Vec<f32> = []
+    let wide: u64 = 0
+    let narrow: u64 = 0
+    if s < 2.0 {
+        let r = (s * 3.0).to_u64() + 1
+        let total = 0.0
+        let raw: Vec<f64> = []
+        for k in 0..=r {
+            let d = k.to_f64()
+            let v = if d * d / (2.0 * s * s) > 40.0 { 0.0 } else { exponential_wide(d * d / (2.0 * s * s)) }
+            raw.push(v)
+            total += if k == 0 { v } else { v * 2.0 }
+        }
+        for v in raw { kernel.push((v / total).to_f32()) }
+    } else { wide = box_of(s); narrow = narrow_of(s, wide) }
+    let pad = reach(s)
+    for turn in 0..2 {
+        let n = if turn == 0 { w } else { h }
+        let lines = if turn == 0 { h } else { w }
+        let step = if turn == 0 { parts } else { w * parts }
+        let next = if turn == 0 { w * parts } else { parts }
+        let line = Vec.filled<f32>(n + pad * 2, 0.0)
+        let other = Vec.filled<f32>(n + pad * 2, 0.0)
+        for l in 0..lines { for part in 0..parts {
+            let start = l * next + part
+            let any = false
+            for i in 0..n { let v = px[start + i * step]; line[pad + i] = v; any = any || v != 0.0 }
+            if any {
+                for i in 0..pad { line[i] = 0.0; line[pad + n + i] = 0.0 }
+                blur_line(mut line, mut other, kernel, wide, narrow)
+                for i in 0..n { px[start + i * step] = line[pad + i] }
+            }
+        } }
+    }
+}
+priv fn exponential_wide(x: f64) -> f64 { let a = exponential(-x / 8.0); let b = a * a; let c = b * b; c * c }
+
+/// What the pixels cast, below them.
+priv fn drop_shadow(mut px: Vec<f32>, w: u64, h: u64, x: f64, y: f64, sigma: f64, color: [f64; 4]) {
+    let s = low(high(sigma, 0.0), 1000.0)
+    let far = 1.0e6
+    let dx = low(high(x, -far), far)
+    let dy = low(high(y, -far), far)
+    if magnitude(dx) > w.to_f64() + s * 4.0 || magnitude(dy) > h.to_f64() + s * 4.0 { return }
+    // Shadow from outside of the canvas may move into it.
+    let pad = if s > 0.0 { std.num.min(reach(s), high(magnitude(dx), magnitude(dy)).to_u64() + 2) } else { 1 }
+    let pw = w + pad * 2
+    let ph = h + pad * 2
+    let a = Vec.filled<f32>(pw * ph, 0.0)
+    for j in 0..h { for i in 0..w { a[(j + pad) * pw + i + pad] = px[(j * w + i) * 4 + 3] } }
+    blur(mut a, pw, ph, 1, s)
+    let cr = unit(color[0].to_f32())
+    let cg = unit(color[1].to_f32())
+    let cb = unit(color[2].to_f32())
+    let ca = unit(color[3].to_f32())
+    let ix = floor_of(-dx)
+    let iy = floor_of(-dy)
+    let fx = (-dx - ix.to_f64()).to_f32()
+    let fy = (-dy - iy.to_f64()).to_f32()
+    for j in 0..h { for i in 0..w {
+        let sx = i.to_i64() + ix + pad.to_i64()
+        let sy = j.to_i64() + iy + pad.to_i64()
+        let top = sample(a, pw, ph, sx, sy) * (1.0 - fx) + sample(a, pw, ph, sx + 1, sy) * fx
+        let bottom = sample(a, pw, ph, sx, sy + 1) * (1.0 - fx) + sample(a, pw, ph, sx + 1, sy + 1) * fx
+        let at = (j * w + i) * 4
+        let v = (top * (1.0 - fy) + bottom * fy) * ca * (1.0 - px[at + 3])
+        px[at] = px[at] + cr * v
+        px[at + 1] = px[at + 1] + cg * v
+        px[at + 2] = px[at + 2] + cb * v
+        px[at + 3] = px[at + 3] + v
+    } }
+}
+priv fn floor_of(v: f64) -> i64 { let i = v.to_i64(); if i.to_f64() > v { i - 1 } else { i } }
+priv fn sample(a: Vec<f32>, w: u64, h: u64, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return 0.0 }
+    a[y.to_u64() * w + x.to_u64()]
+}
+
+/// `list` is "name,number,...;name,..." as filter() in canvas2d.ts writes it. `turn` is the cosine and sine of an angle.
+pub fn filter(mut px: Vec<f32>, w: u64, h: u64, list: str, turn: f64 -> (f64, f64)) {
+    for part in list.split(";") {
+        let a = part.split(",")
+        if a.len() == 0 { continue }
+        let v = number_of(a, 1)
+        let k = 1.0 - v
+        let same = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        if a[0] == "blur" { blur(mut px, w, h, 4, v) }
+        else if a[0] == "brightness" { recolor(mut px, [v, 0.0, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0, v, 0.0], 1.0) }
+        else if a[0] == "contrast" { recolor(mut px, [v, 0.0, 0.0, k / 2.0, 0.0, v, 0.0, k / 2.0, 0.0, 0.0, v, k / 2.0], 1.0) }
+        else if a[0] == "invert" { let i = 1.0 - 2.0 * v; recolor(mut px, [i, 0.0, 0.0, v, 0.0, i, 0.0, v, 0.0, 0.0, i, v], 1.0) }
+        else if a[0] == "opacity" { recolor(mut px, same, v) }
+        else if a[0] == "grayscale" {
+            recolor(mut px, [0.2126 + 0.7874 * k, 0.7152 - 0.7152 * k, 0.0722 - 0.0722 * k, 0.0, 0.2126 - 0.2126 * k, 0.7152 + 0.2848 * k, 0.0722 - 0.0722 * k, 0.0,
+                0.2126 - 0.2126 * k, 0.7152 - 0.7152 * k, 0.0722 + 0.9278 * k, 0.0], 1.0)
+        } else if a[0] == "sepia" {
+            recolor(mut px, [0.393 + 0.607 * k, 0.769 - 0.769 * k, 0.189 - 0.189 * k, 0.0, 0.349 - 0.349 * k, 0.686 + 0.314 * k, 0.168 - 0.168 * k, 0.0,
+                0.272 - 0.272 * k, 0.534 - 0.534 * k, 0.131 + 0.869 * k, 0.0], 1.0)
+        } else if a[0] == "saturate" {
+            recolor(mut px, [0.213 + 0.787 * v, 0.715 - 0.715 * v, 0.072 - 0.072 * v, 0.0, 0.213 - 0.213 * v, 0.715 + 0.285 * v, 0.072 - 0.072 * v, 0.0,
+                0.213 - 0.213 * v, 0.715 - 0.715 * v, 0.072 + 0.928 * v, 0.0], 1.0)
+        } else if a[0] == "hue-rotate" {
+            let t = turn(v)
+            let c = t.0
+            let n = t.1
+            recolor(mut px, [0.213 + c * 0.787 - n * 0.213, 0.715 - c * 0.715 - n * 0.715, 0.072 - c * 0.072 + n * 0.928, 0.0,
+                0.213 - c * 0.213 + n * 0.143, 0.715 + c * 0.285 + n * 0.140, 0.072 - c * 0.072 - n * 0.283, 0.0,
+                0.213 - c * 0.213 - n * 0.787, 0.715 - c * 0.715 + n * 0.715, 0.072 + c * 0.928 + n * 0.072, 0.0], 1.0)
+        } else if a[0] == "drop-shadow" && a.len() == 8 { // x, y, sigma, r, g, b, a
+            drop_shadow(mut px, w, h, v, number_of(a, 2), number_of(a, 3), [number_of(a, 4), number_of(a, 5), number_of(a, 6), number_of(a, 7)])
+        }
+    }
+}

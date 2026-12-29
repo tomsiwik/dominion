@@ -1,0 +1,66 @@
+namespace extractor
+
+const SEED: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+fn hash_of(c: str) -> str { let s = ""; for _ in 0u64..64 { s.push(c) }; s }
+
+fn app() -> Current {
+    Current { identifier: "dev.example.app", channel: "stable", version: "1.2.3", hash: hash_of("a"), public_key: public_key(SEED) ?? "" }
+}
+
+fn next() -> Manifest {
+    Manifest { identifier: "dev.example.app", channel: "stable", version: "1.2.4", hash: hash_of("b"), platform: "macos", arch: "arm64"
+        file: "stable-macos-arm64-Example.app.tar.zst", tar_sha256: hash_of("b"), tar_size: 10
+        patches: [Patch { from: hash_of("a"), file: "stable-macos-arm64-aaaa.patch", sha256: hash_of("c") }] }
+}
+
+fn answer(m: Manifest) -> Result<Option<Manifest>, ReleaseError> {
+    let doc = manifest_json(m)
+    try accept(std.bytes.of_str(doc), sign(std.bytes.of_str(doc), SEED) ?? "", app())
+}
+
+fn refused(m: Manifest) -> Option<ReleaseError> { match answer(m) { .Err(e) => .Some(e), .Ok(_) => .None } }
+
+test "a signed later release is accepted" {
+    let got = answer(next())?
+    assert got is .Some(_)
+    if got is .Some(m) { assert m.version == "1.2.4"; assert m.patches[0].from == hash_of("a") }
+    // RFC 8032's first test key.
+    assert public_key(SEED)? == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+}
+
+test "signatures" {
+    let doc = std.bytes.of_str(manifest_json(next()))
+    let good = sign(doc, SEED)?
+    let changed = doc.clone()
+    changed[40] = changed[40].wrapping_add(1)
+    assert match try accept(changed, good, app()) { .Err(e) => e == .BadSignature, _ => false }
+    assert match try accept(doc, "", app()) { .Err(e) => e == .BadSignature, _ => false }
+    let other = sign(doc, hash_of("7"))?
+    assert match try accept(doc, other, app()) { .Err(e) => e == .BadSignature, _ => false }
+    let keyless = app()
+    keyless.public_key = ""
+    assert match try accept(doc, good, keyless) { .Err(e) => e == .BadKey, _ => false }
+    // A signature over the bare document, without the domain, is not one of ours.
+    let bare = std.enc.hex_str(std.crypto.ed25519_sign_bytes(key32(SEED)?, doc))
+    assert match try accept(doc, bare, app()) { .Err(e) => e == .BadSignature, _ => false }
+}
+
+test "correctly signed releases that must still be refused" {
+    assert refused(Manifest { version: "1.2.2", ..next() }) == .Some(.NotNewer)
+    assert refused(Manifest { version: "1.2.3", ..next() }) == .Some(.NotNewer)
+    assert refused(Manifest { version: "nonsense", ..next() }) == .Some(.NotNewer)
+    assert refused(Manifest { identifier: "dev.example.other", ..next() }) == .Some(.WrongApp)
+    assert refused(Manifest { channel: "canary", ..next() }) == .Some(.WrongApp)
+    assert refused(Manifest { arch: "x64", ..next() }) == .Some(.WrongPlatform)
+    assert refused(Manifest { file: "../stable-macos-arm64-x.tar.zst", ..next() }) == .Some(.UnsafeName)
+    assert refused(Manifest { tar_sha256: "c", ..next() }) == .Some(.Malformed)
+    assert answer(Manifest { hash: hash_of("a"), ..next() })? is .None
+}
+
+test "version order" {
+    let order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.10", "2.0.0"]
+    for i in 0u64..order.len() { for j in 0u64..order.len() { assert newer(order[i], order[j]) == (i > j) } }
+    assert !newer("1.0.0+b", "1.0.0+a")
+    assert !newer("01.0.0", "0.0.1")
+}

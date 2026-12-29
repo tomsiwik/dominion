@@ -1,0 +1,183 @@
+/// GPU views: creating, placing and removing them, and what they show. The names and rules are Electrobun's (core/main.zig, MIT, see NOTICE.md). It
+/// draws with Dawn. Here the main process draws on a canvas of ui-core/gfx, and a view shows that canvas.
+namespace core
+
+pub struct GpuEntry {
+    id: u32
+    window: u32
+    /// The webview whose page holds the tag, or 0.
+    host: u32
+    /// The canvas it shows, or 0.
+    canvas: u32 = 0
+    /// Whether the test picture was asked for, and which of its two shaders.
+    testing: bool = false
+    shader: u32 = 0
+}
+pub struct GpuViewList {
+    list: Vec<GpuEntry> = []
+    next_id: u32 = 1
+    /// Whether a canvas was ever used.
+    drew: bool = false
+}
+
+/// All that a script may ask of ui-core/gfx.
+const CANVAS_CALLS: [str; 7] = ["create", "resize", "free", "decode", "gpu", "readMapped", "writeMapped"]
+
+priv fn gpu_index(g: GpuViewList, id: u32) -> Option<u64> { g.list.find_index { v => v.id == id } }
+
+priv fn gpu_size(n: f64) -> f64 { if n.is_finite() && n > 0.0 { n } else { 100.0 } }
+
+/// The functions about GPU views. None when `name` belongs to another feature.
+pub fn gpu_views(mut g: GpuViewList, name: str, args: std.json.Cursor) -> Option<str> needs { platform.GpuViews, platform.Canvases, platform.Events } fails { std.json.Bad } {
+    match name {
+        "createWGPUView" => return .Some(create_gpu_view(mut g, args, 0)?)
+        "getWGPUViewPointer" => { let id = id_arg(args, "id")?; return .Some(if gpu_index(g, id) is .Some(_) { "$id" } else { "null" }) }
+        "removeWGPUView" => { remove_gpu_view(mut g, id_arg(args, "id")?); return .Some("null") }
+        "getWGPUViewNativeHandle" | "setWGPUViewFrame" | "resizeWGPUView" | "setWGPUViewTransparent" | "setWGPUViewPassthrough" | "setWGPUViewHidden" | "wgpuViewSetAlphaBlending"
+        | "runWGPUViewTest" | "toggleWGPUViewTestShader" | "wgpuCreateSurfaceForView" | "wgpuReleaseSurfaceForView" => {}
+        _ => return .None
+    }
+    let id = id_arg(args, "id")?
+    let .Some(i) = gpu_index(g, id) else { return .Some(failure(.InvalidHandle, "WGPUView $id not found")) }
+    match name {
+        "getWGPUViewNativeHandle" => return .Some("${platform.GpuViews.layer(id)}")
+        "setWGPUViewFrame" => place_gpu_view(id, args)?
+        "resizeWGPUView" => {
+            let text = args.str_or("masks", "")?
+            let .Some(rects) = gpu_masks(text) else { return .Some(failure(.InvalidArgument, "masks must be a JSON array")) }
+            place_gpu_view(id, args)?
+            platform.GpuViews.set_masks(id, rects)
+        }
+        "setWGPUViewTransparent" => platform.GpuViews.set_transparent(id, args.bool_or("transparent", true)?)
+        "setWGPUViewPassthrough" => platform.GpuViews.set_passthrough(id, args.bool_or("passthrough", true)?)
+        "setWGPUViewHidden" => platform.GpuViews.set_hidden(id, args.bool_or("hidden", true)?)
+        "wgpuViewSetAlphaBlending" => platform.GpuViews.set_blending(id, args.bool_or("enabled", true)?)
+        "runWGPUViewTest" => { g.list[i].testing = true; gpu_test_event(g.list[i]) }
+        "toggleWGPUViewTestShader" => { if g.list[i].testing { g.list[i].shader = 1 - g.list[i].shader; gpu_test_event(g.list[i]) } }
+        "wgpuCreateSurfaceForView" => {
+            let canvas = id_arg(args, "canvas")?
+            if canvas == 0 { return .Some(failure(.InvalidArgument, "canvas must be the id of a canvas")) }
+            let old = g.list[i].canvas
+            if old != 0 && old != canvas { platform.Canvases.attach(old, 0) }
+            // One layer shows a canvas, so the view that had it lets go.
+            for n in 0..g.list.len() { if g.list[n].canvas == canvas { g.list[n].canvas = 0 } }
+            g.list[i].canvas = canvas
+            platform.Canvases.attach(canvas, platform.GpuViews.layer(id))
+            return .Some("$id")
+        }
+        _ => {
+            let canvas = g.list[i].canvas
+            g.list[i].canvas = 0
+            if canvas != 0 { platform.Canvases.attach(canvas, 0) }
+            return .Some(yes_no(canvas != 0))
+        }
+    }
+    .Some("null")
+}
+
+/// The SDK draws the test, since only the main process draws.
+priv fn gpu_test_event(v: GpuEntry) needs { platform.Events } { platform.Events.push("{\"type\":\"wgpuViewTest\",\"id\":${v.id},\"shader\":${v.shader}}") }
+
+priv fn place_gpu_view(id: u32, args: std.json.Cursor) needs { platform.GpuViews } fails { std.json.Bad } {
+    platform.GpuViews.set_frame(id, finite(num(args, "x", 0.0)?, 0.0), finite(num(args, "y", 0.0)?, 0.0), gpu_size(num(args, "width", 100.0)?), gpu_size(num(args, "height", 100.0)?))
+}
+
+/// None when it is no list of rectangles.
+priv fn gpu_masks(text: str) -> Option<Vec<f64>> {
+    let rects: Vec<f64> = []
+    if text.is_empty() { return .Some(rects) }
+    let list = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { return .None }
+        for key in ["x", "y", "width", "height", "borderRadius"] { rects.push(finite(match m.get_view(key) { .Some(f) => f.as_f64() ?? 0.0, .None => 0.0 }, 0.0)) }
+    }
+    .Some(rects)
+}
+
+/// `host` is the webview whose page asks, or 0 for the app itself.
+pub fn create_gpu_view(mut g: GpuViewList, args: std.json.Cursor, host: u32) -> str needs { platform.GpuViews } fails { std.json.Bad } {
+    let window = id_arg(args, "windowId")?
+    let id = g.next_id
+    while id == 0 || gpu_index(g, id) is .Some(_) { id = id.wrapping_add(1) }
+    let v = platform.GpuView {
+        id, window
+        x: finite(num(args, "x", 0.0)?, 0.0), y: finite(num(args, "y", 0.0)?, 0.0), width: gpu_size(num(args, "width", 100.0)?), height: gpu_size(num(args, "height", 100.0)?)
+        auto_resize: args.bool_or("autoResize", false)?
+        transparent: args.bool_or("startTransparent", false)?
+        passthrough: args.bool_or("startPassthrough", false)?
+    }
+    if window == 0 || !platform.GpuViews.create(v) { return failure(.Failed, "Failed to create WGPUView") }
+    g.next_id = id.wrapping_add(1)
+    g.list.push(GpuEntry { id, window, host })
+    "$id"
+}
+
+/// An id that is gone changes nothing.
+pub fn remove_gpu_view(mut g: GpuViewList, id: u32) needs { platform.GpuViews, platform.Canvases } {
+    let .Some(i) = gpu_index(g, id) else { return }
+    let canvas = g.list[i].canvas
+    let _ = try g.list.remove(i)
+    if canvas != 0 { platform.Canvases.attach(canvas, 0) }
+    platform.GpuViews.remove(id)
+}
+
+/// Removes the views of a window that has closed, and those of pages that are gone.
+pub fn sweep_gpu_views(mut g: GpuViewList, w: Webviews, closed: u32) needs { platform.GpuViews, platform.Canvases } {
+    let ids: Vec<u32> = []
+    for v in g.list { if (closed != 0 && v.window == closed) || (v.host != 0 && view_index(w, v.host) is .None) { ids.push(v.id) } }
+    for id in ids { remove_gpu_view(mut g, id) }
+}
+
+pub fn stop_gpu_views(mut g: GpuViewList) needs { platform.GpuViews, platform.Canvases } {
+    let ids: Vec<u32> = []
+    for v in g.list { ids.push(v.id) }
+    for id in ids { remove_gpu_view(mut g, id) }
+    if g.drew { g.drew = false; platform.Canvases.stop() }
+}
+
+/// `canvasRun {name,args}`: one function of ui-core/gfx, with its bytes beside it.
+pub fn canvas_bytes(mut g: GpuViewList, mut error: str, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Canvases } fails { std.json.Bad } {
+    if name != "canvasRun" { return .None }
+    let what = args.str_or("name", "")?
+    if !(CANVAS_CALLS.any { c => c == what }) { error = "$what is not a canvas function"; return .Some([]) }
+    let list = std.text.from_utf8_lossy(args.field("args")?.raw()?)
+    if (args.field("args")?.kind() ?? .Null) != .Array { error = "args must be an array"; return .Some([]) }
+    g.drew = true
+    .Some(platform.Canvases.run(what, list, data))
+}
+
+
+/// A page's own tag, as for webviews: it belongs to the page's window, and only that page may steer it.
+priv fn tag_gpu_view(mut st: State, source: u32, p: std.json.Value) -> Option<str> needs { platform.System } {
+    let .Some(i) = view_index(st.webviews, source) else { return .None }
+    if st.webviews.views[i].sandbox { return .None }
+    let f = p.get_view("frame") ?? return .None
+    let args = "{\"windowId\":${st.webviews.views[i].window},\"x\":${value_number(f, "x")},\"y\":${value_number(f, "y")},\"width\":${value_number(f, "width")},\"height\":${value_number(f, "height")},\"startTransparent\":${value_flag(p, "transparent")},\"startPassthrough\":${value_flag(p, "passthrough")}}"
+    let answer = try { create_gpu_view(mut st.gpu, std.json.Cursor.new(args), source)? } catch { std.json.Bad { .. } => return .None }
+    if answer.starts_with("{") { .None } else { .Some(answer) }
+}
+
+/// Whether the message was for a GPU view. `<electrobun-ui>` says which UI belongs in its view, and the SDK mounts it.
+priv fn tag_gpu_message(mut st: State, source: u32, id: str, p: std.json.Value) -> bool needs { platform.System } {
+    if !id.starts_with("wgpuTag") && id != "uiTagMount" { return false }
+    let target = value_id(p, "id")
+    if !(st.gpu.list.any { v => v.id.to_u64() == target && v.host == source }) { return true }
+    if id == "uiTagMount" { platform.Events.push("{\"type\":\"uiTagMount\",\"id\":$target,\"name\":${quoted(value_text(p, "name"))}}"); return true }
+    let args = p.encode()
+    let name = match id {
+        "wgpuTagResize" => {
+            let f = p.get_view("frame") ?? return true
+            args = "{\"id\":$target,\"x\":${value_number(f, "x")},\"y\":${value_number(f, "y")},\"width\":${value_number(f, "width")},\"height\":${value_number(f, "height")},\"masks\":${quoted(value_text(p, "masks"))}}"
+            "resizeWGPUView"
+        }
+        "wgpuTagSetTransparent" => "setWGPUViewTransparent"
+        "wgpuTagSetPassthrough" => "setWGPUViewPassthrough"
+        "wgpuTagSetHidden" => "setWGPUViewHidden"
+        "wgpuTagRemove" => "removeWGPUView"
+        "wgpuTagRunTest" => "runWGPUViewTest"
+        _ => return true
+    }
+    let _ = page_call(mut st, name, args)
+    true
+}

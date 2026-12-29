@@ -1,0 +1,72 @@
+namespace quickjs
+
+@derive(Copy)
+pub struct ReqModule {
+    pub name: u32
+    /// Index in `Rt.modules`, 0 until resolved.
+    pub module: u32 = 0
+    /// Import attributes: an object or undefined.
+    pub attributes: Val = UNDEFINED
+}
+pub const EXP_LOCAL: u8 = 0
+pub const EXP_INDIRECT: u8 = 1
+@derive(Copy)
+pub struct ExportEntry {
+    /// `EXP_*`
+    pub kind: u8 = 0
+    /// Closure variable index of a local export; requested module index of an indirect one.
+    pub idx: i32 = 0
+    /// A `CELL_VREF`, or undefined.
+    pub var_ref: Val = UNDEFINED
+    pub local_name: u32 = 0
+    pub export_name: u32 = 0
+}
+@derive(Copy)
+pub struct ImportEntry {
+    pub var_idx: i32 = 0
+    pub is_star: bool = false
+    pub import_name: u32 = 0
+    pub req_module_idx: i32 = 0
+}
+pub const MS_UNLINKED: u8 = 0
+pub const MS_LINKING: u8 = 1
+pub const MS_LINKED: u8 = 2
+pub const MS_EVALUATING: u8 = 3
+pub const MS_EVALUATING_ASYNC: u8 = 4
+pub const MS_EVALUATED: u8 = 5
+
+/// A module (JSModuleDef): `Rt.modules`, never freed before the runtime.
+pub struct ModuleDef {
+    pub name: u32 = 0
+    pub realm: u32 = 0
+    pub reqs: Vec<ReqModule> = []
+    pub exports: Vec<ExportEntry> = []
+    /// Requested module indexes of `export * from`.
+    pub star_exports: Vec<i32> = []
+    pub imports: Vec<ImportEntry> = []
+    pub attributes: Val = UNDEFINED
+    pub module_ns: Val = UNDEFINED
+    pub func_obj: Val = UNDEFINED
+    /// A native module's init function id for `native_dispatch`; 0: a JavaScript module.
+    pub init_func: u32 = 0
+    pub has_tla: bool = false
+    pub resolved: bool = false
+    pub func_created: bool = false
+    /// `MS_*`
+    pub status: u8 = 0
+    pub dfs_index: i32 = 0
+    pub dfs_ancestor_index: i32 = 0
+    pub stack_prev: u32 = 0
+    pub async_parents: Vec<u32> = []
+    pub pending_async_dependencies: i32 = 0
+    pub async_evaluation: bool = false
+    pub async_evaluation_timestamp: i64 = 0
+    pub cycle_root: u32 = 0
+    pub promise: Val = UNDEFINED
+    pub resolve: Val = UNDEFINED
+    pub reject: Val = UNDEFINED
+    pub eval_has_exception: bool = false
+    pub eval_exception: Val = UNDEFINED
+    pub meta_obj: Val = UNDEFINED
+    pub private_value: Val = UNDEFINED
+}

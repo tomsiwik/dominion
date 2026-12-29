@@ -1,0 +1,302 @@
+namespace quickjs
+
+/// An object that stands for something of the host: `a` is the host's handle, `b` its host class,
+/// and `vals` the values that the host keeps in it.
+pub const CL_HOST_OBJECT: u16 = 68
+
+/// What a host function returns after `js_suspend_call`: the calls in progress wait.
+pub const SUSPENDED: Val = Val { bits: 0xffff_000a_0000_0000 }
+
+struct HostClass {
+    proto: Val = NULL
+    intercept: bool = false
+    finalize: bool = false
+}
+
+/// A host object that was collected.
+@derive(Copy, Eq)
+pub struct FreedObject {
+    pub class: u32
+    pub handle: u32
+}
+
+const CONT_FREE: u8 = 0
+/// `js_suspend_call` was called and the host function has not returned yet.
+const CONT_PENDING: u8 = 1
+const CONT_WAITING: u8 = 2
+
+/// The calls that wait for a host function. Positions are relative to the start of `stack`, and
+/// `pc` to the function's code.
+struct Continuation {
+    state: u8 = 0
+    /// Counts the uses of the entry, to refuse old handles.
+    turn: u32 = 0
+    frames: Vec<Frame> = []
+    stack: Vec<Val> = []
+    /// Until the calls wait: the absolute stack slot of the host function's result.
+    base: u32 = 0
+    /// The host function was called in tail position.
+    tail: bool = false
+}
+
+/// Where the interpreter loop called the host function that is running.
+@derive(Copy)
+struct HostSite {
+    /// Number of frames at the call; 0: the function was called another way.
+    frames: u64 = 0
+    /// Stack slot of the result.
+    base: u32 = 0
+    tail: bool = false
+}
+
+pub struct EmbedExt {
+    classes: Vec<HostClass> = []
+    freed: Vec<FreedObject> = []
+    /// Entry 0 is never used.
+    conts: Vec<Continuation> = []
+    conts_free: Vec<u32> = []
+    /// Number of releases of each entry of `Rt.roots`.
+    root_turns: Vec<u32> = []
+    site: HostSite = HostSite {}
+    /// Number of frames when the host started the call that may be suspended is one less; 0: none.
+    entry: u64 = 0
+    /// Only an async function may be suspended there.
+    entry_async: bool = false
+    /// Continuation of the host function that is running.
+    pending: u32 = 0
+    /// Continuation to fill: the interpreter loop is being left.
+    leaving: u32 = 0
+}
+
+/// A call of a host function from the interpreter loop, which can be suspended.
+@inline(never)
+fn js_call_host(mut cx: Rt, f: Val, this: Val, nt: Val, n: u32, base: u32, tail: bool) -> Val needs { Host } fails { Throw } {
+    let old = cx.ext.embed.site
+    cx.ext.embed.site = HostSite { frames: cx.frames.len(), base, tail }
+    let r = try js_call_at(mut cx, f, this, nt, n)
+    cx.ext.embed.site = old
+    r?
+}
+@inline(always)
+fn is_host_function(cx: Rt, f: Val) -> bool {
+    cx.class_of(f) == CL_C_FUNCTION && (cx.nats[cx.objs[f.payload()].a].id >> 16) == MOD_HOST
+}
+/// Runs `Host.call` and looks at whether the function asks to wait.
+fn js_host_call(mut cx: Rt, id: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let old = cx.ext.embed.pending
+    cx.ext.embed.pending = 0
+    let r = try Host.call(mut cx, id, this, args)
+    let p = cx.ext.embed.pending
+    cx.ext.embed.pending = old
+    if r is .Ok(v) && v == SUSPENDED {
+        if p == 0 { fail cx.type_error("the host function did not call js_suspend_call") }
+        cx.ext.embed.leaving = p
+        cx.exc = UNINIT
+        fail Throw {}
+    }
+    if p != 0 { cont_free(mut cx, p) }
+    r?
+}
+
+/// Entry for a new continuation, when the running host function can be suspended.
+fn cont_new(mut cx: Rt) -> u32 fails { Throw } {
+    let n = cx.frames.len()
+    let e = cx.ext.embed.entry
+    let ok = e != 0 && cx.ext.embed.site.frames + 1 == n && cx.ext.embed.pending == 0 && e < n
+    if ok {
+        let f = cx.frames[e - 1]
+        let is_async = (f.flags & FR_SUSPENDABLE) != 0
+        // The body of a module is an ordinary function that runs as an async one.
+        let class = cx.class_of(f.func)
+        ok = if is_async { class == CL_ASYNC_FUNCTION || class == CL_BYTECODE_FUNCTION } else { !cx.ext.embed.entry_async }
+        for i in e..n - 1 { if (cx.frames[i].flags & (FR_NATIVE | FR_ENTRY)) != 0 { ok = false } }
+        if (f.flags & FR_NATIVE) != 0 { ok = false }
+    }
+    if !ok { fail cx.type_error("cannot wait here: a built-in function is between the host's call and this one") }
+    if cx.ext.embed.conts.len() == 0 { cx.ext.embed.conts.push(Continuation {}) }
+    let c: u32 = 0
+    if cx.ext.embed.conts_free.try_pop() is .Some(i) {
+        c = i
+    } else {
+        c = cx.ext.embed.conts.len().to_u32()
+        cx.ext.embed.conts.push(Continuation {})
+    }
+    cx.ext.embed.conts[c].state = CONT_PENDING
+    cx.ext.embed.conts[c].base = cx.ext.embed.site.base
+    cx.ext.embed.conts[c].tail = cx.ext.embed.site.tail
+    cx.ext.embed.pending = c
+    c
+}
+fn cont_free(mut cx: Rt, c: u32) {
+    let turn = cx.ext.embed.conts[c].turn
+    cx.ext.embed.conts[c] = Continuation { turn: if turn == std.u32.MAX { 0 } else { turn + 1 } }
+    cx.ext.embed.conts_free.push(c)
+}
+
+/// Moves the frames from number `entry` (counted from 1) up and their stack to the continuation.
+@inline(never)
+fn js_detach(mut cx: Rt, entry: u64) {
+    let c = cx.ext.embed.leaving
+    let first = cx.frames[entry - 1]
+    let start = first.ap
+    let frames = Vec.with_capacity<Frame>(cx.frames.len() - entry + 1)
+    for i in entry - 1..cx.frames.len() {
+        let f = cx.frames[i]
+        f.ap -= start
+        f.bp -= start
+        f.op -= start
+        f.sp = if f.sp < start { 0 } else { f.sp - start }
+        f.pc -= cx.funcs[f.fb].code
+        frames.push(f)
+    }
+    let end = cx.ext.embed.conts[c].base
+    let stack = Vec.with_capacity<Val>((end - start).to_u64())
+    for i in start..end { stack.push(cx.stack[i]) }
+    cx.alloc += 128 + stack.len() * 8 + frames.len() * 96
+    cx.ext.embed.conts[c].frames = move frames
+    cx.ext.embed.conts[c].stack = move stack
+    cx.ext.embed.conts[c].state = CONT_WAITING
+    cx.tmp.truncate(first.tmp.to_u64())
+    cx.realm = first.realm
+    cx.frames.truncate(entry - 1)
+}
+
+/// Puts the waiting calls back and goes on with `v` as the host function's result, or as an
+/// exception. The entry is free afterwards.
+fn js_reattach(mut cx: Rt, c: u32, v: Val, throwing: bool) -> Val needs { Host } fails { Throw } {
+    let frames = std.mem.take(mut cx.ext.embed.conts[c].frames)
+    let stack = std.mem.take(mut cx.ext.embed.conts[c].stack)
+    let tail = cx.ext.embed.conts[c].tail
+    cont_free(mut cx, c)
+    let n = stack.len().to_u32()
+    let last = frames[frames.len() - 1]
+    if cx.frames.len() + frames.len() > cx.max_frames.to_u64() { fail cx.stack_overflow() }
+    cx.need_stack(n + cx.funcs[last.fb].stack_size)?
+    let start = cx.sp
+    for i in 0..n { cx.stack[start + i] = stack[i] }
+    let top = cx.frames.len()
+    if top > 0 { cx.frames[top - 1].pc = cx.pc }
+    let tmp = cx.tmp.len().to_u32()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        f.ap += start
+        f.bp += start
+        f.op += start
+        f.sp += start
+        f.pc += cx.funcs[f.fb].code
+        f.tmp = tmp
+        if i == 0 { f.realm = cx.realm }
+        cx.frames.push(f)
+    }
+    cx.realm = cx.funcs[last.fb].realm
+    cx.pc = cx.frames[cx.frames.len() - 1].pc
+    cx.sp = start + n
+    if throwing {
+        let _ = cx.throw(v)
+        return js_exec_from(mut cx, top + 1, true)?
+    }
+    if tail {
+        let r = js_end_call(mut cx, v)
+        if !r.is_uninit() { return r }
+    } else {
+        cx.stack[cx.sp] = v
+        cx.sp += 1
+    }
+    js_exec_from(mut cx, top + 1, false)?
+}
+
+// Host objects: what the engine asks the host for. Private names never get here.
+
+fn host_object(cx: Rt, p: u32) -> HostObject { HostObject { class: cx.objs[p].b, handle: cx.objs[p].a, obj: mk_obj(p) } }
+fn host_intercepts(cx: Rt, p: u32, atom: u32) -> bool {
+    cx.objs[p].class == CL_HOST_OBJECT && cx.ext.embed.classes[cx.objs[p].b].intercept && cx.atom_kind(atom) != ATOM_PRIVATE
+}
+/// Counts as a call, and what runs inside cannot be suspended.
+fn host_enter(mut cx: Rt) -> HostSite fails { Throw } {
+    if cx.depth >= cx.max_depth { fail cx.stack_overflow() }
+    cx.depth += 1
+    let old = cx.ext.embed.site
+    cx.ext.embed.site = HostSite {}
+    old
+}
+fn host_leave(mut cx: Rt, old: HostSite) {
+    cx.depth -= 1
+    cx.ext.embed.site = old
+}
+fn host_key(mut cx: Rt, atom: u32) -> Val {
+    if atom_is_int(atom) { mk_u32(atom_to_u32(atom)) } else { cx.atom_value(atom) }
+}
+fn js_host_object_get(mut cx: Rt, p: u32, atom: u32) -> Option<Val> needs { Host } fails { Throw } {
+    if !host_intercepts(cx, p, atom) { return .None }
+    let old = host_enter(mut cx)?
+    let k = host_key(mut cx, atom)
+    let r = try Host.object_get(mut cx, host_object(cx, p), k)
+    host_leave(mut cx, old)
+    let v = r?
+    if v is .Some(x) { let _ = cx.keep(x) }
+    v
+}
+fn js_host_object_has(mut cx: Rt, p: u32, atom: u32) -> bool needs { Host } fails { Throw } {
+    if !host_intercepts(cx, p, atom) { return false }
+    let old = host_enter(mut cx)?
+    let k = host_key(mut cx, atom)
+    let r = try Host.object_has(mut cx, host_object(cx, p), k)
+    host_leave(mut cx, old)
+    r?
+}
+fn js_host_object_set(mut cx: Rt, p: u32, atom: u32, v: Val) -> bool needs { Host } fails { Throw } {
+    if !host_intercepts(cx, p, atom) { return false }
+    let old = host_enter(mut cx)?
+    let k = host_key(mut cx, atom)
+    let r = try Host.object_set(mut cx, host_object(cx, p), k, v)
+    host_leave(mut cx, old)
+    r?
+}
+fn js_host_object_delete(mut cx: Rt, p: u32, atom: u32) -> bool needs { Host } fails { Throw } {
+    if !host_intercepts(cx, p, atom) { return true }
+    let old = host_enter(mut cx)?
+    let k = host_key(mut cx, atom)
+    let r = try Host.object_delete(mut cx, host_object(cx, p), k)
+    host_leave(mut cx, old)
+    r?
+}
+/// The host's own keys as atoms, each once and without those that are ordinary properties.
+fn js_host_object_keys(mut cx: Rt, p: u32) -> Vec<u32> needs { Host } fails { Throw } {
+    let out: Vec<u32> = []
+    if cx.objs[p].class != CL_HOST_OBJECT || !cx.ext.embed.classes[cx.objs[p].b].intercept { return out }
+    let old = host_enter(mut cx)?
+    let r = try Host.object_keys(mut cx, host_object(cx, p))
+    host_leave(mut cx, old)
+    let seen = Set.new<u32>()
+    for v in r? {
+        let a = if v.is_symbol() { cx.keep_atom(v.payload()) } else if v.is_str() { cx.atom_of(v) } else if v.is_int() && v.as_int() >= 0 { atom_from_u32(v.as_int().to_u32()) } else { continue }
+        if find_own_property(cx, p, a) == NO_PROP && seen.insert(a) { out.push(a) }
+    }
+    out
+}
+
+fn gc_mark_embed(mut cx: Rt) {
+    for i in 0..cx.ext.embed.classes.len() { gc_mark(mut cx, cx.ext.embed.classes[i].proto) }
+    for i in 0..cx.ext.embed.conts.len() {
+        for k in 0..cx.ext.embed.conts[i].stack.len() { gc_mark(mut cx, cx.ext.embed.conts[i].stack[k]) }
+        for k in 0..cx.ext.embed.conts[i].frames.len() { gc_mark_frame(mut cx, cx.ext.embed.conts[i].frames[k]) }
+    }
+}
+fn gc_mark_frame(mut cx: Rt, f: Frame) {
+    gc_mark(mut cx, f.func)
+    gc_mark(mut cx, f.this)
+    gc_mark(mut cx, f.nt)
+    if f.fb != 0 { gc_mark(mut cx, mk_cell(CELL_FUNCB, f.fb)) }
+    if f.gen != 0 { gc_mark(mut cx, mk_cell(CELL_ASYNC, f.gen)) }
+}
+/// Bytes held by waiting calls.
+fn gc_embed_bytes(cx: Rt) -> u64 {
+    let n: u64 = 0
+    for c in cx.ext.embed.conts { n += c.stack.len() * 8 + c.frames.len() * 96 }
+    n
+}
+/// Called when a host object is collected: the host learns of it later, with `js_take_freed`.
+fn gc_free_host_object(mut cx: Rt, h: u32) {
+    let class = cx.objs[h].b
+    if cx.ext.embed.classes[class].finalize { cx.ext.embed.freed.push(FreedObject { class, handle: cx.objs[h].a }) }
+}

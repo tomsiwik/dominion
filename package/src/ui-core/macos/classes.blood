@@ -1,0 +1,54 @@
+/// Objective-C classes made here, and the C functions behind their methods. Such a function gets nothing but its arguments, so it provides
+/// the system itself and finds the rest through `rig`.
+namespace ui_mac
+
+pub extern service Classes {
+    fn add(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_answer(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id) -> platform_mac.Id>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_end(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, bool) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn conform(c: platform_mac.Class, p: platform_mac.Id) -> bool = "class_addProtocol"
+    fn protocol(name: std.ffi.CStr) -> Option<platform_mac.Id> = "objc_getProtocol"
+    @c_symbol("dm_ink_draw") fn ink_draw() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id) -> ()>
+    @c_symbol("dm_ink_action") fn ink_action() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id) -> platform_mac.Id>
+    @c_symbol("dm_end_stop") fn end_stop() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, bool) -> ()>
+}
+
+/// A new class under NSObject, or None when it exists.
+priv fn new_class(name: std.ffi.CStr) -> Option<platform_mac.Class> needs { platform_mac.Rt } {
+    if platform_mac.Rt.class_named(name) is .Some(_) { return .None }
+    platform_mac.Rt.allocate(platform_mac.Rt.object_class(), name, std.ffi.CSize.from_u64(0))
+}
+
+/// The delegate of a layer: draws its program, and animates nothing.
+fn ink_class() -> platform_mac.Class needs { platform_mac.Rt, Classes } {
+    if new_class(c"DmBloodInk") is .Some(c) {
+        let _ = Classes.add(c, platform_mac.Rt.sel(c"drawLayer:inContext:"), Classes.ink_draw(), c"v@:@^v")
+        let _ = Classes.add_answer(c, platform_mac.Rt.sel(c"actionForLayer:forKey:"), Classes.ink_action(), c"@@:@@")
+        if Classes.protocol(c"CALayerDelegate") is .Some(p) { let _ = Classes.conform(c, p) }
+        platform_mac.Rt.register(c)
+    }
+    platform_mac.Rt.class_named(c"DmBloodInk") ?? platform_mac.Rt.object_class()
+}
+@c_fn("dm_ink_draw") pub fn dm_ink_draw(this: platform_mac.Id, _cmd: platform_mac.Sel, _layer: platform_mac.Id, c: platform_mac.Id) {
+    provide { std.Unsafe } { provide { Drawing } { ink_draw(this, c) } }
+}
+@c_fn("dm_ink_action") pub fn dm_ink_action(_this: platform_mac.Id, _cmd: platform_mac.Sel, _layer: platform_mac.Id, _key: platform_mac.Id) -> platform_mac.Id {
+    provide { Img } { Img.null(Img.null_class()) }
+}
+
+/// The delegate of an animation: event 9 when it has run to its end.
+fn end_class() -> platform_mac.Class needs { platform_mac.Rt, Classes } {
+    if new_class(c"DmBloodEnd") is .Some(c) {
+        let _ = Classes.add_end(c, platform_mac.Rt.sel(c"animationDidStop:finished:"), Classes.end_stop(), c"v@:@B")
+        platform_mac.Rt.register(c)
+    }
+    platform_mac.Rt.class_named(c"DmBloodEnd") ?? platform_mac.Rt.object_class()
+}
+@c_fn("dm_end_stop") pub fn dm_end_stop(this: platform_mac.Id, _cmd: platform_mac.Sel, _a: platform_mac.Id, done: bool) {
+    provide { platform_mac.Rt, Assoc, Img, App } {
+        if !done { return }
+        let .Some(r) = rig() else { return }
+        let name = match attached(this, c"dm_name") { .Some(s) => Img.utf8(s) ?? "", .None => "" }
+        push(r, 9, attached_u64(this, c"dm_win"), [attached_u64(this, c"dm_node").to_f64()], std.bytes.of_str(name), .None)
+    }
+}

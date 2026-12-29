@@ -1,0 +1,184 @@
+/// A layout after a change gives what a layout of everything gives. Pages and changes are random, but the same in every run.
+namespace ui_view.change_tests
+
+struct Dice { s: u64 }
+priv fn Dice.up_to(mut d: Dice, n: u64) -> u64 {
+    d.s = d.s ^ (d.s << 13)
+    d.s = d.s ^ (d.s >> 7)
+    d.s = d.s ^ (d.s << 17)
+    (d.s >> 11) % n
+}
+
+/// Ordinary blocks first, so that `calm` pages have only those.
+const LOOKS: [str; 30] = [
+    "\"disp\":\"block\"", "\"disp\":\"block\",\"h\":30", "\"disp\":\"block\",\"margin\":[10,0,20,0]", "\"disp\":\"block\",\"margin\":[-5,4,-8,4],\"pad\":[1,2,3,4]"
+    "\"disp\":\"block\",\"w\":120,\"margin\":[3,\"auto\",3,\"auto\"]", "\"disp\":\"flow-root\",\"margin\":[7,0,7,0]", "\"disp\":\"flex\",\"gap\":[4,4]", "\"disp\":\"flex\",\"dir\":\"column\",\"pad\":[2,2,2,2]"
+    "\"disp\":\"block\",\"h\":40,\"oy\":\"auto\"", "\"disp\":\"block\",\"oy\":\"hidden\",\"ox\":\"hidden\"", "\"disp\":\"block\",\"minH\":25,\"nowrap\":true", "\"disp\":\"block\",\"pos\":\"relative\",\"inset\":[3,\"auto\",\"auto\",5]"
+    "\"disp\":\"grid\",\"gap\":[2,2]", "\"disp\":\"none\"", "\"disp\":\"contents\"", "\"disp\":\"inline\"", "\"disp\":\"inline-block\",\"pad\":[1,1,1,1]", "\"disp\":\"block\",\"h\":[0,50]"
+    "\"disp\":\"table\",\"borderSpacing\":[2,2]", "\"disp\":\"table-row\"", "\"disp\":\"table-cell\",\"va\":\"middle\"", "\"disp\":\"table-cell\",\"pad\":[3,3,3,3]"
+    "\"disp\":\"block\",\"pos\":\"sticky\",\"inset\":[0,\"auto\",\"auto\",\"auto\"]", "\"disp\":\"block\",\"pos\":\"absolute\",\"inset\":[5,5,\"auto\",\"auto\"]", "\"disp\":\"block\",\"pos\":\"absolute\"", "\"disp\":\"block\",\"pos\":\"fixed\",\"inset\":[\"auto\",0,0,\"auto\"],\"w\":50"
+    "\"disp\":\"block\",\"float\":\"left\",\"w\":60", "\"disp\":\"block\",\"float\":\"right\",\"h\":35", "\"disp\":\"block\",\"clear\":\"both\"", "\"disp\":\"flow-root\",\"float\":\"left\""
+]
+const WORDS: [str; 7] = ["", "a", "some words", "a longer line of words that has to break somewhere in a narrow box", "x y", "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww", "two\\nlines"]
+
+/// How many of LOOKS a page picks from: blocks and flex, then up to tables, then sticky and absolute, then floats.
+const KINDS: [u64; 5] = [6, 12, 22, 26, 30]
+
+/// What a page is made of, by id from 1. Texts have no children.
+struct Model { kids: Vec<Vec<u64>>, text: Vec<bool>, up: Vec<u64> }
+
+priv fn look(mut d: Dice, looks: u64) -> str { "{\"y\":{${LOOKS[d.up_to(looks)]}}}" }
+priv fn words(mut d: Dice) -> str { "{\"t\":\"${WORDS[d.up_to(7)]}\"}" }
+priv fn list(v: Vec<u64>) -> str { let o = ""; for i in 0..v.len() { if i > 0 { o.push(",") }; o.push("${v[i]}") }; o }
+
+/// Adds a node below `up`, and says so in ops.
+priv fn Model.grow(mut m: Model, mut d: Dice, up: u64, text: bool, looks: u64, mut ops: Vec<str>) -> u64 {
+    let id = m.kids.len()
+    m.kids.push([])
+    m.text.push(text)
+    m.up.push(up)
+    ops.push(if text { "[\"c\",$id,\"text\",${words(mut d)}]" } else { "[\"c\",$id,\"view\",${look(mut d, looks)}]" })
+    let at = d.up_to(m.kids[up].len() + 1)
+    let kids: Vec<u64> = []
+    for i in 0..m.kids[up].len() { if i == at { kids.push(id) }; kids.push(m.kids[up][i]) }
+    if at == m.kids[up].len() { kids.push(id) }
+    m.kids[up] = move kids
+    id
+}
+priv fn Model.pick(m: Model, mut d: Dice, text: bool) -> u64 {
+    for _ in 0..60 { let i = 1 + d.up_to(m.kids.len() - 1); if m.text[i] == text && m.alive(i) { return i } }
+    0
+}
+priv fn Model.alive(m: Model, id: u64) -> bool { let at = id; while at != 1 { if at == 0 { return false }; at = m.up[at] }; true }
+
+/// Forgets every result of earlier layouts.
+priv fn forget(mut p: ui_view.Page) {
+    for i in 0..p.t.nodes.len() {
+        p.t.nodes[i].dirty = true
+        p.t.nodes[i].whole = true
+        p.t.nodes[i].ready = false
+        p.t.nodes[i].min = -1.0
+        p.t.nodes[i].ask = ui_view.Quad { a: -1.0 }
+    }
+    p.t.changed = true
+    p.t.shape = true
+    p.t.wide = true
+}
+
+priv fn quad(q: ui_view.Quad) -> str { "${q.a} ${q.b} ${q.c} ${q.d}" }
+
+/// All that layout found out, for every node that has a box.
+priv fn found(p: ui_view.Page) -> Vec<str> {
+    let o: Vec<str> = ["order ${p.t.order.len()} outs ${p.t.outs.len()} body ${p.t.body}"]
+    for n in p.t.order {
+        let b: view ui_view.Node = p.t.nodes[n.to_u64()]
+        let line = "${b.id}: at ${b.x} ${b.y} ${b.w} ${b.h} in ${b.holder} over ${quad(b.over)} reach ${b.reach_w} ${b.reach_h} top ${b.top.pos} ${b.top.neg} bottom ${b.bottom.pos} ${b.bottom.neg} ${b.through} base ${b.base} ${b.base_last} bars ${b.bar_x} ${b.bar_y} scroll ${b.scroll_x} ${b.scroll_y} line ${b.line}"
+        for f in b.frags { line.push(" [${f.node} ${f.x} ${f.y} ${f.w} ${f.h} ${f.base} ${f.a} ${f.b}]") }
+        o.push(line)
+    }
+    o
+}
+/// Every command that paints the page from nothing.
+priv fn painted(mut p: ui_view.Page) -> (Vec<f64>, Vec<u8>) needs { ui_view.Native } {
+    let classic = p.ink.classic
+    p.ink = ui_view.Painter { classic }
+    p.show()
+    (p.ink.cmds.clone(), p.ink.text.clone())
+}
+
+/// Returns how many changes took the short way, and the first difference.
+priv fn compare(seed: u64, looks: u64, size: u64, changes: u64, fresh: bool) -> (u64, str) needs { ui_view.Native } fails { ui_view.Bad } {
+    let d = Dice { s: seed * 7919 + 88172645463325252 }
+    let m = Model { kids: [[], []], text: [false, false], up: [0, 0] }
+    let ops: Vec<str> = ["[\"c\",1,\"view\",{\"y\":{\"disp\":\"block\"}}]"]
+    for _ in 0..size { let up = m.pick(mut d, false); let text = d.up_to(2) == 0; let _ = m.grow(mut d, up, text, looks, mut ops) }
+    for i in 1..m.kids.len() { if !m.text[i] { ops.push("[\"k\",$i,[${list(m.kids[i])}]]") } }
+    ops.push("[\"r\",1]")
+    let (p, q) = (ui_view.Page.new(400.0, 300.0), ui_view.Page.new(400.0, 300.0))
+    let short: u64 = 0
+    for step in 0..changes + 1 {
+        if step > 0 {
+            ops.clear()
+            for _ in 0..1 + d.up_to(2) {
+                match d.up_to(12) {
+                    0 => { let n = m.pick(mut d, false); if n > 1 { ops.push("[\"p\",$n,${look(mut d, looks)}]") } }
+                    1 => {
+                        let up = m.pick(mut d, false)
+                        let text = d.up_to(2) == 0
+                        let _ = m.grow(mut d, up, text, looks, mut ops)
+                        ops.push("[\"k\",$up,[${list(m.kids[up])}]]")
+                    }
+                    2 => {
+                        let text = d.up_to(2) == 0
+                        let n = m.pick(mut d, text)
+                        if n > 1 {
+                            let up = m.up[n]
+                            m.kids[up].retain({ x => x != n })
+                            m.up[n] = 0
+                            ops.push("[\"k\",$up,[${list(m.kids[up])}]]")
+                            if m.text[n] { ops.push("[\"d\",$n]") }
+                        }
+                    }
+                    3 => {
+                        let n = m.pick(mut d, false)
+                        m.kids[n].reverse()
+                        ops.push("[\"k\",$n,[${list(m.kids[n])}]]")
+                    }
+                    4 => { let n = m.pick(mut d, false); if n > 0 { ops.push("[\"s\",$n,0,${d.up_to(60)}]") } }
+                    5 => if looks > 12 { let n = m.pick(mut d, false); if n > 1 { ops.push(if d.up_to(2) == 0 { "[\"f\",$n,{\"opacity\":0.5}]" } else { "[\"f\",$n,{\"tf\":[[\"scale\",2,2]]}]" }) } }
+                    _ => { let n = m.pick(mut d, true); if n > 0 { ops.push("[\"p\",$n,${words(mut d)}]") } }
+                }
+            }
+        }
+        let json = "["
+        for i in 0..ops.len() { if i > 0 { json.push(",") }; json.push(ops[i]) }
+        json.push("]")
+        let b = std.bytes.of_str(json)
+        let bad = ""
+        try { p.apply(b.view_of())? } catch { ui_view.Bad { at, why } => { bad = "$why at $at in $json" } }
+        if bad != "" { return (short, bad) }
+        q.apply(b.view_of())?
+        if fresh { forget(mut q) } else {
+            q.t.wide = true
+            q.t.shape = true
+            for i in 0..q.t.nodes.len() { q.t.nodes[i].whole = true }
+        }
+        p.layout()
+        q.layout()
+        if step > 0 && p.t.quick { short += 1 }
+        let (a, z) = (found(p), found(q))
+        for i in 0..std.num.min(a.len(), z.len()) {
+            if a[i] != z[i] { return (short, "$seed/$looks/$step ${a[i]} SHOULD ${z[i]} $json") }
+        }
+        let (c, e) = (painted(mut p), painted(mut q))
+        if c.0.len() != e.0.len() || c.1 != e.1 { return (short, "seed $seed looks $looks step $step: other commands or texts") }
+        for i in 0..c.0.len() { if c.0[i].to_bits() != e.0[i].to_bits() { return (short, "seed $seed looks $looks step $step: command value $i is ${c.0[i]}, should be ${e.0[i]}") } }
+    }
+    (short, "")
+}
+
+test "a changed page is laid out and painted like a new one" {
+    provide { ui_view.Fake } {
+        for kind in 0..3u64 {
+            let short: u64 = 0
+            for seed in 1u64..41 {
+                let (n, wrong) = compare(seed, KINDS[kind], 30, 25, true)?
+                assert wrong == ""
+                short += n
+            }
+            // Otherwise this test compares full layouts with full layouts.
+            assert kind > 1 || short > 50
+        }
+    }
+}
+
+test "a change that skips unchanged blocks gives what one without skipping gives" {
+    provide { ui_view.Fake } {
+        for looks in KINDS {
+            for seed in 100u64..160 {
+                let (_, wrong) = compare(seed, looks, 30, 25, false)?
+                assert wrong == ""
+            }
+        }
+    }
+}

@@ -1,0 +1,120 @@
+namespace quickjs
+
+/// What the engine asks of the program that embeds it. The engine itself has no other access to
+/// the outside world.
+pub service Host {
+    /// Output of `print` and `console.log`.
+    fn write(s: [u8])
+    /// Wall-clock time in milliseconds since 1970.
+    fn now_ms() -> f64
+    /// Monotonic time in nanoseconds, for time limits and `performance.now`.
+    fn now_ns() -> u64
+    /// Local time minus UTC, in minutes, at `ms` (UTC milliseconds since 1970).
+    fn tz_offset(ms: f64) -> i32
+    fn random_seed() -> u64
+    /// Wall-clock time in nanoseconds since 1970, for `Temporal.Now`.
+    fn wall_ns() -> i64 { 0 }
+    /// The default time zone: an identifier such as `Europe/Paris`, or an offset such as `+05:30`.
+    fn time_zone() -> str { "UTC" }
+    /// A function made with `js_new_host_function`. `id` is the number it was made with.
+    fn call(mut cx: Rt, id: u32, this: Val, args: Args) -> Val fails { Throw }
+    /// True: stop the running JavaScript. Asked now and then, together with the deadline.
+    fn interrupted() -> bool { false }
+    /// Property `key` of a host object whose class intercepts; none: the host has no such property,
+    /// and the lookup goes on with the prototype. `key` is a string, a symbol, or an integer for an
+    /// array index. Ordinary own properties of the object come first and are not asked for.
+    fn object_get(mut _cx: Rt, _o: HostObject, _key: Val) -> Option<Val> fails { Throw } { .None }
+    fn object_has(mut cx: Rt, o: HostObject, key: Val) -> bool fails { Throw } { Host.object_get(mut cx, o, key)? is .Some(_) }
+    /// False: the property is not the host's, and becomes an ordinary one.
+    fn object_set(mut _cx: Rt, _o: HostObject, _key: Val, _v: Val) -> bool fails { Throw } { false }
+    /// False: the property cannot be deleted.
+    fn object_delete(mut _cx: Rt, _o: HostObject, _key: Val) -> bool fails { Throw } { true }
+    /// The names of the host's properties: strings, symbols or array indexes. All count as enumerable.
+    fn object_keys(mut _cx: Rt, _o: HostObject) -> Vec<Val> fails { Throw } { [] }
+    /// A native function of an extension package: `id` is its full number, module 30 or above.
+    fn extension(mut cx: Rt, id: u32, this: Val, args: Args) -> Val fails { Throw }
+    /// The canonical name of module `name` imported from `base`.
+    fn module_name(base: str, name: str) -> str fails { NoModule }
+    /// The source of a module, by canonical name.
+    fn module_source(name: str) -> str fails { NoModule }
+    /// The content of a module imported with `type: "bytes"`.
+    fn module_bytes(name: str) -> Vec<u8> fails { NoModule } { std.bytes.of_str(Host.module_source(name)?) }
+    /// `import.meta.url` of a module, by canonical name.
+    fn module_url(name: str) -> str { if name.contains(":") { name.clone() } else { "file://$name" } }
+    /// For a host that finds modules with its own scripts: `module_name` with the engine. None: ask `module_name`.
+    fn module_find(mut _cx: Rt, _base: str, _name: str) -> Option<str> fails { Throw } { .None }
+    /// `module_source` with the engine, whatever the name ends in. It may run scripts, which may import the module
+    /// too. None: ask `module_source`.
+    fn module_load(mut _cx: Rt, _name: str) -> Option<str> fails { Throw } { .None }
+    /// Adds the host's own members to `import.meta`.
+    fn module_meta(mut _cx: Rt, _name: str, _meta: Val) fails { Throw } {}
+    /// Before and after modules load and run. Where scripts of several callers take turns, the host lets one at a time
+    /// through: a module that another caller still runs would count as part of a circle.
+    fn module_begin(mut _cx: Rt) fails { Throw } {}
+    fn module_end(mut _cx: Rt) {}
+    /// Blocks for `Atomics.wait` and similar.
+    fn sleep_ns(ns: u64)
+    /// Memory shared between threads: `SharedMemory.request`. 0, the default: a SharedArrayBuffer
+    /// is only shared inside its runtime.
+    fn shared(_r: SharedRequest) -> u64 { 0 }
+    /// `n` bytes of it: `SharedMemory.load`.
+    fn shared_load(_slot: u32, _at: u64, _n: u64) -> Vec<u8> { [] }
+    /// Stores bytes in it: `SharedMemory.store`.
+    fn shared_store(_slot: u32, _at: u64, _b: [u8]) {}
+}
+/// A host object, as `Host.object_get` and its companions get it.
+@derive(Copy)
+pub struct HostObject {
+    /// What `js_new_host_class` returned.
+    pub class: u32
+    /// The host's own number for it.
+    pub handle: u32
+    pub obj: Val
+}
+/// The module cannot be found or read.
+pub struct NoModule {}
+
+/// A host for code that needs nothing: no output, clocks at zero, no modules.
+pub layer Host.Null: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn random_seed() -> u64 { 1 }
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } {
+        fail cx.type_error("no such extension")
+    }
+    fn call(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } {
+        fail cx.type_error("no such host function")
+    }
+    fn module_name(_base: str, name: str) -> str fails { NoModule } { name.clone() }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn sleep_ns(_ns: u64) {}
+}
+
+priv const ZONE_DAY_MS: i64 = 86_400_000
+
+/// Days from 1970-01-01 to January 1 of year `y`, for `y` > 0.
+priv fn zone_days_from_year(y: i64) -> i64 {
+    let p = y - 1
+    p * 365 + p / 4 - p / 100 + p / 400 - 719_162
+}
+/// A time with the same zone offset as `ms` that a `Timestamp` can hold. Times after 2237 move to
+/// the year from 2210 to 2237 with the same calendar, so that daylight saving time starts and ends
+/// on the same dates.
+pub fn zone_time(ms: f64) -> f64 {
+    if ms < -9.0e12 { return -9.0e12 }
+    let first = (zone_days_from_year(2238) * ZONE_DAY_MS).to_f64()
+    if !(ms >= first) { return ms }
+    let t = std.num.min(ms, 8.7e15).to_i64()
+    let y = t / ZONE_DAY_MS * 400 / 146_097 + 1970
+    while zone_days_from_year(y) * ZONE_DAY_MS > t { y -= 1 }
+    while zone_days_from_year(y + 1) * ZONE_DAY_MS <= t { y += 1 }
+    let start = zone_days_from_year(y)
+    let len = zone_days_from_year(y + 1) - start
+    for e in 2210i64..2238 {
+        let s = zone_days_from_year(e)
+        if zone_days_from_year(e + 1) - s == len && (start - s) % 7 == 0 { return (t - (start - s) * ZONE_DAY_MS).to_f64() }
+    }
+    ms
+}

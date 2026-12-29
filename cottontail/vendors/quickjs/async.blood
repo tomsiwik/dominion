@@ -1,0 +1,258 @@
+namespace quickjs
+
+/// The hidden `AsyncFunction` constructor. Part of the promise objects' set-up.
+pub fn js_add_intrinsic_async_function(mut cx: Rt) {
+    let f = cx.realms[cx.realm].function_ctor
+    let _ = js_new_cconstructor(mut cx, CL_ASYNC_FUNCTION, "AsyncFunction", ID_FUNCTION_CONSTRUCTOR, 1, CF_CTOR_OR_FUNC, FK_ASYNC.to_i32(), f, [], JS_ASYNC_FUNCTION_PROTO_FUNCS, NEW_CTOR_NO_GLOBAL | NEW_CTOR_READONLY)
+}
+/// Async generator objects and the hidden `AsyncGeneratorFunction` constructor. The realm's
+/// `async_iterator_proto` comes first.
+pub fn js_add_intrinsic_async_generator(mut cx: Rt) {
+    let r = cx.realm
+    let p = js_new_object_proto_list(mut cx, cx.realms[r].async_iterator_proto, JS_ASYNC_GENERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_ASYNC_GENERATOR, p)
+    let _ = js_new_cconstructor(mut cx, CL_ASYNC_GENERATOR_FUNCTION, "AsyncGeneratorFunction", ID_FUNCTION_CONSTRUCTOR, 1, CF_CTOR_OR_FUNC, FK_ASYNC_GENERATOR.to_i32(), cx.realms[r].function_ctor, [], JS_ASYNC_GENERATOR_FUNCTION_PROTO_FUNCS, NEW_CTOR_NO_GLOBAL | NEW_CTOR_READONLY)
+    js_set_constructor2(mut cx, cx.class_proto(CL_ASYNC_GENERATOR_FUNCTION), p, PF_CONFIGURABLE, PF_CONFIGURABLE)
+}
+
+/// Takes the pending exception; an interrupt goes on.
+fn js_get_exception(mut cx: Rt) -> Val fails { Throw } {
+    if cx.exc_uncatchable { fail Throw {} }
+    cx.take_exc()
+}
+/// Calls a resolving function; what it throws is dropped, except an interrupt.
+fn js_call_resolving(mut cx: Rt, f: Val, v: Val) needs { Host } fails { Throw } {
+    let r = try js_call(mut cx, f, UNDEFINED, [v])
+    if r is .Err(_) { let _ = js_get_exception(mut cx)? }
+}
+/// The two functions that resume state `h` when a promise settles.
+fn js_async_function_resolve_create(mut cx: Rt, h: u32) -> (Val, Val) {
+    let p = cx.realms[cx.realm].function_proto.obj()
+    let a = js_new_object_proto_class(mut cx, p, CL_ASYNC_FUNCTION_RESOLVE)
+    let b = js_new_object_proto_class(mut cx, p, CL_ASYNC_FUNCTION_REJECT)
+    cx.objs[a.payload()].a = h
+    cx.objs[b.payload()].a = h
+    (a, b)
+}
+fn js_async_function_await(mut cx: Rt, h: u32, v: Val) needs { Host } fails { Throw } {
+    let promise = js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, v, false)?
+    let f = js_async_function_resolve_create(mut cx, h)
+    perform_promise_then(mut cx, promise, [f.0, f.1], [UNDEFINED, UNDEFINED])?
+}
+fn js_async_function_resume(mut cx: Rt, h: u32) needs { Host } fails { Throw } {
+    let r = try async_func_resume(mut cx, h)
+    js_async_function_step(mut cx, h, r)?
+}
+/// Goes on after the function was suspended, returned or threw.
+fn js_async_function_step(mut cx: Rt, h: u32, r: Result<Val, Throw>) needs { Host } fails { Throw } {
+    if r.is_err() && cx.ext.embed.leaving != 0 {
+        // It waits for a host function.
+        cx.ext.embed.leaving = 0
+        return
+    }
+    if r is .Ok(v) {
+        if cx.ext.gen.states[h].is_completed {
+            js_call_resolving(mut cx, cx.ext.gen.states[h].resolve, v)?
+            return
+        }
+        let value = async_func_take(mut cx, h)
+        let w = try js_async_function_await(mut cx, h, value)
+        if w.is_ok() { return }
+    }
+    let e = js_get_exception(mut cx)?
+    js_call_resolving(mut cx, cx.ext.gen.states[h].reject, e)?
+}
+fn js_async_function_resolve_call(mut cx: Rt, f: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    let h = cx.objs[f.payload()].a
+    let is_reject = cx.objs[f.payload()].class == CL_ASYNC_FUNCTION_REJECT
+    let m = cx.mark()
+    cx.tmp.push(mk_cell(CELL_ASYNC, h))
+    cx.ext.gen.states[h].throw_flag = is_reject
+    if is_reject { let _ = cx.throw(arg) } else { async_func_put(mut cx, h, arg) }
+    js_async_function_resume(mut cx, h)?
+    cx.release(m)
+    UNDEFINED
+}
+fn js_async_function_call_at(mut cx: Rt, f: Val, this: Val, n: u32) -> Val needs { Host } fails { Throw } {
+    let h = async_func_init(mut cx, f, this, n)
+    let c = js_new_promise_capability(mut cx, UNDEFINED)?
+    cx.ext.gen.states[h].resolve = c.1
+    cx.ext.gen.states[h].reject = c.2
+    js_async_function_resume(mut cx, h)?
+    c.0
+}
+
+/// Starts async function `f`, which need not be a function JavaScript can see; its promise.
+pub fn js_async_function_call(mut cx: Rt, f: Val, this: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let sp = cx.sp
+    let n = push_args(mut cx, args)?
+    let r = try js_async_function_call_at(mut cx, f, this, n)
+    cx.sp = sp
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+// Async generator objects: `a` is the saved frame (0 when completed), `b` the state, `vals[0]` the
+// frame's cell, and then the queue: five values for each request.
+const AGEN_SUSPENDED_START: u32 = 0
+const AGEN_SUSPENDED_YIELD: u32 = 1
+const AGEN_SUSPENDED_YIELD_STAR: u32 = 2
+const AGEN_EXECUTING: u32 = 3
+const AGEN_AWAITING_RETURN: u32 = 4
+const AGEN_COMPLETED: u32 = 5
+
+/// Values of a queued request: completion type, result, promise, resolve, reject.
+const REQ_LEN: u64 = 5
+
+fn js_async_generator_resolve_function_create(mut cx: Rt, generator: Val, is_resume_next: bool) -> (Val, Val) {
+    let k = if is_resume_next { 2 } else { 0 }
+    let a = js_new_cfunction_data(mut cx, NI_ASYNC_GENERATOR_RESOLVE, 1, k, [generator])
+    let b = js_new_cfunction_data(mut cx, NI_ASYNC_GENERATOR_RESOLVE, 1, k + 1, [generator])
+    (a, b)
+}
+fn js_async_generator_await(mut cx: Rt, o: u32, v: Val) needs { Host } fails { Throw } {
+    let promise = js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, v, false)?
+    let f = js_async_generator_resolve_function_create(mut cx, mk_obj(o), false)
+    perform_promise_then(mut cx, promise, [f.0, f.1], [UNDEFINED, UNDEFINED])?
+}
+/// Settles the promise of the first request and takes it off the queue.
+fn js_async_generator_resolve_or_reject(mut cx: Rt, o: u32, v: Val, is_reject: bool) needs { Host } fails { Throw } {
+    let f = cx.keep(cx.objs[o].vals[if is_reject { 5 } else { 4 }])
+    let n = cx.objs[o].vals.len()
+    for i in 1..n - REQ_LEN { cx.objs[o].vals[i] = cx.objs[o].vals[i + REQ_LEN] }
+    cx.objs[o].vals.truncate(n - REQ_LEN)
+    js_call_resolving(mut cx, f, v)?
+}
+fn js_async_generator_resolve(mut cx: Rt, o: u32, v: Val, done: bool) needs { Host } fails { Throw } {
+    let r = js_create_iterator_result(mut cx, v, done)
+    js_async_generator_resolve_or_reject(mut cx, o, r, false)?
+}
+fn js_async_generator_complete(mut cx: Rt, o: u32) {
+    if cx.objs[o].b != AGEN_COMPLETED {
+        cx.objs[o].b = AGEN_COMPLETED
+        cx.objs[o].a = 0
+        cx.objs[o].vals[0] = UNDEFINED
+    }
+}
+fn js_async_generator_completed_return(mut cx: Rt, o: u32, v: Val) needs { Host } fails { Throw } {
+    let p = try js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, v, false)
+    let promise = UNDEFINED
+    if p is .Ok(x) {
+        promise = x
+    } else {
+        // A throwing `constructor` property reaches the generator's caller as a rejection.
+        let e = js_get_exception(mut cx)?
+        promise = js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, e, true)?
+    }
+    let f = js_async_generator_resolve_function_create(mut cx, mk_obj(o), true)
+    perform_promise_then(mut cx, promise, [f.0, f.1], [UNDEFINED, UNDEFINED])?
+}
+fn js_async_generator_resume_next(mut cx: Rt, o: u32) needs { Host } fails { Throw } {
+    while cx.objs[o].vals.len() > 1 {
+        let completion = cx.objs[o].vals[1].as_int()
+        let result = cx.keep(cx.objs[o].vals[2])
+        let state = cx.objs[o].b
+        if state == AGEN_AWAITING_RETURN { return }
+        if state == AGEN_SUSPENDED_START && completion != GEN_MAGIC_NEXT {
+            js_async_generator_complete(mut cx, o)
+            continue
+        }
+        if state == AGEN_COMPLETED {
+            if completion == GEN_MAGIC_NEXT {
+                js_async_generator_resolve(mut cx, o, UNDEFINED, true)?
+            } else if completion == GEN_MAGIC_RETURN {
+                cx.objs[o].b = AGEN_AWAITING_RETURN
+                let r = try js_async_generator_completed_return(mut cx, o, result)
+                if r is .Err(_) { let _ = js_get_exception(mut cx)? }
+            } else {
+                js_async_generator_resolve_or_reject(mut cx, o, result, true)?
+            }
+            return
+        }
+        let h = cx.objs[o].a
+        cx.tmp.push(mk_cell(CELL_ASYNC, h))
+        // In the state "executing" an await has finished, and the caller has set the frame up.
+        if state != AGEN_EXECUTING {
+            cx.ext.gen.states[h].throw_flag = false
+            if state != AGEN_SUSPENDED_START {
+                if completion == GEN_MAGIC_THROW && state == AGEN_SUSPENDED_YIELD {
+                    let _ = cx.throw(result)
+                    cx.ext.gen.states[h].throw_flag = true
+                } else {
+                    async_func_put(mut cx, h, result)
+                    cx.ext.gen.states[h].stack.push(mk_int(completion))
+                }
+            }
+            cx.objs[o].b = AGEN_EXECUTING
+        }
+        while true {
+            let r = try async_func_resume(mut cx, h)
+            let .Ok(v) = r else {
+                let e = js_get_exception(mut cx)?
+                js_async_generator_complete(mut cx, o)
+                js_async_generator_resolve_or_reject(mut cx, o, e, true)?
+                break
+            }
+            if cx.ext.gen.states[h].is_completed {
+                js_async_generator_complete(mut cx, o)
+                js_async_generator_resolve(mut cx, o, v, true)?
+                break
+            }
+            let value = async_func_take(mut cx, h)
+            if v.as_int() != FUNC_RET_AWAIT {
+                cx.objs[o].b = if v.as_int() == FUNC_RET_YIELD_STAR { AGEN_SUSPENDED_YIELD_STAR } else { AGEN_SUSPENDED_YIELD }
+                js_async_generator_resolve(mut cx, o, value, false)?
+                break
+            }
+            let w = try js_async_generator_await(mut cx, o, value)
+            if w.is_ok() { return }
+            cx.ext.gen.states[h].throw_flag = true
+        }
+    }
+}
+/// Runs when a promise the generator waits for settles. `magic` bit 0: rejected; 2 and up: it was
+/// the value of `return()` on a completed generator.
+fn js_async_generator_resolve_function(mut cx: Rt, generator: Val, arg: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    let is_reject = (magic & 1) != 0
+    let o = generator.payload()
+    if magic >= 2 {
+        cx.objs[o].b = AGEN_COMPLETED
+        if is_reject {
+            js_async_generator_resolve_or_reject(mut cx, o, arg, true)?
+        } else {
+            js_async_generator_resolve(mut cx, o, arg, true)?
+        }
+    } else if cx.objs[o].b == AGEN_EXECUTING {
+        let h = cx.objs[o].a
+        cx.ext.gen.states[h].throw_flag = is_reject
+        if is_reject { let _ = cx.throw(arg) } else { async_func_put(mut cx, h, arg) }
+        js_async_generator_resume_next(mut cx, o)?
+    }
+    UNDEFINED
+}
+fn js_async_generator_next(mut cx: Rt, this: Val, arg: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    let c = js_new_promise_capability(mut cx, UNDEFINED)?
+    if cx.class_of(this) != CL_ASYNC_GENERATOR {
+        let _ = cx.type_error("not an AsyncGenerator object")
+        let e = cx.take_exc()
+        js_call_resolving(mut cx, c.2, e)?
+        return c.0
+    }
+    let o = this.payload()
+    let req: [Val; 5] = [mk_int(magic), arg, c.0, c.1, c.2]
+    for v in req { cx.objs[o].vals.push(v) }
+    if cx.objs[o].b != AGEN_EXECUTING { js_async_generator_resume_next(mut cx, o)? }
+    c.0
+}
+fn js_async_generator_function_call(mut cx: Rt, f: Val, this: Val, n: u32) -> Val needs { Host } fails { Throw } {
+    let h = async_func_init(mut cx, f, this, n)
+    // Up to `initial_yield`: there is no yield or await before it.
+    let _ = async_func_resume(mut cx, h)?
+    let r = js_create_from_constructor(mut cx, f, CL_ASYNC_GENERATOR)?
+    cx.objs[r.payload()].a = h
+    cx.objs[r.payload()].b = AGEN_SUSPENDED_START
+    cx.objs[r.payload()].vals.push(mk_cell(CELL_ASYNC, h))
+    r
+}

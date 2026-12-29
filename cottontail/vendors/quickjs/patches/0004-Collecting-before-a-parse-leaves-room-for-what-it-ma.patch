@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 02:30:06 +0100
+Subject: [PATCH] Collecting before a parse leaves room for what it makes
+
+Otherwise the next collection came while the new graph was in use, took the heap
+for one that is nearly all alive, and let it double.
+---
+ gc.blood | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/gc.blood b/gc.blood
+index dedbed2..5cfdde1 100644
+--- a/gc.blood
++++ b/gc.blood
+@@ -444,7 +444,12 @@ fn gc_free_obj(mut cx: Rt, h: u32) {
+ /// first when the program would be due for it in the middle, so that the garbage there is now and
+ /// the new values are not in memory together.
+ fn gc_before(mut cx: Rt, bytes: u64) {
+-    if cx.gc_stress || (cx.alloc > cx.gc_threshold / 4 && cx.alloc + bytes > cx.gc_threshold) { js_run_gc(mut cx) }
++    if cx.gc_stress { js_run_gc(mut cx) }
++    if cx.alloc + bytes <= cx.gc_threshold { return }
++    if cx.alloc > cx.gc_threshold / 4 { js_run_gc(mut cx) }
++    // Those bytes are no reason to collect while the new values are still in use: that would take
++    // the heap for one of which everything stays alive, and let it double.
++    if cx.mem_limit == 0 { cx.gc_threshold = std.num.max(cx.gc_threshold, cx.alloc + bytes + cx.gc_threshold / 4) }
+ }
+ 
+ /// Called at function entry and loop back-edges with the frame saved.

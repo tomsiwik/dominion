@@ -1,0 +1,514 @@
+// From Electrobun (https://github.com/blackboardsh/electrobun), MIT. See package/NOTICE.md.
+import type { WebviewResources } from "../proc/webviewResources.ts";
+import type { WebviewDownloadHandler } from "../proc/webviewDownloads.ts";
+import type { WebviewPolicy } from "../proc/webviewPolicy.ts";
+import { rollbackWindow, windowControls, windowRequest } from "../proc/windowNative.ts";
+import type { WindowContentLimits } from "../proc/windowDisplay.ts";
+import electrobunEventEmitter from "../events/eventEmitter.ts";
+import { BrowserView } from "./BrowserView.ts";
+import { BuildConfig } from "./BuildConfig.ts";
+import { WGPUView } from "./WGPUView.ts";
+import { windowLifeStep, type WindowLife } from "./windowLife.ts";
+import { type RPCWithTransport } from "../../../shared/rpc.ts";
+
+const buildConfig = BuildConfig.getSync();
+windowRequest.setExitOnLastWindowClosed({
+	enabled: buildConfig.runtime?.exitOnLastWindowClosed ?? true,
+});
+
+export type WindowOptionsType<T = undefined> = {
+	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
+	policy?: WebviewPolicy;
+	/** Opt into streamed subresources for a single bundled CEF document. Forces sandbox. */
+	resources?: WebviewResources;
+	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
+	onDownload?: WebviewDownloadHandler;
+	/** Storage/network partition for the window's initial BrowserView. */
+	partition?: string | null;
+	trafficLightOffset?: {
+		x: number;
+		y: number;
+	};
+	activate?: boolean;
+	title: string;
+	frame: {
+		x?: number;
+		y?: number;
+		width: number;
+		height: number;
+	};
+	url: string | null;
+	html: string | null;
+	preload: string | null;
+	viewsRoot: string | null;
+	allowedProtocols: {
+		views?: boolean;
+		appData?: boolean;
+	};
+	renderer: "native" | "cef";
+	rpc?: T;
+	styleMask?: {};
+	// titleBarStyle options:
+	// - 'default': normal titlebar with native window controls
+	// - 'hidden': no titlebar, no native window controls (for fully custom chrome)
+	// - 'hiddenInset': inset native controls on macOS; resize handles without
+	//   a system titlebar on Windows and Linux's native GTK backend
+	titleBarStyle: "hidden" | "hiddenInset" | "default";
+	// transparent: when true, window background is transparent (see-through)
+	transparent: boolean;
+	// passthrough: when true, mouse events pass through transparent regions
+	passthrough: boolean;
+	// Enables macOS system spell checking for native WKWebView content.
+	spellCheck: boolean;
+	hidden?: boolean;
+	navigationRules: string | null;
+	// Sandbox mode: when true, disables RPC and only allows event emission
+	// Use for untrusted content (remote URLs) to prevent malicious sites from
+	// accessing internal APIs, creating OOPIFs, or communicating with Bun
+	sandbox: boolean;
+};
+
+const defaultOptions: Omit<WindowOptionsType, "rpc"> = {
+	title: "Dominion",
+	frame: {
+		width: 800,
+		height: 600,
+	},
+	url: null,
+	html: null,
+	preload: null,
+	viewsRoot: null,
+	allowedProtocols: { views: true, appData: false },
+	renderer: buildConfig.defaultRenderer,
+	titleBarStyle: "default",
+	transparent: false,
+	passthrough: false,
+	spellCheck: false,
+	hidden: false,
+	navigationRules: null,
+	sandbox: false,
+};
+
+export const BrowserWindowMap: {
+	[id: number]: BrowserWindow<RPCWithTransport>;
+} = {};
+
+// Clean up JS wrapper state when a window closes. Native child cleanup is core-owned.
+electrobunEventEmitter.on("close", (event: { data: { id: number } }) => {
+	const windowId = event.data.id;
+	const closed = BrowserWindowMap[windowId];
+	if (closed) closed.state = windowLifeStep(closed.state, "close");
+	delete BrowserWindowMap[windowId];
+
+	// Clean up all webviews associated with this window
+	for (const view of BrowserView.getAll()) {
+		if (view.windowId === windowId) {
+			view.remove();
+		}
+	}
+
+	// Clean up all WGPU views associated with this window
+	const wgpuViews = WGPUView.getAll().filter(v => v.windowId === windowId);
+	for (const view of wgpuViews) {
+		try {
+			view.remove();
+		} catch (e) {
+			console.error(`Error cleaning up WGPU view ${view.id}:`, e);
+		}
+	}
+
+});
+
+export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
+	id = 0;
+	title: string = "Dominion";
+	/** Where the window is in its life. Only windowLifeStep changes it. */
+	state: WindowLife = "creating";
+	url: string | null = null;
+	html: string | null = null;
+	preload: string | null = null;
+	viewsRoot: string | null = null;
+	allowedProtocols: { views: boolean; appData: boolean } = {
+		views: true,
+		appData: false,
+	};
+	renderer: "native" | "cef" = "native";
+	transparent: boolean = false;
+	passthrough: boolean = false;
+	spellCheck: boolean = false;
+	hidden: boolean = false;
+	trafficLightOffset: { x: number; y: number } = { x: 0, y: 0 };
+	navigationRules: string | null = null;
+	// Sandbox mode disables RPC and only allows event emission (for untrusted content)
+	sandbox: boolean = false;
+	frame: {
+		x: number;
+		y: number;
+		width: number;
+		height: number;
+	} = {
+		x: 0,
+		y: 0,
+		width: 800,
+		height: 600,
+	};
+	// todo (yoav): make this an array of ids or something
+	webviewId!: number;
+
+	get ptr(): number | null {
+		return windowRequest.getWindowPointer({ winId: this.id });
+	}
+
+	constructor(options: Partial<WindowOptionsType<T>> = defaultOptions) {
+		this.title = options.title || "New Window";
+		const centered = options.frame?.x === undefined || options.frame?.y === undefined;
+		this.frame = options.frame
+			? {
+				x: options.frame.x ?? 0,
+				y: options.frame.y ?? 0,
+				width: options.frame.width,
+				height: options.frame.height,
+			}
+			: { x: 0, y: 0, width: defaultOptions.frame.width, height: defaultOptions.frame.height };
+		this.url = options.url || null;
+		this.html = options.html || null;
+		this.preload = options.preload || null;
+		this.viewsRoot = options.viewsRoot || null;
+		this.allowedProtocols = {
+			views: options.allowedProtocols?.views ?? true,
+			appData: options.allowedProtocols?.appData ?? false,
+		};
+		this.renderer = options.renderer || defaultOptions.renderer;
+		this.transparent = options.transparent ?? false;
+		this.passthrough = options.passthrough ?? false;
+		this.spellCheck = options.spellCheck ?? false;
+		this.hidden = options.hidden ?? false;
+		this.trafficLightOffset = {
+			x: options.trafficLightOffset?.x ?? 0,
+			y: options.trafficLightOffset?.y ?? 0,
+		};
+		this.navigationRules = options.navigationRules || null;
+		this.sandbox = options.sandbox ?? false;
+
+		this.init(options, centered);
+		this.state = windowLifeStep(this.state, "ready");
+	}
+
+	init(
+		{
+			rpc,
+			policy,
+			resources,
+			onDownload,
+			partition,
+			sandbox,
+			styleMask,
+			titleBarStyle,
+			transparent,
+			hidden,
+			activate,
+		}: Partial<WindowOptionsType<T>>,
+		centered: boolean,
+	) {
+		const strict = policy !== undefined || resources !== undefined;
+		if (strict) this.sandbox = true;
+		const windowId = windowRequest.createWindow({
+			title: this.title,
+			url: !strict && onDownload === undefined ? this.url || "" : "",
+			frame: {
+				width: this.frame.width,
+				height: this.frame.height,
+				x: this.frame.x,
+				y: this.frame.y,
+			},
+			styleMask: {
+				Borderless: false,
+				Titled: true,
+				Closable: true,
+				Miniaturizable: true,
+				Resizable: true,
+				UnifiedTitleAndToolbar: false,
+				FullScreen: false,
+				FullSizeContentView: false,
+				UtilityWindow: false,
+				DocModalWindow: false,
+				NonactivatingPanel: false,
+				HUDWindow: false,
+				...(styleMask || {}),
+				// hiddenInset: transparent titlebar with inset native controls
+				...(titleBarStyle === "hiddenInset"
+					? {
+							Titled: true,
+							FullSizeContentView: true,
+						}
+					: {}),
+				// hidden: no titlebar, no native controls (for fully custom chrome)
+				...(titleBarStyle === "hidden"
+					? {
+							Titled: false,
+							FullSizeContentView: true,
+						}
+					: {}),
+			},
+			titleBarStyle: titleBarStyle || "default",
+			transparent: transparent ?? false,
+			hidden: hidden ?? false,
+			activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
+			centered,
+			trafficLightOffset: this.trafficLightOffset,
+		});
+
+		if (!windowId) {
+			this.state = windowLifeStep(this.state, "failed");
+			throw "Failed to create window";
+		}
+
+		this.id = windowId as number;
+		if (centered) {
+			this.frame = windowRequest.getWindowFrame({ winId: this.id });
+		}
+
+		BrowserWindowMap[this.id] = this;
+
+		// todo (yoav): user should be able to override this and pass in their
+		// own webview instance, or instances for attaching to the window.
+		const viewOptions = {
+			// TODO: decide whether we want to keep sending url/html
+			// here, if we're manually calling loadURL/loadHTML below
+			// then we can remove it from the api here
+			url: this.url,
+			html: this.html,
+			preload: this.preload,
+			viewsRoot: this.viewsRoot,
+			allowedProtocols: this.allowedProtocols,
+			// frame: this.frame,
+			renderer: this.renderer,
+			frame: {
+				x: 0,
+				y: 0,
+				width: this.frame.width,
+				height: this.frame.height,
+			},
+			...(rpc === undefined ? {} : { rpc }),
+			// todo: we need to send the window here and attach it in one go
+			// then the view creation code in objc can toggle between offscreen
+			// or on screen views depending on if windowId is null
+			// does this mean browserView needs to track the windowId or handle it ephemerally?
+			windowId: this.id,
+			navigationRules: this.navigationRules,
+			sandbox: strict ? sandbox ?? true : this.sandbox,
+			...(resources === undefined ? {} : { resources }),
+			...(policy === undefined ? {} : { policy }),
+			...(onDownload === undefined ? {} : { onDownload }),
+			partition: partition ?? null,
+			startPassthrough: this.passthrough,
+			spellCheck: this.spellCheck,
+		};
+
+		try {
+			this.webviewId = new BrowserView(viewOptions).id;
+		} catch (error) {
+			this.state = windowLifeStep(this.state, "failed");
+			delete BrowserWindowMap[this.id];
+			rollbackWindow(this.id);
+			throw error;
+		}
+	}
+
+	get webview() {
+		// todo (yoav): we don't want this to be undefined, so maybe we should just
+		// link directly to the browserview object instead of a getter
+		return BrowserView.getById(this.webviewId) as BrowserView<T>;
+	}
+
+	static getById(id: number) {
+		return BrowserWindowMap[id];
+	}
+
+	setTitle(title: string) {
+		this.title = title;
+		return windowRequest.setTitle({ winId: this.id, title });
+	}
+
+	/**
+	 * Toggles macOS system spell checking for this window's native WKWebView.
+	 * Returns false when the current renderer/platform does not support it.
+	 */
+	setSpellCheck(enabled: boolean): boolean {
+		this.spellCheck = enabled;
+		return this.webview?.setSpellCheck(enabled) ?? false;
+	}
+
+	close() {
+		return windowRequest.closeWindow({ winId: this.id });
+	}
+
+	requestClose() {
+		return windowRequest.requestWindowClose({ winId: this.id });
+	}
+
+	activate() {
+		return windowRequest.activateWindow({ winId: this.id });
+	}
+
+	focus() {
+		console.log(
+			"[dominion] BrowserWindow.focus() is deprecated. Use window.activate() instead.",
+		);
+		return this.activate();
+	}
+
+	show() {
+		return windowRequest.showWindow({ winId: this.id, activate: true });
+	}
+
+	showInactive() {
+		return windowRequest.showWindow({ winId: this.id, activate: false });
+	}
+
+	hide() {
+		return windowRequest.hideWindow({ winId: this.id });
+	}
+
+	isVisible(): boolean {
+		return windowRequest.isWindowVisible({ winId: this.id });
+	}
+
+	minimize() {
+		return windowRequest.minimizeWindow({ winId: this.id });
+	}
+
+	unminimize() {
+		return windowRequest.restoreWindow({ winId: this.id });
+	}
+
+	isMinimized(): boolean {
+		return windowRequest.isWindowMinimized({ winId: this.id });
+	}
+
+	maximize() {
+		return windowRequest.maximizeWindow({ winId: this.id });
+	}
+
+	unmaximize() {
+		return windowRequest.unmaximizeWindow({ winId: this.id });
+	}
+
+	isMaximized(): boolean {
+		return windowRequest.isWindowMaximized({ winId: this.id });
+	}
+
+	setFullScreen(fullScreen: boolean) {
+		return windowRequest.setWindowFullScreen({ winId: this.id, fullScreen });
+	}
+
+	isFullScreen(): boolean {
+		return windowRequest.isWindowFullScreen({ winId: this.id });
+	}
+
+	setAlwaysOnTop(alwaysOnTop: boolean) {
+		return windowRequest.setWindowAlwaysOnTop({ winId: this.id, alwaysOnTop });
+	}
+
+	isAlwaysOnTop(): boolean {
+		return windowRequest.isWindowAlwaysOnTop({ winId: this.id });
+	}
+	
+	setVisibleOnAllWorkspaces(visibleOnAllWorkspaces: boolean) {
+		return windowRequest.setWindowVisibleOnAllWorkspaces({ winId: this.id, visibleOnAllWorkspaces });
+	}
+	
+	isVisibleOnAllWorkspaces(): boolean {
+		return windowRequest.isWindowVisibleOnAllWorkspaces({ winId: this.id });
+	}
+
+	setPosition(x: number, y: number) {
+		this.frame.x = x;
+		this.frame.y = y;
+		return windowRequest.setWindowPosition({ winId: this.id, x, y });
+	}
+
+	center() {
+		windowRequest.centerWindow({ winId: this.id });
+		this.frame = windowRequest.getWindowFrame({ winId: this.id });
+	}
+
+	setWindowButtonPosition(x: number, y: number) {
+		return windowRequest.setWindowButtonPosition({ winId: this.id, x, y });
+	}
+
+	getWindowButtonPosition(): { x: number; y: number } {
+		return windowRequest.getWindowButtonPosition({ winId: this.id });
+	}
+
+	/** Replace all limits in logical units. Omitted or zero dimensions clear that limit. */
+	setContentLimits(limits: WindowContentLimits = {}) {
+		windowControls.setContentLimits(this.id, limits);
+	}
+
+	setResizable(enabled: boolean) {
+		windowControls.setResizable(this.id, enabled);
+	}
+
+	/** Attach to a browser or GPU window, or pass null to detach. */
+	setParent(parent: { readonly id: number } | null, modal = false) {
+		windowControls.setParent(this.id, parent, modal);
+	}
+
+	setSize(width: number, height: number) {
+		this.frame.width = width;
+		this.frame.height = height;
+		return windowRequest.setWindowSize({ winId: this.id, width, height });
+	}
+
+	setFrame(x: number, y: number, width: number, height: number) {
+		this.frame = { x, y, width, height };
+		return windowRequest.setWindowFrame({ winId: this.id, x, y, width, height });
+	}
+
+	getFrame(): { x: number; y: number; width: number; height: number } {
+		const frame = windowRequest.getWindowFrame({ winId: this.id });
+		// Update internal state
+		this.frame = frame;
+		return frame;
+	}
+
+	/** Content area in window-local logical units, or null if unavailable. */
+	getContentBounds(): { x: number; y: number; width: number; height: number } | null {
+		const { width, height } = windowRequest.getWindowContentSize({ winId: this.id });
+		return width > 0 && height > 0 ? { x: 0, y: 0, width, height } : null;
+	}
+
+	getPosition(): { x: number; y: number } {
+		const frame = this.getFrame();
+		return { x: frame.x, y: frame.y };
+	}
+
+	getSize(): { width: number; height: number } {
+		const frame = this.getFrame();
+		return { width: frame.width, height: frame.height };
+	}
+
+	/**
+	 * Set the page zoom level for the window's webview (WebKit only).
+	 * @param zoomLevel - The zoom level (1.0 = 100%, 1.5 = 150%, etc.)
+	 */
+	setPageZoom(zoomLevel: number) {
+		this.webview?.setPageZoom(zoomLevel);
+	}
+
+	/**
+	 * Get the current page zoom level for the window's webview.
+	 * @returns The current zoom level (1.0 = 100%)
+	 */
+	getPageZoom(): number {
+		return this.webview?.getPageZoom() ?? 1.0;
+	}
+
+	// todo (yoav): move this to a class that also has off, append, prepend, etc.
+	// name should only allow browserWindow events
+	on(name: string, handler: (event: unknown) => void) {
+		const specificName = `${name}-${this.id}`;
+		electrobunEventEmitter.on(specificName, handler);
+	}
+}

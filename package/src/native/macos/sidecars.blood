@@ -1,0 +1,175 @@
+/// Child programs through NSTask, with non-blocking pipes.
+/// A child is ended when it's released and when the app quits. If the app is killed, the bundle's helper program ends its children.
+namespace platform_mac
+
+pub extern service TaskSys {
+    @objc_class("NSTask") fn task_class() -> Class
+    @objc_class("NSPipe") fn pipe_class() -> Class
+    @objc_class("NSURL") fn file_url_class() -> Class
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Class
+    @objc("fileURLWithPath:") fn file_url(c: Class, path: Id) -> Id
+    @objc("setExecutableURL:") fn set_program(t: Id, url: Id)
+    @objc("setCurrentDirectoryURL:") fn set_folder(t: Id, url: Id)
+    @objc("setArguments:") fn set_arguments(t: Id, list: Id)
+    @objc("setEnvironment:") fn set_variables(t: Id, map: Id)
+    @objc("setObject:forKey:") fn put(map: Id, value: Id, key: Id)
+    @objc("setStandardInput:") fn set_input(t: Id, pipe: Id)
+    @objc("setStandardOutput:") fn set_output(t: Id, pipe: Id)
+    @objc("setStandardError:") fn set_error(t: Id, pipe: Id)
+    @objc("fileHandleForReading") fn reading(pipe: Id) -> Id
+    @objc("fileHandleForWriting") fn writing(pipe: Id) -> Id
+    @objc_class("NSFileHandle") fn handle_class() -> Class
+    @objc("fileHandleWithNullDevice") fn nothing(c: Class) -> Id
+    @objc("closeFile") fn close_file(handle: Id)
+    @objc("fileDescriptor") fn descriptor(handle: Id) -> i32
+    @objc("launchAndReturnError:") fn launch(t: Id, error: Option<Id>) -> bool
+    @objc("processIdentifier") fn process(t: Id) -> i32
+    @objc("isRunning") fn running(t: Id) -> bool
+    @objc("terminationStatus") fn end_status(t: Id) -> i32
+    @objc("terminationReason") fn end_reason(t: Id) -> i64
+}
+
+@derive(Copy)
+struct ChildTask { id: u64, task: Id, input: Id, output: Id, error: Id, input_open: bool, watcher: Option<Id> = .None }
+
+pub struct ChildTable { priv list: Vec<ChildTask> = [], priv last: u64 = 0 }
+
+priv fn child_of(st: view std.sync.Mutex<ChildTable>, id: u64) -> Option<ChildTask> {
+    st.with { s =>
+        let found: Option<ChildTask> = .None
+        for c in s.list { if c.id == id { found = .Some(c) } }
+        found
+    }
+}
+
+/// F_SETNOSIGPIPE: a write to a child that is gone fails instead of ending the app.
+const NO_SIGPIPE: i32 = 73
+
+pub layer Sidecars(st: view std.sync.Mutex<ChildTable>): platform.Sidecars needs { Rt, TaskSys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn manifest(resources: str) -> Option<str> {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$resources/sidecars/sidecars.json", 1048576) ?? return .None
+        .Some(std.text.from_utf8_slice(raw) ?? return .None)
+    }
+    fn regular(root: str, path: str) -> bool {
+        let at = root.clone()
+        let parts = path.split("/")
+        for i in 0u64..parts.len() {
+            at.push("/${parts[i]}")
+            let st = std.sys.Fs.stat(at) ?? return false
+            if st.kind != (if i + 1 == parts.len() { std.sys.FileKind.File } else { std.sys.FileKind.Dir }) { return false }
+        }
+        true
+    }
+    fn start(program: str, args: Vec<str>, vars: Vec<str>, folder: str) -> Option<u64> {
+        let t = Rt.new_of(TaskSys.task_class())
+        let list = Rt.new_of(Rt.array_class())
+        for a in args { Rt.array_add(list, nsstring(a)) }
+        let map = Rt.new_of(TaskSys.dictionary_class())
+        for v in vars { let eq = v.find("=") ?? continue; TaskSys.put(map, nsstring(v[eq + 1..v.len()]), nsstring(v[0..eq])) }
+        TaskSys.set_program(t, TaskSys.file_url(TaskSys.file_url_class(), nsstring(program)))
+        TaskSys.set_folder(t, TaskSys.file_url(TaskSys.file_url_class(), nsstring(folder)))
+        TaskSys.set_arguments(t, list)
+        TaskSys.set_variables(t, map)
+        let (i, o, e) = (Rt.new_of(TaskSys.pipe_class()), Rt.new_of(TaskSys.pipe_class()), Rt.new_of(TaskSys.pipe_class()))
+        TaskSys.set_input(t, i)
+        TaskSys.set_output(t, o)
+        TaskSys.set_error(t, e)
+        Rt.release(list)
+        Rt.release(map)
+        let child = ChildTask { id: 0, task: t, input: Rt.retain(TaskSys.writing(i)), output: Rt.retain(TaskSys.reading(o)), error: Rt.retain(TaskSys.reading(e)), input_open: true }
+        Rt.release(i)
+        Rt.release(o)
+        Rt.release(e)
+        if !TaskSys.launch(t, .None) { forget_child(child); return .None }
+        for h in [child.input, child.output, child.error] { let _ = try std.os.fcntl_nonblocking(TaskSys.descriptor(h), true) }
+        let _ = try std.os.Libc.fcntl(TaskSys.descriptor(child.input), NO_SIGPIPE, 1)
+        let watcher = watch_child(TaskSys.process(t))
+        .Some(st.with { mut s => s.last = s.last + 1; s.list.push(ChildTask { id: s.last, watcher, ..child }); s.last })
+    }
+    fn read(id: u64, output: u64, max: u64) -> platform.Pipe {
+        let .Some(c) = child_of(st, id) else { return .Closed }
+        let into = Vec.filled<u8>(max, 0)
+        let n = try { std.os.Libc.read(TaskSys.descriptor(if output == 1 { c.output } else { c.error }), mut into)? } catch { e => if e.code == std.os.EAGAIN || e.code == 4 { return .Pending } else { return .Closed } }
+        if n <= 0 { .Closed } else { .Data(into.slice(0, n.to_u64())) }
+    }
+    fn write(id: u64, data: [u8]) -> Option<u64> {
+        let .Some(c) = child_of(st, id) else { return .None }
+        if !c.input_open { return .None }
+        let n = try { std.os.Libc.write(TaskSys.descriptor(c.input), data)? } catch { e => if e.code == std.os.EAGAIN || e.code == 4 { return .Some(0) } else { return .None } }
+        .Some(n.to_u64())
+    }
+    fn ready(id: u64, stream: u64, timeout_ms: u64) -> bool {
+        let .Some(c) = child_of(st, id) else { return true }
+        if stream == 0 && !c.input_open { return true }
+        let wait = std.os.poll_batch(TaskSys.descriptor(match stream { 0 => c.input, 1 => c.output, _ => c.error }), if stream == 0 { std.os.POLLOUT } else { std.os.POLLIN })
+        // A closed stream counts too: the next read or write says so.
+        let n = try std.os.Libc.poll(mut wait, std.ffi.CNfds.from_u64(1), timeout_ms.to_i32())
+        match n { .Ok(count) => count > 0, .Err(_) => false }
+    }
+    fn close_input(id: u64) {
+        let .Some(c) = child_of(st, id) else { return }
+        if c.input_open { TaskSys.close_file(c.input) }
+        st.with { mut s => for x in mut s.list { if x.id == id { x.input_open = false } } }
+    }
+    fn ended(id: u64, timeout_ms: u64) -> Option<platform.SidecarEnd> {
+        let .Some(c) = child_of(st, id) else { return .Some(.Unknown) }
+        let left = timeout_ms
+        while TaskSys.running(c.task) {
+            if left == 0 { return .None }
+            std.sys.Clock.sleep(std.time.millis(1))
+            left = left - 1
+        }
+        let code = TaskSys.end_status(c.task).to_u64()
+        .Some(if TaskSys.end_reason(c.task) == 1 { platform.SidecarEnd.Exited { code } } else { platform.SidecarEnd.Signal { number: code } })
+    }
+    fn kill(id: u64) {
+        let .Some(c) = child_of(st, id) else { return }
+        // NSTask reaps the child itself, so while it says "running" the number can't belong to another program.
+        if TaskSys.running(c.task) { let _ = try std.sys.Process.kill(TaskSys.process(c.task).to_u64(), 9) }
+    }
+    fn release(id: u64) {
+        let .Some(c) = child_of(st, id) else { return }
+        if TaskSys.running(c.task) { let _ = try std.sys.Process.kill(TaskSys.process(c.task).to_u64(), 9) }
+        st.with { mut s => s.list = s.list.filter { x => x.id != id } }
+        forget_child(c)
+    }
+}
+
+priv fn forget_child(c: ChildTask) needs { Rt } {
+    for o in [c.input, c.output, c.error, c.task] { Rt.release(o) }
+    if c.watcher is .Some(w) { Rt.release(w) }
+}
+
+/// The helper program beside this one. None outside a bundle.
+priv fn helper_path() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let me = std.sys.Process.self_path() ?? return .None
+    let path = "${std.path.parent(me) ?? return .None}/dominion-helper"
+    if std.sys.Fs.exists(path) ?? false { .Some(path) } else { .None }
+}
+
+/// Starts the helper that ends `child` if this app ends first. It ends by itself with the child.
+priv fn watch_child(child: i32) -> Option<Id> needs { Rt, TaskSys, std.sys.Process, std.sys.Fs } {
+    let program = helper_path() ?? return .None
+    let t = helper_task(program, ["watch", "${std.sys.Process.pid()}", "$child"], [])
+    let nothing = TaskSys.nothing(TaskSys.handle_class())
+    TaskSys.set_output(t, nothing)
+    if TaskSys.launch(t, .None) { .Some(t) } else { Rt.release(t); .None }
+}
+
+/// The helper gets only the variables in `vars`, and nothing on its input.
+priv fn helper_task(program: str, args: Vec<str>, vars: Vec<(str, str)>) -> Id needs { Rt, TaskSys } {
+    let t = Rt.new_of(TaskSys.task_class())
+    let list = Rt.new_of(Rt.array_class())
+    for a in args { Rt.array_add(list, nsstring(a)) }
+    let map = Rt.new_of(TaskSys.dictionary_class())
+    for (name, value) in vars { TaskSys.put(map, nsstring(value), nsstring(name)) }
+    TaskSys.set_program(t, TaskSys.file_url(TaskSys.file_url_class(), nsstring(program)))
+    TaskSys.set_arguments(t, list)
+    TaskSys.set_variables(t, map)
+    let nothing = TaskSys.nothing(TaskSys.handle_class())
+    TaskSys.set_input(t, nothing)
+    TaskSys.set_error(t, nothing)
+    Rt.release(list)
+    Rt.release(map)
+    t
+}

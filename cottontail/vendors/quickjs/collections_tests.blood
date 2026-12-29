@@ -1,0 +1,64 @@
+namespace quickjs
+
+/// Helpers in the test programs: `log` collects lines, `tr` calls a function and returns its result
+/// or error as text, `spy` makes a proxy that logs every operation, `it` an iterator that does.
+priv const COLLECTIONS_PRELUDE: str = """
+var L = []; var log = function(...a) { L.push(a.map(String).join(" ")) };
+var tr = function(f) { try { return String(f()) } catch (e) { return e.name + ": " + e.message } };
+var J = JSON.stringify;
+var spy = function(o, tag) { return new Proxy(o, new Proxy({}, { get(t, k) { return function(t, p, ...r) { log(tag, k, typeof p === "object" || typeof p === "function" ? "-" : String(p)); return Reflect[k](t, p, ...r) } } })) };
+var it = function(n, tag) { var i = 0; return { [Symbol.iterator]() { return this }, next() { log(tag, "next", i); return i < n ? { value: { i: i++ }, done: false } : { value: undefined, done: true } }, return(v) { log(tag, "return"); return {} } } };
+"""
+
+/// Runs `src` after the helpers, as a function; its result is the log.
+pub fn run_collections_program(src: str, stress: bool) -> str {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    cx.gc_stress = stress
+    provide { Host.Null } {
+        try {
+            let v = js_eval(mut cx, "$COLLECTIONS_PRELUDE(function() {\n$src\nreturn L.join('\\n')})()", "<test>", EVAL_TYPE_GLOBAL)?
+            let s = js_to_string(mut cx, v)?
+            cx.text(s)
+        } catch {
+            Throw {} => {
+                let e = cx.take_exc()
+                let s = js_to_string(mut cx, e) ?? cx.empty()
+                "error: ${cx.text(s)}"
+            }
+        }
+    }
+}
+pub fn same_as_c(src: str, want: str) {
+    for stress in [false, true] {
+        let r = run_collections_program(src, stress)
+        if r != want { let _ = dbg("$src\nstress $stress\n GOT $r\nWANT $want") }
+        assert r == want
+    }
+}
+/// Runs the programs one after the other in one context, with a collection and then the pending
+/// jobs after each. The result is the log.
+pub fn run_with_gc(srcs: [str]) -> str {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    provide { Host.Null } {
+        try {
+            let _ = js_eval(mut cx, "$COLLECTIONS_PRELUDE", "<test>", EVAL_TYPE_GLOBAL)?
+            for src in srcs {
+                let m = cx.mark()
+                let _ = js_eval(mut cx, src, "<test>", EVAL_TYPE_GLOBAL)?
+                cx.release(m)
+                js_run_gc(mut cx)
+                while js_execute_pending_job(mut cx)? {}
+            }
+            let v = js_eval(mut cx, "L.join('; ')", "<test>", EVAL_TYPE_GLOBAL)?
+            cx.text(v)
+        } catch {
+            Throw {} => {
+                let e = cx.take_exc()
+                let s = js_to_string(mut cx, e) ?? cx.empty()
+                "error: ${cx.text(s)}"
+            }
+        }
+    }
+}

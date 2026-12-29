@@ -1,0 +1,258 @@
+/// The clipboard, and the page's own idea of what is selected.
+namespace ui_view
+
+/// What is left to do after the page has heard about a copy, cut or paste and its changes are in. The number is the field's id.
+pub enum Step { Copy, Cut, Erase(u64), Paste(u64, str), Insert(u64, str) }
+
+/// Whether text inside element n is left out of selections. A button's label is, whatever is around it.
+fn no_pick(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    if style_of(t, ss, n).no_select { return true }
+    let k = n
+    while t.nodes[k].parent != 0u32 {
+        k = t.nodes[k].parent.to_u64() - 1
+        if t.nodes[k].role == "button" && style_of(t, ss, k).no_select { return true }
+    }
+    false
+}
+fn no_pick_text(t: Tree, ss: Vec<Style>, text: u64) -> bool { t.nodes[text].parent == 0u32 || no_pick(t, ss, t.nodes[text].parent.to_u64() - 1) }
+
+// ---- Offsets: bytes of the text as it shows here, UTF-16 units of the text as it was sent in the contract ----
+
+/// The place in `raw` after shown byte j, when i is the place before it.
+priv fn past(raw: Vec<u8>, txt: Vec<u8>, j: u64, end: u64, from: u64, keep: bool) -> u64 {
+    let i = from
+    if txt[j] != 32u8 {
+        while i < raw.len() && raw[i] != txt[j] { i += 1 }
+        return i + 1
+    }
+    if keep { while i < raw.len() && raw[i] == 10u8 { i += 1 } }
+    // A tab shows as several spaces.
+    if i < raw.len() && raw[i] == 9u8 && keep && j + 1 < end && txt[j + 1] == 32u8 { return i }
+    i + 1
+}
+priv fn units_in(raw: Vec<u8>, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..(if to < raw.len() { to } else { raw.len() }) { if raw[i] & 0xc0u8 != 0x80u8 { n += if raw[i] >= 0xf0u8 { 2 } else { 1 } } }
+    n
+}
+
+/// The container of a text, and the text's bytes in it.
+priv fn shown_as(t: Tree, runs: Vec<Run>, n: u64) -> Option<(u64, u64, u64)> {
+    let found: Option<(u64, u64, u64)> = .None
+    for r in runs {
+        for i in r.from..r.to {
+            let it = t.nodes[r.c].items[i]
+            if it.node.to_u64() != n || !shown(it.k) { continue }
+            found = .Some((r.c, if found is .Some(f) { f.1 } else { it.a.to_u64() }, it.b.to_u64()))
+        }
+        if found is .Some(_) { break }
+    }
+    found
+}
+priv fn keeps(t: Tree, ss: Vec<Style>, n: u64) -> bool { t.nodes[n].parent != 0u32 && style_of(t, ss, t.nodes[n].parent.to_u64() - 1).keep_ws }
+
+priv fn Page.to_units(p: Page, runs: Vec<Run>, s: Spot) -> u64 {
+    let .Some(n) = p.t.slot(s.node) else { return 0 }
+    let n = n.to_u64()
+    let .Some((c, base, end)) = shown_as(p.t, runs, n) else { return 0 }
+    let i: u64 = 0
+    let to = if base + s.at.to_u64() < end { base + s.at.to_u64() } else { end }
+    let keep = keeps(p.t, p.styles, n)
+    for j in base..to { i = past(p.t.nodes[n].text, p.t.nodes[c].txt, j, end, i, keep) }
+    units_in(p.t.nodes[n].text, i)
+}
+
+priv fn Page.from_units(p: Page, runs: Vec<Run>, id: u64, units: u64) -> Option<Spot> {
+    let .Some(n) = p.t.slot(id) else { return .None }
+    let n = n.to_u64()
+    if p.t.nodes[n].kind != .Text { return .None }
+    let .Some((c, base, end)) = shown_as(p.t, runs, n) else { return .None }
+    let (i, j) = (0u64, base)
+    let keep = keeps(p.t, p.styles, n)
+    while j < end {
+        let k = past(p.t.nodes[n].text, p.t.nodes[c].txt, j, end, i, keep)
+        if units_in(p.t.nodes[n].text, k) > units || k == i && units_in(p.t.nodes[n].text, i) >= units { break }
+        i = k
+        j += 1
+    }
+    // Not into the middle of a character.
+    while j > base && j < end && p.t.nodes[c].txt[j] & 0xc0u8 == 0x80u8 { j -= 1 }
+    .Some(Spot { node: id, at: (j - base).to_u32() })
+}
+
+/// The spot itself, or the nearest text that can be selected, going forward or back.
+priv fn Page.allowed(p: Page, runs: Vec<Run>, s: Spot, forward: bool) -> Option<Spot> {
+    let .Some(n) = p.t.slot(s.node) else { return .None }
+    if !no_pick_text(p.t, p.styles, n.to_u64()) { return .Some(s) }
+    let met = false
+    let last: Option<Spot> = .None
+    let seen = 0xffffffffu32
+    for r in runs {
+        for i in r.from..r.to {
+            let it = p.t.nodes[r.c].items[i]
+            if !shown(it.k) || it.node == seen { continue }
+            seen = it.node
+            if it.node == n { if !forward { return last }; met = true; continue }
+            if no_pick_text(p.t, p.styles, it.node.to_u64()) || met != forward { continue }
+            let .Some((_, base, end)) = shown_as(p.t, runs, it.node.to_u64()) else { continue }
+            last = .Some(Spot { node: p.t.nodes[it.node.to_u64()].id, at: if forward { 0u32 } else { (end - base).to_u32() } })
+            if forward { return last }
+        }
+    }
+    .None
+}
+
+/// The `select` message for what is selected now.
+priv fn Page.saying(p: Page) -> str {
+    let none = "{\"k\":\"select\"}"
+    let .Some(pick) = p.pick else { return none }
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let (.Some(x), .Some(y)) = (place_of(p.t, runs, pick.a), place_of(p.t, runs, pick.b)) else { return none }
+    let back = before(y, x)
+    let (.Some(a), .Some(b)) = (p.allowed(runs, pick.a, !back), p.allowed(runs, pick.b, back || pick.a == pick.b)) else { return none }
+    "{\"k\":\"select\",\"a\":[${a.node},${p.to_units(runs, a)}],\"b\":[${b.node},${p.to_units(runs, b)}]}"
+}
+
+/// Tells the page when the user selected something else.
+fn Page.tell(mut p: Page) -> Vec<Send> needs { Native } {
+    p.settle()
+    let now = p.saying()
+    if now == p.said { return [] }
+    p.said = now.clone()
+    [Send { json: now }]
+}
+
+/// Does what a `pick` op asked for, once there is a layout. The page knows already, so it hears nothing.
+fn Page.take_pick(mut p: Page) {
+    let .Some(q) = p.asked else { return }
+    p.asked = .None
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let to: Option<Pick> = if p.from_units(runs, q[0], q[1]) is .Some(a) && p.from_units(runs, q[2], q[3]) is .Some(b) { .Some(Pick { a, b }) } else { .None }
+    p.press = p.press.after(.Lost)
+    p.set_pick(to)
+    p.said = p.saying()
+}
+
+// ---- Copy, cut and paste ----
+
+/// The field with the focus, when its text can be changed.
+priv fn Page.editing(p: Page) -> Option<u64> {
+    let .Some(n) = p.t.slot(p.focus) else { return .None }
+    let n = n.to_u64()
+    if p.t.nodes[n].kind != .Input && p.t.nodes[n].kind != .Area || p.t.nodes[n].read_only || p.t.nodes[n].disabled { return .None }
+    .Some(p.focus)
+}
+
+priv fn clip_event(id: u64, kind: str, text: Option<str>, how: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"k\":\"ui\",\"id\":$id,\"t\":\"$kind\"")
+    if text is .Some(v) { b.push_str(",\"v\":"); std.json.push_str(mut b, v) }
+    if how != "" { b.push_str(",\"how\":\"$how\"") }
+    b.push_byte(125u8)
+    b.into_str_lossy()
+}
+
+/// Command-C, X or V, or the same from the Edit menu: the page hears of it first. Nothing else leads here.
+fn Page.clip(mut p: Page, key: str) -> Vec<Send> needs { Native } {
+    let to = if p.t.slot(p.focus) is .Some(_) { p.focus } else { p.t.nodes[p.t.root.to_u64()].id }
+    if key == "v" {
+        let size: u64 = 0
+        // The clipboard is read here and nowhere else, so what the page sees is what goes in.
+        let found = Board.board_read(p.win, mut size)
+        if found == 0i32 { return [] }
+        let text: Vec<u8> = Vec.filled(size, 0u8)
+        if size > 0 { Board.board_text(mut text.view_of_mut()) }
+        let field = p.editing()
+        // Password managers mark what others shouldn't see.
+        if found == 2i32 && field is .None { return [] }
+        let text = std.bytes.Bytes.from_vec(move text).into_str_lossy()
+        return [Send { json: clip_event(to, "paste", .Some(text.clone()), ""), act: if field is .Some(id) { .Wait(.Paste(id, text)) } else { .None } }]
+    }
+    if p.t.slot(p.focus) is .Some(n) && p.t.nodes[n.to_u64()].password { return [] }
+    let copy = key == "c"
+    [Send { json: clip_event(to, if copy { "copy" } else { "cut" }, .None, ""), act: .Wait(if copy { .Copy } else { .Cut }), gesture: true }]
+}
+
+/// What the field with the focus has selected, or the page.
+priv fn Page.chosen(mut p: Page) -> Vec<u8> needs { Native } {
+    let field = p.t.slot(p.focus) is .Some(n) && (p.t.nodes[n.to_u64()].kind == .Input || p.t.nodes[n.to_u64()].kind == .Area)
+    if !field { p.settle(); return p.picked() }
+    let text: Vec<u8> = Vec.filled(Field.field_picked(p.win), 0u8)
+    if !text.is_empty() { Board.board_text(mut text.view_of_mut()) }
+    text
+}
+
+/// What a step came to, once the page had let its event pass: nothing more, text taken from a field, or text that fits one.
+pub enum Clipped { Nothing, Took(u64), Fits(str) }
+
+/// Every way from one step to the next. None is the end: nothing more is asked or done.
+pub fn Step.after(move s: Step, move c: Clipped) -> Option<Step> {
+    match (s, c) {
+        (.Cut, .Took(id)) => .Some(.Erase(id)),
+        (.Paste(id, _), .Fits(line)) => .Some(.Insert(id, line)),
+        _ => .None,
+    }
+}
+
+/// What the page hears before a step that changes its field.
+priv fn Step.asks(s: Step) -> str {
+    match s {
+        .Erase(id) => clip_event(id, "beforeinput", .Some(""), "deleteByCut"),
+        .Insert(id, line) => clip_event(id, "beforeinput", .Some(line.clone()), "insertFromPaste"),
+        _ => "",
+    }
+}
+
+/// Does the step that waited, and asks the page about the next one.
+fn Page.step(mut p: Page, s: Step) -> Vec<Send> needs { Native } {
+    let came = p.clipped(s)
+    match s.clone().after(move came) { .Some(next) => [Send { json: next.asks(), act: .Wait(next) }], .None => [] }
+}
+
+/// A step's own part.
+priv fn Page.clipped(mut p: Page, s: Step) -> Clipped needs { Native } {
+    match s {
+        .Copy => { let text = p.chosen(); if !text.is_empty() { Board.copy(text.view_of()) }; .Nothing }
+        .Cut => {
+            // Only a field gives its text away.
+            let .Some(id) = p.editing() else { return .Nothing }
+            let text = p.chosen()
+            if text.is_empty() { return .Nothing }
+            Board.copy(text.view_of())
+            .Took(id)
+        }
+        .Paste(id, text) => {
+            if p.editing() != .Some(id) || text == "" { return .Nothing }
+            .Fits(if p.t.slot(id) is .Some(n) && p.t.nodes[n.to_u64()].kind == .Input { one_line(text) } else { text.clone() })
+        }
+        .Erase(id) => { p.put(id, "", 2u32); .Nothing }
+        .Insert(id, text) => { p.put(id, text, 1u32); .Nothing }
+    }
+}
+priv fn one_line(s: str) -> str { s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Replaces what is selected in the field, if it is still the one that the event was about.
+priv fn Page.put(mut p: Page, id: u64, text: str, how: u32) needs { Native } {
+    if p.editing() != .Some(id) { return }
+    // The page may have changed the field's text meanwhile.
+    p.settle()
+    p.show_field()
+    let b = std.bytes.of_str(text)
+    Field.insert(p.win, id, b.view_of(), how)
+}
+
+/// For commands, and so for main or a page's click: the text on the clipboard.
+pub fn read_board() -> str needs { Native } {
+    let size: u64 = 0
+    if Board.board_read(0, mut size) == 0i32 || size == 0 { return "" }
+    let text: Vec<u8> = Vec.filled(size, 0u8)
+    Board.board_text(mut text.view_of_mut())
+    std.bytes.Bytes.from_vec(move text).into_str_lossy()
+}
+pub fn write_board(text: str) needs { Native } { let b = std.bytes.of_str(text); Board.copy(b.view_of()) }
+/// Marks what is on that clipboard as a password manager would.
+pub fn conceal_board() needs { Native } { Board.conceal_board() }
+/// Uses a clipboard of this app's own from now on, for test automation: no step may read or change the user's.
+pub fn own_board() needs { Native } { Board.own_board() }

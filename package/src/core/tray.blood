@@ -1,0 +1,330 @@
+/// Tray items. Core keeps every option, so an item that was hidden comes back the way it was.
+/// Ported from Electrobun (core/tray.zig, core/main.zig, native/macos/tray.h). Copyright Blackboard Technologies Inc.,
+/// MIT license; see NOTICE.md.
+namespace core
+
+/// Whether a tray item is in the menu bar, and what its menu does there. It is one value, so a hidden item has no open menu.
+@derive(Copy, Eq)
+pub enum TrayShown {
+    Hidden,
+    /// In the menu bar, with its menu closed.
+    Shown,
+    /// The menu is open, or about to open. True when the menu changed since: it is replaced when it closes.
+    MenuOpen(bool),
+}
+
+@derive(Copy, Eq)
+pub enum TrayTurn { Show, Hide, MenuOpens, MenuCloses, MenuChanges }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn TrayShown.after(s: TrayShown, t: TrayTurn) -> TrayShown {
+    match (s, t) {
+        (.Hidden, .Show) => .Shown,
+        (_, .Hide) => .Hidden,
+        (.Shown, .MenuOpens) => .MenuOpen(false),
+        (.MenuOpen(_), .MenuCloses) => .Shown,
+        (.MenuOpen(_), .MenuChanges) => .MenuOpen(true),
+        (same, _) => same,
+    }
+}
+
+pub fn TrayShown.visible(s: TrayShown) -> bool { s != .Hidden }
+pub fn TrayShown.menu_open(s: TrayShown) -> bool { match s { .MenuOpen(_) => true, _ => false } }
+
+pub struct TrayEntry {
+    pub id: u32
+    pub look: platform.TrayLook
+    /// An id in the image registry, which keeps the image alive for this tray. 0 is none.
+    pub image: u64 = 0
+    pub menu: Option<Vec<platform.MenuItem>> = .None
+    /// The app's number for the menu.
+    pub menu_id: u64 = 0
+    /// Like `image`, while the item is pressed. Not in Electrobun.
+    pub pressed: u64 = 0
+    pub tooltip: str = ""
+    pub trigger: u32 = 0
+    pub details: bool = false
+    pub shown: TrayShown = .Hidden
+}
+
+pub struct Trays { pub list: Vec<TrayEntry> = [], pub last_id: u32 = 0 }
+
+priv fn tray_at(t: Trays, id: u32) -> Option<u64> {
+    for i in 0..t.list.len() { if t.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn tray(mut st: Desktop, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Tray, platform.Displays } fails { std.json.Bad } {
+    if name == "createTray" { return .Some(create_tray(mut st, args)?) }
+    match name {
+        "showTray" | "hideTray" | "setTrayTitle" | "setTrayImage" | "setTrayMenu" | "removeTray" | "getTrayBounds"
+        | "electrobunSetTrayTooltip" | "electrobunSetTrayClickHandler" | "electrobunSetTrayMenuTrigger"
+        | "electrobunUpdateTrayMenu" | "electrobunPopupTrayMenu" | "electrobunGetTrayBounds"
+        | "electrobunGetTrayPopupBounds" | "electrobunSetTrayNativeImage" | "setTrayPressedImage" => {}
+        _ => return .None
+    }
+    let wide = args.field("id")?.as_u64()?
+    let id = if wide > 4294967295 { 0u32 } else { wide.to_u32() }
+    let .Some(i) = tray_at(st.trays, id) else {
+        return .Some(match name {
+            "hideTray" | "removeTray" => "null"
+            "getTrayBounds" => NO_TRAY_BOUNDS
+            _ => failure(.InvalidHandle, "Tray $id not found")
+        })
+    }
+    .Some(match name {
+        "showTray" => if st.trays.list[i].shown.visible() || show_tray(mut st, i) { "true" } else { failure(.Failed, "Failed to create tray") }
+        "hideTray" => { hide_tray(mut st.trays.list[i]); "null" }
+        "removeTray" => {
+            hide_tray(mut st.trays.list[i])
+            let gone = st.trays.list.try_remove(i)
+            if gone is .Some(t) { release_image(mut st.images, t.image); release_image(mut st.images, t.pressed) }
+            "null"
+        }
+        "setTrayTitle" => {
+            let title = args.field("title")?.as_str()?
+            st.trays.list[i].look.title = title.clone()
+            if st.trays.list[i].shown.visible() { platform.Tray.set_title(id, title) }
+            "null"
+        }
+        "setTrayImage" => {
+            let path = args.field("image")?.as_str()?
+            st.trays.list[i].look.image = path.clone()
+            release_image(mut st.images, st.trays.list[i].image)
+            st.trays.list[i].image = 0
+            if st.trays.list[i].shown.visible() { platform.Tray.set_image(id, path) }
+            "null"
+        }
+        "electrobunSetTrayNativeImage" => set_native_tray_image(mut st, i, args.field("image")?.as_u64()?)
+        "setTrayPressedImage" => set_pressed_image(mut st, i, args.field("image")?.as_u64()?)
+        "setTrayMenu" | "electrobunUpdateTrayMenu" => {
+            let live = name == "electrobunUpdateTrayMenu"
+            let .Some(items) = menu_items(st.images, args, menu_head("tray-clicked", id))? else { return .Some(bad_menu(name)) }
+            set_tray_menu(mut st.trays.list[i], items, args.u64_or("menu", 0)?, live)
+        }
+        "electrobunSetTrayTooltip" => {
+            let text = args.field("text")?.as_str()?
+            if text.len() > 4096 || text.contains("\0") { return .Some(failure(.InvalidArgument, "The tooltip is too long or has a NUL")) }
+            let t = st.trays.list[i].shown.visible()
+            let code = if t { platform.Tray.set_tooltip(id, text) } else { 0 }
+            if code == 0 { st.trays.list[i].tooltip = text.clone() }
+            reply(code, name)
+        }
+        "electrobunSetTrayClickHandler" => {
+            let on = args.field("enabled")?.as_bool()?
+            let trigger = st.trays.list[i].trigger
+            route_tray_clicks(mut st.trays.list[i], on, trigger, name)
+        }
+        "electrobunSetTrayMenuTrigger" => {
+            let trigger = args.field("trigger")?.as_u64()?
+            if trigger > 4 { return .Some(failure(.InvalidArgument, "The trigger must be from 0 to 4")) }
+            let details = st.trays.list[i].details
+            route_tray_clicks(mut st.trays.list[i], details, trigger.to_u32(), name)
+        }
+        "electrobunPopupTrayMenu" => {
+            let position = args.field("position")?.as_u64()?
+            let x = args.f64_or("x", 0.0)?
+            let y = args.f64_or("y", 0.0)?
+            if position > 2 || position == 2 && !(within_desktop(x) && within_desktop(y)) { return .Some(failure(.InvalidArgument, "Invalid popup position")) }
+            reply(popup_tray(mut st.trays.list[i], position.to_u32(), if position == 2 { x } else { 0.0 }, if position == 2 { y } else { 0.0 }), name)
+        }
+        "getTrayBounds" => if st.trays.list[i].shown.visible() { std.json.encode<platform.Rect>(platform.Tray.screen_frame(id)) } else { NO_TRAY_BOUNDS }
+        "electrobunGetTrayBounds" => match visible_tray_bounds(st.trays.list[i]) {
+            .Some(r) => std.json.encode<platform.Rect>(r)
+            .None => failure(.Unavailable, "The tray isn't on screen")
+        }
+        _ => {
+            let width = args.field("width")?.as_f64()?
+            let height = args.field("height")?.as_f64()?
+            let gap = args.f64_or("gap", 0.0)?
+            if !(width > 0.0 && height > 0.0 && gap >= 0.0) || !std.f64.is_finite(width) || !std.f64.is_finite(height) || !std.f64.is_finite(gap) {
+                return .Some(failure(.InvalidArgument, "Invalid popup size"))
+            }
+            let .Some(icon) = visible_tray_bounds(st.trays.list[i]) else { return .Some(failure(.Unavailable, "The tray isn't on screen")) }
+            match tray_popup_bounds(platform.Displays.all(), icon, width, height, gap) {
+                .Some(r) => std.json.encode<platform.Rect>(r)
+                .None => failure(.Unavailable, "No display holds the tray")
+            }
+        }
+    })
+}
+
+const NO_TRAY_BOUNDS: str = "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}"
+
+priv fn within_desktop(v: f64) -> bool { std.f64.is_finite(v) && v <= 2147483647.0 && v >= -2147483647.0 }
+
+priv fn create_tray(mut st: Desktop, args: std.json.Cursor) -> str needs { platform.Tray } fails { std.json.Bad } {
+    let width = args.u64_or("width", 16)?
+    let height = args.u64_or("height", 16)?
+    if width > 16384 || height > 16384 { return failure(.InvalidArgument, "Invalid tray image size") }
+    st.trays.last_id = st.trays.last_id + 1
+    let id = st.trays.last_id
+    st.trays.list.push(TrayEntry { id, look: platform.TrayLook {
+        title: args.str_or("title", "")?, image: args.str_or("image", "")?, template: args.bool_or("template", true)?,
+        width: width.to_u32(), height: height.to_u32(),
+    } })
+    let i = st.trays.list.len() - 1
+    if show_tray(mut st, i) { return "$id" }
+    let _ = st.trays.list.try_remove(i)
+    failure(.Failed, "Failed to create tray")
+}
+
+/// Makes the native item and gives it every option again. If one is refused, the item goes away again.
+priv fn show_tray(mut st: Desktop, i: u64) -> bool needs { platform.Tray } {
+    let t = st.trays.list[i].clone()
+    let look = t.look.clone()
+    if t.image != 0 { look.image = "" }
+    if !platform.Tray.create(t.id, look) { return false }
+    let code: u32 = 0
+    if t.image != 0 { code = draw_tray(st.images, t, t.image) }
+    if code == 0 && !t.tooltip.is_empty() { code = platform.Tray.set_tooltip(t.id, t.tooltip) }
+    if code == 0 { if t.menu is .Some(items) { code = platform.Tray.set_menu(t.id, items, t.menu_id) } }
+    if code == 0 && t.pressed != 0 { code = press_tray(st.images, t, t.pressed) }
+    if code == 0 { code = platform.Tray.configure(t.id, menu_attached(t.menu is .Some(_), t.details, t.trigger), t.details) }
+    if code != 0 { platform.Tray.remove(t.id); return false }
+    st.trays.list[i].shown = st.trays.list[i].shown.after(.Show)
+    true
+}
+
+priv fn hide_tray(mut t: TrayEntry) needs { platform.Tray } {
+    if t.shown.visible() { platform.Tray.remove(t.id) }
+    t.shown = t.shown.after(.Hide)
+}
+
+/// The system opens the menu itself, unless the app wants the clicks or chose a button.
+priv fn menu_attached(has_menu: bool, details: bool, trigger: u32) -> bool { has_menu && !details && trigger == 0 }
+
+priv fn route_tray_clicks(mut t: TrayEntry, details: bool, trigger: u32, name: str) -> str needs { platform.Tray } {
+    if t.shown.visible() {
+        if t.shown.menu_open() { return failure(.WouldBlock, "$name: the menu is open") }
+        let code = platform.Tray.configure(t.id, menu_attached(t.menu is .Some(_), details, trigger), details)
+        if code != 0 { return reply(code, name) }
+    }
+    t.details = details
+    t.trigger = trigger
+    "null"
+}
+
+priv fn set_tray_menu(mut t: TrayEntry, items: Vec<platform.MenuItem>, menu: u64, live: bool) -> str needs { platform.Tray } {
+    if t.shown.menu_open() {
+        if live { return failure(.WouldBlock, "The tray menu is open") }
+        t.shown = t.shown.after(.MenuChanges)
+    } else if t.shown.visible() {
+        let code = install_tray_menu(t, items, menu)
+        if code != 0 { return reply(code, "setTrayMenu") }
+    }
+    t.menu = .Some(items.clone())
+    t.menu_id = menu
+    "null"
+}
+
+priv fn install_tray_menu(t: TrayEntry, items: Vec<platform.MenuItem>, menu: u64) -> u32 needs { platform.Tray } {
+    let code = platform.Tray.set_menu(t.id, items, menu)
+    if code != 0 { code } else { platform.Tray.configure(t.id, menu_attached(true, t.details, t.trigger), t.details) }
+}
+
+priv fn visible_tray_bounds(t: TrayEntry) -> Option<platform.Rect> needs { platform.Tray } {
+    if !t.shown.visible() { return .None }
+    let .Some(r) = platform.Tray.bounds(t.id) else { return .None }
+    if sound(r) { .Some(r) } else { .None }
+}
+
+/// A status code.
+priv fn popup_tray(mut t: TrayEntry, position: u32, x: f64, y: f64) -> u32 needs { platform.Tray } {
+    if !t.shown.visible() || t.menu is .None { return 1 }
+    if t.shown.menu_open() { return 8 }
+    if (t.menu ?? []).is_empty() || visible_tray_bounds(t) is .None { return 1 }
+    t.shown = t.shown.after(.MenuOpens)
+    platform.Tray.popup(t.id, position, x, y)
+    0
+}
+
+priv fn set_native_tray_image(mut st: Desktop, i: u64, image: u64) -> str needs { platform.Tray } {
+    if !keep_image(mut st.images, image) { return failure(.InvalidHandle, "Image $image not found") }
+    let t = st.trays.list[i].clone()
+    let code = if t.shown.visible() { draw_tray(st.images, t, image) } else { 0 }
+    if code != 0 { release_image(mut st.images, image); return reply(code, "electrobunSetTrayNativeImage") }
+    release_image(mut st.images, t.image)
+    st.trays.list[i].image = image
+    "null"
+}
+
+/// 0 takes the image away.
+priv fn set_pressed_image(mut st: Desktop, i: u64, image: u64) -> str needs { platform.Tray } {
+    if image != 0 && !keep_image(mut st.images, image) { return failure(.InvalidHandle, "Image $image not found") }
+    let t = st.trays.list[i].clone()
+    let code = if t.shown.visible() { press_tray(st.images, t, image) } else { 0 }
+    if code != 0 { release_image(mut st.images, image); return reply(code, "setTrayPressedImage") }
+    release_image(mut st.images, t.pressed)
+    st.trays.list[i].pressed = image
+    "null"
+}
+
+priv fn press_tray(images: Images, t: TrayEntry, image: u64) -> u32 needs { platform.Tray } {
+    if image == 0 { return platform.Tray.set_pressed(t.id, .None) }
+    // The tray's own reference keeps an image that the app has released.
+    let .Some(k) = find_image(images, image) else { return 6 }
+    platform.Tray.set_pressed(t.id, .Some(platform.Pixels {
+        rgba: images.list[k].rgba.clone(), width: images.list[k].width, height: images.list[k].height, scale: images.list[k].scale, template: t.look.template
+    }))
+}
+
+priv fn draw_tray(images: Images, t: TrayEntry, image: u64) -> u32 needs { platform.Tray } {
+    let .Some(k) = find_image(images, image) else { return 6 }
+    platform.Tray.set_pixels(t.id, images.list[k].rgba, images.list[k].width, images.list[k].height, images.list[k].scale, t.look.template)
+}
+
+/// Places a popup beside the menu bar, whichever edge the bar is on, inside the work area.
+pub fn tray_popup_bounds(displays: Vec<platform.Display>, icon: platform.Rect, width: f64, height: f64, gap: f64) -> Option<platform.Rect> {
+    let .Some(i) = best_display(displays, icon) else { return .None }
+    let work = displays[i].workArea
+    if !sound(work) { return .None }
+    let w = std.f64.min(work.width, width)
+    let h = std.f64.min(work.height, height)
+    let cx = icon.x + icon.width / 2.0
+    let cy = icon.y + icon.height / 2.0
+    let left = cx - work.x
+    let right = work.x + work.width - cx
+    let top = cy - work.y
+    let bottom = work.y + work.height - cy
+    let x = cx - w / 2.0
+    let y = cy - h / 2.0
+    if std.f64.min(left, right) < std.f64.min(top, bottom) {
+        x = if left < right { icon.x + icon.width + gap } else { icon.x - w - gap }
+    } else {
+        y = if top < bottom { icon.y + icon.height + gap } else { icon.y - h - gap }
+    }
+    .Some(platform.Rect {
+        x: std.f64.clamp(x, work.x, work.x + (work.width - w)),
+        y: std.f64.clamp(y, work.y, work.y + (work.height - h)), width: w, height: h,
+    })
+}
+
+/// `tray-press` becomes `tray-clicked`, `tray-activated`, or both, and may open the menu. `tray-menu` never leaves core.
+pub fn tray_event(mut st: Desktop, kind: str, e: std.json.Cursor) -> Seen needs { platform.Tray, platform.Events } fails { std.json.Bad } {
+    let id = e.u64_or("id", 0)?
+    let .Some(i) = tray_at(st.trays, if id > 4294967295 { 0 } else { id.to_u32() }) else { return .Drop }
+    let t = st.trays.list[i].clone()
+    if kind == "tray-clicked" { return if t.shown.visible() { .NotMine } else { .Drop } }
+    if kind == "tray-menu" {
+        let open = e.field("open")?.as_bool()?
+        st.trays.list[i].shown = t.shown.after(if open { .MenuOpens } else { .MenuCloses })
+        if !open && t.shown == .MenuOpen(true) {
+            if t.menu is .Some(items) { let _ = install_tray_menu(t, items, t.menu_id) }
+        }
+        return .Drop
+    }
+    if !t.shown.visible() { return .Drop }
+    let button = e.u64_or("button", 0)?
+    let plain = t.menu is .None && button != 3
+    if t.menu is .Some(_) {
+        let k = t.trigger
+        if k == 0 && button != 3 || k == 3 && (button == 1 || button == 2) || (k == 1 || k == 2) && button == k.to_u64() {
+            let _ = popup_tray(mut st.trays.list[i], 0, 0.0, 0.0)
+        }
+    }
+    let click = "{${menu_head("tray-clicked", t.id)},\"action\":\"\"}"
+    if !t.details { return if plain { .Deliver(click) } else { .Drop } }
+    if plain { platform.Events.push(click) }
+    .Deliver("{${menu_head("tray-activated", t.id)},\"button\":$button,\"modifiers\":${e.u64_or("modifiers", 0)?}}")
+}

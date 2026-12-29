@@ -1,0 +1,141 @@
+namespace quickjs
+
+pub fn js_class_has_bytecode(class: u16) -> bool {
+    class == CL_BYTECODE_FUNCTION || class == CL_GENERATOR_FUNCTION || class == CL_ASYNC_FUNCTION || class == CL_ASYNC_GENERATOR_FUNCTION
+}
+/// The `funcs` index of a function with bytecode, or 0.
+pub fn js_get_function_bytecode(cx: Rt, v: Val) -> u32 {
+    if v.is_obj() && js_class_has_bytecode(cx.objs[v.payload()].class) { cx.objs[v.payload()].a } else { 0 }
+}
+pub fn js_method_set_home_object(mut cx: Rt, func_obj: Val, home_obj: Val) {
+    let fb = js_get_function_bytecode(cx, func_obj)
+    if fb != 0 && cx.funcs[fb].need_home_object { cx.objs[func_obj.payload()].b = home_obj.obj() }
+}
+/// The `name` of a function stored under property `name`: "[x]" for a symbol with a description.
+pub fn js_get_function_name(mut cx: Rt, name: u32) -> Val {
+    let s = cx.atom_str(name)
+    if !js_atom_symbol_has_description(cx, name) { return s }
+    js_name_with(mut cx, "[", s, "]")
+}
+fn js_name_with(mut cx: Rt, before: str, s: Val, after: str) -> Val {
+    let b = StrBuf {}
+    b.put(before)
+    let _ = cx.flat(s)
+    let v = cx.sv(s)
+    b.put_sv(v, 0, v.len())
+    b.put(after)
+    b.end(mut cx)
+}
+/// Names a method after its property, with "get " or "set " by `flags`, and sets its home object.
+pub fn js_method_set_properties(mut cx: Rt, func_obj: Val, name: u32, flags: u32, home_obj: Val) needs { Host } fails { Throw } {
+    let s = js_get_function_name(mut cx, name)
+    if (flags & PF_HAS_GET) != 0 {
+        s = js_name_with(mut cx, "get ", s, "")
+    } else if (flags & PF_HAS_SET) != 0 {
+        s = js_name_with(mut cx, "set ", s, "")
+    }
+    let _ = js_define_property_value(mut cx, func_obj, A_name, s, PF_CONFIGURABLE)?
+    js_method_set_home_object(mut cx, func_obj, home_obj)
+}
+
+/// Gives function object `func_obj` the code `fb` and its variable references, from the running
+/// frame where the code asks for that. Imported variables are left UNINIT for the linker.
+pub fn js_closure2(mut cx: Rt, func_obj: Val, fb: u32, is_eval: bool) fails { Throw } {
+    let h = func_obj.payload()
+    cx.objs[h].a = fb
+    cx.objs[h].b = 0
+    let n = cx.funcs[fb].closure.len()
+    if n == 0 { return }
+    if is_eval {
+        // All global definitions are checked before the first one is made.
+        for i in 0..n {
+            let cv = cx.funcs[fb].closure[i]
+            if cv.ctype == CV_GLOBAL_DECL {
+                let flags = (if cv.is_lexical { DEFINE_GLOBAL_LEX_VAR } else { 0 }) | (if cv.kind == VK_GLOBAL_FUNCTION_DECL { DEFINE_GLOBAL_FUNC_VAR } else { 0 })
+                js_check_define_global_var(mut cx, cv.name, flags)?
+            }
+        }
+    }
+    let refs = Vec.with_capacity<Val>(n)
+    let top = cx.frames.len()
+    for i in 0..n {
+        let cv = cx.funcs[fb].closure[i]
+        let idx = cv.idx.to_u32()
+        let r = match cv.ctype {
+            CV_LOCAL => cx.stack[cx.frames[top - 1].bp + idx],
+            CV_ARG => cx.stack[cx.frames[top - 1].ap + idx],
+            CV_REF | CV_GLOBAL_REF => cx.objs[cx.frames[top - 1].func.payload()].vals[idx],
+            CV_GLOBAL_DECL => js_closure_define_global_var(mut cx, cv, cx.funcs[fb].is_eval),
+            CV_GLOBAL => js_closure_global_var(mut cx, cv),
+            CV_MODULE_DECL => mk_cell(CELL_VREF, cx.new_vref(if cv.is_lexical { UNINIT } else { UNDEFINED })),
+            _ => UNINIT,
+        }
+        refs.push(cx.keep(r))
+    }
+    cx.alloc += n * 8
+    cx.objs[h].vals = move refs
+}
+
+/// A function object for compiled code `bfunc`, created in the running frame.
+pub fn js_closure(mut cx: Rt, bfunc: Val, is_eval: bool) -> Val needs { Host } fails { Throw } {
+    let fb = bfunc.payload()
+    let kind = cx.funcs[fb].kind
+    let class = match kind {
+        FK_GENERATOR => CL_GENERATOR_FUNCTION,
+        FK_ASYNC => CL_ASYNC_FUNCTION,
+        FK_ASYNC_GENERATOR => CL_ASYNC_GENERATOR_FUNCTION,
+        _ => CL_BYTECODE_FUNCTION,
+    }
+    let plain = class == CL_BYTECODE_FUNCTION && cx.class_proto(class) == cx.realms[cx.realm].function_proto
+    let f = if plain { js_new_unnamed_function(mut cx, class, cx.funcs[fb].defined_arg_count) } else { js_new_object_class(mut cx, class) }
+    js_closure2(mut cx, f, fb, is_eval)?
+    let name = if cx.funcs[fb].name == 0 { cx.empty() } else { cx.atom_str(cx.funcs[fb].name) }
+    if plain { set_prop_value(mut cx, f.payload(), 1, name) } else { js_function_set_properties(mut cx, f, name, cx.funcs[fb].defined_arg_count) }
+    let h = f.payload()
+    if kind == FK_GENERATOR || kind == FK_ASYNC_GENERATOR {
+        // The prototype of the generator objects it makes.
+        let p = cx.class_proto(if kind == FK_GENERATOR { CL_GENERATOR } else { CL_ASYNC_GENERATOR })
+        let proto = js_new_object_proto(mut cx, p)
+        add_property(mut cx, h, A_prototype, PF_WRITABLE, proto)
+    } else if cx.funcs[fb].has_prototype {
+        cx.objs[h].flags |= OF_CONSTRUCTOR
+        let ai = cx.new_autoinit(AutoInit { kind: AI_PROTOTYPE, realm: cx.realm })
+        add_property(mut cx, h, A_prototype, PF_WRITABLE | PF_AUTOINIT, mk_cell(CELL_AUTOINIT, ai))
+    }
+    f
+}
+
+pub const JS_DEFINE_CLASS_HAS_HERITAGE: u32 = 1
+
+/// `parent code -> constructor prototype`
+fn js_op_define_class(mut cx: Rt, class_name: u32, class_flags: u32, is_computed_name: bool) needs { Host } fails { Throw } {
+    let parent = cx.top(2)
+    let fb = cx.top(1).payload()
+    let parent_proto = cx.class_proto(CL_OBJECT)
+    if (class_flags & JS_DEFINE_CLASS_HAS_HERITAGE) == 0 {
+        parent = cx.realms[cx.realm].function_proto
+    } else if parent.is_null() {
+        parent_proto = NULL
+        parent = cx.realms[cx.realm].function_proto
+    } else {
+        if !js_is_constructor(cx, parent) { fail cx.type_error("parent class must be constructor") }
+        parent_proto = js_get_property(mut cx, parent, A_prototype)?
+        if !parent_proto.is_null() && !parent_proto.is_obj() { fail cx.type_error("parent prototype must be an object or null") }
+    }
+    let proto = js_new_object_proto(mut cx, parent_proto)
+    let ctor = js_new_object_proto_class(mut cx, parent.obj(), CL_BYTECODE_FUNCTION)
+    js_closure2(mut cx, ctor, fb, false)?
+    js_method_set_home_object(mut cx, ctor, proto)
+    cx.objs[ctor.payload()].flags |= OF_CONSTRUCTOR
+    add_property(mut cx, ctor.payload(), A_length, PF_CONFIGURABLE, mk_u32(cx.funcs[fb].defined_arg_count))
+    if is_computed_name {
+        js_define_object_name_computed(mut cx, ctor, cx.top(3), PF_CONFIGURABLE)?
+    } else {
+        js_define_object_name(mut cx, ctor, class_name, PF_CONFIGURABLE)?
+    }
+    // The constructor property must be first: computed names can replace it.
+    add_property(mut cx, proto.payload(), A_constructor, PF_CONFIGURABLE | PF_WRITABLE, ctor)
+    add_property(mut cx, ctor.payload(), A_prototype, 0, proto)
+    cx.set_top(2, ctor)
+    cx.set_top(1, proto)
+}

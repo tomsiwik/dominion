@@ -1,0 +1,52 @@
+namespace platform_fake
+
+/// `script` holds what each action reports, as `action` and its lines. A line `!` means the work fails, `...` that it is still busy.
+pub struct UpdatesState {
+    pub version: Option<str> = .None
+    pub resources: Option<str> = .None
+    pub script: Map<str, Vec<str>> = Map.new()
+    pub running: str = ""
+    pub at: u64 = 0
+    pub started: Vec<str> = []
+    pub cancelled: u64 = 0
+    pub ids: u64 = 0
+    pub now: i64 = 1000
+}
+
+pub layer Updates(st: view std.sync.Mutex<UpdatesState>): platform.Updates {
+    fn resources() -> Option<str> { st.with { s => s.resources.clone() } }
+    fn version(_resources: str) -> Option<str> { st.with { s => s.version.clone() } }
+    fn root(identifier: str, channel: str) -> str { "/fake/$identifier/$channel" }
+    fn start(action: str, _resources: str, hash: str) -> bool {
+        st.with { mut s =>
+            s.started.push(if hash == "" { action.clone() } else { "$action $hash" })
+            s.running = action.clone()
+            s.at = 0
+            s.script.contains(action)
+        }
+    }
+    fn next() -> platform.Work {
+        st.with { mut s =>
+            let lines = s.script.lookup(s.running) ?? []
+            if s.at >= lines.len() { platform.Work.Ended { ok: true } } else {
+                let l = lines[s.at].clone()
+                if l == "..." { platform.Work.Pending } else {
+                    s.at = s.at + 1
+                    if l == "!" { platform.Work.Ended { ok: false } } else { platform.Work.Line(l) }
+                }
+            }
+        }
+    }
+    fn cancel() { st.with { mut s => s.cancelled = s.cancelled + 1; s.running = "" } }
+    fn new_id() -> str {
+        st.with { mut s =>
+            s.ids = s.ids + 1
+            let digits = "${s.ids}"
+            let out = ""
+            for _ in digits.len()..32 { out.push("0") }
+            out.push(digits)
+            out
+        }
+    }
+    fn now_ms() -> i64 { st.with { s => s.now } }
+}

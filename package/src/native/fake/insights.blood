@@ -1,0 +1,31 @@
+namespace platform_fake
+
+pub struct RecordsState { pub files: Map<str, str> = Map.new(), pub broken: bool = false }
+
+pub layer Records(st: view std.sync.Mutex<RecordsState>): platform.Records {
+    fn read(path: str) -> Option<str> { st.with { s => s.files.lookup(path) } }
+    fn write(path: str, text: str) -> bool { st.with { mut s => if s.broken { false } else { s.files.insert(path.clone(), text.clone()); true } } }
+    fn create(path: str, text: str) -> bool { st.with { mut s => if s.broken || s.files.contains(path) { false } else { s.files.insert(path.clone(), text.clone()); true } } }
+}
+
+/// `answers` are what the server says to each request, in order. Without one, a request stays open.
+pub struct TelemetryState { pub sent: Vec<(str, str)> = [], pub answers: Vec<bool> = [], pub open: bool = false, pub wall: i64 = 1000, pub awake: i64 = 0, pub ids: u64 = 0 }
+
+pub layer Telemetry(st: view std.sync.Mutex<TelemetryState>): platform.Telemetry {
+    fn post(url: str, body: str) -> bool { st.with { mut s => s.sent.push((url.clone(), body.clone())); s.open = true; true } }
+    fn posted() -> Option<bool> {
+        st.with { mut s => if !s.open || s.answers.len() == 0 { Option.None } else { s.open = false; Option.Some(s.answers.remove(0) ?? false) } }
+    }
+    fn wall_ms() -> i64 { st.with { s => s.wall } }
+    fn awake_ms() -> i64 { st.with { s => s.awake } }
+    fn new_id() -> str {
+        st.with { mut s =>
+            s.ids = s.ids + 1
+            let digits = "${s.ids}"
+            let out = "a"
+            for _ in digits.len()..31 { out.push("0") }
+            out.push(digits)
+            out
+        }
+    }
+}

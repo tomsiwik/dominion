@@ -1,0 +1,20 @@
+/// Your app's own native commands.
+///
+/// Add an arm below and call it from JS:
+///
+///     __dominion.send(JSON.stringify({ k: 'call', id: 1, m: 'example.add', a: { x: 2, y: 3 } }))
+///     // the reply is {"k":"reply","id":1,"ok":true,"v":5}
+///
+/// `a` reads the arguments. Write the reply's JSON to `out`, or nothing for null.
+/// `fail refused("ERR_MY_CODE", "Why")` rejects the call. Missing arguments reject it by themselves.
+/// A command that needs the system adds a service to `needs`, for example `needs { std.sys.Fs }`.
+namespace ui_host
+
+/// False when there is no such command.
+pub fn custom(name: str, a: std.json.Cursor, mut out: std.bytes.Bytes) -> bool fails { Refused, std.json.Bad } {
+    match name {
+        "example.add" => out.push_i64(a.field("x")?.as_i64()? + a.field("y")?.as_i64()?)
+        _ => return false
+    }
+    true
+}

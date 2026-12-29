@@ -1,0 +1,357 @@
+namespace quickjs
+
+// Destructuring patterns.
+
+/// Declares a variable. `tok`: TOK_LET, TOK_CONST, TOK_VAR, TOK_CATCH or TOK_USING.
+pub fn js_define_var(mut cx: Rt, mut s: Parser, name: u32, tok: i32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    if name == A_yield && s.fds[fd].func_kind == FK_GENERATOR { fail js_parse_error(mut cx, mut s, "yield is a reserved identifier") }
+    if (name == A_arguments || name == A_eval) && s.fds[fd].strict { fail js_parse_error(mut cx, mut s, "invalid variable name in strict mode") }
+    if name == A_let && (tok == TOK_LET || tok == TOK_CONST) { fail js_parse_error(mut cx, mut s, "invalid lexical variable name") }
+    let kind = match tok {
+        TOK_LET => VD_LET
+        TOK_CONST => VD_CONST
+        TOK_CATCH => VD_CATCH
+        TOK_USING => VD_USING
+        _ => VD_VAR
+    }
+    let _ = define_var(mut cx, mut s, fd, name, kind)?
+}
+
+/// Collects the rest of an iterator, `depth` values below, into an array.
+priv fn js_emit_spread_code(mut s: Parser, depth: i32) {
+    // enum_rec xxx -- enum_rec xxx array 0
+    emit_with_u16(mut s, OP_array_from, 0)
+    emit_with_u32(mut s, OP_push_i32, 0)
+    let label_next = new_label(mut s)
+    let _ = emit_label(mut s, label_next)
+    emit_with_u8(mut s, OP_for_of_next, (2 + depth).to_u8())
+    let label_done = emit_goto(mut s, OP_if_true, -1)
+    // array idx val -- array idx
+    emit_op(mut s, OP_define_array_el)
+    emit_op(mut s, OP_inc)
+    let _ = emit_goto(mut s, OP_goto, label_next)
+    let _ = emit_label(mut s, label_done)
+    // enum_rec xxx array idx undef -- enum_rec xxx array
+    emit_op(mut s, OP_drop)
+    emit_op(mut s, OP_drop)
+}
+
+/// Fails when a parameter named `name` exists.
+pub fn js_parse_check_duplicate_parameter(mut cx: Rt, mut s: Parser, name: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let found = false
+    for a in s.fds[fd].args {
+        if a.name == name { found = true }
+    }
+    for v in s.fds[fd].vars {
+        if v.name == name { found = true }
+    }
+    if found { fail js_parse_error(mut cx, mut s, "duplicate parameter names not allowed in this context") }
+}
+
+/// Whether a variable declared with `tok` must be stored through a reference, for `with` scopes
+/// and global variables.
+pub fn need_var_reference(s: Parser, tok: i32) -> bool {
+    if tok != TOK_VAR { return false }
+    let fd = s.fd
+    if s.fds[fd].strict {
+        if !s.fds[fd].is_global_var { return false }
+        if s.is_module { return false }
+    }
+    true
+}
+
+/// Parses the name of a variable in a pattern.
+pub fn js_parse_destructuring_var(mut cx: Rt, mut s: Parser, _tok: i32, is_arg: bool) -> u32 needs { Host } fails { Throw } {
+    let name = s.token.atom
+    if s.token.val != TOK_IDENT || s.token.is_reserved || (s.fds[s.fd].strict && (name == A_eval || name == A_arguments)) {
+        fail js_parse_error(mut cx, mut s, "invalid destructuring target")
+    }
+    if is_arg { js_parse_check_duplicate_parameter(mut cx, mut s, name)? }
+    next_token(mut cx, mut s)?
+    name
+}
+
+/// The target for a variable that needs no reference.
+priv fn local_lvalue(s: Parser, name: u32) -> LValue {
+    LValue { opcode: OP_scope_get_var, scope: s.fds[s.fd].scope_level, name }
+}
+/// Emits a use of the variable, which get_lvalue turns into a reference to it.
+priv fn var_reference(mut cx: Rt, mut s: Parser, name: u32, tok: i32) -> LValue needs { Host } fails { Throw } {
+    let scope = s.fds[s.fd].scope_level
+    emit_with_scope(mut s, OP_scope_get_var, name, scope)
+    get_lvalue(mut cx, mut s, false, tok)?
+}
+/// Adds a property to the list of names that `...rest` leaves out: src list -- src list. 0: the
+/// name is on the stack.
+priv fn exclude_property(mut s: Parser, name: u32) {
+    if name == 0 {
+        emit_op(mut s, OP_perm3) // src list prop
+        emit_op(mut s, OP_null)
+        emit_op(mut s, OP_define_array_el)
+        emit_op(mut s, OP_perm3) // list src prop
+    } else {
+        emit_op(mut s, OP_swap)
+        emit_op(mut s, OP_null)
+        emit_with_u32(mut s, OP_define_field, name)
+        emit_op(mut s, OP_swap)
+    }
+}
+/// Moves the source object (and a computed property name) above the target's values.
+priv fn source_above_target(mut s: Parser, computed: bool, depth: i32) {
+    if computed {
+        match depth {
+            0 => {}
+            1 => emit_op(mut s, OP_rot3r) // source prop x -> x source prop
+            2 => emit_op(mut s, OP_swap2) // source prop x y -> x y source prop
+            _ => {
+                emit_op(mut s, OP_rot5l) // source prop x y z -> x y z source prop
+                emit_op(mut s, OP_rot5l)
+            }
+        }
+    } else {
+        match depth {
+            0 => {}
+            1 => emit_op(mut s, OP_swap)
+            2 => emit_op(mut s, OP_rot3l)
+            _ => emit_op(mut s, OP_rot4l)
+        }
+    }
+}
+/// Parses `= value`, used when the value on the stack is undefined.
+priv fn js_parse_default_value(mut cx: Rt, mut s: Parser, lv: LValue) needs { Host } fails { Throw } {
+    emit_op(mut s, OP_dup)
+    emit_op(mut s, OP_undefined)
+    emit_op(mut s, OP_strict_eq)
+    let label_hasval = emit_goto(mut s, OP_if_false, -1)
+    next_token(mut cx, mut s)?
+    emit_op(mut s, OP_drop)
+    js_parse_assign_expr(mut cx, mut s)?
+    if lv.opcode == OP_scope_get_var || lv.opcode == OP_get_ref_value { set_object_name(mut s, lv.name) }
+    let _ = emit_label(mut s, label_hasval)
+}
+priv fn define_pattern_var(mut cx: Rt, mut s: Parser, name: u32, tok: i32, export_flag: bool) needs { Host } fails { Throw } {
+    js_define_var(mut cx, mut s, name, tok)?
+    if export_flag {
+        let m = s.fds[s.fd].module
+        let _ = add_export_entry(mut cx, mut s, m, name, name, EXP_LOCAL)?
+    }
+}
+
+/// Parses a destructuring pattern. `tok` is TOK_VAR, TOK_LET, TOK_CONST.. for a declaration, 0 for an
+/// assignment. `hasval`: the value is on the stack; else it comes from the initializer.
+/// `has_ellipsis` is -1 when it is not known, else whether the pattern has a rest element. Returns
+/// whether it has an initializer.
+pub fn js_parse_destructuring_element(mut cx: Rt, mut s: Parser, tok: i32, is_arg: bool, hasval: bool, has_ellipsis: i32, allow_initializer: bool, export_flag: bool) -> bool needs { Host } fails { Throw } {
+    let fd = s.fd
+    let ellipsis = has_ellipsis != 0
+    if has_ellipsis < 0 { ellipsis = (js_parse_skip_parens_token(mut cx, mut s, false)?.1 & SKIP_HAS_ELLIPSIS) != 0 }
+    let label_parse = new_label(mut s)
+    let label_assign = new_label(mut s)
+    let start_addr = s.fds[fd].code.len()
+    if hasval {
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_undefined)
+        emit_op(mut s, OP_strict_eq)
+        let _ = emit_goto(mut s, OP_if_true, label_parse)
+        let _ = emit_label(mut s, label_assign)
+    } else {
+        let _ = emit_goto(mut s, OP_goto, label_parse)
+        let _ = emit_label(mut s, label_assign)
+        emit_op(mut s, OP_dup) // the value of the expression
+    }
+    let assign_addr = s.fds[fd].code.len()
+    if s.token.val == '{' {
+        js_parse_object_pattern(mut cx, mut s, tok, is_arg, ellipsis, export_flag)?
+    } else if s.token.val == '[' {
+        js_parse_array_pattern(mut cx, mut s, tok, is_arg, export_flag)?
+    } else {
+        fail js_parse_error(mut cx, mut s, "invalid assignment syntax")
+    }
+    if s.token.val == '=' && allow_initializer {
+        let label_done = emit_goto(mut s, OP_goto, -1)
+        next_token(mut cx, mut s)?
+        let _ = emit_label(mut s, label_parse)
+        if hasval { emit_op(mut s, OP_drop) }
+        js_parse_assign_expr(mut cx, mut s)?
+        let _ = emit_goto(mut s, OP_goto, label_assign)
+        let _ = emit_label(mut s, label_done)
+        return true
+    }
+    // hasval is false here only when js_parse_skip_parens_token was wrong.
+    if !hasval { fail js_parse_error(mut cx, mut s, "too complicated destructuring expression") }
+    // There is no initializer: remove the test.
+    for i in start_addr..assign_addr { s.fds[fd].code[i] = OP_nop }
+    s.fds[fd].labels[label_parse.to_u64()].ref_count -= 1
+    false
+}
+
+priv fn js_parse_object_pattern(mut cx: Rt, mut s: Parser, tok: i32, is_arg: bool, ellipsis: bool, export_flag: bool) needs { Host } fails { Throw } {
+    let is_let = tok == TOK_CONST || tok == TOK_LET
+    next_token(mut cx, mut s)?
+    // Throws for null and undefined.
+    emit_op(mut s, OP_to_object)
+    if ellipsis {
+        // The list of names that `...rest` leaves out goes below the source object.
+        emit_op(mut s, OP_object)
+        emit_op(mut s, OP_swap)
+    }
+    while s.token.val != '}' {
+        let lv = LValue {}
+        if s.token.val == TOK_ELLIPSIS {
+            if !ellipsis { fail cx.internal_error("unexpected ellipsis token") }
+            next_token(mut cx, mut s)?
+            if tok != 0 {
+                let name = js_parse_destructuring_var(mut cx, mut s, tok, is_arg)?
+                lv = if need_var_reference(s, tok) { var_reference(mut cx, mut s, name, '{')? } else { local_lvalue(s, name) }
+            } else {
+                js_parse_left_hand_side_expr(mut cx, mut s)?
+                lv = get_lvalue(mut cx, mut s, false, '{')?
+            }
+            if s.token.val != '}' { fail js_parse_error(mut cx, mut s, "assignment rest property must be last") }
+            emit_op(mut s, OP_object) // target
+            emit_with_u8(mut s, OP_copy_data_properties, (((lv.depth + 1) << 2) | ((lv.depth + 2) << 5)).to_u8())
+        } else {
+            let (prop_type, prop_name) = js_parse_property_name(mut cx, mut s, false, true, false)?
+            if prop_type == PROP_TYPE_IDENT {
+                js_parse_expect(mut cx, mut s, ':')?
+                if s.token.val == '[' || s.token.val == '{' {
+                    let (tok1, _) = js_parse_skip_parens_token(mut cx, mut s, false)?
+                    if tok1 == ',' || tok1 == '=' || tok1 == '}' {
+                        if prop_name == 0 {
+                            if ellipsis {
+                                emit_op(mut s, OP_to_propkey) // ToString only once
+                                exclude_property(mut s, 0)
+                            }
+                            emit_op(mut s, OP_get_array_el2)
+                        } else {
+                            if ellipsis { exclude_property(mut s, prop_name) }
+                            emit_with_u32(mut s, OP_get_field2, prop_name)
+                        }
+                        let _ = js_parse_destructuring_element(mut cx, mut s, tok, is_arg, true, -1, true, export_flag)?
+                        if s.token.val == '}' { break }
+                        js_parse_expect(mut cx, mut s, ',')?
+                        continue
+                    }
+                }
+                if prop_name == 0 {
+                    emit_op(mut s, OP_to_propkey)
+                    if ellipsis { exclude_property(mut s, 0) }
+                    emit_op(mut s, OP_dup1) // source prop -- source source prop
+                } else {
+                    if ellipsis { exclude_property(mut s, prop_name) }
+                    emit_op(mut s, OP_dup) // source -- source source
+                }
+                if tok != 0 {
+                    let name = js_parse_destructuring_var(mut cx, mut s, tok, is_arg)?
+                    if need_var_reference(s, tok) {
+                        lv = var_reference(mut cx, mut s, name, '{')?
+                        source_above_target(mut s, prop_name == 0, lv.depth)
+                    } else {
+                        lv = local_lvalue(s, name)
+                    }
+                } else {
+                    js_parse_left_hand_side_expr(mut cx, mut s)?
+                    lv = get_lvalue(mut cx, mut s, false, '{')?
+                    source_above_target(mut s, prop_name == 0, lv.depth)
+                }
+                if prop_name == 0 { emit_op(mut s, OP_get_array_el) } else { emit_with_u32(mut s, OP_get_field, prop_name) }
+            } else {
+                // The property and the variable have the same name.
+                if is_arg { js_parse_check_duplicate_parameter(mut cx, mut s, prop_name)? }
+                if s.fds[s.fd].strict && (prop_name == A_eval || prop_name == A_arguments) {
+                    fail js_parse_error(mut cx, mut s, "invalid destructuring target")
+                }
+                if ellipsis { exclude_property(mut s, prop_name) }
+                if tok == 0 || need_var_reference(s, tok) {
+                    emit_op(mut s, OP_dup) // source -- source source
+                    lv = var_reference(mut cx, mut s, prop_name, '{')?
+                    source_above_target(mut s, false, lv.depth)
+                    emit_with_u32(mut s, OP_get_field, prop_name)
+                } else {
+                    lv = local_lvalue(s, prop_name)
+                    emit_with_u32(mut s, OP_get_field2, prop_name) // source -- source val
+                }
+            }
+        }
+        if tok != 0 {
+            define_pattern_var(mut cx, mut s, lv.name, tok, export_flag)?
+            lv.scope = s.fds[s.fd].scope_level
+        }
+        if s.token.val == '=' { js_parse_default_value(mut cx, mut s, lv)? }
+        put_lvalue(mut s, lv, PLV_NOKEEP_DEPTH, is_let)
+        if s.token.val == '}' { break }
+        js_parse_expect(mut cx, mut s, ',')?
+    }
+    emit_op(mut s, OP_drop) // source object
+    if ellipsis { emit_op(mut s, OP_drop) }
+    next_token(mut cx, mut s)?
+}
+
+priv fn js_parse_array_pattern(mut cx: Rt, mut s: Parser, tok: i32, is_arg: bool, export_flag: bool) needs { Host } fails { Throw } {
+    let is_let = tok == TOK_CONST || tok == TOK_LET
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    // For a `yield` in the pattern that returns.
+    let b = push_break_entry(mut s, fd, 0, -1, -1, 2)
+    s.fds[fd].breaks[b].has_iterator = true
+    emit_op(mut s, OP_for_of_start)
+    let has_spread = false
+    while s.token.val != ']' {
+        if s.token.val == TOK_ELLIPSIS {
+            next_token(mut cx, mut s)?
+            if s.token.val == ',' || s.token.val == ']' { fail js_parse_error(mut cx, mut s, "missing binding pattern...") }
+            has_spread = true
+        }
+        let nested = false
+        let tok1: i32 = 0
+        let bits: i32 = 0
+        if s.token.val == '[' || s.token.val == '{' {
+            let (t, b1) = js_parse_skip_parens_token(mut cx, mut s, false)?
+            tok1 = t
+            bits = b1
+            nested = tok1 == ',' || tok1 == '=' || tok1 == ']'
+        }
+        if s.token.val == ',' {
+            // a skipped value
+            emit_with_u8(mut s, OP_for_of_next, 0)
+            emit_op(mut s, OP_drop)
+            emit_op(mut s, OP_drop)
+        } else if nested {
+            if has_spread {
+                if tok1 == '=' { fail js_parse_error(mut cx, mut s, "rest element cannot have a default value") }
+                js_emit_spread_code(mut s, 0)
+            } else {
+                emit_with_u8(mut s, OP_for_of_next, 0)
+                emit_op(mut s, OP_drop)
+            }
+            let _ = js_parse_destructuring_element(mut cx, mut s, tok, is_arg, true, bits & SKIP_HAS_ELLIPSIS, true, export_flag)?
+        } else {
+            let lv = LValue {}
+            if tok != 0 {
+                let name = js_parse_destructuring_var(mut cx, mut s, tok, is_arg)?
+                define_pattern_var(mut cx, mut s, name, tok, export_flag)?
+                lv = if need_var_reference(s, tok) { var_reference(mut cx, mut s, name, '[')? } else { local_lvalue(s, name) }
+            } else {
+                js_parse_left_hand_side_expr(mut cx, mut s)?
+                lv = get_lvalue(mut cx, mut s, false, '[')?
+            }
+            if has_spread {
+                js_emit_spread_code(mut s, lv.depth)
+            } else {
+                emit_with_u8(mut s, OP_for_of_next, lv.depth.to_u8())
+                emit_op(mut s, OP_drop)
+            }
+            if s.token.val == '=' && !has_spread { js_parse_default_value(mut cx, mut s, lv)? }
+            put_lvalue(mut s, lv, PLV_NOKEEP_DEPTH, is_let)
+        }
+        if s.token.val == ']' { break }
+        if has_spread { fail js_parse_error(mut cx, mut s, "rest element must be the last one") }
+        js_parse_expect(mut cx, mut s, ',')?
+    }
+    // Does nothing when the iterator has ended: it has been replaced by undefined.
+    emit_op(mut s, OP_iterator_close)
+    pop_break_entry(mut s)
+    next_token(mut cx, mut s)?
+}

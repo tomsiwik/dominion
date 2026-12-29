@@ -1,0 +1,372 @@
+/// Everything here runs for real: the runtime, libffi, dispatch and JavaScriptCore. Nothing opens a window or posts an event.
+namespace ui_bridge
+
+priv extern service Loop {
+    fn spin(mode: u64, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    fn collect(c: Js) = "JSGarbageCollect"
+    @objc("hash") fn hash(o: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+    fn count(o: u64) -> u64 = "CFGetRetainCount"
+}
+priv bundle Test = { All, Loop }
+
+/// The result as text, or an error's code and message.
+priv fn run(js: Js, script: str) -> str needs { Base } {
+    let t = c_text(script)
+    let s = Jsc.string_c(t)
+    let e = Heap.calloc(1, 8)
+    let v = Jsc.evaluate(js, s, 0, 0, 1, e)
+    let error = get<Val>(e)
+    let out = match v { .Some(x) => text_of(js, x), .None => if is_object(js, error) { "${text_of(js, get_of(js, error, "code"))}: ${text_of(js, get_of(js, error, "message"))}" } else { "threw ${text_of(js, error)}" } }
+    Jsc.string_release(s)
+    Heap.free(t)
+    Heap.free(e)
+    out
+}
+/// Like packages/native, in short: objc.X, and methods that are made when first used
+priv const PRELUDE: str = "var n = __dominion.native, methods = Object.create(new Proxy(Object.create(null), { get(_, k) { if (typeof k !== 'string') return; const v = n.method(k); Object.defineProperty(methods, k, { value: v }); return v } })); Object.defineProperty(methods, 'toString', { value() { return this.description() } }); n.prototype(methods); var objc = new Proxy({}, { get: (_, k) => n.cls(k) }); var said = []; n.onerror = e => said.push(String(e)); var J = JSON.stringify, text = x => typeof x + ' ' + x; 0"
+
+priv fn open_() -> (Js, u64) needs { All } {
+    let js = Jsc.context_new(0)
+    set(js, Jsc.global(js), "__dominion", Jsc.object(js, 0, 0))
+    let at = install_in(js, true)
+    let _ = run(js, PRELUDE)
+    (js, at)
+}
+/// Whether a script gives `want`. After … the system's own words go on.
+priv fn says(js: Js, script: str, want: str) -> bool needs { Base, Loop } {
+    Loop.collect(js)
+    let got = run(js, script)
+    let fine = if want.ends_with("…") { got.starts_with(want.replace("…", "")) } else { got == want }
+    if !fine { let _ = dbg("$script gave $got, not $want") }
+    fine
+}
+priv fn spin_until(js: Js, script: str) -> str needs { Base, Loop } {
+    for _ in 0..200 { let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false); if run(js, script) == "true" { return "true" } }
+    run(js, script)
+}
+
+test "type encodings" {
+    provide { Rt, Heap, std.Unsafe } {
+        // How far one type goes
+        let cases: [(str, str); 9] = [("@\"NSString\"q", "q"), ("@?<v@?@>i", "i"), ("^{CGRect=dd}d", "d"), ("{a={b=ii}[4c]}@", "@"), ("r^v@", "@"), ("@", ""), ("", ""), ("{broken=i", ""), ("@\"open", "")]
+        for c in cases { let t = c_text(c.0); assert text_at(skip(t)) == c.1; Heap.free(t) }
+        // What each becomes: its letter and size
+        let types: [(str, u8, u64); 16] = [("c", 'c', 1), ("B", 'B', 1), ("S", 'S', 2), ("l", 'l', 4), ("Q", 'Q', 8), ("f", 'f', 4), ("d", 'd', 8), ("*", '^', 8), ("r*", '*', 8), ("^{CGImage=}", '@', 8), ("^{__CFString=}", '@', 8), ("^{CGRect=}", '^', 8), ("{CGRect={CGPoint=dd}{CGSize=dd}}", '{', 32), ("{x=cd}", '{', 16), ("{m=[3i]c}", '{', 16), ("^?", '^', 8)]
+        for c in types {
+            let t = c_text(c.0)
+            let p = parse(t).0
+            assert p != 0 && code_of(p) == c.1 && bytes_of_type(p) == c.2
+            free_type(p)
+            Heap.free(t)
+        }
+        for bad in ["(u=ic)", "{empty=}", "{e}", "D", "%", "", "b3", "{x=v}", "{x=(u=i)}", "[0i]", "{a=[65i]}", "{broken", "vv", "v(u=i)", "@@@@@@@@@@@@@@@@@@@@@@@@@@"] {
+            let t = c_text(bad)
+            assert signature(t) == 0
+            Heap.free(t)
+        }
+        for good in ["v", "+@@:", "v24@0:8q16", "ir*.i", "{CGPoint=dd}@:", "v^{x=(u=i)}"] { let t = c_text(good); let s = signature(t); assert s != 0; assert get<Sig>(s).owns == good.starts_with("+"); free_sig(s); Heap.free(t) }
+        let pairs: [(str, str, bool); 6] = [("v24@0:8q16", "v@:q", true), ("v@:q", "v@:i", false), ("@\"NSString\"@:", "@@:", true), ("v@:", "v@:@", false), ("{A=ii}@:", "{A=dd}@:", false), ("Vv@:r*", "v@:*", true)]
+        for c in pairs { let a = c_text(c.0); let b = c_text(c.1); assert same_types(a, b) == c.2; Heap.free(a); Heap.free(b) }
+    }
+}
+
+test "names of methods" {
+    assert selector_for("addObserver_selector_name_object", false, 4) == "addObserver:selector:name:object:"
+    assert selector_for("_private_thing", false, 2) == "_private:thing:" && selector_for("count", false, 0) == "count" && selector_for("a_b:", true, 1) == "a_b:"
+    assert in_family("initWithFrame:", "init") && in_family("__copy", "copy") && !in_family("initialize", "init") && !in_family("copying", "copy") && !in_family("in", "init")
+}
+
+test "values, both ways" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let cases: [(str, str); 42] = [
+            // Through NSMutableArray and NSDictionary: objects
+            ("var a = objc.NSMutableArray.arrayWithArray(['a\\0b€', 1, 1.5, true, null, 2 ** 53, -(2 ** 53), 1e300]); a.count()", "8")
+            ("J([0,1,2,3,4,5,6,7].map(i => a.objectAtIndex(i)))", "[\"a\\u0000b€\",1,1.5,true,null,9007199254740992,-9007199254740992,1e+300]")
+            ("text(objc.NSNumber.numberWithUnsignedLongLong(18446744073709551615n))", "bigint 18446744073709551615")
+            ("text(objc.NSNumber.numberWithLongLong(-9223372036854775808n))", "bigint -9223372036854775808")
+            ("text(objc.NSNumber.numberWithBool(false))", "boolean false")
+            ("var d = objc.NSDictionary.dictionaryWithDictionary({ a: [1, { b: null }], c: undefined, d: new Date(5000) }); [d.count(), d.objectForKey('a').objectAtIndex(1).count(), d.objectForKey('d').timeIntervalSince1970()].join()", "2,1,5")
+            ("var m = objc.NSMutableData.dataWithData(new Uint8Array([1, 2, 3, 4]).subarray(1, 3)); [m.length(), new Uint8Array(n.bytes(m.bytes(), 2))].join()", "2,2,3")
+            // Structs
+            ("J(objc.NSValue.valueWithRect({ x: 1, y: 2, width: 3, height: 4.5 }).rectValue())", "{\"x\":1,\"y\":2,\"width\":3,\"height\":4.5}")
+            ("J(objc.NSValue.valueWithRect([1, 2, 3, 4]).rectValue())", "{\"x\":1,\"y\":2,\"width\":3,\"height\":4}")
+            ("J('hello'.length && objc.NSString.stringWithString('hello'))", "\"hello\"")
+            ("J(objc.NSValue.valueWithRange({ location: 3, length: 4 }).rangeValue())", "{\"location\":3,\"length\":4}")
+            ("objc.NSValue.valueWithRect({ x: 1, y: 2, width: 3 })", "ERR_NATIVE_TYPE: CGSize needs height")
+            ("objc.NSValue.valueWithRect([1, 2, 3])", "ERR_NATIVE_TYPE: CGSize needs more numbers")
+            ("objc.NSValue.valueWithRect(5)", "ERR_NATIVE_TYPE: Expected a CGRect, got 5")
+            // Integers must fit
+            ("var abs = n.fn('abs', 'ii'); [abs(-5), abs(true), abs(-5n)].join()", "5,1,5")
+            ("abs(1.5)", "ERR_NATIVE_TYPE: Expected an integer, got 1.5")
+            ("abs('5')", "ERR_NATIVE_TYPE: Expected an integer, got 5")
+            ("abs(NaN)", "ERR_NATIVE_TYPE: Expected an integer, got NaN")
+            ("abs(2 ** 31)", "ERR_NATIVE_TYPE: 2147483648 is out of range for a 32-bit integer")
+            ("abs(2n ** 70n)", "ERR_NATIVE_TYPE: 1180591620717411303424 is out of range for a 64-bit integer")
+            ("var buf = new ArrayBuffer(64), v = new DataView(buf); n.write(buf, 'C', -1)", "ERR_NATIVE_TYPE: -1 is out of range for an unsigned 8-bit integer")
+            ("n.write(buf, 'C', 256)", "ERR_NATIVE_TYPE: 256 is out of range for an unsigned 8-bit integer")
+            ("n.write(buf, 'Q', -1n)", "ERR_NATIVE_TYPE: -1 is out of range for a 64-bit integer")
+            ("n.write(buf, 'Q', 2n ** 64n - 1n); [n.read(buf, 'Q'), n.read(buf, 'q'), n.read(buf, 'c', 3), n.read(buf, 'S')].join()", "18446744073709551615,-1,-1,65535")
+            ("n.write(buf, 'c', -128, 9); n.write(buf, 's', -300, 10); n.write(buf, 'f', 0.5, 12); n.write(buf, 'd', 1 / 3, 16); [n.read(buf, 'c', 9), n.read(buf, 's', 10), n.read(buf, 'f', 12), n.read(buf, 'd', 16) === 1 / 3, v.getFloat32(12, true)].join()", "-128,-300,0.5,true,0.5")
+            ("n.write(buf, '{CGPoint=dd}', { x: 7, y: 8 }, 24); J([n.read(buf, '{CGPoint=dd}', 24), n.read(buf, '{other=dd}', 24), n.read(buf, '{nested={a=d}[2f]}', 24)])", "[{\"x\":7,\"y\":8},[7,8],[7,0,2.5]]")
+            ("n.write(buf, 'd', 'x')", "ERR_NATIVE_TYPE: Expected a number, got x")
+            ("n.write(buf, '*', 'x')", "ERR_NATIVE_TYPE: A string needs memory of its own here")
+            ("n.read(buf, '(u=i)')", "ERR_NATIVE_TYPE: Unsupported type \"(u=i)\"")
+            ("n.read(5, 'i')", "ERR_NATIVE_TYPE: Expected a pointer")
+            ("n.write(buf, ':', 'init', 40); n.read(buf, ':', 40)", "init")
+            ("n.write(buf, '^v', 5)", "ERR_NATIVE_TYPE: Expected a pointer or a typed array, got 5")
+            ("n.write(buf, '^v', {})", "ERR_NATIVE_TYPE: Expected a pointer or a typed array, got [object Object]")
+            // Things that are no objects
+            ("a.addObject(Symbol())", "ERR_NATIVE_TYPE: A symbol cannot be an object")
+            ("a.addObject(() => 1)", "ERR_NATIVE_TYPE: Wrap the function with block(types, function)")
+            ("a.addObject(n.symbol('abs'))", "ERR_NATIVE_TYPE: A pointer is not an object")
+            ("var loop = {}; loop.loop = loop; a.addObject(loop)", "ERR_NATIVE_TYPE: This object is nested too deeply, or contains itself")
+            ("a.addObject({ get x() { throw new TypeError('mine') } })", "undefined: mine")
+            ("n.bytes(buf, 1e15)", "ERR_NATIVE_TYPE: There is no memory for 1000000000000000 bytes")
+            ("n.bytes(buf, 0).byteLength", "0")
+            ("var ptr = n.symbol('abs'), at = n.address(ptr); [typeof at, n.address(n.pointer(at)) === at, n.pointer(0), n.symbol('no_such_symbol')].join()", "bigint,true,,")
+            ("[n.is(a), n.is(ptr), n.is({}), n.is(null)].join()", "true,false,false,false")
+        ]
+        for c in cases { assert says(js, c.0, c.1) }
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+test "C functions, methods and errors" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let cases: [(str, str); 33] = [
+            ("n.fn('strlen', 'Qr*')('héllo')", "6")
+            ("n.fn('getenv', 'r*r*')('NO_SUCH_VARIABLE_X')", "null")
+            ("n.fn('hypot', 'ddd')(3, 4)", "5")
+            ("n.fn('ldexpf', 'ffi')(1.5, 3)", "12")
+            // Variadic: other registers than fixed arguments
+            ("var out = new Uint8Array(32); var len = n.fn('snprintf', 'i*Qr*.id')(out, 32, '%d-%.2f', 42, 2.5); String.fromCharCode(...out.subarray(0, len))", "42-2.50")
+            ("n.fn('open', 'ir*i')('/no/such/file', 0) + ' ' + n.errno()", "-1 2")
+            ("n.fn('abs', 'ii')()", "ERR_NATIVE_TYPE: Expected 1 arguments, got 0")
+            ("n.fn('abs')", "ERR_NATIVE_TYPE: Expected 2 arguments, got 1")
+            ("n.fn('abs', 'i(u=i)')", "ERR_NATIVE_TYPE: Unsupported type in \"i(u=i)\"")
+            ("n.fn('no_such_function', 'v')", "ERR_NATIVE_NO_SYMBOL: There is no function no_such_function")
+            ("n.load('/no/such/library').x", "ERR_NATIVE_LOAD: dlopen…")
+            ("n.load('/usr/lib/libz.1.dylib'); n.fn('zlibVersion', 'r*')().length > 2", "true")
+            ("var f = n.fn('abs', 'ii'); [f.call(null, -2), f.apply(null, [-3]), f.bind(null, -4)(), typeof f].join()", "2,3,4,function")
+            // Methods
+            ("var s = objc.NSMutableString.alloc().initWithString('abc'); s.length", "3")
+            ("var o = objc.NSObject.alloc().init(); n.is(o) && o.isKindOfClass(objc.NSObject)", "true")
+            ("objc.NSString.stringWithFormat('x')", "x")
+            ("o.noSuchThing()", "ERR_NATIVE_NO_METHOD: -[NSObject noSuchThing] does not exist")
+            ("objc.NSObject.noSuch_thing(1, 2)", "ERR_NATIVE_NO_METHOD: +[NSObject noSuch:thing:] does not exist")
+            ("o.isKindOfClass()", "ERR_NATIVE_NO_METHOD: -[NSObject isKindOfClass] does not exist")
+            ("n.method('isKindOfClass:', true).call(o)", "ERR_NATIVE_TYPE: -[NSObject isKindOfClass:] takes 1 argument, got 0")
+            ("o.hash.call({})", "ERR_NATIVE_TYPE: hash needs a native object as its receiver")
+            ("o.release()", "ERR_NATIVE_TYPE: JavaScript's collector releases objects. Use dispose(object) to do it now")
+            ("o.dealloc()", "ERR_NATIVE_TYPE: JavaScript's collector releases objects. Use dispose(object) to do it now")
+            // An exception comes back as an error, also twice
+            ("objc.NSArray.array().objectAtIndex(3)", "ERR_OBJC_EXCEPTION: NSRangeException…")
+            ("try { objc.NSArray.array().objectAtIndex(3) } catch (e) { e.code + (e instanceof Error) }", "ERR_OBJC_EXCEPTIONtrue")
+            // error: left out
+            ("objc.NSFileManager.defaultManager().contentsOfDirectoryAtPath_error('/no/such')", "ERR_NSERROR: The folder…")
+            ("try { objc.NSFileManager.defaultManager().contentsOfDirectoryAtPath_error('/no/such') } catch (e) { e.domain + ' ' + e.errno }", "NSCocoaErrorDomain 260")
+            ("objc.NSFileManager.defaultManager().contentsOfDirectoryAtPath_error('/usr').count() > 0", "true")
+            ("objc.NSRegularExpression.alloc().initWithPattern_options_error('(', 0)", "ERR_NSERROR: The value…")
+            ("objc.NSRegularExpression.alloc().initWithPattern_options_error('a+', 0).pattern()", "a+")
+            // An object that forwards messages, and one that is gone
+            ("var u = objc.NSUndoManager.alloc().init(), t = objc.NSMutableArray.array(); u.prepareWithInvocationTarget(t).addObject('later'); u.undo(); t.objectAtIndex(0)", "later")
+            ("var gone = objc.NSObject.alloc().init(); n.dispose(gone); gone.hash()", "ERR_NATIVE_TYPE: hash needs a native object as its receiver")
+            ("n.dispose(5)", "ERR_NATIVE_TYPE: Expected a native object")
+        ]
+        for c in cases { assert says(js, c.0, c.1) }
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+test "callbacks and blocks" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let cases: [(str, str); 20] = [
+            ("var cmp = n.callback('i^v^v', (a, b) => n.read(a, 'i') - n.read(b, 'i')), list = new Int32Array([5, -1, 3, 2]); n.fn('qsort', 'v^vQQ^?')(list, 4, 4, cmp); list.join()", "-1,2,3,5")
+            ("var bad = n.callback('i^v^v', () => { throw new RangeError('mine') }); n.fn('qsort', 'v^vQQ^?')(list, 4, 4, bad)", "undefined: mine")
+            ("var odd = n.callback('i^v^v', () => 'text'); n.fn('qsort', 'v^vQQ^?')(list, 4, 4, odd)", "ERR_NATIVE_TYPE: Expected an integer, got text")
+            ("n.free(cmp); n.free(bad); n.free(odd); n.free(cmp)", "ERR_NATIVE_TYPE: Expected a pointer from callback()")
+            ("n.free(n.symbol('abs'))", "ERR_NATIVE_TYPE: Expected a pointer from callback()")
+            ("n.callback('v', 5)", "ERR_NATIVE_TYPE: Expected a function")
+            // Small results fill a register, with their sign
+            ("var c1 = n.callback('cc', x => x - 1); n.fn(c1, 'ic')(-5)", "-6")
+            ("n.fn(n.callback('Bd', x => x > 1), 'Bd')(2)", "true")
+            ("J(n.fn(n.callback('{CGRect={CGPoint=dd}{CGSize=dd}}{CGPoint=dd}', p => [p.x, p.y, 3, 4]), '{CGRect={CGPoint=dd}{CGSize=dd}}{CGPoint=dd}')({ x: 1, y: 2 }))", "{\"x\":1,\"y\":2,\"width\":3,\"height\":4}")
+            ("n.fn(n.callback('@@', o => [o, 'x']), '@@')('y').count()", "2")
+            // Blocks
+            ("var seen = []; objc.NSArray.arrayWithArray(['a', 'b', 'c']).enumerateObjectsUsingBlock(n.block('v@Q^B', (o, i, stop) => { seen.push(o + i); if (i == 1) n.write(stop, 'B', true) })); seen.join()", "a0,b1")
+            ("objc.NSArray.arrayWithArray([3, 1, 2]).sortedArrayUsingComparator(n.block('q@@', (a, b) => a - b)).componentsJoinedByString('-')", "1-2-3")
+            ("objc.NSArray.arrayWithArray([1]).enumerateObjectsUsingBlock(n.block('v@Q^B', () => { throw new Error('in a block') }))", "undefined: in a block")
+            ("var add = n.block('ddd', (a, b) => a + b); n.callBlock(add, 1, 2.5)", "3.5")
+            ("n.callBlock(add, 1)", "ERR_NATIVE_TYPE: The block takes 2 arguments, got 1")
+            ("n.callBlock(objc.NSObject)", "ERR_NATIVE_TYPE: Expected a block that knows its types")
+            ("n.callBlock({})", "ERR_NATIVE_TYPE: Expected a block that knows its types")
+            // A block that comes in can be kept and called
+            ("var kept; n.callBlock(n.block('v@?', b => { kept = b }), add); n.callBlock(kept, 2, 3)", "5")
+            ("n.block('(u=i)', () => 0)", "ERR_NATIVE_TYPE: Unsupported type in \"(u=i)@?\"")
+            ("said.length", "0")
+        ]
+        for c in cases { assert says(js, c.0, c.1) }
+        assert get<Bridge>(p.1).depth == 0 && get<Bridge>(p.1).pending == 0
+        // Called from outside of JavaScript, an error goes to onerror, and the loop is woken
+        let _ = run(js, "var hits = 0, timer = n.block('v@', t => { hits++; if (hits == 1) throw new Error('tick'); t.invalidate() }); objc.NSTimer.scheduledTimerWithTimeInterval_repeats_block(0.001, true, timer); 0")
+        assert spin_until(js, "hits == 2") == "true"
+        assert run(js, "said.join()") == "Error: tick"
+        assert get<Bridge>(p.1).wakes == 2
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+test "other threads" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let _ = run(js, "var got = []; n.async(n.fn('open', 'ir*i'), '/no/such', 0).then(r => got.push(r.join())); 0")
+        assert spin_until(js, "got.length == 1") == "true"
+        assert run(js, "got[0]") == "-1,2"
+        // A callback on another thread: one that answers is waited for, others get copies
+        let _ = run(js, "var ask = n.callback('ii', x => x * 2), tell = n.callback('v@{CGPoint=dd}', (o, p) => got.push(o + p.y)); n.async(n.fn(ask, 'ii'), 21).then(r => got.push(r[0])); n.async(n.fn(tell, 'v@{CGPoint=dd}'), 'told', [1, 2]); 0")
+        assert spin_until(js, "got.length == 3") == "true"
+        assert run(js, "got.slice(1).sort().join()") == "42,told2"
+        // An object that is the result, and one that is an argument
+        let _ = run(js, "n.async(n.fn('CFStringCreateWithCString', '+@^vr*I'), null, 'made', 0x08000100).then(r => got.push(r[0])); n.async(n.fn('CFStringGetLength', 'q@'), 'four').then(r => got.push(r[0])); 0")
+        assert spin_until(js, "got.length == 5") == "true"
+        assert run(js, "got.slice(3).sort().join()") == "4,made"
+        for c in [("n.async(5)", "ERR_NATIVE_TYPE: Expected a C function and its arguments"), ("n.async(n.fn('abs', 'ii'))", "ERR_NATIVE_TYPE: Expected a C function and its arguments"), ("n.async(n.fn('abs', 'ii'), 'x')", "ERR_NATIVE_TYPE: Expected an integer, got x"), ("n.async(n.load, 'x')", "ERR_NATIVE_TYPE: Expected a C function and its arguments")] { assert run(js, c.0) == c.1 }
+        // A block whose last reference goes away on another thread
+        let _ = run(js, "objc.NSOperationQueue.alloc().init().addOperationWithBlock(n.block('v', () => got.push('op'))); 0")
+        assert spin_until(js, "got.length == 6") == "true"
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+priv fn hold(h: Hold) -> str { match h { .Idle => "idle", .Busy(n) => "busy $n", .Ending(n) => "ending $n", .Gone => "gone" } }
+/// Where each state goes: idle, busy with one call and with two, ending with one and with two, gone.
+priv fn holds(e: Held) -> str {
+    let out = ""
+    for h in [Hold.Idle, Hold.Busy(1), Hold.Busy(2), Hold.Ending(1), Hold.Ending(2), Hold.Gone] { out = "$out${hold(h.after(e))}, " }
+    out
+}
+
+test "a callback goes from one named state to the next, and nowhere else" {
+    assert holds(.Enter) == "busy 1, busy 2, busy 3, ending 2, ending 3, gone, "
+    assert holds(.Leave) == "idle, idle, busy 1, gone, ending 1, gone, "
+    // Freed twice is freed once, and what is gone stays gone.
+    assert holds(.Free) == "gone, ending 1, ending 2, ending 1, ending 2, gone, "
+}
+
+test "a callback that is freed while it is called goes after the call" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        // It frees itself, and still gives its answer.
+        assert says(js, "var own = n.callback('ii', x => { n.free(own); return x + 1 }); n.fn(own, 'ii')(4)", "5")
+        assert says(js, "n.free(own)", "ERR_NATIVE_TYPE: Expected a pointer from callback()")
+        // Another thread has called it, and the call waits for the main thread when it is freed.
+        let _ = run(js, "var got = [], late = n.callback('v@', o => got.push(String(o))); n.async(n.fn(late, 'v@'), 'kept'); for (var t = Date.now(); Date.now() < t + 100;); n.free(late); 0")
+        assert spin_until(js, "got.length == 1") == "true"
+        assert run(js, "got[0]") == "kept"
+        for _ in 0..5 { let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false) }
+        assert get<Bridge>(p.1).depth == 0 && get<Bridge>(p.1).callbacks == 0
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+test "classes written in JavaScript" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let cases: [(str, str); 18] = [
+            ("var K = n.define('DmTestThing', objc.NSObject, ['NSCopying', 'NoSuchProtocol'], { 'copyWithZone:': (self) => self, 'isEqual:': (self, o) => o === 'me', 'add:to:': ['qqq', (self, a, b) => a + b], hash: () => 77 }); var k = K.alloc().init(); [k.add_to(2, 3), k.hash(), k.isEqual('me'), k.isEqual('you'), k.conformsToProtocol(n.fn('objc_getProtocol', '@r*')('NSCopying'))].join()", "5,77,true,false,true")
+            ("objc.NSArray.arrayWithArray(['x', k]).indexOfObject('nope')", "9223372036854775807")
+            ("n.tag(k)", "0")
+            ("n.tag(k, 12); n.tag(k)", "12")
+            ("n.tag(objc.NSObject.alloc().init())", "ERR_NATIVE_TYPE: Expected an instance of a class from define()")
+            ("n.tag(K)", "ERR_NATIVE_TYPE: Expected an instance of a class from define()")
+            ("n.define('DmTestThing', objc.NSObject, [], {})", "ERR_NATIVE_TYPE: Cannot create the class DmTestThing")
+            ("n.define('DmNoParent', null, [], {})", "ERR_NATIVE_TYPE: Cannot create the class DmNoParent")
+            ("n.define('DmA', objc.NSObject, [], { 'what:': () => 0 })", "ERR_NATIVE_TYPE: what: is in no superclass or loaded protocol. Give its types: [types, function]")
+            ("n.define('DmA', objc.NSObject, [], { hash: ['i', () => 0] })", "ERR_NATIVE_TYPE: hash has the types Q16@0:8, not i@:")
+            ("n.define('DmA', objc.NSObject, [], { 'a:b:': ['v@', () => 0] })", "ERR_NATIVE_TYPE: a:b: takes 2 arguments, but its types have 1")
+            ("n.define('DmA', objc.NSObject, [], { hash: 5 })", "ERR_NATIVE_TYPE: Expected a function")
+            ("n.is(n.define('DmA', objc.NSObject, [], {}))", "true")
+            // A subclass of one, whose instance still has one number and one dealloc
+            ("var S = n.define('DmSub', K, [], { hash: () => 78 }), gone = []; n.ondealloc = t => gone.push(t); var x = S.new(); n.tag(x, 5); [x.hash(), x.add_to(1, 1)].join()", "78,2")
+            ("var x2 = S.new(); n.tag(x2, 5); n.dispose(x2); gone.join()", "5")
+            // Observed, so that the runtime changes its class
+            ("var o = K.new(), w = K.alloc().init(); n.tag(o, 6); o.addObserver_forKeyPath_options_context(w, 'description', 0, null); o.removeObserver_forKeyPath(w, 'description'); n.dispose(o); gone.join()", "5,6")
+            ("var y = K.new(); n.dispose(y); gone.join()", "5,6")
+            ("said.join()", "")
+        ]
+        for c in cases { assert says(js, c.0, c.1) }
+        // On another thread, ondealloc comes to the main one
+        let _ = run(js, "var z = K.new(); n.tag(z, 9); var q = n.pointer(n.address(z)); n.fn('CFRetain', '^v^v')(q); n.dispose(z); n.async(n.fn('CFRelease', 'v^v'), q); 0")
+        assert run(js, "gone.join()") == "5,6"
+        assert spin_until(js, "gone.join() == '5,6,9'") == "true"
+        close_in(p.1)
+        Jsc.context_release(js)
+    } }
+}
+
+test "what JavaScript drops is released" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let o = Rt.array(class_("NSMutableArray")).raw
+        let _ = Rt.retain(o)
+        let before = Loop.count(o)
+        for _ in 0..100 { let _ = Jsc.kind(js, wrap(get<Bridge>(p.1), o, false)) }
+        assert Loop.count(o) == before + 100
+        let _ = run(js, "for (let i = 0; i < 3000; i++) { objc.NSObject.alloc().init(); n.method('x' + i); n.fn('abs', 'ii')(-1); n.block('v', () => i) } 0")
+        for _ in 0..5 { Loop.collect(js); let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false) }
+        close_in(p.1)
+        Jsc.context_release(js)
+        for _ in 0..20 { let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false) }
+        assert Loop.count(o) <= before + 5
+    } }
+}
+
+test "native code outlives the context" {
+    provide { std.Unsafe } { provide { Live, Loop } {
+        let p = open_()
+        let js = p.0
+        let _ = run(js, "var center = objc.NSMutableArray.array(), B = n.block('q@', () => 5); center.addObject(B); var T = n.define('DmLate', objc.NSObject, [], { hash: () => 9 }), t = T.new(); n.tag(t, 3); center.addObject(t); 0")
+        assert says(js, "n.callBlock(B, null) + center.objectAtIndex(1).hash()", "14")
+        let o = Rt.retain(held(get<Bridge>(p.1), get_of(js, Jsc.global(js), "center")))
+        close_in(p.1)
+        Jsc.context_release(js)
+        for _ in 0..5 { let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false) }
+        assert Loop.hash(Loop.at(Obj { raw: o }, 1)) == 0
+        Rt.release(o)
+        for _ in 0..5 { let _ = Loop.spin(get<u64>(exported("kCFRunLoopDefaultMode")), 0.01, false) }
+    } }
+}
+
+test "installs once, and only where __dominion is" {
+    provide { std.Unsafe } { provide { Live } {
+        let bare = Jsc.context_new(0)
+        install(bare.raw)
+        install(0)
+        assert run(bare, "typeof __dominion") == "undefined"
+        let js = Jsc.context_new(0)
+        set(js, Jsc.global(js), "__dominion", Jsc.object(js, 0, 0))
+        install(js.raw)
+        assert run(js, "Object.keys(__dominion.native).join()") == "load,symbol,fn,method,cls,block,callBlock,callback,free,dispose,define,tag,read,write,bytes,address,pointer,is,errno,prototype,async"
+        assert run(js, "__dominion.native.load()") == "ERR_NATIVE_TYPE: Expected 1 arguments, got 0"
+        set(bare, Jsc.global(bare), "__dominion", Jsc.object(bare, 0, 0))
+        install(bare.raw)
+        assert run(bare, "typeof __dominion.native") == "undefined"
+        close()
+    } }
+}

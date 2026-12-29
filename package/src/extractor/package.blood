@@ -1,0 +1,2 @@
+/// Update archives: a deterministic tar, binary patches, signed release metadata, and the swap of an installed app.
+Package { name: "extractor", caps: [], test_caps: [.Fs, .Env, .Process] }

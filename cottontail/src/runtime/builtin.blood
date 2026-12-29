@@ -1,0 +1,24 @@
+namespace cottontail
+
+/// The text of a built-in module.
+fn builtin_source(name: str) -> Option<str> {
+    match name {
+        "cottontail:bootstrap" => .Some(JS_BOOTSTRAP)
+        "cottontail:_inspect" => .Some(JS_INSPECT)
+        "cottontail:_events" => .Some(JS_EVENTS)
+        "cottontail:_encoding" => .Some(JS_ENCODING)
+        "cottontail:_url" => .Some(JS_URL)
+        "cottontail:_streams" => .Some(JS_STREAMS)
+        "cottontail:_fetch" => .Some(JS_FETCH)
+        "cottontail:_crypto" => .Some(JS_CRYPTO)
+        "cottontail:_intl" => .Some(JS_INTL)
+        "cottontail:_websocket" => .Some(JS_WEBSOCKET)
+        "cottontail:process" => .Some(JS_PROCESS)
+        "cottontail:fs" => .Some(JS_FS)
+        "cottontail:path" => .Some(JS_PATH)
+        "cottontail:crypto" => .Some(JS_AES)
+        "cottontail:net" => .Some(JS_NET)
+        "cottontail:module" => .Some(JS_MODULE)
+        _ => .None
+    }
+}

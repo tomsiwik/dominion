@@ -1,0 +1,72 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "array 1" {
+    same_as_c("var a = spy([3, 1, 2], \"a\"); a.push(5); a.unshift(0); log(J(a.splice(1, 2, 9, 8, 7))); log(a.reverse().length); log(a.pop(), a.shift());",
+        "a get push\na get length\na set 3\na getOwnPropertyDescriptor 3\na defineProperty 3\na set length\na getOwnPropertyDescriptor length\na defineProperty length\na get unshift\na get length\na has 3\na get 3\na set 4\na getOwnPropertyDescriptor 4\na defineProperty 4\na has 2\na get 2\na set 3\na getOwnPropertyDescriptor 3\na defineProperty 3\na has 1\na get 1\na set 2\na getOwnPropertyDescriptor 2\na defineProperty 2\na has 0\na get 0\na set 1\na getOwnPropertyDescriptor 1\na defineProperty 1\na set 0\na getOwnPropertyDescriptor 0\na defineProperty 0\na set length\na getOwnPropertyDescriptor length\na defineProperty length\na get splice\na get length\na get constructor\na has 1\na get 1\na has 2\na get 2\na has 4\na get 4\na set 5\na getOwnPropertyDescriptor 5\na defineProperty 5\na has 3\na get 3\na set 4\na getOwnPropertyDescriptor 4\na defineProperty 4\na set 1\na getOwnPropertyDescriptor 1\na defineProperty 1\na set 2\na getOwnPropertyDescriptor 2\na defineProperty 2\na set 3\na getOwnPropertyDescriptor 3\na defineProperty 3\na set length\na getOwnPropertyDescriptor length\na defineProperty length\n[3,1]\na get reverse\na get length\na has 0\na get 0\na has 5\na get 5\na set 0\na getOwnPropertyDescriptor 0\na defineProperty 0\na set 5\na getOwnPropertyDescriptor 5\na defineProperty 5\na has 1\na get 1\na has 4\na get 4\na set 1\na getOwnPropertyDescriptor 1\na defineProperty 1\na set 4\na getOwnPropertyDescriptor 4\na defineProperty 4\na has 2\na get 2\na has 3\na get 3\na set 2\na getOwnPropertyDescriptor 2\na defineProperty 2\na set 3\na getOwnPropertyDescriptor 3\na defineProperty 3\na get length\n6\na get pop\na get length\na get 5\na deleteProperty 5\na set length\na getOwnPropertyDescriptor length\na defineProperty length\na get shift\na get length\na get 0\na has 1\na get 1\na set 0\na getOwnPropertyDescriptor 0\na defineProperty 0\na has 2\na get 2\na set 1\na getOwnPropertyDescriptor 1\na defineProperty 1\na has 3\na get 3\na set 2\na getOwnPropertyDescriptor 2\na defineProperty 2\na has 4\na get 4\na set 3\na getOwnPropertyDescriptor 3\na defineProperty 3\na deleteProperty 4\na set length\na getOwnPropertyDescriptor length\na defineProperty length\n0 5")
+}
+test "array 2" {
+    same_as_c("var a = spy([3, , 1], \"a\"); log(J(a.sort())); log(J(a.toSorted((x, y) => y - x))); log(J(a.with(1, 5))); log(J(a.toSpliced(0, 1, 7))); log(J(a.toReversed()));",
+        "a get sort\na get length\na has 0\na get 0\na has 1\na has 2\na get 2\na set 0\na getOwnPropertyDescriptor 0\na defineProperty 0\na set 1\na getOwnPropertyDescriptor 1\na defineProperty 1\na deleteProperty 2\na get toJSON\na get length\na get 0\na get 1\na get 2\n[1,3,null]\na get toSorted\na get length\na get 0\na get 1\na get 2\n[3,1,null]\na get with\na get length\na get 0\na get 2\n[1,5,null]\na get toSpliced\na get length\na get 1\na get 2\n[7,3,null]\na get toReversed\na get length\na get 2\na get 1\na get 0\n[null,3,1]")
+}
+test "array 3" {
+    same_as_c("var r = []; var x = [5, 3, 9, 1, 7, 2, 8, 6, 4, 0, 11, 15, 13, 12]; x.sort(function(p, q) { r.push(p + \":\" + q); return { valueOf() { return p - q } } }); log(x, r.join(\" \"));",
+        "0,1,2,3,4,5,6,7,8,9,11,12,13,15 1:8 8:0 1:0 1:3 1:12 1:13 1:15 1:11 1:0 1:9 1:4 1:6 1:8 1:2 1:7 1:5 2:4 4:15 4:5 4:12 4:13 4:15 4:11 4:3 4:7 4:9 4:6 4:8 4:2 2:3 6:5 5:15 6:15 6:8 6:12 6:13 6:15 6:11 6:5 6:7 6:9 9:8 8:11 9:11 9:7 9:8 9:11 9:12 9:13 9:15 8:7 11:15 15:13 11:13 15:12 13:12 11:12")
+}
+test "array 4" {
+    same_as_c("var x = []; for (var i = 0; i < 300; i++) { x.push({ k: (i * 7919) % 101, i: i }) } var n = 0; x.sort(function(p, q) { n++; return p.k - q.k }); log(n, x.map(e => e.k + \".\" + e.i).join(\" \"));",
+        "2312 0.0 0.101 0.202 1.69 1.170 1.271 2.37 2.138 2.239 3.5 3.106 3.207 4.74 4.175 4.276 5.42 5.143 5.244 6.10 6.111 6.212 7.79 7.180 7.281 8.47 8.148 8.249 9.15 9.116 9.217 10.84 10.185 10.286 11.52 11.153 11.254 12.20 12.121 12.222 13.89 13.190 13.291 14.57 14.158 14.259 15.25 15.126 15.227 16.94 16.195 16.296 17.62 17.163 17.264 18.30 18.131 18.232 19.99 19.200 20.67 20.168 20.269 21.35 21.136 21.237 22.3 22.104 22.205 23.72 23.173 23.274 24.40 24.141 24.242 25.8 25.109 25.210 26.77 26.178 26.279 27.45 27.146 27.247 28.13 28.114 28.215 29.82 29.183 29.284 30.50 30.151 30.252 31.18 31.119 31.220 32.87 32.188 32.289 33.55 33.156 33.257 34.23 34.124 34.225 35.92 35.193 35.294 36.60 36.161 36.262 37.28 37.129 37.230 38.97 38.198 38.299 39.65 39.166 39.267 40.33 40.134 40.235 41.1 41.102 41.203 42.70 42.171 42.272 43.38 43.139 43.240 44.6 44.107 44.208 45.75 45.176 45.277 46.43 46.144 46.245 47.11 47.112 47.213 48.80 48.181 48.282 49.48 49.149 49.250 50.16 50.117 50.218 51.85 51.186 51.287 52.53 52.154 52.255 53.21 53.122 53.223 54.90 54.191 54.292 55.58 55.159 55.260 56.26 56.127 56.228 57.95 57.196 57.297 58.63 58.164 58.265 59.31 59.132 59.233 60.100 60.201 61.68 61.169 61.270 62.36 62.137 62.238 63.4 63.105 63.206 64.73 64.174 64.275 65.41 65.142 65.243 66.9 66.110 66.211 67.78 67.179 67.280 68.46 68.147 68.248 69.14 69.115 69.216 70.83 70.184 70.285 71.51 71.152 71.253 72.19 72.120 72.221 73.88 73.189 73.290 74.56 74.157 74.258 75.24 75.125 75.226 76.93 76.194 76.295 77.61 77.162 77.263 78.29 78.130 78.231 79.98 79.199 80.66 80.167 80.268 81.34 81.135 81.236 82.2 82.103 82.204 83.71 83.172 83.273 84.39 84.140 84.241 85.7 85.108 85.209 86.76 86.177 86.278 87.44 87.145 87.246 88.12 88.113 88.214 89.81 89.182 89.283 90.49 90.150 90.251 91.17 91.118 91.219 92.86 92.187 92.288 93.54 93.155 93.256 94.22 94.123 94.224 95.91 95.192 95.293 96.59 96.160 96.261 97.27 97.128 97.229 98.96 98.197 98.298 99.64 99.165 99.266 100.32 100.133 100.234")
+}
+test "array 5" {
+    same_as_c("var x = [3, undefined, 1, , \"b\", 10, 2, null, \"a\"]; log(J(x.sort()), x.length, 8 in x); log(tr(() => [1, 2].sort(null))); log(tr(() => [3, 2, 1].sort(() => { throw new RangeError(\"stop\") })));",
+        "[1,10,2,3,\"a\",\"b\",null,null,null] 9 false\nTypeError: not a function\nRangeError: stop")
+}
+test "array 6" {
+    same_as_c("var x = [1, 2, 3, 4, 5]; x.sort(function(p, q) { x.length = 0; x.push({}); return p - q }); log(J(x));",
+        "[1,2,3,4,5]")
+}
+test "array 7" {
+    same_as_c("log(J(Array.from({ length: 3, 0: \"a\", 2: \"c\" }, function(v, i) { return v + i + this.z }, { z: \"z\" }))); log(J(Array.from(it(3, \"f\"), v => v.i * 2))); log(tr(() => Array.from(it(3, \"g\"), v => { throw new Error(\"m\") }))); log(tr(() => Array.from([], 1)));",
+        "[\"a0z\",\"NaNz\",\"c2z\"]\nf next 0\nf next 1\nf next 2\nf next 3\n[0,2,4]\ng next 0\ng return\nError: m\nTypeError: not a function")
+}
+test "array 8" {
+    same_as_c("class A extends Array { constructor(...a) { super(...a); log(\"new A\", a.length) } } var a = A.from([1, 2, 3]); log(a instanceof A, a.map(x => x * 2) instanceof A, a.concat([1]) instanceof A, a.filter(x => x > 1).length, a.slice(1).length, a.splice(0, 1).length, J(a.flat()), J(A.of(7, 8)));",
+        "new A 0\nnew A 1\nnew A 1\nnew A 1\nnew A 1\nnew A 1\nnew A 1\nnew A 1\ntrue true true 2 2 1 [2,3] [7,8]")
+}
+test "array 9" {
+    same_as_c("log(J([1, [2, [3, [4]]]].flat(Infinity)), J([1, 2].flatMap(x => [x, [x]])), J([1, 2, 3, 4, 5].copyWithin(1, 3)), J([1, 2, 3].fill(0, 1)), [1, 2, NaN].includes(NaN), [1, NaN].indexOf(NaN), [1, 2, 1].lastIndexOf(1), [1, 2, 3].at(-1), J([1, 2, 3].findLast(x => x < 3)), [1, 2, 3].findLastIndex(x => x > 5));",
+        "[1,2,3,4] [1,[1],2,[2]] [1,4,5,4,5] [1,0,0] true -1 2 3 2 -1")
+}
+test "array 10" {
+    same_as_c("var c = spy([1, 2], \"c\"); log(J([0].concat(c, 3, [4, , 5]))); log(J([].concat({ length: 1, 0: \"s\", [Symbol.isConcatSpreadable]: true })));",
+        "c get Symbol(Symbol.isConcatSpreadable)\nc get length\nc has 0\nc get 0\nc has 1\nc get 1\n[0,1,2,3,4,null,5]\n[\"s\"]")
+}
+test "array 11" {
+    same_as_c("var x = [1, 2, 3, 4]; var o = []; x.forEach((v, i) => { if (i == 1) { x.length = 3 } o.push(v) }); log(o, x.some(v => v > 2), x.every(v => v > 2), x.reduce((p, q) => p + q), x.reduceRight((p, q) => p + \"-\" + q, \"s\")); log(tr(() => [].reduce((p, q) => p))); log(tr(() => [1].map(5)));",
+        "1,2,3 true false 6 s-3-2-1\nTypeError: empty array\nTypeError: not a function")
+}
+test "array 12" {
+    same_as_c("var o = { length: 9007199254740991 }; log(tr(() => Array.prototype.push.call(o, 1))); log(o.length); log(tr(() => Array.prototype.unshift.call(o, 1))); log(tr(() => Array.prototype.splice.call(o, 0, 0, 1))); log(tr(() => new Array(-1))); log(tr(() => new Array(1.5))); log(new Array(3).length, new Array(\"3\").length, tr(() => { [].length = 5000000000 }));",
+        "TypeError: Array loo long\n9007199254740991\nTypeError: Array loo long\nTypeError: Array loo long\nRangeError: invalid array length\nRangeError: invalid array length\n3 1 RangeError: invalid array length")
+}
+test "array 13" {
+    same_as_c("log([1, [2, [3]]].join(\"-\"), [null, undefined, 1].toString(), [1, 2].toLocaleString(), tr(() => { var a = [1]; a.push(a); return a.join() })); log([...\"ab\"].entries().next().value, [...[7, , 8].entries()].join(\"|\"), [...[\"x\", \"y\"].keys()]); log(Object.keys(Array.prototype[Symbol.unscopables]).join());",
+        "1-2,3 ,,1 1,2 InternalError: stack overflow\n0,a 0,7|1,|2,8 0,1\nat,copyWithin,entries,fill,find,findIndex,findLast,findLastIndex,flat,flatMap,includes,keys,toReversed,toSorted,toSpliced,values")
+}
+test "array 14" {
+    same_as_c("var x = [1, 2]; var i = x.values(); log(J(i.next())); x.push(3); log(J([...i])); x.push(4); log(J(i.next())); log(tr(() => i.next.call({}))); log(Object.prototype.toString.call(i));",
+        "{\"value\":1,\"done\":false}\n[2,3]\n{\"done\":true}\nTypeError: Array Iterator object expected\n[object Array Iterator]")
+}
+test "array 15" {
+    same_as_c("var f = Object.freeze([1, 2]); log(tr(() => f.push(3)), tr(() => f.pop()), tr(() => f.shift()), tr(() => f.reverse()), tr(() => f.sort()), tr(() => f.fill(0)), tr(() => f.splice(0, 1)));",
+        "TypeError: object is not extensible TypeError: could not delete property TypeError: '0' is read-only TypeError: '0' is read-only TypeError: '0' is read-only TypeError: '0' is read-only TypeError: '0' is read-only")
+}
+test "array 16" {
+    same_as_c("Array.prototype[1] = \"P\"; var a = [0, , 2]; log(J(a.slice()), J(a.concat([3])), a.indexOf(\"P\"), J(a.map(x => x))); a.shift(); log(J(a)); delete Array.prototype[1];",
+        "[0,\"P\",2] [0,\"P\",2,3] 1 [0,\"P\",2]\n[\"P\",2]")
+}
+test "array 17" {
+    same_as_c("var s = [\"ab\", \"b\", \"aB\", \"B\", \"\\u00e9\", \"a\"]; log(s.sort().join(), s.sort((x, y) => x < y ? 1 : -1).join(), [10, 9, 1, -1].sort().join(), [true, false, null].sort().join());",
+        "B,a,aB,ab,b,é é,b,ab,aB,a,B -1,1,10,9 false,,true")
+}

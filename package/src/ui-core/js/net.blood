@@ -1,0 +1,593 @@
+/// __dominion.fetch and __dominion.socket, on NSURLSession. rules.blood holds pages to the Fetch standard. No cookies, cache or
+/// credentials are kept or taken from the system.
+///
+/// A request is a number. Its function is in `Hub.ears` until the context has heard the last of it; the rest is in `Nets` until the
+/// session's queue is done with it. The queue runs one thing at a time, on any thread.
+namespace ui_js
+
+/// How far a request or a socket is, as one value.
+@derive(Copy, Eq) pub enum Stage {
+    /// The request itself is asked, or a socket's handshake.
+    Asking,
+    /// The server is asked first whether the request may be made.
+    Preflight,
+    /// The socket is open.
+    Open,
+    /// JavaScript closed the socket with this code. True when it was open.
+    Closing(i64, bool),
+    /// The context has got the last event, or wants none.
+    Done,
+}
+/// What happens to one: a preflight is asked, the request itself is, the socket opens, JavaScript closes it, the context hears the last of it.
+@derive(Copy) pub enum Staged { Preflight, Send, Opened, Close(i64), Last }
+
+/// Every way from one stage to the next. A pair that is not here changes nothing.
+pub fn Stage.after(s: Stage, e: Staged) -> Stage {
+    match (s, e) {
+        (.Done, _) => .Done,
+        (_, .Last) => .Done,
+        (.Asking, .Preflight) => .Preflight,
+        (.Preflight, .Send) => .Asking,
+        (.Asking, .Opened) => .Open,
+        (.Closing(code, _), .Opened) => .Closing(code, true),
+        (.Asking, .Close(code)) => .Closing(code, false),
+        (.Open, .Close(code)) => .Closing(code, true),
+        (same, _) => same,
+    }
+}
+
+pub struct Nets {
+    /// Origins of dominion.json's `connect`. Read once, before any script runs.
+    connect: Vec<str>
+    all: Map<u64, Request>
+}
+pub struct Request {
+    id: u64
+    home: u64
+    /// Whether CORS applies.
+    page: bool
+    ask: Ask
+    /// An NSURL, retained, and its parts.
+    at: platform_mac.Id
+    url: Url
+    /// NSData, retained.
+    body: Option<platform_mac.Id>
+    /// The NSURLSessionTask of this hop, retained.
+    task: Option<platform_mac.Id>
+    stage: Stage
+    /// It was redirected to another origin.
+    tainted: bool
+    hops: u64
+    /// The protocols of a socket. None for fetch.
+    protocols: Option<Vec<str>>
+    /// Why the socket's task ended, and the reason the server gave with its close. The task may end first.
+    why: str
+    reason: str
+}
+/// What the queue tells a context. `bytes` is from malloc, or 0.
+pub struct Event { id: u64, json: str, bytes: u64, n: u64, last: bool }
+
+pub extern service Net {
+    fn associate(o: platform_mac.Id, key: platform_mac.Sel, v: Option<platform_mac.Id>, policy: u64) = "objc_setAssociatedObject"
+    fn associated(o: platform_mac.Id, key: platform_mac.Sel) -> Option<platform_mac.Id> = "objc_getAssociatedObject"
+    @objc("length") fn length(d: platform_mac.Id) -> u64
+    @objc("getBytes:length:") fn bytes(d: platform_mac.Id, to: u64, n: u64)
+    @objc("getBytes:length:") fn read_into(d: platform_mac.Id, @ptr mut to: [u8], n: u64)
+    @objc_class("NSData") fn data_class() -> platform_mac.Class
+    @objc("dataWithBytes:length:") fn data(c: platform_mac.Class, from: u64, n: u64) -> platform_mac.Id
+    @objc("dataWithBytes:length:") fn data_from(c: platform_mac.Class, @ptr b: [u8], n: u64) -> platform_mac.Id
+    @objc("dataWithContentsOfFile:") fn data_at(c: platform_mac.Class, path: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("UTF8String") fn utf8(s: platform_mac.Id) -> Option<str>
+    @objc("lowercaseString") fn lowercase(s: platform_mac.Id) -> platform_mac.Id
+    @objc("intValue") fn int(n: platform_mac.Id) -> i32
+    @objc("isEqual:") fn same(a: platform_mac.Id, b: platform_mac.Id) -> bool
+    @objc("alloc") fn alloc(c: platform_mac.Class) -> platform_mac.Id
+    @objc("autorelease") fn autorelease(o: platform_mac.Id) -> platform_mac.Id
+    @objc("isKindOfClass:") fn is_a(o: platform_mac.Id, c: platform_mac.Class) -> bool
+
+    @objc_class("NSURL") fn url_class() -> platform_mac.Class
+    @objc("URLWithString:") fn url(c: platform_mac.Class, s: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("URLWithString:relativeToURL:") fn url_from(c: platform_mac.Class, s: platform_mac.Id, base: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("absoluteURL") fn absolute(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("absoluteString") fn whole(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("scheme") fn scheme(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("host") fn host(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("port") fn port(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("user") fn user(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("password") fn password(u: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc_class("NSURLComponents") fn parts_class() -> platform_mac.Class
+    @objc("componentsWithURL:resolvingAgainstBaseURL:") fn parts(c: platform_mac.Class, u: platform_mac.Id, base: bool) -> Option<platform_mac.Id>
+    @objc("percentEncodedHost") fn raw_host(p: platform_mac.Id) -> Option<platform_mac.Id>
+
+    @objc_class("NSURLSessionConfiguration") fn config_class() -> platform_mac.Class
+    @objc("ephemeralSessionConfiguration") fn ephemeral(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setHTTPCookieStorage:") fn cookies(c: platform_mac.Id, v: Option<platform_mac.Id>)
+    @objc("setHTTPCookieAcceptPolicy:") fn accept_cookies(c: platform_mac.Id, v: u64)
+    @objc("setHTTPShouldSetCookies:") fn send_cookies(c: platform_mac.Id, on: bool)
+    @objc("setURLCredentialStorage:") fn credentials(c: platform_mac.Id, v: Option<platform_mac.Id>)
+    @objc("setURLCache:") fn cache(c: platform_mac.Id, v: Option<platform_mac.Id>)
+    @objc("setRequestCachePolicy:") fn cache_policy(c: platform_mac.Id, v: u64)
+    @objc("setTimeoutIntervalForRequest:") fn patience(c: platform_mac.Id, seconds: f64)
+    @objc_class("NSOperationQueue") fn queue_class() -> platform_mac.Class
+    @objc("setMaxConcurrentOperationCount:") fn width(q: platform_mac.Id, n: i64)
+    @objc("addOperationWithBlock:") fn enqueue(q: platform_mac.Id, b: objc.OnceBlock<fn() -> ()>)
+    @objc_block("once") fn later(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    @objc_class("NSURLSession") fn session_class() -> platform_mac.Class
+    @objc("sessionWithConfiguration:delegate:delegateQueue:") fn session(c: platform_mac.Class, config: platform_mac.Id, delegate: platform_mac.Id, q: platform_mac.Id) -> platform_mac.Id
+
+    @objc_class("NSMutableURLRequest") fn request_class() -> platform_mac.Class
+    @objc("requestWithURL:") fn request(c: platform_mac.Class, u: platform_mac.Id) -> platform_mac.Id
+    @objc("setHTTPMethod:") fn set_method(q: platform_mac.Id, s: platform_mac.Id)
+    @objc("setHTTPBody:") fn set_body(q: platform_mac.Id, d: Option<platform_mac.Id>)
+    @objc("setValue:forHTTPHeaderField:") fn set_header(q: platform_mac.Id, v: platform_mac.Id, name: platform_mac.Id)
+    @objc("setHTTPShouldHandleCookies:") fn use_cookies(q: platform_mac.Id, on: bool)
+    @objc("setTimeoutInterval:") fn timeout(q: platform_mac.Id, seconds: f64)
+    @objc("dataTaskWithRequest:") fn data_task(s: platform_mac.Id, q: platform_mac.Id) -> platform_mac.Id
+    @objc("webSocketTaskWithRequest:") fn socket_task(s: platform_mac.Id, q: platform_mac.Id) -> platform_mac.Id
+    @objc("setMaximumMessageSize:") fn message_size(t: platform_mac.Id, n: i64)
+    @objc("resume") fn resume(t: platform_mac.Id)
+    @objc("cancel") fn cancel(t: platform_mac.Id)
+
+    @objc_class("NSHTTPURLResponse") fn response_class() -> platform_mac.Class
+    @objc("statusCode") fn status(a: platform_mac.Id) -> i64
+    @objc("valueForHTTPHeaderField:") fn header(a: platform_mac.Id, name: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("allHeaderFields") fn headers(a: platform_mac.Id) -> platform_mac.Id
+    @objc("allKeys") fn keys(d: platform_mac.Id) -> platform_mac.Id
+    @objc("objectForKey:") fn value(d: platform_mac.Id, key: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("localizedDescription") fn why(e: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("protectionSpace") fn space(c: platform_mac.Id) -> platform_mac.Id
+    @objc("authenticationMethod") fn way(s: platform_mac.Id) -> Option<platform_mac.Id>
+
+    @objc_class("NSURLSessionWebSocketTask") fn socket_class() -> platform_mac.Class
+    @objc_class("NSURLSessionWebSocketMessage") fn message_class() -> platform_mac.Class
+    @objc("initWithData:") fn message_data(m: platform_mac.Id, d: platform_mac.Id) -> platform_mac.Id
+    @objc("initWithString:") fn message_text(m: platform_mac.Id, s: platform_mac.Id) -> platform_mac.Id
+    @objc("type") fn message_type(m: platform_mac.Id) -> i64
+    @objc("data") fn data_in(m: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("string") fn text_in(m: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("sendMessage:completionHandler:") fn send(t: platform_mac.Id, m: platform_mac.Id, b: objc.OnceBlock<fn(Option<platform_mac.Id>) -> ()>)
+    @objc_block("once") fn sent(f: Option<platform_mac.Id> -> ()) -> objc.OnceBlock<fn(Option<platform_mac.Id>) -> ()>
+    @objc("receiveMessageWithCompletionHandler:") fn receive(t: platform_mac.Id, b: objc.OnceBlock<fn(Option<platform_mac.Id>, Option<platform_mac.Id>) -> ()>)
+    @objc_block("once") fn received(f: (Option<platform_mac.Id>, Option<platform_mac.Id>) -> ()) -> objc.OnceBlock<fn(Option<platform_mac.Id>, Option<platform_mac.Id>) -> ()>
+    @objc("cancelWithCloseCode:reason:") fn close(t: platform_mac.Id, code: i64, reason: Option<platform_mac.Id>)
+
+    // Blocks that the session hands to its delegate: the function is 16 bytes into the block, and gets the block first.
+    @indirect fn answer(f: u64, block: u64, how: i64)
+    @indirect fn answer_with(f: u64, block: u64, how: i64, credential: Option<platform_mac.Id>)
+    @indirect fn answer_nil(f: u64, block: u64, request: Option<platform_mac.Id>)
+}
+priv fn code_of(block: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr<u64>.from_raw(block + 16).read() }
+
+// Bridging to the system's objects
+
+fn read(s: Option<platform_mac.Id>) -> Option<str> needs { Net } { match s { .Some(s) => Net.utf8(s), .None => Option<str>.None } }
+fn lowered(s: Option<platform_mac.Id>) -> Option<str> needs { Net } { match s { .Some(s) => Net.utf8(Net.lowercase(s)), .None => Option<str>.None } }
+fn url_of(u: platform_mac.Id) -> Url needs { Net } {
+    Url {
+        scheme: lowered(Net.scheme(u)) ?? "", host: lowered(Net.host(u)) ?? "", whole: read(Net.whole(u)) ?? ""
+        raw_host: match Net.parts(Net.parts_class(), u, true) { .Some(p) => read(Net.raw_host(p)), .None => Option<str>.None }
+        port: match Net.port(u) { .Some(n) => .Some(Net.int(n).to_i64()), .None => Option<i64>.None }
+        user: Net.user(u).is_some() || Net.password(u).is_some()
+    }
+}
+fn parse(s: str) -> Option<platform_mac.Id> needs { Net, platform_mac.Rt } { Net.url(Net.url_class(), platform_mac.nsstring(s)) }
+
+/// A copy of an ArrayBuffer or a view of one. None for anything else.
+fn data_of(js: Ctx, v: Option<Val>) -> Option<platform_mac.Id> needs { Jsc, Net } {
+    let .Some(o) = v else { return .None }
+    let e: u64 = 0
+    match Jsc.typed(js, o, mut e) {
+        10 => Option<platform_mac.Id>.None
+        9 => .Some(Net.data(Net.data_class(), Jsc.buffer_at(js, o, mut e), Jsc.buffer_len(js, o, mut e)))
+        _ => .Some(Net.data(Net.data_class(), Jsc.typed_at(js, o, mut e) + Jsc.typed_from(js, o, mut e), Jsc.typed_len(js, o, mut e)))
+    }
+}
+
+/// Reads dominion.json. The main thread does this once, before any script runs.
+fn net_manifest(r: Root, app: str) needs { Net, Sys, platform_mac.Rt } {
+    let pool = Sys.pool_push()
+    let origins: Vec<str> = []
+    if Net.data_at(Net.data_class(), platform_mac.nsstring("$app/dominion.json")) is .Some(d) {
+        let n = Net.length(d)
+        let b: Vec<u8> = Vec.filled(n + 1, 0)
+        Net.read_into(d, mut b.view_of_mut(), n)
+        b.truncate(n)
+        for s in connect_of(b.view_of()) { if parse(s) is .Some(u) { if origin_of(url_of(u), "http https") is .Some(o) { origins.push(o) } } }
+    }
+    std.hot.with_box_mut<Nets, ()>(r.nets) { n => n.connect = move origins }
+    Sys.pool_pop(pool)
+}
+/// The queue and the session.
+fn open_session() -> (platform_mac.Id, platform_mac.Id) needs { Net, NetEntries, Sys, platform_mac.Rt } {
+    let pool = Sys.pool_push()
+    let c = Net.ephemeral(Net.config_class())
+    Net.cookies(c, .None)
+    Net.accept_cookies(c, 1) // never
+    Net.send_cookies(c, false)
+    Net.credentials(c, .None)
+    Net.cache(c, .None)
+    Net.cache_policy(c, 1) // always load
+    Net.patience(c, 86400.0)
+    let q = platform_mac.Rt.new_of(Net.queue_class())
+    Net.width(q, 1)
+    let delegate = platform_mac.Rt.new_of(delegate_class())
+    let s = platform_mac.Rt.retain(Net.session(Net.session_class(), c, delegate, q))
+    platform_mac.Rt.release(delegate)
+    Sys.pool_pop(pool)
+    (q, s)
+}
+
+// The queue's side
+
+/// Takes a request out of the table, to work with it. `put_back` afterwards.
+fn take(r: Root, id: u64) -> Option<Request> { std.hot.with_box_mut<Nets, Option<Request>>(r.nets) { n => n.all.remove(id) } }
+/// Forgets it when it is done.
+fn put_back(r: Root, move q: Request) needs { platform_mac.Rt } {
+    if q.stage != .Done { std.hot.with_box_mut<Nets, ()>(r.nets) { n => n.all.insert(q.id, move q) }; return }
+    platform_mac.Rt.release(q.at)
+    if q.body is .Some(b) { platform_mac.Rt.release(b) }
+    if q.task is .Some(t) { platform_mac.Rt.release(t) }
+}
+
+fn emit(r: Root, mut q: Request, json: str, data: Option<platform_mac.Id>, last: bool) needs { Net, NetEntries, Sys, Wake, std.Unsafe } {
+    if q.stage == .Done { return }
+    if last { q.stage = q.stage.after(.Last) }
+    let n: u64 = 0
+    let bytes: u64 = 0
+    if data is .Some(d) {
+        n = Net.length(d)
+        bytes = Sys.malloc(n + 1)
+        Net.bytes(d, bytes, n)
+    }
+    run_in(r, q.home, NetEntries.hear().raw(), std.hot.box_new_shared<Event>(Event { id: q.id, json: json.clone(), bytes, n, last }))
+}
+fn quoted(s: str) -> str { let b = std.bytes.Bytes.new(); std.json.push_str(mut b, s); b.into_str_lossy() }
+fn number_of_home(home: u64) -> u64 { if home >= WORKER { home - WORKER } else { window_of(home) } }
+
+/// A page only learns that a request failed. The reason goes to stderr, for the developer.
+fn fail_request(r: Root, mut q: Request, why: str) needs { Net, NetEntries, Sys, Wake, std.Unsafe } {
+    if q.stage == .Done { return }
+    if q.page { note("[ctx ${number_of_home(q.home)}] fetch ${q.url.whole}: $why") }
+    emit(r, mut q, "{\"t\":\"error\",\"message\":${quoted(if q.page { "Failed to fetch" } else { why })}}", .None, true)
+    if q.task is .Some(t) { Net.cancel(t) }
+}
+
+/// Whether the origin isn't one that `connect` allows.
+fn foreign(r: Root, q: Request) -> bool {
+    if !q.page { return false }
+    let o = origin_of(q.url, "http https") ?? ""
+    std.hot.with_box<Nets, bool>(r.nets) { n => !n.connect.contains(o) }
+}
+fn cors(r: Root, q: Request) -> bool { foreign(r, q) && !q.ask.blind }
+fn origin_header(q: Request) -> str { if q.tainted { "null" } else { ORIGIN } }
+
+fn put_header(m: platform_mac.Id, name: str, v: str) needs { Net, platform_mac.Rt } { Net.set_header(m, platform_mac.nsstring(v), platform_mac.nsstring(name)) }
+/// Ties a task to its request and starts it.
+fn start_task(mut q: Request, t: platform_mac.Id) needs { Net, Global, platform_mac.Rt } {
+    if q.task is .Some(old) { platform_mac.Rt.release(old) }
+    q.task = .Some(platform_mac.Rt.retain(t))
+    Net.associate(t, platform_mac.Rt.sel(c"dm_request"), .Some(Global.number(Global.number_class(), q.id)), 1)
+    Net.resume(t)
+}
+priv fn start_hop(r: Root, mut q: Request, m: platform_mac.Id) needs { Net, Global, platform_mac.Rt } {
+    Net.use_cookies(m, false)
+    Net.timeout(m, 86400.0) // an EventSource may be silent for long. Connecting has its own limit.
+    start_task(mut q, Net.data_task(r.session, m))
+}
+fn send_request(r: Root, mut q: Request) needs { Net, Global, platform_mac.Rt } {
+    let m = Net.request(Net.request_class(), q.at)
+    Net.set_method(m, platform_mac.nsstring(q.ask.method))
+    Net.set_body(m, q.body)
+    put_header(m, "Accept", "*/*")
+    let joined: Map<str, str> = Map.new()
+    for h in q.ask.headers {
+        let v = match joined.lookup(h.name) { .Some(old) => "$old, ${h.value}", .None => h.value.clone() }
+        joined.insert(h.name.clone(), v)
+    }
+    for (k, v) in joined.entries() { put_header(m, k, v) }
+    if q.page && !(q.ask.blind && one_of(q.ask.method, "GET HEAD")) { put_header(m, "Origin", origin_header(q)) }
+    q.stage = q.stage.after(.Send)
+    start_hop(r, mut q, m)
+}
+/// Starts the request for its URL, with a preflight if the standard asks for one. Each hop, and each preflight, is a task of its own.
+fn begin(r: Root, mut q: Request) needs { Net, NetEntries, Global, Sys, Wake, platform_mac.Rt, std.Unsafe } {
+    if origin_of(q.url, "http https").is_none() { fail_request(r, mut q, "Only http and https URLs can be fetched"); return }
+    if bad_host(q.url) is .Some(why) { fail_request(r, mut q, why); return }
+    if q.url.user { fail_request(r, mut q, "The URL contains a user name or password"); return }
+    if bad_port(q.url) { fail_request(r, mut q, "This port is blocked"); return }
+    let names = unsafe_names(q.ask.headers)
+    if !cors(r, q) || (one_of(q.ask.method, "GET HEAD POST") && names.is_empty()) { send_request(r, mut q); return }
+    let m = Net.request(Net.request_class(), q.at)
+    Net.set_method(m, platform_mac.nsstring("OPTIONS"))
+    put_header(m, "Accept", "*/*")
+    put_header(m, "Origin", origin_header(q))
+    put_header(m, "Access-Control-Request-Method", q.ask.method)
+    if !names.is_empty() { put_header(m, "Access-Control-Request-Headers", std.text.join(names, ",")) }
+    q.stage = q.stage.after(.Preflight)
+    start_hop(r, mut q, m)
+}
+
+priv fn header_of(a: platform_mac.Id, name: str) -> Option<str> needs { Net, platform_mac.Rt } { read(Net.header(a, platform_mac.nsstring(name))) }
+priv fn answer_of(a: platform_mac.Id) -> Answer needs { Net, platform_mac.Rt } {
+    Answer {
+        status: Net.status(a), allow_origin: header_of(a, "Access-Control-Allow-Origin")
+        allow_methods: header_of(a, "Access-Control-Allow-Methods"), allow_headers: header_of(a, "Access-Control-Allow-Headers")
+    }
+}
+/// Tells the context the status and the headers that it may read.
+priv fn head(r: Root, mut q: Request, a: platform_mac.Id, opaque: bool) needs { Net, NetEntries, Sys, Wake, platform_mac.Rt, std.Unsafe } {
+    let hidden = opaque || (foreign(r, q) && q.ask.blind)
+    let exposed = if cors(r, q) { Option<Vec<str>>.Some(list_of(header_of(a, "Access-Control-Expose-Headers"), true)) } else { Option<Vec<str>>.None }
+    let list = ""
+    if !hidden {
+        let all = Net.headers(a)
+        let keys = Net.keys(all)
+        for i in 0..platform_mac.Rt.array_count(keys) {
+            let k = platform_mac.Rt.array_at(keys, i)
+            let name = read(.Some(Net.lowercase(k))) ?? ""
+            if readable(name, q.page, exposed) { list.push("${if list.is_empty() { "" } else { "," }}[${quoted(name)},${quoted(read(Net.value(all, k)) ?? "")}]") }
+        }
+    }
+    let url = if hidden && q.ask.blind { "" } else { q.url.whole.split("#")[0].clone() }
+    // NSURLSession does not tell the reason phrase. HTTP/2 has none.
+    emit(r, mut q, "{\"t\":\"head\",\"status\":${if hidden { 0 } else { Net.status(a) }},\"statusText\":\"\",\"url\":${quoted(url)},\"headers\":[$list]}", .None, false)
+}
+/// Follows a redirect. False when the response is not one, so that it is the answer.
+priv fn redirected(r: Root, mut q: Request, a: platform_mac.Id) -> bool needs { Net, NetEntries, Global, Sys, Wake, platform_mac.Rt, std.Unsafe } {
+    let s = Net.status(a)
+    if !is_redirect(s) { return false }
+    if q.ask.redirect == "error" { fail_request(r, mut q, "The server sent a redirect"); return true }
+    if q.ask.redirect == "manual" {
+        let page = q.page
+        head(r, mut q, a, page)
+        if page { emit(r, mut q, "{\"t\":\"end\"}", .None, true); if q.task is .Some(t) { Net.cancel(t) } }
+        return page
+    }
+    let .Some(to) = Net.header(a, platform_mac.nsstring("Location")) else { return false }
+    let next = match Net.url_from(Net.url_class(), to, q.at) { .Some(u) => Net.absolute(u), .None => Option<platform_mac.Id>.None }
+    let wrong = "Redirected to a URL that is not http or https"
+    let .Some(next) = next else { fail_request(r, mut q, wrong); return true }
+    let url = url_of(next)
+    let origin = origin_of(url, "http https")
+    if origin.is_none() { fail_request(r, mut q, wrong); return true }
+    q.hops += 1
+    if q.hops > 20 { fail_request(r, mut q, "Too many redirects"); return true }
+    let same = origin == origin_of(q.url, "http https")
+    let get = becomes_get(s, q.ask.method)
+    q.ask.headers.retain() { h => goes_along(h.name, get, same) }
+    if get {
+        q.ask.method = "GET"
+        if q.body is .Some(b) { platform_mac.Rt.release(b); q.body = .None }
+    }
+    if !same { q.tainted = true }
+    if q.task is .Some(t) { Net.cancel(t) }
+    platform_mac.Rt.release(q.at)
+    q.at = platform_mac.Rt.retain(next)
+    q.url = url
+    begin(r, mut q)
+    true
+}
+
+/// The request of a task. None when an earlier hop still talks, or nobody listens. `put_back` it.
+fn request_of(r: Root, t: platform_mac.Id) -> Option<Request> needs { Net, Global, platform_mac.Rt } {
+    let .Some(n) = Net.associated(t, platform_mac.Rt.sel(c"dm_request")) else { return .None }
+    let .Some(q) = take(r, Global.value(n)) else { return .None }
+    let its = match q.task { .Some(x) => Net.same(x, t), .None => false }
+    if its { return .Some(q) }
+    put_back(r, move q)
+    .None
+}
+
+// The delegate
+
+pub extern service NetEntries {
+    fn protocol(name: std.ffi.CStr) -> Option<platform_mac.Id> = "objc_getProtocol"
+    fn conform(c: platform_mac.Class, p: platform_mac.Id) -> bool = "class_addProtocol"
+    fn add_answer(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_redirect(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>, Option<platform_mac.Id>, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_with(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_close(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, i64, Option<platform_mac.Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_net_head") fn head() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>, u64) -> ()>
+    @c_symbol("dm_net_challenge") fn challenge() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>, u64) -> ()>
+    @c_symbol("dm_net_redirect") fn redirect() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>, Option<platform_mac.Id>, u64) -> ()>
+    @c_symbol("dm_net_data") fn data() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_net_end") fn end() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_net_open") fn open() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_net_close") fn close() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, platform_mac.Id, i64, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_net_hear") fn hear() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("dm_net_fetch") fn fetch() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_net_socket") fn socket() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_net_abort") fn abort() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_net_send") fn send() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_net_shut") fn shut() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+}
+priv fn delegate_class() -> platform_mac.Class needs { NetEntries, platform_mac.Rt } {
+    let name = c"DmBloodNet"
+    if platform_mac.Rt.class_named(name) is .Some(c) { return c }
+    let .Some(c) = platform_mac.Rt.allocate(platform_mac.Rt.object_class(), name, std.ffi.CSize.from_u64(0)) else { return platform_mac.Rt.object_class() }
+    let _ = NetEntries.add_answer(c, platform_mac.Rt.sel(c"URLSession:dataTask:didReceiveResponse:completionHandler:"), NetEntries.head(), c"v@:@@@@?")
+    let _ = NetEntries.add_answer(c, platform_mac.Rt.sel(c"URLSession:task:didReceiveChallenge:completionHandler:"), NetEntries.challenge(), c"v@:@@@@?")
+    let _ = NetEntries.add_redirect(c, platform_mac.Rt.sel(c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"), NetEntries.redirect(), c"v@:@@@@@?")
+    let _ = NetEntries.add_with(c, platform_mac.Rt.sel(c"URLSession:dataTask:didReceiveData:"), NetEntries.data(), c"v@:@@@")
+    let _ = NetEntries.add_with(c, platform_mac.Rt.sel(c"URLSession:task:didCompleteWithError:"), NetEntries.end(), c"v@:@@@")
+    let _ = NetEntries.add_with(c, platform_mac.Rt.sel(c"URLSession:webSocketTask:didOpenWithProtocol:"), NetEntries.open(), c"v@:@@@")
+    let _ = NetEntries.add_close(c, platform_mac.Rt.sel(c"URLSession:webSocketTask:didCloseWithCode:reason:"), NetEntries.close(), c"v@:@@q@")
+    for p in [c"NSURLSessionDataDelegate", c"NSURLSessionWebSocketDelegate"] { if NetEntries.protocol(p) is .Some(x) { let _ = NetEntries.conform(c, x) } }
+    platform_mac.Rt.register(c)
+    c
+}
+
+@c_fn("dm_net_head") pub fn dm_net_head(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, t: platform_mac.Id, a: Option<platform_mac.Id>, then: u64) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { Net.answer(code_of(then), then, if answered(root(), t, a) { 1 } else { 0 }) } }
+}
+/// Whether the body may come.
+priv fn answered(r: Root, t: platform_mac.Id, a: Option<platform_mac.Id>) -> bool needs { Js, std.Unsafe } {
+    let .Some(q) = request_of(r, t) else { return false }
+    let go = false
+    let http = match a { .Some(x) => Net.is_a(x, Net.response_class()), .None => false }
+    if a is .Some(h) { if http { go = respond(r, mut q, h) } }
+    if !http { fail_request(r, mut q, "The answer is not HTTP") }
+    put_back(r, move q)
+    go
+}
+priv fn respond(r: Root, mut q: Request, h: platform_mac.Id) -> bool needs { Js, std.Unsafe } {
+    if q.stage == .Preflight {
+        if preflight_error(origin_header(q), q.ask.method, q.ask.headers, answer_of(h)) is .Some(why) { fail_request(r, mut q, why) } else { send_request(r, mut q) }
+        return false
+    }
+    if cors(r, q) { if cors_error(origin_header(q), answer_of(h)) is .Some(why) { fail_request(r, mut q, why); return false } }
+    if redirected(r, mut q, h) { return false }
+    if q.ask.redirect != "manual" || !is_redirect(Net.status(h)) { head(r, mut q, h, false) }
+    true
+}
+@c_fn("dm_net_data") pub fn dm_net_data(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, t: platform_mac.Id, d: Option<platform_mac.Id>) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = root()
+        let .Some(q) = request_of(r, t) else { return }
+        if !(foreign(r, q) && q.ask.blind) { emit(r, mut q, "{\"t\":\"data\"}", d, false) }
+        put_back(r, move q)
+    } }
+}
+@c_fn("dm_net_end") pub fn dm_net_end(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, t: platform_mac.Id, error: Option<platform_mac.Id>) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = root()
+        let .Some(q) = request_of(r, t) else { return }
+        let id = q.id
+        let why = match error { .Some(e) => read(Net.why(e)), .None => Option<str>.None }
+        if Net.is_a(t, Net.socket_class()) {
+            q.why = why ?? "refused"
+            put_back(r, move q)
+            let failed = error.is_some()
+            // Behind what the close queued, if the closing handshake completed.
+            let b = Net.later() { => socket_over(r, id, failed) }
+            Net.enqueue(r.queue, b)
+            objc.once_block_release(move b)
+            return
+        }
+        if error.is_some() { fail_request(r, mut q, why ?? "The request failed") } else { emit(r, mut q, "{\"t\":\"end\"}", .None, true) }
+        put_back(r, move q)
+    } }
+}
+/// Redirects arrive as responses, so that each one is checked.
+@c_fn("dm_net_redirect") pub fn dm_net_redirect(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, _t: platform_mac.Id, _a: Option<platform_mac.Id>, _q: Option<platform_mac.Id>, then: u64) {
+    provide { std.Unsafe } { provide { Net } { Net.answer_nil(code_of(then), then, .None) } }
+}
+/// Never answers with a password, a single sign-on ticket or a certificate from the user's Keychain. A 401 is just a response.
+@c_fn("dm_net_challenge") pub fn dm_net_challenge(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, _t: platform_mac.Id, c: Option<platform_mac.Id>, then: u64) {
+    provide { std.Unsafe } { provide { Net } {
+        let way = match c { .Some(c) => read(Net.way(Net.space(c))) ?? "", .None => "" }
+        // Only the certificate of a server gets the usual check. The rest is as if the server hadn't offered it.
+        Net.answer_with(code_of(then), then, if way == "NSURLAuthenticationMethodServerTrust" { 1 } else { 3 }, .None)
+    } }
+}
+
+// The context's side
+
+@c_fn("dm_net_hear") pub fn dm_net_hear(js: u64, arg: u64) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { hear(root(), js, std.hot.box_into_inner<Event>(arg)) } }
+}
+priv fn hear(r: Root, raw: u64, ev: Event) needs { Js, std.Unsafe } {
+    let ear = if raw == 0 { Option<(u64, Val)>.None } else { r.shared({ h => if ev.last { h.ears.remove(ev.id) } else { h.ears.lookup(ev.id) } }) }
+    let .Some((home, on)) = ear else { if ev.bytes != 0 { Sys.free(ev.bytes) }; return }
+    let js = Ctx { raw }
+    if !ev.last { Jsc.protect(js, on) } // it may abort the request
+    let e: u64 = 0
+    let args: Vec<Val> = [js_text(js, ev.json)]
+    if ev.bytes != 0 { if Jsc.buffer(js, ev.bytes, ev.n, Jsc.freeing(), 0, mut e) is .Some(v) { args.push(v) } }
+    if e == 0 { let _ = Jsc.call(js, on, .None, args.len(), args.view_of(), mut e) }
+    Jsc.unprotect(js, on)
+    if e != 0 { report_from(r, home, js, Val { raw: e }) }
+}
+/// The context hears nothing more of the request.
+priv fn stop(r: Root, js: Ctx, id: u64) needs { Js, objc.BlockSys, objc.BlockRuntime } {
+    if r.shared({ h => h.ears.remove(id) }) is .Some((_, on)) { Jsc.unprotect(js, on) }
+    let b = Net.later() { => {
+        if take(r, id) is .Some(q) {
+            q.stage = q.stage.after(.Last)
+            if q.task is .Some(t) { Net.cancel(t) }
+            put_back(r, move q)
+        }
+    } }
+    Net.enqueue(r.queue, b)
+    objc.once_block_release(move b)
+}
+
+/// The classes of bridge functions, each a callable object with private data that JavaScript cannot change: `fetch` and `socket` know
+/// their context, the others their request.
+fn function_kinds() -> u64 needs { Jsc, Sys, NetEntries, std.Unsafe } {
+    let p = Sys.calloc(5, 8)
+    let i: u64 = 0
+    for f in [NetEntries.fetch().raw(), NetEntries.socket().raw(), NetEntries.abort().raw(), NetEntries.send().raw(), NetEntries.shut().raw()] {
+        std.ffi.MutPtr<u64>.from_raw(p).write_at(i, Jsc.kind(KindDef.of(c"Function", 0, f, 0)).raw)
+        i += 1
+    }
+    p
+}
+/// Adds one of them to `o`, with the methods of functions, such as call and bind.
+fn add_function(r: Root, js: Ctx, o: Val, name: str, kind: u64, data: u64) needs { Jsc, Sys, std.Unsafe } {
+    let f = Jsc.object(js, std.ffi.Ptr<u64>.from_raw(r.kinds).read_at(kind), data)
+    Jsc.set_proto(js, f, Jsc.proto(js, Jsc.nameless(js, 0, 0)))
+    set(js, o, name, f)
+}
+/// Adds fetch and socket to `bridge`. Called on the thread of `home`, before any script runs.
+fn net_install(r: Root, home: u64, js: Ctx, bridge: Val) needs { Jsc, Sys, std.Unsafe } {
+    add_function(r, js, bridge, "fetch", 0, home)
+    add_function(r, js, bridge, "socket", 1, home)
+}
+/// The context is about to go: cancel its requests. Same thread.
+fn net_drop(r: Root, home: u64, js: Ctx) needs { Js, objc.BlockSys, objc.BlockRuntime } {
+    let all = r.shared({ h => { let all: Vec<u64> = []; h.ears.for_each() { id, ear => { let (its, _) = ear; if its == home { all.push(id) } } }; all } })
+    for id in all { stop(r, js, id) }
+}
+
+/// Gives a request its number, and hands it to the queue as `run`.
+fn make(r: Root, js: Ctx, home: u64, on: Val, at: platform_mac.Id, move url: Url, move ask: Ask, body: Option<platform_mac.Id>, move protocols: Option<Vec<str>>) -> u64 needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    Jsc.protect(js, on)
+    let id = r.shared({ h => { h.last += 1; h.ears.insert(h.last, (home, on)); h.last } })
+    if body is .Some(b) { let _ = platform_mac.Rt.retain(b) }
+    let held = std.hot.box_new_shared<Request>(Request {
+        id, home, page: home != 0, ask, at: platform_mac.Rt.retain(at), url, body, task: .None
+        stage: .Asking, tainted: false, hops: 0, protocols, why: "", reason: ""
+    })
+    let b = Net.later() { => {
+        let q = std.hot.box_into_inner<Request>(held)
+        if q.protocols.is_some() { dial(r, mut q) } else { begin(r, mut q) }
+        put_back(r, move q)
+    } }
+    Net.enqueue(r.queue, b)
+    objc.once_block_release(move b)
+    id
+}
+
+@c_fn("dm_net_fetch") pub fn dm_net_fetch(js: Ctx, f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Sys.pool_push()
+        let v = fetch(root(), Args { js, n, at: args, e }, Jsc.data(f))
+        Sys.pool_pop(pool)
+        v
+    } }
+}
+priv fn fetch(r: Root, a: Args, home: u64) -> Val needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let js = a.js
+    let .Some(on) = a.function(2) else { return a.refuse("fetch takes a request, a body and a function") }
+    let json = match a.get(0) { .Some(v) => text_of(js, v) ?? "", .None => "" }
+    let body = data_of(js, a.get(1))
+    match ask_of(json, home, body.is_some()) {
+        .Err(why) => a.refuse(why)
+        .Ok(ask) => {
+            let .Some(at) = parse(ask.url) else { return a.refuse("The URL is invalid") }
+            let id = make(r, js, home, on, at, move url_of(at), move ask, body, .None)
+            let out = Jsc.object(js, 0, 0)
+            add_function(r, js, out, "abort", 2, id)
+            out
+        }
+    }
+}
+@c_fn("dm_net_abort") pub fn dm_net_abort(js: Ctx, f: Val, _this: Option<Val>, _n: u64, _args: Option<std.ffi.Ptr<Val>>, _e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Sys.pool_push()
+        stop(root(), js, Jsc.data(f))
+        Sys.pool_pop(pool)
+        Jsc.undefined(js)
+    } }
+}

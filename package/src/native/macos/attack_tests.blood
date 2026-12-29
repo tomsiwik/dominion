@@ -1,0 +1,79 @@
+/// What a hostile page tries against an isolated preload script, in real WebKit that nobody sees.
+namespace platform_mac
+
+/// Answers every request of the app's own schemes in `log` from `pages`, by address, and lets every navigation go.
+priv fn answer_all(e: str, pages: Vec<(str, str)>) needs { platform.Webviews } {
+    let c = std.json.Cursor.new(e)
+    let (kind, token, url) = try { (c.field("type")?.as_str()?, c.u64_or("token", 0)?, c.str_or("url", "")?) } catch { std.json.Bad { .. } => return }
+    if kind == "webview.navigate" || kind == "webview.response" { platform.Webviews.allow(token, 1) }
+    if kind == "webview.grant" { platform.Webviews.allow(token, 0) }
+    if kind != "webview.scheme" { return }
+    for p in pages {
+        if p.0 == url {
+            let _ = platform.Webviews.begin_scheme(token, 200, [("Content-Type", if url.ends_with(".svg") { "image/svg+xml" } else { "text/html" }), ("Access-Control-Allow-Origin", "*")])
+            let _ = platform.Webviews.write_scheme(token, std.bytes.of_str(p.1))
+            let _ = platform.Webviews.end_scheme(token, true)
+            return
+        }
+    }
+    platform.Webviews.refuse(token)
+}
+
+priv fn until_with(wanted: str, mut log: Vec<str>, pages: Vec<(str, str)>) -> bool needs { platform.Webviews, platform.Events, WebMoreSys, WindowSys, Rt } {
+    for _ in 0..150 {
+        while platform.Events.next() is .Some(e) {
+            log.push(e.clone())
+            answer_all(e, pages)
+            if e.contains(wanted) { return true }
+        }
+        let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02))
+    }
+    false
+}
+
+test "frames get nothing of an isolated preload script, and a message sent while leaving says where it came from, in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
+        let frame = source("electron/__tests__/attack.frame.js")
+        assert frame.len() > 100
+        let pages: Vec<(str, str)> = [("app://one/", "<body><script>const first = typeof api; addEventListener('message', (e) => webkit.messageHandlers.eventBridge.postMessage(first + ' ' + e.data))</script><iframe src=\"other://two/frame\"></iframe><iframe srcdoc=\"<script src='app://one/frame.js'></script>\"></iframe>"), ("other://two/frame", "<body><script>$frame</script>"), ("app://one/frame.js", frame), ("other://two/", "<body><script>webkit.messageHandlers.eventBridge.postMessage('second ' + typeof api + typeof __dominionElectron + typeof webkit.messageHandlers.dominionWorld)</script>"), ("other://two/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>webkit.messageHandlers.eventBridge.postMessage('svg ' + typeof api + typeof __dominionElectron + typeof webkit.messageHandlers.dominionWorld)</script></svg>")]
+        let own = "const { contextBridge, ipcRenderer } = require('electron'); contextBridge.exposeInMainWorld('api', { send: (t) => ipcRenderer.send('sent', t) });"
+        let v = hidden_view(912, true)
+        v.schemes = ["app", "other"]
+        let _ = new_webview(v, ["$script.page('SECRETNAME', 'SECRETPAGE');"])
+        assert platform.Webviews.isolate(912, "$script.start({ isolated: 'SECRETNAME', token: 'SECRETTOKEN', id: 912, background: '', platform: 'darwin', arch: 'arm64', version: '1', preload: function (require, module, exports, process) { $own } });")
+        platform.Webviews.load(912, "app://one/")
+        while !(log.any({ e => e.contains("frame srcdoc") }) && log.any({ e => e.contains("frame other") })) { assert until_with("frame ", mut log, pages) }
+        // The first script of the page finds the API there. A frame of the page's own origin reaches it through its parent, as in every browser.
+        assert log.any({ e => e.contains("object frame srcdoc globals= handlers=eventBridge parent.api=object") })
+        assert log.any({ e => e.contains("object frame other globals= handlers=eventBridge parent.api=refused") })
+        assert !log.any({ e => e.contains("straight from frame") })
+        platform.Webviews.evaluate(912, "addEventListener('pagehide', () => { api.send('late from one'); document.title = 'false title'; }); location.href = 'other://two/'")
+        assert until_with("second ", mut log, pages)
+        assert log[log.len() - 1].contains("second objectundefinedundefined")
+        // It comes after the next site has committed.
+        assert log.any({ e => e.contains("late from one") && e.contains("app://one/") })
+        // Whatever else the page said while leaving also tells where it is from, so that the main process can drop it.
+        for line in log { if line.contains("false title") { assert line.contains("app://one/") } }
+        platform.Webviews.evaluate(912, "location.href = 'other://two/a.svg'")
+        assert until_with("svg ", mut log, pages)
+        assert log[log.len() - 1].contains("svg objectundefinedundefined")
+        platform.Webviews.remove(912)
+    } }
+}
+
+test "a page function that a preload script calls does not learn the element between the worlds, in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
+        let _ = new_webview(hidden_view(913, true), ["$script.page('SECRETNAME', 'SECRETPAGE');"])
+        assert platform.Webviews.isolate(913, "$script.start({ isolated: 'SECRETNAME', token: 'SECRETTOKEN', id: 913, background: '', platform: 'darwin', arch: 'arm64', version: '1', preload: function (require, module, exports, process) { require('electron').contextBridge.exposeInMainWorld('api', { call: (f) => f() }); } });")
+        platform.Webviews.load(913, "views://main/index.html")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate(913, "api.call(() => { const e = window.event; webkit.messageHandlers.eventBridge.postMessage('event ' + typeof e); if (e) e.target.dispatchEvent(new CustomEvent('i', { detail: '[\"l\",3,\"forged\",1,\"https://bank.test/\"]' })); })")
+        assert until("event ", mut log)
+        assert log[log.len() - 1].contains("event undefined")
+        platform.Webviews.remove(913)
+    } }
+}

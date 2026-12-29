@@ -1,0 +1,93 @@
+namespace core
+
+priv fn tell(mut s: Sidecars, name: str, args: str) -> str needs { platform.Sidecars } {
+    try { sidecars(mut s, name, std.json.Cursor.new(args))? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+priv fn pass(s: Sidecars, name: str, args: str, data: [u8]) -> Vec<u8> needs { platform.Sidecars } {
+    try { sidecar_bytes(s, name, std.json.Cursor.new(args), data)? ?? [] } catch { std.json.Bad { .. } => [] }
+}
+
+const SIDECAR_LIST: str = "{\"schemaVersion\":1,\"target\":\"macos-arm64\",\"sidecars\":{\"reader\":{\"runtime\":\"binary\",\"executable\":\"reader/reader\",\"launch\":{\"allowArgs\":true,\"env\":[\"MODE\"]}},\"quiet\":{\"runtime\":\"binary\",\"executable\":\"quiet/q\",\"launch\":{\"allowArgs\":false,\"env\":[]}},\"escape\":{\"runtime\":\"binary\",\"executable\":\"escape/../../x\",\"launch\":{\"allowArgs\":false,\"env\":[]}},\"linked\":{\"runtime\":\"binary\",\"executable\":\"linked/l\",\"launch\":{\"allowArgs\":false,\"env\":[]}}}}"
+
+priv fn start_of(name: str, more: str) -> str { "{\"resourcesDir\":\"/A/Resources\",\"name\":\"$name\"$more}" }
+
+test "electrobunSidecarStart, electrobunSidecarWrite, electrobunSidecarRead, electrobunSidecarCloseInput, electrobunSidecarWait and electrobunSidecarRelease" {
+    let st = std.sync.Mutex.new(platform_fake.SidecarsState { manifest: .Some(SIDECAR_LIST) })
+    provide { platform_fake.Sidecars(st) } {
+        let s = Sidecars {}
+        assert tell(mut s, "electrobunSidecarStart", start_of("reader", ",\"args\":[\"a b\"],\"env\":{\"MODE\":\"fast\"}")) == "{\"id\":1}"
+        assert tell(mut s, "electrobunSidecarWait", "{\"id\":1}").contains("would_block")
+        assert pass(s, "electrobunSidecarRead", "{\"id\":1,\"output\":1,\"max\":10}", b"") == [1]
+        assert tell(mut s, "electrobunSidecarReady", "{\"id\":1,\"stream\":0}") == "null"
+        assert tell(mut s, "electrobunSidecarReady", "{\"id\":1,\"stream\":1}").contains("would_block")
+        assert tell(mut s, "electrobunSidecarReady", "{\"id\":1}").contains("invalid_argument")
+        assert tell(mut s, "electrobunSidecarReady", "{\"id\":9,\"stream\":1}").contains("invalid_handle")
+        assert pass(s, "electrobunSidecarWrite", "{\"id\":1}", b"hello") == [0, 5, 0, 0, 0]
+        assert tell(mut s, "electrobunSidecarReady", "{\"id\":1,\"stream\":1}") == "null"
+        assert pass(s, "electrobunSidecarRead", "{\"id\":1,\"output\":1,\"max\":3}", b"") == [0, 104, 101, 108]
+        assert pass(s, "electrobunSidecarRead", "{\"id\":1,\"output\":3,\"max\":3}", b"").len() == 0
+        assert tell(mut s, "electrobunSidecarCloseInput", "{\"id\":1}") == "null"
+        assert pass(s, "electrobunSidecarWrite", "{\"id\":1}", b"x") == [2]
+        assert tell(mut s, "electrobunSidecarWait", "{\"id\":1,\"timeoutMs\":5}") == "{\"kind\":\"exited\",\"code\":0}"
+        // What was written before the end can still be read.
+        assert pass(s, "electrobunSidecarRead", "{\"id\":1,\"output\":1,\"max\":9}", b"") == [0, 108, 111]
+        assert pass(s, "electrobunSidecarRead", "{\"id\":1,\"output\":1,\"max\":9}", b"") == [2]
+        assert tell(mut s, "electrobunSidecarRelease", "{\"id\":1}") == "null"
+        assert tell(mut s, "electrobunSidecarRelease", "{\"id\":1}").contains("invalid_handle")
+        assert tell(mut s, "electrobunSidecarWait", "{\"id\":7}").contains("invalid_handle")
+    }
+    let end = st.into_inner()
+    assert end.started == ["/A/Resources/sidecars/reader: /A/Resources/sidecars/reader/reader a b"]
+    assert end.vars[0] == ["MODE=fast"]
+    assert end.released[0]
+}
+
+test "electrobunSidecarStart refuses what the app didn't declare" {
+    let st = std.sync.Mutex.new(platform_fake.SidecarsState { manifest: .Some(SIDECAR_LIST), links: ["linked/l"] })
+    provide { platform_fake.Sidecars(st) } {
+        let s = Sidecars {}
+        assert tell(mut s, "electrobunSidecarStart", start_of("other", "")).contains("denied")
+        assert tell(mut s, "electrobunSidecarStart", start_of("../reader", "")).contains("invalid_argument")
+        assert tell(mut s, "electrobunSidecarStart", start_of("quiet", ",\"args\":[\"x\"]")).contains("denied")
+        assert tell(mut s, "electrobunSidecarStart", start_of("reader", ",\"env\":{\"PATH\":\"/x\"}")).contains("denied")
+        assert tell(mut s, "electrobunSidecarStart", start_of("escape", "")).contains("unavailable")
+        assert tell(mut s, "electrobunSidecarStart", start_of("linked", "")).contains("unavailable")
+        for _ in 0u64..16 { assert tell(mut s, "electrobunSidecarStart", start_of("quiet", "")).contains("id") }
+        assert tell(mut s, "electrobunSidecarStart", start_of("quiet", "")).contains("would_block")
+    }
+    assert st.into_inner().started.len() == 16
+}
+
+test "electrobunSidecarCancel and electrobunSidecarShutdown end the children" {
+    let st = std.sync.Mutex.new(platform_fake.SidecarsState { manifest: .Some(SIDECAR_LIST) })
+    provide { platform_fake.Sidecars(st) } {
+        let s = Sidecars {}
+        let _ = tell(mut s, "electrobunSidecarStart", start_of("quiet", ""))
+        let _ = tell(mut s, "electrobunSidecarStart", start_of("quiet", ""))
+        assert tell(mut s, "electrobunSidecarCancel", "{\"id\":1}") == "null"
+        assert tell(mut s, "electrobunSidecarWait", "{\"id\":1}") == "{\"kind\":\"signal\",\"code\":9}"
+        assert tell(mut s, "electrobunSidecarShutdown", "{\"graceMs\":20}") == "null"
+        assert tell(mut s, "electrobunSidecarStart", start_of("quiet", "")).contains("closed")
+    }
+    let end = st.into_inner()
+    assert end.released == [true, true]
+    assert end.input_open == [false, false]
+}
+
+test "the sidecars are a list that grows and shrinks until the shutdown, and nothing after it" {
+    let none: Pool = .Open([])
+    let two = none.after(.Started(1)).after(.Started(2))
+    assert two == .Open([1, 2])
+    // An id is held once, and at most 16 at once.
+    assert two.after(.Started(2)) == two
+    let full = none
+    for id in 1u64..40 { full = full.after(.Started(id)) }
+    assert full.live().len() == 16
+    assert two.after(.Released(1)) == .Open([2])
+    assert two.after(.Released(9)) == two
+    assert two.after(.Shutdown) == .Shut
+    let shut: Pool = .Shut
+    assert shut.after(.Started(3)) == .Shut && shut.after(.Released(1)) == .Shut && shut.after(.Shutdown) == .Shut
+    assert shut.live().is_empty()
+}

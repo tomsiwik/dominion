@@ -1,0 +1,443 @@
+// Ported from Electrobun (package/src/core/updater.zig and updater_protocol.zig), MIT License.
+// Differences: releases are signed, only a later version is accepted, and work runs in one helper instead of a thread.
+namespace core
+
+const UPDATE_OPERATIONS: u64 = 64
+const UPDATE_EVENTS: u64 = 256
+
+@derive(Eq, Copy)
+enum UpdatePhase { Queued, Running, AwaitingApproval, Completed, Failed, Cancelled }
+
+fn update_phase_name(p: UpdatePhase) -> str {
+    match p { .Queued => "queued", .Running => "running", .AwaitingApproval => "awaitingApproval", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+fn update_over(p: UpdatePhase) -> bool { p == .Completed || p == .Failed || p == .Cancelled }
+
+struct UpdateInfo { version: str = "", hash: str = "", available: bool = false, ready: bool = false, error: str = "" }
+
+struct UpdateOperation { id: str, action: str, phase: UpdatePhase, error: Option<str> = .None, info: Option<str> = .None }
+
+struct UpdateApproval { operation: str, id: str, hash: str }
+
+/// What the updater as a whole may do next. It is one value, so an apply can't be approved, handed over and shut down
+/// in a mix that the parts don't agree on, and `update_pump` asks it alone before it starts anything.
+enum Course {
+    /// Queued operations start in their turn.
+    Open,
+    /// An apply waits for the app's yes or no. Nothing else starts.
+    Asking(UpdateApproval),
+    /// The app said yes. Only that apply starts.
+    Approved(UpdateApproval),
+    /// The helper waits for the app to quit, and then swaps. Nothing starts any more, and nothing is cancelled.
+    HandedOver,
+    /// Shut down. True when the update was handed over before.
+    Stopped(bool),
+}
+
+enum CourseTurn { Ask(UpdateApproval), Approve, Finished(str), Armed, Stop }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+fn Course.after(c: Course, t: CourseTurn) -> Course {
+    match (c, t) {
+        (.Stopped(over), _) => .Stopped(over),
+        (.HandedOver, .Stop) => .Stopped(true),
+        (_, .Stop) => .Stopped(false),
+        (.Open, .Ask(a)) => .Asking(a.clone()),
+        (.Asking(a), .Approve) => .Approved(a.clone()),
+        // The operation of the question ended: by a no, a cancel or a failure.
+        (.Asking(a), .Finished(id)) => if a.operation == id { .Open } else { .Asking(a.clone()) },
+        (.Approved(a), .Finished(id)) => if a.operation == id { .Open } else { .Approved(a.clone()) },
+        (.Approved(_), .Armed) => .HandedOver,
+        (.Open, _) => .Open,
+        (.Asking(a), _) => .Asking(a.clone()),
+        (.Approved(a), _) => .Approved(a.clone()),
+        (.HandedOver, _) => .HandedOver,
+    }
+}
+
+fn Course.handed_over(c: Course) -> bool { match c { .HandedOver | .Stopped(true) => true, _ => false } }
+fn Course.stopped(c: Course) -> bool { match c { .Stopped(_) => true, _ => false } }
+/// The question that is open or was answered with yes.
+fn Course.approval(c: Course) -> Option<UpdateApproval> { match c { .Asking(a) => .Some(a.clone()), .Approved(a) => .Some(a.clone()), _ => .None } }
+
+struct UpdateEvent { sequence: u64, json: str }
+
+/// What a finished check found. The release was signed, and is later than this app.
+struct UpdateRelease { version: str, hash: str }
+
+pub struct Updater {
+    priv app: Option<extractor.Current> = .None
+    priv local: str = ""
+    priv resources: str = ""
+    priv root: str = ""
+    priv direct: bool = false
+    priv info: UpdateInfo = UpdateInfo {}
+    priv operations: Vec<UpdateOperation> = []
+    priv events: Vec<UpdateEvent> = []
+    priv current: str = ""
+    priv course: Course = .Open
+    priv checked: bool = false
+    priv release: Option<UpdateRelease> = .None
+    /// The step the running operation is in: check, prepare, apply or result.
+    priv step: str = ""
+    priv trouble: str = ""
+    priv reached: bool = false
+    priv revision: u64 = 1
+    priv sequence: u64 = 0
+}
+
+pub fn updater(mut u: Updater, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Updates } fails { std.json.Bad } {
+    match name {
+        "updaterConfigure" => .Some(update_configure(mut u, args)?)
+        "updaterRequest" => { update_pump(mut u); let a = update_request(mut u, args); update_pump(mut u); .Some(a) }
+        "updaterGetState" => { update_pump(mut u); .Some(if u.app is .None { failure(.Unavailable, "the updater is not configured") } else { update_state_json(u) }) }
+        "updaterGetEvents" => { update_pump(mut u); .Some(update_events_json(u, args.u64_or("afterSequence", 0)?, args.u64_or("limit", 256)?)) }
+        "bundleInfo" => .Some(update_bundle()?)
+        "updaterShutdown" => { update_shutdown(mut u); .Some("null") }
+        _ => .None
+    }
+}
+
+/// {resources, dataFolder, version}: where the app is, its own folder in Application Support, and its version.json.
+fn update_bundle() -> str needs { platform.Updates } fails { std.json.Bad } {
+    let none = failure(.Unavailable, "the program does not run from an app bundle")
+    let .Some(resources) = platform.Updates.resources() else { return none }
+    let .Some(raw) = platform.Updates.version(resources) else { return none }
+    let c = std.json.Cursor.new(raw)
+    let identifier = c.str_or("identifier", "")?
+    let channel = c.str_or("channel", "")?
+    if !extractor.valid_identifier(identifier) || !extractor.valid_channel(channel) { return failure(.InvalidArgument, "version.json is damaged") }
+    "{\"resources\":${quoted(resources)},\"dataFolder\":${quoted(platform.Updates.root(identifier, channel))},\"version\":${raw.trim()}}"
+}
+
+fn update_configure(mut u: Updater, args: std.json.Cursor) -> str needs { platform.Updates } fails { std.json.Bad } {
+    if u.course.stopped() { return failure(.Closed, "the updater has been shut down") }
+    if args.u64_or("schemaVersion", 0)? != 1 { return failure(.InvalidArgument, "unsupported updater schema") }
+    let resources = args.str_or("resourcesDir", "")?
+    if !resources.starts_with("/") { return failure(.InvalidArgument, "resourcesDir must be an absolute path") }
+    if u.app is .Some(_) { return if resources == u.resources { "true" } else { failure(.Denied, "the updater is already configured for another app") } }
+    let .Some(raw) = platform.Updates.version(resources) else { return failure(.Unavailable, "version.json can't be read") }
+    let c = std.json.Cursor.new(raw)
+    let app = extractor.Current { identifier: c.str_or("identifier", "")?, channel: c.str_or("channel", "")?, version: c.str_or("version", "")?
+        hash: c.str_or("hash", "")?, public_key: c.str_or("updatePublicKey", "")? }
+    if !extractor.valid_identifier(app.identifier) || !extractor.valid_channel(app.channel) || !extractor.valid_version(app.version) {
+        return failure(.InvalidArgument, "version.json is damaged")
+    }
+    let base = c.str_or("baseUrl", "")?
+    let authority = c.str_or("updateAuthority", "direct")?
+    u.direct = app.channel != "dev" && authority == "direct" && base != ""
+    u.local = "{\"version\":${quoted(app.version)},\"hash\":${quoted(app.hash)},\"baseUrl\":${quoted(base)},\"channel\":${quoted(app.channel)},\"name\":${quoted(c.str_or("name", "")?)},\"identifier\":${quoted(app.identifier)},\"updateAuthority\":${quoted(authority)}}"
+    u.info = UpdateInfo { version: app.version.clone(), hash: app.hash.clone() }
+    u.root = platform.Updates.root(app.identifier, app.channel)
+    u.resources = resources
+    u.app = .Some(app)
+    // What an update before this launch wrote is read first.
+    let _ = update_enqueue(mut u, "reconcile")
+    "true"
+}
+
+fn update_envelope(accepted: bool, id: str, error: str) -> str {
+    "{\"schemaVersion\":1,\"accepted\":$accepted,\"operationId\":${if id == "" { "null" } else { quoted(id) }},\"error\":${if error == "" { "null" } else { quoted(error) }}}"
+}
+
+fn update_find(u: Updater, id: str) -> Option<u64> {
+    for i in 0u64..u.operations.len() { if u.operations[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn update_request(mut u: Updater, args: std.json.Cursor) -> str needs { platform.Updates } {
+    try { update_request_checked(mut u, args)? } catch { std.json.Bad { .. } => update_envelope(false, "", "InvalidUpdaterRequest") }
+}
+
+fn update_request_checked(mut u: Updater, args: std.json.Cursor) -> str needs { platform.Updates } fails { std.json.Bad } {
+    let action = args.field("action")?.as_str()?
+    if args.field("schemaVersion")?.as_u64()? != 1 { return update_envelope(false, "", "UnsupportedUpdaterSchema") }
+    if u.course.stopped() { return update_envelope(false, "", "UpdaterStopped") }
+    if u.app is .None { return update_envelope(false, "", "UpdaterNotConfigured") }
+    if action == "approveApply" || action == "cancel" {
+        let id = args.str_or("operationId", "")?
+        if id == "" { return update_envelope(false, "", "MissingOperationId") }
+        let .Some(i) = update_find(u, id) else { return update_envelope(false, id, "UnknownOperation") }
+        if update_over(u.operations[i].phase) { return update_envelope(false, id, "OperationAlreadyFinished") }
+        if action == "cancel" {
+            if u.course.handed_over() { return update_envelope(false, id, "UpdateAlreadyHandedOff") }
+            if u.operations[i].phase == .Running { platform.Updates.cancel() }
+            update_finish_operation(mut u, i, .Cancelled, "")
+            return update_envelope(true, id, "")
+        }
+        let (waiting, token) = match u.course { .Asking(a) => (a.operation == id, a.id.clone()), _ => (false, "") }
+        if u.operations[i].phase != .AwaitingApproval || !waiting { return update_envelope(false, id, "NoApplyApprovalPending") }
+        if args.str_or("approvalId", "")? != token { return update_envelope(false, id, "InvalidApprovalId") }
+        let .Some(approved) = args.opt_bool("approved")? else { return update_envelope(false, id, "MissingApprovalDecision") }
+        if approved {
+            u.course = u.course.after(.Approve)
+            u.operations[i].phase = .Queued
+            u.revision = u.revision + 1
+        } else {
+            update_emit(mut u, "idle", "Update restart was cancelled by a before-quit handler", "")
+            update_finish_operation(mut u, i, .Cancelled, "")
+        }
+        return update_envelope(true, id, "")
+    }
+    if u.course.handed_over() { return update_envelope(false, "", "UpdateAlreadyHandedOff") }
+    if action != "check" && action != "download" && action != "requestApply" && action != "reconcile" { return update_envelope(false, "", "InvalidUpdaterRequest") }
+    for o in u.operations {
+        if update_over(o.phase) { continue }
+        if o.action == action { return update_envelope(true, o.id, "") }
+        if action == "download" && o.action == "requestApply" { return update_envelope(false, "", "CannotDownloadDuringApply") }
+    }
+    let id = update_enqueue(mut u, action)
+    if id == "" { update_envelope(false, "", "UpdaterQueueFull") } else { update_envelope(true, id, "") }
+}
+
+fn update_enqueue(mut u: Updater, action: str) -> str needs { platform.Updates } {
+    if u.operations.len() >= UPDATE_OPERATIONS {
+        let old: Option<u64> = .None
+        for i in 0u64..u.operations.len() { if update_over(u.operations[i].phase) && u.operations[i].id != u.current { old = .Some(i); break } }
+        let .Some(i) = old else { return "" }
+        let _ = u.operations.remove(i) ?? return ""
+    }
+    let id = platform.Updates.new_id()
+    u.operations.push(UpdateOperation { id: id.clone(), action: action.clone(), phase: .Queued })
+    let idle = match update_find(u, u.current) { .Some(i) => update_over(u.operations[i].phase), .None => true }
+    if idle { u.current = id.clone() }
+    u.revision = u.revision + 1
+    id
+}
+
+fn update_finish_operation(mut u: Updater, i: u64, phase: UpdatePhase, error: str) {
+    let info = update_info_json(u.info)
+    let id = u.operations[i].id.clone()
+    u.operations[i].phase = phase
+    u.operations[i].error = if error == "" { .None } else { .Some(error.clone()) }
+    u.operations[i].info = .Some(info)
+    u.course = u.course.after(.Finished(id))
+    u.revision = u.revision + 1
+}
+
+fn update_emit(mut u: Updater, status: str, message: str, details: str) needs { platform.Updates } {
+    u.sequence = u.sequence + 1
+    let id = if u.current == "" { "null" } else { quoted(u.current) }
+    let extra = if details == "" { "" } else { ",\"details\":{$details}" }
+    if u.events.len() >= UPDATE_EVENTS { let _ = try u.events.remove(0) }
+    u.events.push(UpdateEvent { sequence: u.sequence, json: "{\"sequence\":${u.sequence},\"operationId\":$id,\"status\":${quoted(status)},\"message\":${quoted(message)},\"timestamp\":${platform.Updates.now_ms()}$extra}" })
+    u.revision = u.revision + 1
+}
+
+fn update_info_json(i: UpdateInfo) -> str {
+    "{\"version\":${quoted(i.version)},\"hash\":${quoted(i.hash)},\"updateAvailable\":${i.available},\"updateReady\":${i.ready},\"error\":${quoted(i.error)}}"
+}
+
+fn update_state_json(u: Updater) -> str {
+    let list: Vec<str> = []
+    let now = ("null", "null", "idle")
+    for o in u.operations {
+        let error = match o.error { .Some(e) => quoted(e), .None => "null" }
+        let info = match o.info { .Some(i) => i.clone(), .None => "null" }
+        list.push("{\"operationId\":${quoted(o.id)},\"operation\":${quoted(o.action)},\"state\":${quoted(update_phase_name(o.phase))},\"error\":$error,\"updateInfo\":$info}")
+        if o.id == u.current { now = (quoted(o.id), quoted(o.action), update_phase_name(o.phase)) }
+    }
+    let approval = match u.course.approval() { .Some(a) => "{\"id\":${quoted(a.id)},\"preparedHash\":${quoted(a.hash)}}", .None => "null" }
+    "{\"schemaVersion\":1,\"revision\":${u.revision},\"operationId\":${now.0},\"operation\":${now.1},\"operationState\":\"${now.2}\",\"localInfo\":${u.local},\"updateInfo\":${update_info_json(u.info)},\"approval\":$approval,\"quitReady\":${u.course.handed_over()},\"channelRoot\":${quoted(u.root)},\"operations\":[${std.text.join(list, ",")}]}"
+}
+
+fn update_events_json(u: Updater, after: u64, limit: u64) -> str {
+    let max = std.num.clamp(limit, 1, UPDATE_EVENTS)
+    let list: Vec<str> = []
+    let cursor = after
+    for e in u.events {
+        if e.sequence <= after { continue }
+        if list.len() >= max { break }
+        list.push(e.json.clone())
+        cursor = e.sequence
+    }
+    let oldest = if u.events.len() > 0 { u.events[0].sequence } else { u.sequence + 1 }
+    "{\"schemaVersion\":1,\"entries\":[${std.text.join(list, ",")}],\"nextSequence\":$cursor,\"oldestSequence\":$oldest,\"overflow\":${after + 1 < oldest}}"
+}
+
+fn update_shutdown(mut u: Updater) needs { platform.Updates } {
+    if u.course.stopped() { return }
+    // A helper that waits for this app to quit must outlive it.
+    if u.step != "" && !u.course.handed_over() { platform.Updates.cancel() }
+    u.step = ""
+    for i in 0u64..u.operations.len() { if !update_over(u.operations[i].phase) { update_finish_operation(mut u, i, .Cancelled, "") } }
+    u.course = u.course.after(.Stop)
+}
+
+/// Moves the work forward without waiting. Every updater call does this, and the SDK calls often while something runs.
+fn update_pump(mut u: Updater) needs { platform.Updates } {
+    if u.course.stopped() || u.app is .None { return }
+    for _ in 0u64..1000 {
+        let running: Option<u64> = .None
+        for i in 0u64..u.operations.len() { if u.operations[i].phase == .Running { running = .Some(i); break } }
+        if running is .Some(i) {
+            match platform.Updates.next() {
+                .Pending => return
+                .Line(json) => { try { update_heard(mut u, json)? } catch { std.json.Bad { .. } => { u.trouble = "the update helper gave an unreadable answer" } } }
+                .Ended { ok } => update_ended(mut u, i, ok)
+            }
+            continue
+        }
+        // While a quit decision is open, nothing else starts. After the handover nothing starts at all: a second helper
+        // would work in the folder that the first one swaps.
+        let only = match u.course { .Open => "", .Asking(a) => a.operation.clone(), .Approved(a) => a.operation.clone(), _ => return }
+        let next: Option<u64> = .None
+        for i in 0u64..u.operations.len() {
+            if u.operations[i].phase == .Queued && (only == "" || u.operations[i].id == only) { next = .Some(i); break }
+        }
+        let .Some(i) = next else { return }
+        u.current = u.operations[i].id.clone()
+        u.operations[i].phase = .Running
+        u.revision = u.revision + 1
+        update_begin(mut u, i)
+    }
+}
+
+fn update_step(mut u: Updater, i: u64, name: str, hash: str) needs { platform.Updates } {
+    u.step = name.clone()
+    u.trouble = ""
+    u.reached = false
+    if !platform.Updates.start(name, u.resources, hash) { u.step = ""; update_fail_operation(mut u, i, "the update helper could not start") }
+}
+
+fn update_begin(mut u: Updater, i: u64) needs { platform.Updates } {
+    let action = u.operations[i].action.clone()
+    let hash = match u.app { .Some(a) => a.hash.clone(), .None => "" }
+    if action == "reconcile" { update_step(mut u, i, "result", ""); return }
+    if !u.direct {
+        update_emit(mut u, "no-update", "Updates are managed externally or disabled", "\"currentHash\":${quoted(hash)}")
+        update_finish_operation(mut u, i, .Completed, "")
+        return
+    }
+    if action == "requestApply" {
+        let .Some(target) = update_target(u) else { update_fail_operation(mut u, i, "no update is ready"); return }
+        if !u.info.ready { update_fail_operation(mut u, i, "no update is ready"); return }
+        let id = u.operations[i].id.clone()
+        let approved: Option<str> = match u.course { .Approved(a) => if a.operation == id { .Some(a.hash.clone()) } else { .None }, _ => .None }
+        if approved is .Some(hash) {
+            if hash != target { update_fail_operation(mut u, i, "the prepared update changed"); return }
+            update_emit(mut u, "applying", "Preparing update handoff...", "")
+            update_step(mut u, i, "apply", target)
+        } else {
+            let token = platform.Updates.new_id()
+            u.course = u.course.after(.Ask(UpdateApproval { operation: id, id: token, hash: target }))
+            u.operations[i].phase = .AwaitingApproval
+            u.revision = u.revision + 1
+        }
+        return
+    }
+    if action == "download" && u.checked { update_prepare_step(mut u, i); return }
+    if action == "download" { update_emit(mut u, "download-starting", "Starting update download...", "") }
+    update_emit(mut u, "checking", "Checking for updates...", "")
+    update_step(mut u, i, "check", "")
+}
+
+fn update_target(u: Updater) -> Option<str> { match u.release { .Some(r) => .Some(r.hash.clone()), .None => .None } }
+
+fn update_prepare_step(mut u: Updater, i: u64) needs { platform.Updates } {
+    let .Some(target) = update_target(u) else { update_finish_operation(mut u, i, .Completed, ""); return }
+    update_emit(mut u, "downloading", "Preparing the update...", "\"latestHash\":${quoted(target)}")
+    update_step(mut u, i, "prepare", target)
+}
+
+fn update_heard(mut u: Updater, json: str) needs { platform.Updates } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    if c.opt_str("error")? is .Some(e) { u.trouble = e; return }
+    match u.step {
+        "check" => {
+            u.reached = true
+            u.checked = true
+            u.release = .None
+            let ready = c.bool_or("ready", false)?
+            let .Some(app) = u.app else { return }
+            let mine = UpdateInfo { version: app.version.clone(), hash: app.hash.clone() }
+            let here = quoted(app.hash)
+            let .Some(document) = c.opt_str("document")? else { u.info = mine; update_emit(mut u, "no-update", "Nothing is published yet", "\"currentHash\":$here"); return }
+            let found = try extractor.accept(std.bytes.of_str(document), c.str_or("signature", "")?, app)
+            match found {
+                .Ok(.Some(m)) => {
+                    u.info = UpdateInfo { version: m.version.clone(), hash: m.hash.clone(), available: true, ready }
+                    u.release = .Some(UpdateRelease { version: m.version.clone(), hash: m.hash.clone() })
+                    update_emit(mut u, "update-available", "Update available", "\"currentHash\":$here,\"latestHash\":${quoted(m.hash)}")
+                }
+                .Ok(.None) => { u.info = mine; update_emit(mut u, "no-update", "Already on latest version", "\"currentHash\":$here,\"latestHash\":$here") }
+                .Err(e) => { u.checked = false; u.trouble = extractor.explain(e) }
+            }
+        }
+        "prepare" => {
+            if c.opt_str("prepared")? is .Some(hash) {
+                let wanted = match u.release { .Some(r) => r.hash == hash, .None => false }
+                if wanted { u.reached = true } else { u.trouble = "another release was prepared" }
+                return
+            }
+            // Only known statuses pass, so the helper can't claim that an update was installed.
+            let status = c.str_or("status", "")?
+            let known: Vec<str> = ["fetching-patch", "patch-not-found", "applying-patch", "patch-applied", "patch-failed", "downloading-full-bundle", "download-progress", "decompressing", "extracting"]
+            if known.contains(status) {
+                let details = match c.opt_field("details")? { .Some(d) => std.text.from_utf8_lossy(d.raw()?), .None => "{}" }
+                update_emit(mut u, status, c.str_or("message", "")?, details[1..details.len() - 1])
+            }
+        }
+        "apply" => {
+            if c.bool_or("armed", false)? {
+                u.reached = true
+                u.course = u.course.after(.Armed)
+                u.revision = u.revision + 1
+                update_emit(mut u, "launching-new-version", "Update prepared; restarting application...", "")
+            }
+        }
+        "result" => update_reconcile(mut u, c)?
+        _ => {}
+    }
+    // The helper now belongs to the swap; core stops listening, and the app may quit.
+    if u.course.handed_over() {
+        let done: Option<u64> = update_find(u, u.current)
+        if done is .Some(i) { u.step = ""; update_finish_operation(mut u, i, .Completed, "") }
+    }
+}
+
+fn update_reconcile(mut u: Updater, c: std.json.Cursor) needs { platform.Updates } fails { std.json.Bad } {
+    let .Some(app) = u.app else { return }
+    let here = app.hash.clone()
+    if c.u64_or("schema_version", 0)? != 1 || c.str_or("identifier", "")? != app.identifier || c.str_or("channel", "")? != app.channel { return }
+    let version = c.str_or("version", "")?
+    let hash = c.str_or("hash", "")?
+    // A success only counts when the app that runs is the one it speaks of.
+    if c.bool_or("success", false)? {
+        if hash == here { update_emit(mut u, "complete", "Update to $version completed successfully", "\"currentHash\":${quoted(hash)},\"latestHash\":${quoted(hash)}") }
+        return
+    }
+    let why = c.str_or("message", "")?
+    let text = "Update to $version failed during ${c.str_or("phase", "")?}: $why"
+    u.info.error = text.clone()
+    update_emit(mut u, "error", text, "\"currentHash\":${quoted(here)},\"latestHash\":${quoted(hash)},\"errorMessage\":${quoted(why)}")
+}
+
+fn update_ended(mut u: Updater, i: u64, ok: bool) needs { platform.Updates } {
+    let was = u.step.clone()
+    u.step = ""
+    if was == "result" { update_finish_operation(mut u, i, .Completed, ""); return }
+    if u.trouble != "" || !ok || !u.reached {
+        let why = if u.trouble != "" { u.trouble.clone() } else { "the update helper stopped early" }
+        update_fail_operation(mut u, i, why)
+        return
+    }
+    if was == "check" && u.operations[i].action == "download" { update_prepare_step(mut u, i); return }
+    if was == "prepare" {
+        u.info.ready = true
+        update_emit(mut u, "download-complete", "Update downloaded, verified, and staged", "\"latestHash\":${quoted(u.info.hash)}")
+    }
+    update_finish_operation(mut u, i, .Completed, "")
+}
+
+fn update_fail_operation(mut u: Updater, i: u64, why: str) needs { platform.Updates } {
+    let action = u.operations[i].action.clone()
+    let start = match action { "check" => "Failed to check for updates", "download" => "Failed to download update", "requestApply" => "Cannot apply update", _ => "Failed to reconcile update result" }
+    let text = "$start: $why"
+    if action == "check" || !u.checked { u.info = UpdateInfo {}; u.checked = false; u.release = .None }
+    u.info.ready = false
+    u.info.error = text.clone()
+    update_emit(mut u, "error", text, "\"errorMessage\":${quoted(why)}")
+    update_finish_operation(mut u, i, .Failed, text)
+}

@@ -1,0 +1,40 @@
+/// Paths out of file URLs that other apps wrote, after Electrobun's native/macos/local_file_url.h. Copyright Blackboard
+/// Technologies Inc., MIT license; see NOTICE.md.
+namespace platform_mac
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { .Some(b - 48) } else if b >= 65 && b <= 70 { .Some(b - 55) } else if b >= 97 && b <= 102 { .Some(b - 87) } else { .None }
+}
+
+/// None for anything but a file on this Mac, spelled correctly. A query, a fragment, a host and a broken escape are all
+/// refused, because Foundation would answer a path that nobody wrote.
+pub fn local_file_path(url: str) -> Option<str> {
+    let b = std.bytes.of_str(url)
+    if b.len() < 6 || url[0..6].lower() != "file:/" { return .None }
+    let at = 5u64
+    if b.len() > 6 && b[6] == '/' {
+        // file://HOST/path
+        let end = 7u64
+        while end < b.len() && b[end] != '/' { end = end + 1 }
+        if end == b.len() || end > 7 && url[7..end].lower() != "localhost" { return .None }
+        at = end
+    }
+    let out: Vec<u8> = []
+    while at < b.len() {
+        let c = b[at]
+        if c == '%' {
+            if at + 2 >= b.len() { return .None }
+            let .Some(hi) = hex_digit(b[at + 1]) else { return .None }
+            let .Some(lo) = hex_digit(b[at + 2]) else { return .None }
+            if hi == 0 && lo == 0 { return .None }
+            out.push(hi * 16 + lo)
+            at = at + 3
+            continue
+        }
+        // Not allowed in the path of a URL without an escape.
+        if c <= 32 || c >= 127 || "\"#<>?[\\]^`{|}".contains(std.text.from_utf8_lossy([c])) { return .None }
+        out.push(c)
+        at = at + 1
+    }
+    .Some(std.text.from_utf8_slice(out) ?? return .None)
+}

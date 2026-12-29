@@ -1,0 +1,36 @@
+/// Callbacks from the system can't reach Blood state, and Blood has no globals. So they leave their events in an
+/// NSMutableArray that belongs to the NSObject class object. Main thread only.
+namespace platform_mac
+
+priv fn box() -> Id needs { Rt } {
+    let key = Rt.sel(c"dm_mailbox")
+    match Rt.associated(Rt.object_class(), key) {
+        .Some(a) => a
+        .None => { let a = Rt.new_of(Rt.array_class()); Rt.set_associated(Rt.object_class(), key, .Some(a), 1); a }
+    }
+}
+
+/// Leaves an event for `platform.Events.next`. Callable from a callback that provides `Rt`. The first one wakes the loop.
+pub fn post(json: str) needs { Rt } {
+    let a = box()
+    let first = Rt.array_count(a) == 0
+    Rt.array_add(a, nsstring(json))
+    if first { wake() }
+}
+
+/// Ends a wait for system events. Notifications and delayed calls run inside that wait without ending it. Main thread only.
+pub fn wake() needs { Rt } {
+    let e = Rt.event(Rt.event_class(), 15, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0, 0, 0)
+    Rt.post_event(Rt.app(Rt.app_class()), e, true)
+}
+
+pub layer Events: platform.Events needs { Rt } {
+    fn push(json: str) { post(json) }
+    fn next() -> Option<str> {
+        let a = box()
+        if Rt.array_count(a) == 0 { return .None }
+        let s = Rt.utf8(Rt.array_at(a, 0))
+        Rt.array_remove(a, 0)
+        s
+    }
+}

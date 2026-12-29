@@ -1,0 +1,125 @@
+namespace quickjs
+
+fn ops_double(mut st: u32, k: u64) -> f64 {
+    let hi = test_rnd(mut st)
+    let lo = test_rnd(mut st)
+    let m = k % 4
+    if m == 1 { return (hi % 4000000).to_f64() / 1000000.0 - 2.0 }
+    if m == 2 { return (hi % 2048).to_f64() / 16.0 - 64.0 }
+    if m == 3 { hi = (hi & 0x800f_ffff) | ((0x3ff - 30 + lo % 60) << 20) }
+    let d = std.f64.from_bits((hi.to_u64() << 32) | lo.to_u64())
+    if d != d { 1.5 } else { d }
+}
+@overflow(wrap)
+fn hash_f64(mut h: u32, d: f64) {
+    let u = std.f64.to_bits(d)
+    h = h * 31 + (u >> 32).to_u32()
+    h = h * 31 + u.to_u32()
+}
+fn ops_big(mut cx: Rt, mut st: u32) -> Val {
+    let n = test_rnd(mut st) % 9
+    let l: Vec<u32> = []
+    for _ in 0..n {
+        let x = test_rnd(mut st)
+        let m = test_rnd(mut st) % 4
+        l.push(if m == 0 { 0 } else if m == 1 { 0xffff_ffff } else { x })
+    }
+    l.reverse()
+    if n == 0 { l.push(0) }
+    big_val(mut cx, big_signed(move l, (test_rnd(mut st) & 1) != 0))
+}
+fn hash_val(mut cx: Rt, mut h: u32, v: Val) {
+    test_hash(mut h, std.bytes.of_str(cx.text(v)))
+}
+
+test "remainders match the C engine" {
+    let st: u32 = 777
+    let h: u32 = 0
+    for k in 0u64..20000 {
+        let a = ops_double(mut st, k)
+        let r = js_fmod(a, ops_double(mut st, k >> 2))
+        hash_f64(mut h, if r != r { 0.0 } else { r })
+    }
+    assert h == WANT_FMOD
+}
+fn ops_state() -> u32 {
+    let st: u32 = 777
+    for k in 0u64..20000 {
+        let _ = ops_double(mut st, k)
+        let _ = ops_double(mut st, k >> 2)
+    }
+    st
+}
+fn ops_bigints(mut cx: Rt, mut st: u32) -> Vec<u32> needs { Host } fails { Throw } {
+    let h: u32 = 0
+    let out: Vec<u32> = []
+    let zero = mk_bigint32(0)
+    for k in 0u64..4000 {
+        cx.tmp.clear()
+        let a = ops_big(mut cx, mut st)
+        let b = ops_big(mut cx, mut st)
+        let s = mk_bigint32((test_rnd(mut st) % 200).to_i32())
+        let e = mk_bigint32((test_rnd(mut st) % 12).to_i32())
+        let d = ops_double(mut st, k)
+        for op in [OP_add, OP_sub, OP_mul, OP_div, OP_mod, OP_and, OP_or, OP_xor] {
+            let r = if (op == OP_div || op == OP_mod) && b == zero { zero } else { js_bigint_binary(mut cx, op, a, b)? }
+            hash_val(mut cx, mut h, js_bigint_to_string(mut cx, r, 16))
+        }
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, js_bigint_unary(mut cx, OP_not, a), 16))
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, js_bigint_unary(mut cx, OP_neg, a), 16))
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, js_bigint_binary(mut cx, OP_shl, a, s)?, 16))
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, js_bigint_binary(mut cx, OP_sar, a, s)?, 16))
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, js_bigint_binary(mut cx, OP_pow, a, e)?, 16))
+        hash_val(mut cx, mut h, js_bigint_to_string(mut cx, a, (2 + test_rnd(mut st) % 35).to_i32()))
+        hash_val(mut cx, mut h, js_to_string(mut cx, mk_num(js_bigint_to_float64(cx, a)))?)
+        let list = "${js_relational_slow(mut cx, OP_lt, a, b)? == TRUE},${js_bigint_eq(cx, a, b)},${js_compare_bigint(cx, OP_lt, a, mk_f64(d))},${js_compare_bigint(cx, OP_eq, a, mk_f64(d.trunc()))},${js_compare_bigint(cx, OP_gt, a, mk_f64(d))}"
+        test_hash(mut h, std.bytes.of_str(list))
+        if d.abs() < 1e60 {
+            let (r, _) = js_bigint_from_float64(mut cx, d.trunc())
+            hash_val(mut cx, mut h, js_bigint_to_string(mut cx, r, 10))
+            // The text reads back as the same value.
+            let t = std.bytes.of_str(cx.text(js_bigint_to_string(mut cx, a, 10)))
+            assert js_bigint_eq(cx, js_bigint_from_string(mut cx, t, 10)?, a)
+        }
+        if k % 100 == 99 { out.push(h) }
+    }
+    out
+}
+fn ops_parse(mut st: u32) -> Vec<u32> {
+    let h: u32 = 0
+    let out: Vec<u32> = []
+    for k in 0..20000 {
+        let n = (1 + test_rnd(mut st) % 30).to_u64()
+        let d: Vec<u8> = []
+        for _ in 0..n { d.push('0' + (test_rnd(mut st) % 10).to_u8()) }
+        let t = std.bytes.Bytes.new()
+        if (test_rnd(mut st) & 1) != 0 {
+            t.push_bytes(d[0..n / 2])
+            t.push_byte('.')
+            t.push_bytes(d[n / 2..n])
+        } else {
+            t.push_bytes(d)
+        }
+        if (test_rnd(mut st) & 1) != 0 {
+            t.push_byte('e')
+            t.push_i64((test_rnd(mut st) % 700).to_i64() - 350)
+        }
+        hash_f64(mut h, js_atod(t, 10, 0).0)
+        let rx = 2 + test_rnd(mut st) % 35
+        let u: Vec<u8> = []
+        for _ in 0..n * 2 { u.push(BIG_DIGITS[test_rnd(mut st) % rx]) }
+        hash_f64(mut h, js_atod(u, rx.to_i32(), JS_ATOD_INT_ONLY).0)
+        if k % 500 == 499 { out.push(h) }
+    }
+    out
+}
+test "BigInt operations and number parsing match the C engine" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let st = ops_state()
+        let big = ops_bigints(mut cx, mut st)?
+        for i in 0..WANT_BIG.len() { assert big[i] == WANT_BIG[i] }
+        let p = ops_parse(mut st)
+        for i in 0..WANT_PARSE.len() { assert p[i] == WANT_PARSE[i] }
+    }
+}

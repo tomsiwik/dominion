@@ -1,0 +1,964 @@
+namespace quickjs
+
+@inline(always)
+pub fn lre_js_is_ident_first(c: u32) -> bool { quickjs.unicode.lre_js_is_ident_first(c) }
+@inline(always)
+pub fn lre_js_is_ident_next(c: u32) -> bool { quickjs.unicode.lre_js_is_ident_next(c) }
+@inline(always)
+pub fn lre_is_space(c: u32) -> bool { quickjs.unicode.lre_is_space(c) }
+
+/// Bytes that may still be allocated under the memory limit; the largest number when there is none.
+pub fn js_mem_left(cx: Rt) -> u64 {
+    if cx.mem_limit == 0 { return std.u64.MAX }
+    let used = cx.live_bytes + cx.alloc
+    if used >= cx.mem_limit { 0 } else { cx.mem_limit - used }
+}
+
+/// The text of a string as UTF-8. With `cesu8`, surrogate pairs stay two characters.
+fn sv_to_utf8(s: SV, cesu8: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    sv_put_utf8(mut b, s, cesu8)
+    b
+}
+fn sv_put_utf8(mut b: std.bytes.Bytes, s: SV, cesu8: bool) {
+    let i: u64 = 0
+    if !s.wide {
+        // The part that is the same in both.
+        while i < s.len() && s.b[i] < 128 { i += 1 }
+        b.push_bytes(s.b[0..i])
+    }
+    while i < s.len() {
+        let c = if cesu8 { s.at(i) } else { s.getc(mut i) }
+        if cesu8 { i += 1 }
+        put_utf8(mut b, c)
+    }
+}
+
+fn re_flag_mask(c: u32) -> u32 {
+    match c {
+        'd' => quickjs.regexp.LRE_FLAG_INDICES,
+        'g' => quickjs.regexp.LRE_FLAG_GLOBAL,
+        'i' => quickjs.regexp.LRE_FLAG_IGNORECASE,
+        'm' => quickjs.regexp.LRE_FLAG_MULTILINE,
+        's' => quickjs.regexp.LRE_FLAG_DOTALL,
+        'u' => quickjs.regexp.LRE_FLAG_UNICODE,
+        'v' => quickjs.regexp.LRE_FLAG_UNICODE_SETS,
+        'y' => quickjs.regexp.LRE_FLAG_STICKY,
+        _ => 0,
+    }
+}
+
+/// Compiles a regular expression to its bytecode, a string value. `pattern` is a string; `flags`
+/// is a string or undefined.
+pub fn js_compile_regexp(mut cx: Rt, pattern: Val, flags: Val) -> Val fails { Throw } {
+    let _ = cx.flat(pattern)
+    let re_flags: u32 = 0
+    if !flags.is_undef() {
+        let _ = cx.flat(flags)
+        for i in 0..cx.sv(flags).len() {
+            let mask = re_flag_mask(cx.sv(flags).at(i))
+            if mask == 0 || (re_flags & mask) != 0 { fail cx.syntax_error("invalid regular expression flags") }
+            re_flags |= mask
+        }
+    }
+    let uv = quickjs.regexp.LRE_FLAG_UNICODE | quickjs.regexp.LRE_FLAG_UNICODE_SETS
+    // 'u' and 'v' cannot be both set.
+    if (re_flags & uv) == uv { fail cx.syntax_error("invalid regular expression flags") }
+    let text = sv_to_utf8(cx.sv(pattern), (re_flags & uv) == 0)
+    match try quickjs.regexp.lre_compile(text, re_flags, js_mem_left(cx)) {
+        .Ok(bc) => cx.str8(move bc),
+        .Err(e) => { fail cx.syntax_error(e.msg) },
+    }
+}
+
+/// For loops in native code that can go on for long: stops the program when its time is up or
+/// when it holds more memory than it may, `extra` bytes included.
+pub fn js_poll_native(mut cx: Rt, extra: u64) needs { Host } fails { Throw } {
+    js_poll_interrupts(mut cx)?
+    js_check_memory(mut cx, extra)?
+}
+/// The same for a loop that appends to `b`.
+pub fn js_poll_strbuf(mut cx: Rt, b: StrBuf) needs { Host } fails { Throw } {
+    if b.len() > STR_MAX_LEN { fail cx.internal_error("string too long") }
+    // Called after more work than one step.
+    cx.ticks = if cx.ticks > 100 { cx.ticks - 99 } else { 1 }
+    js_poll_native(mut cx, b.b.len())?
+}
+/// For loops that append a few units at a time: polls when `b` has grown by some thousands.
+@inline(always)
+pub fn js_poll_units(mut cx: Rt, mut b: StrBuf) needs { Host } fails { Throw } {
+    if b.b.len() < b.polled { return }
+    b.polled = b.b.len() + 16384
+    js_poll_strbuf(mut cx, b)?
+}
+
+// A RegExp object has the pattern in `vals[0]`, the bytecode in `vals[1]`, its realm in `a`, and
+// in `b` whether the legacy features are enabled. `lastIndex` is always its first property.
+
+/// Fast regexp creation.
+pub fn js_new_regexp(mut cx: Rt, pattern: Val, bc: Val) -> Val fails { Throw } {
+    if !bc.is_str() || !pattern.is_str() { fail cx.type_error("string expected") }
+    let _ = cx.flat(pattern)
+    let h = cx.new_obj(cx.realms[cx.realm].regexp_shape, CL_REGEXP)
+    set_prop_value(mut cx, h, 0, mk_int(0))
+    cx.objs[h].vals = [pattern, bc]
+    cx.objs[h].a = cx.realm
+    cx.objs[h].b = 1
+    mk_obj(h)
+}
+
+/// Sets the RegExp fields.
+fn js_regexp_set_internal(mut cx: Rt, obj: Val, pattern: Val, bc: Val, legacy_features_enabled: bool) -> Val fails { Throw } {
+    if !bc.is_str() || !pattern.is_str() { fail cx.type_error("string expected") }
+    let h = obj.payload()
+    cx.objs[h].vals = [pattern, bc]
+    cx.objs[h].a = cx.realm
+    cx.objs[h].b = if legacy_features_enabled { 1 } else { 0 }
+    js_init_property(mut cx, obj, A_lastIndex, mk_int(0), PF_WRITABLE)
+    obj
+}
+
+@inline(always)
+fn js_get_regexp(cx: Rt, obj: Val) -> bool { cx.class_of(obj) == CL_REGEXP && cx.objs[obj.payload()].vals.len() == 2 }
+fn js_check_regexp(mut cx: Rt, obj: Val) fails { Throw } {
+    if !js_get_regexp(cx, obj) { fail cx.invalid_class(CL_REGEXP) }
+}
+
+/// `IsRegExp`
+pub fn js_is_regexp(mut cx: Rt, obj: Val) -> bool needs { Host } fails { Throw } {
+    if !obj.is_obj() { return false }
+    let m = js_get_property(mut cx, obj, A_Symbol_match)?
+    if !m.is_undef() { return js_to_bool(cx, m) }
+    js_get_regexp(cx, obj)
+}
+
+fn js_regexp_constructor(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let new_target = args.nt
+    let pat = cx.arg(args, 0)
+    let flags1 = cx.arg(args, 1)
+    let pat_is_regexp = js_is_regexp(mut cx, pat)?
+    if new_target.is_undef() {
+        // called as a function
+        new_target = args.func
+        if pat_is_regexp && flags1.is_undef() {
+            let ctor = js_get_property(mut cx, pat, A_constructor)?
+            if js_same_value(mut cx, ctor, new_target) { return pat }
+        }
+    }
+    let legacy_features_enabled = js_same_value(mut cx, new_target, cx.realms[cx.realm].regexp_ctor)
+    let pattern = pat
+    let flags = flags1
+    if js_get_regexp(cx, pat) {
+        pattern = cx.keep(cx.objs[pat.payload()].vals[0])
+        if flags1.is_undef() {
+            let bc = cx.keep(cx.objs[pat.payload()].vals[1])
+            let obj = js_create_from_constructor(mut cx, new_target, CL_REGEXP)?
+            return js_regexp_set_internal(mut cx, obj, pattern, bc, legacy_features_enabled)?
+        }
+    } else {
+        if pat_is_regexp {
+            pattern = js_get_property(mut cx, pat, A_source)?
+            if flags1.is_undef() { flags = js_get_property(mut cx, pat, A_flags)? }
+        }
+        pattern = if pattern.is_undef() { cx.empty() } else { js_to_string(mut cx, pattern)? }
+    }
+    let obj = js_create_from_constructor(mut cx, new_target, CL_REGEXP)?
+    if !flags.is_undef() { flags = js_to_string(mut cx, flags)? }
+    let bc = js_compile_regexp(mut cx, pattern, flags)?
+    js_regexp_set_internal(mut cx, obj, pattern, bc, legacy_features_enabled)?
+}
+
+// Legacy RegExp static properties (proposal-regexp-legacy-features).
+
+/// input, $_
+const JS_REGEXP_LEGACY_INPUT: i32 = 0
+/// lastMatch, $&
+const JS_REGEXP_LEGACY_LAST_MATCH: i32 = 1
+/// lastParen, $+
+const JS_REGEXP_LEGACY_LAST_PAREN: i32 = 2
+/// leftContext, $`
+const JS_REGEXP_LEGACY_LEFT_CONTEXT: i32 = 3
+/// rightContext, $'
+const JS_REGEXP_LEGACY_RIGHT_CONTEXT: i32 = 4
+/// $1; $2 to $9 follow.
+const JS_REGEXP_LEGACY_PAREN1: i32 = 5
+
+fn js_regexp_legacy_get(mut cx: Rt, this: Val, magic: i32) -> Val fails { Throw } {
+    let r = cx.realm
+    if !js_same_value(mut cx, this, cx.realms[r].regexp_ctor) { fail cx.type_error("the this value is not the RegExp constructor") }
+    let s = cx.realms[r].regexp_legacy_str
+    if s.is_undef() { fail cx.type_error("the value of this legacy RegExp property is not available") }
+    let start = cx.realms[r].regexp_legacy_capture[0]
+    let end = cx.realms[r].regexp_legacy_capture[1]
+    let capture_count = (cx.realms[r].regexp_legacy_capture.len() / 2).to_i32()
+    let i = magic - JS_REGEXP_LEGACY_PAREN1 + 1
+    match magic {
+        JS_REGEXP_LEGACY_INPUT => {
+            let t = cx.realms[r].regexp_legacy_str_set
+            return if t.is_undef() { s } else { t }
+        },
+        JS_REGEXP_LEGACY_LAST_MATCH => return js_sub_string(mut cx, s, start, end)
+        JS_REGEXP_LEGACY_LEFT_CONTEXT => return js_sub_string(mut cx, s, 0, start)
+        JS_REGEXP_LEGACY_RIGHT_CONTEXT => return js_sub_string(mut cx, s, end, cx.str_len(s))
+        JS_REGEXP_LEGACY_LAST_PAREN => i = if capture_count > 2 { capture_count - 1 } else { 1 }
+        _ => {}
+    }
+    if i < capture_count {
+        let m0 = cx.realms[r].regexp_legacy_capture[2 * i.to_u64()]
+        let m1 = cx.realms[r].regexp_legacy_capture[2 * i.to_u64() + 1]
+        if m0 != quickjs.regexp.NIL && m1 != quickjs.regexp.NIL { return js_sub_string(mut cx, s, m0, m1) }
+    }
+    cx.empty()
+}
+
+fn js_regexp_legacy_set(mut cx: Rt, this: Val, val: Val) -> Val needs { Host } fails { Throw } {
+    if !js_same_value(mut cx, this, cx.realms[cx.realm].regexp_ctor) { fail cx.type_error("the this value is not the RegExp constructor") }
+    let s = js_to_string(mut cx, val)?
+    cx.realms[cx.realm].regexp_legacy_str_set = s
+    UNDEFINED
+}
+
+fn js_regexp_invalidate_legacy(mut cx: Rt) {
+    let r = cx.realm
+    cx.realms[r].regexp_legacy_str = UNDEFINED
+    cx.realms[r].regexp_legacy_str_set = UNDEFINED
+    cx.realms[r].regexp_legacy_capture.clear()
+}
+
+/// Updates the legacy static properties of RegExp after a successful match.
+fn js_regexp_update_legacy(mut cx: Rt, s: Val, capture: [u32], capture_count: u32) {
+    js_regexp_invalidate_legacy(mut cx)
+    let r = cx.realm
+    cx.realms[r].regexp_legacy_str = s
+    for i in 0..capture_count * 2 { cx.realms[r].regexp_legacy_capture.push(capture[i]) }
+}
+
+fn js_regexp_compile(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    js_check_regexp(mut cx, this)?
+    let re = this.payload()
+    if cx.objs[re].a != cx.realm || cx.objs[re].b == 0 {
+        fail cx.type_error("legacy features are not available for this RegExp")
+    }
+    let pattern1 = cx.arg(args, 0)
+    let flags1 = cx.arg(args, 1)
+    let pattern = UNDEFINED
+    let bc = UNDEFINED
+    if js_get_regexp(cx, pattern1) {
+        if !flags1.is_undef() { fail cx.type_error("flags must be undefined") }
+        pattern = cx.objs[pattern1.payload()].vals[0]
+        bc = cx.objs[pattern1.payload()].vals[1]
+    } else {
+        pattern = if pattern1.is_undef() { cx.empty() } else { js_to_string(mut cx, pattern1)? }
+        if !flags1.is_undef() { flags1 = js_to_string(mut cx, flags1)? }
+        bc = js_compile_regexp(mut cx, pattern, flags1)?
+    }
+    cx.objs[re].vals[0] = pattern
+    cx.objs[re].vals[1] = bc
+    let _ = js_set_property(mut cx, this, A_lastIndex, mk_int(0))?
+    this
+}
+
+fn js_regexp_get_source(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    if this == cx.class_proto(CL_REGEXP) { return cx.str("(?:)") }
+    js_check_regexp(mut cx, this)?
+    let pattern = cx.objs[this.payload()].vals[0]
+    if cx.str_len(pattern) == 0 { return cx.str("(?:)") }
+    let b = StrBuf {}
+    let p = cx.sv(pattern)
+    // Escape '/' and newline sequences as needed.
+    let bra = false
+    let i: u64 = 0
+    let n = p.len()
+    while i < n {
+        let c2: i32 = -1
+        let c = p.at(i)
+        i += 1
+        match c {
+            '\\' => if i < n {
+                c2 = p.at(i).to_i32()
+                i += 1
+            }
+            ']' => bra = false
+            '[' => if !bra {
+                if i < n && p.at(i) == ']' {
+                    c2 = ']'
+                    i += 1
+                }
+                bra = true
+            }
+            '\n' => {
+                c = '\\'
+                c2 = 'n'
+            }
+            '\r' => {
+                c = '\\'
+                c2 = 'r'
+            }
+            '/' => if !bra {
+                c = '\\'
+                c2 = '/'
+            }
+            _ => {}
+        }
+        b.put16(c)
+        if c2 >= 0 { b.put16(c2.to_u32()) }
+    }
+    b.end(mut cx)
+}
+
+fn js_regexp_get_flag(mut cx: Rt, this: Val, mask: i32) -> Val fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    if !js_get_regexp(cx, this) {
+        if this == cx.class_proto(CL_REGEXP) { return UNDEFINED }
+        fail cx.invalid_class(CL_REGEXP)
+    }
+    mk_bool((js_regexp_flags(cx, this) & mask.to_u32()) != 0)
+}
+/// `LRE_FLAG_*` of a RegExp object.
+@inline(always)
+fn js_regexp_flags(cx: Rt, re: Val) -> u32 {
+    quickjs.regexp.lre_get_flags(cx.sv(cx.objs[re.payload()].vals[1]).b)
+}
+
+const RE_FLAG_ATOMS: [u32; 8] = [A_hasIndices, A_global, A_ignoreCase, A_multiline, A_dotAll, A_unicode, A_unicodeSets, A_sticky]
+const RE_FLAG_CHARS: [u8; 8] = ['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']
+
+fn js_regexp_get_flags(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let s: Vec<u8> = []
+    for i in 0u64..8 {
+        let v = js_get_property(mut cx, this, RE_FLAG_ATOMS[i])?
+        if js_to_bool(cx, v) { s.push(RE_FLAG_CHARS[i]) }
+    }
+    cx.str8(move s)
+}
+
+fn js_regexp_to_string(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let b = StrBuf {}
+    b.put16('/')
+    let pattern = js_get_property(mut cx, this, A_source)?
+    b.put_val(mut cx, pattern)?
+    b.put16('/')
+    let flags = js_get_property(mut cx, this, A_flags)?
+    b.put_val(mut cx, flags)?
+    b.end(mut cx)
+}
+
+fn put_hex(mut b: StrBuf, c: u32, digits: u32) {
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = (c >> (4 * i)) & 15
+        b.put16(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+}
+
+fn js_regexp_escape(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    if !v.is_str() { fail cx.type_error("not a string") }
+    let _ = cx.flat(v)
+    let p = cx.sv(v)
+    let b = StrBuf {}
+    let i: u64 = 0
+    while i < p.len() {
+        let i0 = i
+        let c = p.getc(mut i)
+        let hex = false
+        if c < 33 {
+            if c >= 9 && c <= 13 {
+                b.put16('\\')
+                b.put16("tnvfr".byte((c - 9).to_u64()).to_u32())
+            } else {
+                hex = true
+            }
+        } else if c < 128 {
+            if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                hex = i0 == 0
+            } else {
+                match c {
+                    ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\'' | '`' | '"' => hex = true
+                    '_' => {}
+                    _ => b.put16('\\')
+                }
+            }
+            if !hex { b.put16(c) }
+        } else if c < 256 {
+            hex = true
+        } else if (c >= 0xd800 && c < 0xe000) || lre_is_space(c) {
+            b.put16('\\')
+            b.put16('u')
+            put_hex(mut b, c, 4)
+        } else {
+            b.putc(c)
+        }
+        if hex {
+            b.put16('\\')
+            b.put16('x')
+            put_hex(mut b, c, 2)
+        }
+    }
+    b.end(mut cx)
+}
+
+/// `this` is a RegExp object.
+@inline(always)
+fn js_regexp_get_last_index(mut cx: Rt, this: Val) -> i64 needs { Host } fails { Throw } {
+    let v = prop_value(cx, this.payload(), 0)
+    if v.is_int() { return if v.as_int() > 0 { v.as_int().to_i64() } else { 0 } }
+    js_to_length(mut cx, v)?
+}
+/// `this` is a RegExp object.
+@inline(always)
+fn js_regexp_set_last_index(mut cx: Rt, this: Val, last_index: u32) needs { Host } fails { Throw } {
+    let h = this.payload()
+    if prop_value(cx, h, 0).is_int() && (prop_flags(cx, h, 0) & PF_WRITABLE) != 0 {
+        set_prop_value(mut cx, h, 0, mk_u32(last_index))
+    } else {
+        let _ = js_set_property(mut cx, this, A_lastIndex, mk_u32(last_index))?
+    }
+}
+
+/// Runs bytecode `bc` on string `s` from `last_index`: false when it does not match.
+fn js_lre_exec(mut cx: Rt, mut x: quickjs.regexp.ReExec, bc: Val, s: Val, last_index: u32) -> bool needs { Host } fails { Throw } {
+    let collected = false
+    while true {
+        let max: u64 = 0
+        if cx.mem_limit != 0 {
+            max = js_mem_left(cx)
+            if max < 16384 { max = 16384 }
+        }
+        let rc = quickjs.regexp.lre_exec(mut x, cx.sv(bc).b, cx.sv(s), last_index, cx.deadline, max)
+        if rc >= 0 { return rc == 1 }
+        if rc == quickjs.regexp.LRE_RET_TIMEOUT { fail cx.interrupted_error() }
+        if collected || cx.mem_limit == 0 || cx.alloc == 0 { break }
+        js_run_gc(mut cx)
+        collected = true
+    }
+    fail cx.internal_error("out of memory in regexp execution")
+}
+
+pub fn js_regexp_exec(mut cx: Rt, this: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    js_check_regexp(mut cx, this)?
+    let s = js_to_string(mut cx, arg)?
+    let last_index = js_regexp_get_last_index(mut cx, this)?
+    let x = std.mem.replace(mut cx.ext.regexp, quickjs.regexp.ReExec {})
+    let r = try js_regexp_exec1(mut cx, mut x, this, s, last_index)
+    cx.ext.regexp = move x
+    r?
+}
+fn js_regexp_exec1(mut cx: Rt, mut x: quickjs.regexp.ReExec, this: Val, s: Val, last_index1: i64) -> Val needs { Host } fails { Throw } {
+    let last_index = last_index1
+    let re = this.payload()
+    let bc = cx.objs[re].vals[1]
+    let re_flags = quickjs.regexp.lre_get_flags(cx.sv(bc).b)
+    let has_index = (re_flags & (quickjs.regexp.LRE_FLAG_GLOBAL | quickjs.regexp.LRE_FLAG_STICKY)) != 0
+    if !has_index { last_index = 0 }
+    if last_index > cx.str_len(s).to_i64() {
+        js_regexp_set_last_index(mut cx, this, 0)?
+        return NULL
+    }
+    if !js_lre_exec(mut cx, mut x, bc, s, last_index.to_u32())? {
+        if has_index { js_regexp_set_last_index(mut cx, this, 0)? }
+        return NULL
+    }
+    if has_index { js_regexp_set_last_index(mut cx, this, x.capture[1])? }
+    let capture_count = quickjs.regexp.lre_get_capture_count(cx.sv(bc).b)
+    let names = quickjs.regexp.lre_get_groupnames(cx.sv(bc).b)
+    let has_indices = (re_flags & quickjs.regexp.LRE_FLAG_INDICES) != 0
+    let groups = UNDEFINED
+    let indices = UNDEFINED
+    let indices_groups = UNDEFINED
+    if names != 0 { groups = js_new_object_proto(mut cx, NULL) }
+    if has_indices {
+        indices = js_new_array(mut cx)
+        if names != 0 { indices_groups = js_new_object_proto(mut cx, NULL) }
+    }
+    let h = cx.new_obj(cx.realms[cx.realm].regexp_result_shape, CL_ARRAY)
+    cx.objs[h].flags = OF_EXTENSIBLE | OF_EXOTIC | OF_FAST_ARRAY
+    set_prop_value(mut cx, h, 0, mk_u32(capture_count))
+    set_prop_value(mut cx, h, 1, mk_u32(x.capture[0]))
+    set_prop_value(mut cx, h, 2, s)
+    set_prop_value(mut cx, h, 3, groups)
+    let vals = Vec.with_capacity<Val>(capture_count.to_u64())
+    let ivals: Vec<Val> = []
+    for i in 0..capture_count {
+        let group_name: u32 = 0
+        if names != 0 && i > 0 {
+            let from = names
+            let b = cx.sv(bc).b
+            while b[names] != 0 { names += 1 }
+            let name = std.text.from_utf8_slice(b[from..names]) ?? ""
+            names += quickjs.regexp.LRE_GROUP_NAME_TRAILER_LEN
+            if name.len() != 0 { group_name = cx.atom(name) }
+        }
+        let start = x.capture[2 * i]
+        let end = x.capture[2 * i + 1]
+        let found = start != quickjs.regexp.NIL && end != quickjs.regexp.NIL
+        if has_indices {
+            let v = if found { js_create_array(mut cx, [mk_u32(start), mk_u32(end)]) } else { UNDEFINED }
+            if group_name != 0 { re_set_group(mut cx, indices_groups, group_name, v) }
+            ivals.push(v)
+        }
+        let v = if found { js_sub_string(mut cx, s, start, end) } else { UNDEFINED }
+        if group_name != 0 { re_set_group(mut cx, groups, group_name, v) }
+        vals.push(v)
+    }
+    cx.alloc += capture_count.to_u64() * 8
+    cx.objs[h].vals = move vals
+    if has_indices {
+        let ih = indices.payload()
+        cx.objs[ih].vals = move ivals
+        set_prop_value(mut cx, ih, 0, mk_u32(capture_count))
+        js_init_property(mut cx, indices, A_groups, indices_groups, PF_C_W_E)
+        js_init_property(mut cx, mk_obj(h), A_indices, indices, PF_C_W_E)
+    }
+    if cx.objs[re].a == cx.realm {
+        if cx.objs[re].b != 0 {
+            js_regexp_update_legacy(mut cx, s, x.capture, capture_count)
+        } else {
+            js_regexp_invalidate_legacy(mut cx)
+        }
+    }
+    mk_obj(h)
+}
+/// Sets a named group, unless a group of the same name has matched and this one has not.
+fn re_set_group(mut cx: Rt, groups: Val, name: u32, v: Val) {
+    if !v.is_undef() || find_own_property(cx, groups.payload(), name) == NO_PROP {
+        js_init_property(mut cx, groups, name, v, PF_C_W_E)
+    }
+}
+
+/// `Symbol.replace` for a regexp whose methods are the original ones and a replacement string.
+/// Undefined: not supported.
+fn js_regexp_replace(mut cx: Rt, this: Val, arg: Val, rep: Val) -> Val needs { Host } fails { Throw } {
+    js_check_regexp(mut cx, this)?
+    let bc = cx.keep(cx.objs[this.payload()].vals[1])
+    if quickjs.regexp.lre_get_groupnames(cx.sv(bc).b) != 0 { return UNDEFINED }
+    let s = js_to_string(mut cx, arg)?
+    let x = std.mem.replace(mut cx.ext.regexp, quickjs.regexp.ReExec {})
+    let r = try js_regexp_replace1(mut cx, mut x, this, bc, s, rep)
+    cx.ext.regexp = move x
+    r?
+}
+fn js_regexp_replace1(mut cx: Rt, mut x: quickjs.regexp.ReExec, this: Val, bc: Val, s: Val, rep: Val) -> Val needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    let re_flags = quickjs.regexp.lre_get_flags(cx.sv(bc).b)
+    let is_global = (re_flags & quickjs.regexp.LRE_FLAG_GLOBAL) != 0
+    let is_sticky = (re_flags & quickjs.regexp.LRE_FLAG_STICKY) != 0
+    if is_global { js_regexp_set_last_index(mut cx, this, 0)? }
+    let last_index = if is_global || is_sticky { js_regexp_get_last_index(mut cx, this)? } else { 0 }
+    let full_unicode = (re_flags & (quickjs.regexp.LRE_FLAG_UNICODE | quickjs.regexp.LRE_FLAG_UNICODE_SETS)) != 0
+    let captures = quickjs.regexp.lre_get_capture_count(cx.sv(bc).b).to_u64() * 2
+    let len = cx.str_len(s)
+    let next_src_pos: u32 = 0
+    while true {
+        if last_index > len.to_i64() || !js_lre_exec(mut cx, mut x, bc, s, last_index.to_u32())? {
+            if is_global || is_sticky { js_regexp_set_last_index(mut cx, this, 0)? }
+            break
+        }
+        let start = x.capture[0]
+        let end = x.capture[1]
+        if next_src_pos < start { b.put_sv(cx.sv(s), next_src_pos.to_u64(), start.to_u64()) }
+        if cx.str_len(rep) != 0 {
+            js_string_get_substitution(mut cx, mut b, UNDEFINED, s, start, UNDEFINED, UNDEFINED, rep, x.capture[0..captures])?
+        }
+        next_src_pos = end
+        if !is_global {
+            if is_sticky { js_regexp_set_last_index(mut cx, this, end)? }
+            break
+        }
+        js_poll_strbuf(mut cx, b)?
+        last_index = end.to_i64()
+        if end == start { last_index = string_advance_index(cx.sv(s), last_index, full_unicode) }
+    }
+    b.put_sv(cx.sv(s), next_src_pos.to_u64(), len.to_u64())
+    js_poll_strbuf(mut cx, b)?
+    b.end(mut cx)
+}
+
+/// `RegExpExec`: calls `exec` of `r`. An object or null.
+pub fn js_reg_exp_exec(mut cx: Rt, r: Val, s: Val) -> Val needs { Host } fails { Throw } {
+    let method = js_get_property(mut cx, r, A_exec)?
+    if js_is_function(cx, method) {
+        let ret = js_call(mut cx, method, r, [s])?
+        if !ret.is_obj() && !ret.is_null() { fail cx.type_error("RegExp exec method must return an object or null") }
+        return ret
+    }
+    js_regexp_exec(mut cx, r, s)?
+}
+
+fn flags_has(cx: Rt, flags: Val, c: u32) -> bool { string_indexof_char(cx.sv(flags), c, 0).is_some() }
+fn js_regexp_flags_string(mut cx: Rt, rx: Val) -> Val needs { Host } fails { Throw } {
+    let flags = js_get_property(mut cx, rx, A_flags)?
+    js_to_string(mut cx, flags)?
+}
+/// Element 0 of a match, as a string.
+fn js_match_string(mut cx: Rt, result: Val) -> Val needs { Host } fails { Throw } {
+    let v = js_get_property_int64(mut cx, result, 0)?
+    js_to_string(mut cx, v)?
+}
+/// Moves `lastIndex` one character on, after an empty match.
+fn js_regexp_advance(mut cx: Rt, rx: Val, s: Val, full_unicode: bool) needs { Host } fails { Throw } {
+    let v = js_get_property(mut cx, rx, A_lastIndex)?
+    let this_index = js_to_length(mut cx, v)?
+    let next = string_advance_index(cx.sv(s), this_index, full_unicode)
+    let _ = js_set_property(mut cx, rx, A_lastIndex, mk_i64(next))?
+}
+
+fn js_regexp_symbol_match(mut cx: Rt, rx: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    if !rx.is_obj() { fail cx.not_an_object() }
+    let s = js_to_string(mut cx, arg)?
+    let flags = js_regexp_flags_string(mut cx, rx)?
+    if !flags_has(cx, flags, 'g') { return js_reg_exp_exec(mut cx, rx, s)? }
+    let full_unicode = flags_has(cx, flags, 'u') || flags_has(cx, flags, 'v')
+    let _ = js_set_property(mut cx, rx, A_lastIndex, mk_int(0))?
+    let a = js_new_array(mut cx)
+    let n: i64 = 0
+    let m = cx.mark()
+    while true {
+        let result = js_reg_exp_exec(mut cx, rx, s)?
+        if result.is_null() { break }
+        let match_str = js_match_string(mut cx, result)?
+        let _ = js_define_property_value_int64(mut cx, a, n, match_str, PF_C_W_E | PF_THROW)?
+        n += 1
+        if cx.str_len(match_str) == 0 { js_regexp_advance(mut cx, rx, s, full_unicode)? }
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+    }
+    if n == 0 { NULL } else { a }
+}
+
+// A RegExp String Iterator has the regexp and the string in `vals`, and in `b` the RSI_ bits.
+const RSI_GLOBAL: u32 = 1
+const RSI_UNICODE: u32 = 2
+const RSI_DONE: u32 = 4
+
+fn js_regexp_string_iterator_next(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    cx.iter_done = ITER_VALUE
+    if cx.class_of(this) != CL_REGEXP_STRING_ITERATOR || cx.objs[this.payload()].vals.len() != 2 {
+        fail cx.invalid_class(CL_REGEXP_STRING_ITERATOR)
+    }
+    let it = this.payload()
+    if (cx.objs[it].b & RSI_DONE) != 0 {
+        cx.iter_done = ITER_DONE
+        return UNDEFINED
+    }
+    let r = cx.keep(cx.objs[it].vals[0])
+    let s = cx.keep(cx.objs[it].vals[1])
+    let found = js_reg_exp_exec(mut cx, r, s)?
+    if found.is_null() {
+        cx.objs[it].b |= RSI_DONE
+        cx.iter_done = ITER_DONE
+        return UNDEFINED
+    }
+    if (cx.objs[it].b & RSI_GLOBAL) != 0 {
+        let match_str = js_match_string(mut cx, found)?
+        if cx.str_len(match_str) == 0 { js_regexp_advance(mut cx, r, s, (cx.objs[it].b & RSI_UNICODE) != 0)? }
+    } else {
+        cx.objs[it].b |= RSI_DONE
+    }
+    cx.iter_done = ITER_VALUE
+    found
+}
+
+fn js_regexp_symbol_match_all(mut cx: Rt, r: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    if !r.is_obj() { fail cx.not_an_object() }
+    let s = js_to_string(mut cx, arg)?
+    let c = js_species_constructor(mut cx, r, cx.realms[cx.realm].regexp_ctor)?
+    let flags = js_regexp_flags_string(mut cx, r)?
+    let matcher = js_call_constructor(mut cx, c, [r, flags])?
+    let v = js_get_property(mut cx, r, A_lastIndex)?
+    let last_index = js_to_length(mut cx, v)?
+    let _ = js_set_property(mut cx, matcher, A_lastIndex, mk_i64(last_index))?
+    let iter = js_new_object_class(mut cx, CL_REGEXP_STRING_ITERATOR)
+    let it = iter.payload()
+    cx.objs[it].vals = [matcher, s]
+    let bits: u32 = 0
+    if flags_has(cx, flags, 'g') { bits |= RSI_GLOBAL }
+    if flags_has(cx, flags, 'u') || flags_has(cx, flags, 'v') { bits |= RSI_UNICODE }
+    cx.objs[it].b = bits
+    iter
+}
+
+/// Finds `atom` in object `o` or its prototypes: object and property index.
+fn find_property_regexp(cx: Rt, o: u32, atom: u32) -> Option<(u32, u32)> {
+    let p = o
+    while true {
+        let i = find_own_property(cx, p, atom)
+        if i != NO_PROP { return .Some((p, i)) }
+        p = cx.proto(p)
+        if p == 0 || (cx.objs[p].flags & OF_EXOTIC) != 0 { return .None }
+    }
+    .None
+}
+fn check_regexp_getter(cx: Rt, o: u32, atom: u32, id: u32, magic: u32) -> bool {
+    let .Some(f) = find_property_regexp(cx, o, atom) else { return false }
+    if (prop_flags(cx, f.0, f.1) & PF_TMASK) != PF_GETSET { return false }
+    js_is_cfunction(cx, cx.getsets[prop_value(cx, f.0, f.1).payload()].getter, id, magic.to_i32())
+}
+fn js_is_standard_regexp(cx: Rt, obj: Val) -> bool {
+    if !js_get_regexp(cx, obj) { return false }
+    let p = obj.payload()
+    // lastIndex must be a number: no side effect while getting it.
+    if !prop_value(cx, p, 0).is_number() { return false }
+    let .Some(f) = find_property_regexp(cx, p, A_exec) else { return false }
+    if (prop_flags(cx, f.0, f.1) & PF_TMASK) != 0 { return false }
+    js_is_cfunction(cx, prop_value(cx, f.0, f.1), M_RE | 8, 0)
+        && check_regexp_getter(cx, p, A_flags, M_RE | 5, 0)
+        && check_regexp_getter(cx, p, A_global, M_RE | 7, quickjs.regexp.LRE_FLAG_GLOBAL)
+        && check_regexp_getter(cx, p, A_unicode, M_RE | 7, quickjs.regexp.LRE_FLAG_UNICODE)
+}
+
+fn js_regexp_symbol_replace(mut cx: Rt, rx: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let rep = cx.arg(args, 1)
+    if !rx.is_obj() { fail cx.not_an_object() }
+    let s = js_to_string(mut cx, cx.arg(args, 0))?
+    let functional = js_is_function(cx, rep)
+    let rep_val = if functional { UNDEFINED } else { js_to_string(mut cx, rep)? }
+    if !functional && js_is_standard_regexp(cx, rx) {
+        // The faster version for simple cases.
+        let res = js_regexp_replace(mut cx, rx, s, rep_val)?
+        if !res.is_undef() { return res }
+    }
+    let flags = js_regexp_flags_string(mut cx, rx)?
+    let full_unicode = false
+    let is_global = flags_has(cx, flags, 'g')
+    if is_global {
+        full_unicode = flags_has(cx, flags, 'u') || flags_has(cx, flags, 'v')
+        let _ = js_set_property(mut cx, rx, A_lastIndex, mk_int(0))?
+    }
+    let results: Vec<Val> = []
+    while true {
+        let m = cx.mark()
+        let result = js_reg_exp_exec(mut cx, rx, s)?
+        if result.is_null() { break }
+        results.push(result)
+        if !is_global { break }
+        let matched = js_match_string(mut cx, result)?
+        // Always advance by at least one character.
+        if cx.str_len(matched) == 0 { js_regexp_advance(mut cx, rx, s, full_unicode)? }
+        cx.release(m)
+        let _ = cx.keep(result)
+        js_poll_native(mut cx, results.len() * 16)?
+    }
+    let b = StrBuf {}
+    let len = cx.str_len(s)
+    let next_source_position: u32 = 0
+    let m = cx.mark()
+    for j in 0..results.len() {
+        let result = results[j]
+        let n_captures = js_get_length64(mut cx, result)?
+        let matched = js_match_string(mut cx, result)?
+        let v = js_get_property(mut cx, result, A_index)?
+        let position1 = js_to_length(mut cx, v)?
+        let position = if position1 > len.to_i64() { len } else if position1 < 0 { 0 } else { position1.to_u32() }
+        let tab = js_new_array(mut cx)
+        let _ = js_define_property_value_int64(mut cx, tab, 0, matched, PF_C_W_E | PF_THROW)?
+        let n: i64 = 1
+        let mn = cx.mark()
+        while n < n_captures {
+            let cap = js_get_property_int64(mut cx, result, n)?
+            if !cap.is_undef() { cap = js_to_string(mut cx, cap)? }
+            let _ = js_define_property_value_int64(mut cx, tab, n, cap, PF_C_W_E | PF_THROW)?
+            n += 1
+            cx.release(mn)
+            js_poll_native(mut cx, 0)?
+        }
+        let named_captures = js_get_property(mut cx, result, A_groups)?
+        let rep_str = UNDEFINED
+        if functional {
+            let _ = js_define_property_value_int64(mut cx, tab, n, mk_u32(position), PF_C_W_E | PF_THROW)?
+            let _ = js_define_property_value_int64(mut cx, tab, n + 1, s, PF_C_W_E | PF_THROW)?
+            if !named_captures.is_undef() {
+                let _ = js_define_property_value_int64(mut cx, tab, n + 2, named_captures, PF_C_W_E | PF_THROW)?
+            }
+            let r = js_function_apply(mut cx, rep, UNDEFINED, tab, 0)?
+            rep_str = js_to_string(mut cx, r)?
+        } else {
+            let named1 = if named_captures.is_undef() { UNDEFINED } else { js_to_object(mut cx, named_captures)? }
+            let b1 = StrBuf {}
+            js_string_get_substitution(mut cx, mut b1, matched, s, position, tab, named1, rep_val, [])?
+            rep_str = b1.end(mut cx)
+        }
+        // Ignore the substitution when going backward, which custom regexp objects can do.
+        if position >= next_source_position {
+            b.put_sv(cx.sv(s), next_source_position.to_u64(), position.to_u64())
+            b.put_str(mut cx, rep_str)
+            next_source_position = position + cx.str_len(matched)
+        }
+        cx.release(m)
+        js_poll_strbuf(mut cx, b)?
+    }
+    b.put_sv(cx.sv(s), next_source_position.to_u64(), len.to_u64())
+    js_poll_strbuf(mut cx, b)?
+    b.end(mut cx)
+}
+
+fn js_regexp_symbol_search(mut cx: Rt, rx: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    if !rx.is_obj() { fail cx.not_an_object() }
+    let s = js_to_string(mut cx, arg)?
+    let previous = js_get_property(mut cx, rx, A_lastIndex)?
+    if !js_same_value(mut cx, previous, mk_int(0)) { let _ = js_set_property(mut cx, rx, A_lastIndex, mk_int(0))? }
+    let result = js_reg_exp_exec(mut cx, rx, s)?
+    let current = js_get_property(mut cx, rx, A_lastIndex)?
+    if !js_same_value(mut cx, current, previous) { let _ = js_set_property(mut cx, rx, A_lastIndex, previous)? }
+    if result.is_null() { return mk_int(-1) }
+    js_get_property(mut cx, result, A_index)?
+}
+
+fn js_regexp_symbol_split(mut cx: Rt, rx: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !rx.is_obj() { fail cx.not_an_object() }
+    let s = js_to_string(mut cx, cx.arg(args, 0))?
+    let ctor = js_species_constructor(mut cx, rx, cx.realms[cx.realm].regexp_ctor)?
+    let flags = js_regexp_flags_string(mut cx, rx)?
+    let unicode_matching = flags_has(cx, flags, 'u') || flags_has(cx, flags, 'v')
+    if !flags_has(cx, flags, 'y') { flags = js_concat_string3(mut cx, "", flags, "y")? }
+    let splitter = js_call_constructor(mut cx, ctor, [rx, flags])?
+    let a = js_new_array(mut cx)
+    let length_a: i64 = 0
+    let lim: u32 = 0xffffffff
+    let limit = cx.arg(args, 1)
+    if !limit.is_undef() {
+        lim = js_to_uint32(mut cx, limit)?
+        if lim == 0 { return a }
+    }
+    let size = cx.str_len(s).to_i64()
+    if size == 0 {
+        if !js_reg_exp_exec(mut cx, splitter, s)?.is_null() { return a }
+        let _ = js_define_property_value_int64(mut cx, a, 0, s, PF_C_W_E | PF_THROW)?
+        return a
+    }
+    let p: i64 = 0
+    let q: i64 = 0
+    let m = cx.mark()
+    while q < size {
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+        let _ = js_set_property(mut cx, splitter, A_lastIndex, mk_i64(q))?
+        let z = js_reg_exp_exec(mut cx, splitter, s)?
+        if z.is_null() {
+            q = string_advance_index(cx.sv(s), q, unicode_matching)
+            continue
+        }
+        let v = js_get_property(mut cx, splitter, A_lastIndex)?
+        let e = js_to_length(mut cx, v)?
+        if e > size { e = size }
+        if e == p {
+            q = string_advance_index(cx.sv(s), q, unicode_matching)
+            continue
+        }
+        let sub = js_sub_string(mut cx, s, p.to_u32(), q.to_u32())
+        let _ = js_define_property_value_int64(mut cx, a, length_a, sub, PF_C_W_E | PF_THROW)?
+        length_a += 1
+        if length_a == lim.to_i64() { return a }
+        p = e
+        let number_of_captures = js_get_length64(mut cx, z)?
+        let mi = cx.mark()
+        let i: i64 = 1
+        while i < number_of_captures {
+            let c = js_get_property_int64(mut cx, z, i)?
+            let _ = js_define_property_value_int64(mut cx, a, length_a, c, PF_C_W_E | PF_THROW)?
+            length_a += 1
+            if length_a == lim.to_i64() { return a }
+            i += 1
+            cx.release(mi)
+            js_poll_native(mut cx, 0)?
+        }
+        q = p
+    }
+    if p > size { p = size }
+    let sub = js_sub_string(mut cx, s, p.to_u32(), size.to_u32())
+    let _ = js_define_property_value_int64(mut cx, a, length_a, sub, PF_C_W_E | PF_THROW)?
+    a
+}
+
+const M_RE: u32 = MOD_REGEXP << 16
+
+const REGEXP_FUNCS: [Def; 21] = [
+    Def { name: "escape", len: 1, id: M_RE | 1 },
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 2 },
+    Def { name: "input", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, set: M_RE | 4, magic: 0 },
+    Def { name: "$$_", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, set: M_RE | 4, magic: 0 },
+    Def { name: "lastMatch", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 1 },
+    Def { name: "$$&", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 1 },
+    Def { name: "lastParen", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 2 },
+    Def { name: "$$+", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 2 },
+    Def { name: "leftContext", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 3 },
+    Def { name: "$$`", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 3 },
+    Def { name: "rightContext", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 4 },
+    Def { name: "$$'", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 4 },
+    Def { name: "$$1", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 5 },
+    Def { name: "$$2", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 6 },
+    Def { name: "$$3", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 7 },
+    Def { name: "$$4", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 8 },
+    Def { name: "$$5", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 9 },
+    Def { name: "$$6", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 10 },
+    Def { name: "$$7", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 11 },
+    Def { name: "$$8", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 12 },
+    Def { name: "$$9", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 3, magic: 13 },
+]
+/// The magic numbers are `LRE_FLAG_*`.
+const REGEXP_PROTO_FUNCS: [Def; 19] = [
+    Def { name: "flags", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 5 },
+    Def { name: "source", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 6 },
+    Def { name: "global", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 1 },
+    Def { name: "ignoreCase", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 2 },
+    Def { name: "multiline", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 4 },
+    Def { name: "dotAll", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 8 },
+    Def { name: "unicode", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 16 },
+    Def { name: "unicodeSets", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 256 },
+    Def { name: "sticky", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 32 },
+    Def { name: "hasIndices", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_RE | 7, magic: 64 },
+    Def { name: "exec", len: 1, id: M_RE | 8 },
+    Def { name: "compile", len: 2, id: M_RE | 9 },
+    Def { name: "test", len: 1, id: M_RE | 10 },
+    Def { name: "toString", len: 0, id: M_RE | 11 },
+    Def { name: "[Symbol.replace]", len: 2, id: M_RE | 12 },
+    Def { name: "[Symbol.match]", len: 1, id: M_RE | 13 },
+    Def { name: "[Symbol.matchAll]", len: 1, id: M_RE | 14 },
+    Def { name: "[Symbol.search]", len: 1, id: M_RE | 15 },
+    Def { name: "[Symbol.split]", len: 2, id: M_RE | 16 },
+]
+const REGEXP_STRING_ITERATOR_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "next", len: 0, id: M_RE | 17, cf: CF_ITERATOR_NEXT },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "RegExp String Iterator" },
+]
+
+pub fn b_regexp_init(mut cx: Rt) {
+    let ctor = js_new_cconstructor(mut cx, CL_REGEXP, "RegExp", M_RE, 2, CF_CTOR_OR_FUNC, 0, UNDEFINED, REGEXP_FUNCS, REGEXP_PROTO_FUNCS, 0)
+    let r = cx.realm
+    cx.realms[r].regexp_ctor = ctor
+    let ip = cx.class_proto(CL_ITERATOR)
+    let p = js_new_object_proto_list(mut cx, ip, REGEXP_STRING_ITERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_REGEXP_STRING_ITERATOR, p)
+    let re_proto = cx.class_proto(CL_REGEXP).payload()
+    cx.realms[r].regexp_shape = js_new_shape_with(mut cx, re_proto, [(A_lastIndex, PF_WRITABLE)])
+    let array_proto = cx.class_proto(CL_ARRAY).obj()
+    cx.realms[r].regexp_result_shape = js_new_shape_with(mut cx, array_proto,
+        [(A_length, PF_WRITABLE | PF_LENGTH), (A_index, PF_C_W_E), (A_input, PF_C_W_E), (A_groups, PF_C_W_E)])
+}
+pub fn b_regexp_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = cx.arg(args, 0)
+    match i {
+        0 => js_regexp_constructor(mut cx, args)?,
+        1 => js_regexp_escape(mut cx, a)?,
+        2 => this,
+        3 => js_regexp_legacy_get(mut cx, this, args.magic)?,
+        4 => js_regexp_legacy_set(mut cx, this, a)?,
+        5 => js_regexp_get_flags(mut cx, this)?,
+        6 => js_regexp_get_source(mut cx, this)?,
+        7 => js_regexp_get_flag(mut cx, this, args.magic)?,
+        8 => js_regexp_exec(mut cx, this, a)?,
+        9 => js_regexp_compile(mut cx, this, args)?,
+        10 => mk_bool(!js_reg_exp_exec(mut cx, this, a)?.is_null()),
+        11 => js_regexp_to_string(mut cx, this)?,
+        12 => js_regexp_symbol_replace(mut cx, this, args)?,
+        13 => js_regexp_symbol_match(mut cx, this, a)?,
+        14 => js_regexp_symbol_match_all(mut cx, this, a)?,
+        15 => js_regexp_symbol_search(mut cx, this, a)?,
+        16 => js_regexp_symbol_split(mut cx, this, args)?,
+        17 => js_regexp_string_iterator_next(mut cx, this)?,
+        _ => UNDEFINED,
+    }
+}

@@ -1,0 +1,120 @@
+namespace quickjs
+
+/// What the calls in progress of one lane keep in the engine, while another lane runs.
+struct Lane {
+    used: bool = false
+    stack: Vec<Val> = []
+    frames: Vec<Frame> = []
+    tmp: Vec<Val> = []
+    sp: u32 = 0
+    pc: u32 = 0
+    realm: u32 = 0
+    exc: Val = UNINIT
+    exc_uncatchable: bool = false
+    iter_done: u8 = 0
+    depth: u32 = 0
+    ret: Val = UNDEFINED
+    ticks: u32 = 0
+    deadline: u64 = 0
+    interrupted: bool = false
+    site: HostSite = HostSite {}
+    entry: u64 = 0
+    entry_async: bool = false
+    pending: u32 = 0
+    leaving: u32 = 0
+    context: Val = UNDEFINED
+}
+
+pub struct LanesExt {
+    waiting: Vec<Lane> = []
+    free: Vec<u32> = []
+    count: u32 = 0
+    /// Stacks that ended lanes left, for new ones.
+    spare: Vec<Vec<Val>> = []
+}
+
+/// Sets the calls in progress aside, so that others can run and end in any order: a host function that waits for
+/// something calls it, lets the host run other JavaScript in the engine, and calls `js_return` before it goes on. The
+/// two must run on the same native stack, and the other calls on stacks of their own.
+pub fn js_leave(mut cx: Rt) -> u32 {
+    let fresh: Vec<Val> = if cx.ext.lanes.spare.try_pop() is .Some(s) { move s } else { Vec.filled<Val>(4096, UNDEFINED) }
+    let lane = Lane {
+        used: true
+        stack: std.mem.replace(mut cx.stack, move fresh), frames: std.mem.take(mut cx.frames), tmp: std.mem.take(mut cx.tmp)
+        sp: cx.sp, pc: cx.pc, realm: cx.realm, exc: cx.exc, exc_uncatchable: cx.exc_uncatchable, iter_done: cx.iter_done, depth: cx.depth
+        ret: cx.ret, ticks: cx.ticks, deadline: cx.deadline, interrupted: cx.interrupted
+        site: cx.ext.embed.site, entry: cx.ext.embed.entry, entry_async: cx.ext.embed.entry_async, pending: cx.ext.embed.pending, leaving: cx.ext.embed.leaving, context: js_context(cx)
+    }
+    cx.sp = 0
+    cx.pc = 0
+    cx.exc = UNINIT
+    cx.exc_uncatchable = false
+    cx.iter_done = 0
+    cx.depth = 0
+    cx.ret = UNDEFINED
+    cx.ticks = INTERRUPT_TICKS
+    cx.deadline = 0
+    cx.interrupted = false
+    cx.ext.embed.site = HostSite {}
+    cx.ext.embed.entry = 0
+    cx.ext.embed.entry_async = false
+    cx.ext.embed.pending = 0
+    cx.ext.embed.leaving = 0
+    js_set_context(mut cx, UNDEFINED)
+    cx.ext.lanes.count += 1
+    if cx.ext.lanes.free.try_pop() is .Some(i) {
+        cx.ext.lanes.waiting[i] = move lane
+        return i
+    }
+    cx.ext.lanes.waiting.push(move lane)
+    (cx.ext.lanes.waiting.len() - 1).to_u32()
+}
+
+/// Goes on with the calls that `js_leave` set aside. Nothing else may be running.
+pub fn js_return(mut cx: Rt, at: u32) {
+    let lane = std.mem.replace(mut cx.ext.lanes.waiting[at], Lane {})
+    if !lane.used { return }
+    cx.ext.lanes.free.push(at)
+    cx.ext.lanes.count -= 1
+    cx.sp = lane.sp
+    cx.pc = lane.pc
+    cx.realm = lane.realm
+    cx.exc = lane.exc
+    cx.exc_uncatchable = lane.exc_uncatchable
+    cx.iter_done = lane.iter_done
+    cx.depth = lane.depth
+    cx.ret = lane.ret
+    cx.ticks = lane.ticks
+    cx.deadline = lane.deadline
+    cx.interrupted = lane.interrupted
+    cx.ext.embed.site = lane.site
+    cx.ext.embed.entry = lane.entry
+    cx.ext.embed.entry_async = lane.entry_async
+    cx.ext.embed.pending = lane.pending
+    cx.ext.embed.leaving = lane.leaving
+    js_set_context(mut cx, lane.context)
+    let spare = std.mem.replace(mut cx.stack, std.mem.take(mut lane.stack))
+    if cx.ext.lanes.spare.len() < 8 && spare.len() <= 65536 { cx.ext.lanes.spare.push(move spare) }
+    cx.frames = std.mem.take(mut lane.frames)
+    cx.tmp = std.mem.take(mut lane.tmp)
+}
+
+/// How many are set aside.
+pub fn js_waiting_lanes(cx: Rt) -> u32 { cx.ext.lanes.count }
+
+fn gc_mark_lanes(mut cx: Rt) {
+    for i in 0..cx.ext.lanes.waiting.len() {
+        if !cx.ext.lanes.waiting[i].used { continue }
+        for k in 0..cx.ext.lanes.waiting[i].sp.to_u64() { gc_mark(mut cx, cx.ext.lanes.waiting[i].stack[k]) }
+        for k in 0..cx.ext.lanes.waiting[i].tmp.len() { gc_mark(mut cx, cx.ext.lanes.waiting[i].tmp[k]) }
+        for k in 0..cx.ext.lanes.waiting[i].frames.len() { gc_mark_frame(mut cx, cx.ext.lanes.waiting[i].frames[k]) }
+        gc_mark(mut cx, cx.ext.lanes.waiting[i].exc)
+        gc_mark(mut cx, cx.ext.lanes.waiting[i].ret)
+        gc_mark(mut cx, cx.ext.lanes.waiting[i].context)
+    }
+}
+fn gc_lanes_bytes(cx: Rt) -> u64 {
+    let n: u64 = 0
+    for l in cx.ext.lanes.waiting { if l.used { n += l.stack.len() * 8 + l.frames.len() * 96 + l.tmp.len() * 8 } }
+    n
+}

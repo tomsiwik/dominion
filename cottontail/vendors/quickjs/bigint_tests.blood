@@ -1,0 +1,22 @@
+namespace quickjs
+
+test "bigint arithmetic" {
+    let cx = Rt.bare()
+    let p = js_bigint_from_string(mut cx, b"-123456789012345678901234567890", 10)?
+    let q = js_bigint_from_string(mut cx, b"987654321098765432109", 10)?
+    let ops: [u8; 8] = [OP_add, OP_sub, OP_mul, OP_div, OP_mod, OP_and, OP_or, OP_xor]
+    let want: [str; 8] = ["-123456788024691357802469135781", "-123456789999999999999999999999",
+        "-121932631137021795226076817523485749121223746380010", "-124999998", "-850308642085140432108",
+        "19024335195663824172", "-123456788043715692998132959953", "-123456788062740028193796784125"]
+    for i in 0..8 {
+        let r = js_bigint_binary(mut cx, ops[i], p, q)?
+        assert cx.text(js_bigint_to_string(mut cx, r, 10)) == want[i]
+    }
+    // Small results are inline.
+    assert js_bigint_binary(mut cx, OP_sub, p, p)? == mk_bigint32(0)
+    let one = js_bigint_binary(mut cx, OP_div, p, p)?
+    assert one == mk_bigint32(1)
+    let two64 = js_bigint_binary(mut cx, OP_pow, mk_bigint32(2), mk_bigint32(64))?
+    assert js_bigint_to_float64(cx, two64) == 18446744073709551616.0
+    assert cx.text(js_bigint_to_string(mut cx, two64, 16)) == "10000000000000000"
+}

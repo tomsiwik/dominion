@@ -1,0 +1,246 @@
+/// What the core calls. A page lives behind a handle, because JS asks about layout in the middle of the core's own calls into JS, and AppKit
+/// resizes windows without returning to the core. So nobody may hold a page while JS runs.
+namespace ui_view
+
+/// Runs f on the window's page, if it has one that isn't in use.
+priv fn lend(win: u64) -> Option<(u64, Page)> needs { Native } {
+    let held = Screen.held(win)
+    if held == 0 { return .None }
+    match std.hot.try_box_take<Page>(held) { .Some(p) => .Some((held, p)), .None => .None }
+}
+
+/// Images come from the app's directory.
+pub fn allow_images(dir: str) needs { Native } { let b = std.bytes.of_str(dir); Images.root(b.view_of()) }
+
+/// Creates the page of a window, or an empty one in its place.
+/// w and h are the window's. With a zoom the page lays out in a part of them.
+pub fn open(win: u64, w: f64, h: f64, scale: f64, zoom: f64) needs { Native } {
+    let page = Page.new(w / zoom, h / zoom)
+    page.win = win
+    page.scale = scale * zoom
+    page.zoom = zoom
+    if lend(win) is .Some((held, old)) {
+        Field.blur(win)
+        // The old layers go with the first commit of the new page.
+        page.ink = old.ink.clone()
+        page.ink.forget()
+        std.hot.box_put<Page>(held, move page)
+    } else { Screen.open(win, scale, std.hot.box_new<Page>(move page)) }
+    Screen.zoom(win, zoom)
+}
+
+/// Scales the page as a browser's zoom does.
+pub fn zoom(win: u64, w: f64, h: f64, scale: f64, zoom: f64) needs { Native } {
+    let .Some((held, p)) = lend(win) else { return }
+    p.zoom = zoom
+    std.hot.box_put<Page>(held, move p)
+    Screen.zoom(win, zoom)
+    dm_view_resize(win, w, h, scale)
+}
+
+pub fn close(win: u64) needs { Native } {
+    let held = Screen.held(win)
+    if held == 0 { return }
+    Screen.close(win)
+    let _ = std.hot.try_box_drop<Page>(held)
+}
+
+/// Puts the page into its window, once that exists.
+pub fn attach(win: u64) -> bool needs { Native } {
+    let new = Screen.attach(win)
+    // A field that got the focus before there was a view shows now.
+    if new == 2 && lend(win) is .Some((held, p)) { p.owed = p.owed.after(.Look); std.hot.box_put<Page>(held, move p) }
+    new != 0
+}
+
+/// Lets pages ask about layout with Bridge.sync. Before the first page's script.
+pub fn answer_pages() needs { Native } { Screen.context() }
+
+/// Asks for one refresh event.
+pub fn want_refresh(win: u64) needs { Native } { Screen.raf(win) }
+
+/// The middle of the first visible text that contains `text`, for tests.
+pub fn find_text(win: u64, text: str) -> Option<(f64, f64)> needs { Native } {
+    let .Some((held, p)) = lend(win) else { return .None }
+    p.settle()
+    let found: Option<(f64, f64)> = .None
+    for i in 0..p.t.nodes.len() {
+        if found is .Some(_) { break }
+        if p.t.nodes[i].kind != .Text || !(std.text.from_utf8_lossy(p.t.nodes[i].text.view_of()).contains(text)) { continue }
+        let q = p.bounds(i, true)
+        if q.c > 0.0 { found = .Some((q.a + q.c / 2.0, q.b + q.d / 2.0)) }
+    }
+    std.hot.box_put<Page>(held, move p)
+    found
+}
+
+/// The selected text, for tests.
+pub fn selected(win: u64) -> str needs { Native } {
+    let .Some((held, p)) = lend(win) else { return "" }
+    p.settle()
+    let b = p.picked()
+    std.hot.box_put<Page>(held, move p)
+    std.bytes.Bytes.from_vec(move b).into_str_lossy()
+}
+
+/// Every element's and text's box, one a line, for tests.
+pub fn dump(win: u64) -> str needs { Native } {
+    let .Some((held, p)) = lend(win) else { return "" }
+    p.settle()
+    let b = std.bytes.Bytes.new()
+    if p.t.has_root { p.dump_node(p.t.root.to_u64(), 0, mut b) }
+    std.hot.box_put<Page>(held, move p)
+    b.into_str_lossy()
+}
+priv fn Page.dump_node(mut p: Page, n: u64, depth: u64, mut b: std.bytes.Bytes) {
+    let q = p.bounds(n, true)
+    for _ in 0..depth { b.push_str("  ") }
+    let text = std.text.from_utf8_lossy(p.t.nodes[n].text.view_of())
+    b.push_str("${p.t.nodes[n].id} [${q.a},${q.b},${q.c},${q.d}]${if text == "" { "" } else { " " }}$text\n")
+    let kids = p.t.nodes[n].kids.clone()
+    for k in kids { p.dump_node(k.to_u64(), depth + 1, mut b) }
+}
+
+/// Applies a batch of ops. They show with the next `frame`.
+pub fn apply(win: u64, ops: str) needs { Native } fails { Bad } {
+    let .Some((held, p)) = lend(win) else { return }
+    let b = std.bytes.of_str(ops)
+    let bad: Option<Bad> = .None
+    try { p.apply(b.view_of())? } catch { Bad { at, why } => bad = .Some(Bad { at, why }) }
+    std.hot.box_put<Page>(held, move p)
+    if bad is .Some(Bad { at, why }) { fail Bad { at, why: why.clone() } }
+}
+
+/// Lays out and shows what changed. Returns messages for the page's JS: scroll events, each a JSON object.
+pub fn frame(win: u64) -> Vec<str> needs { Native } {
+    let .Some((held, p)) = lend(win) else { return [] }
+    let out = p.frame()
+    std.hot.box_put<Page>(held, move p)
+    out
+}
+
+fn Page.frame(mut p: Page) -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    if !p.t.has_root { return out }
+    p.settle()
+    if p.owed != .Nothing {
+        p.owed = p.owed.after(.Shown)
+        p.show()
+        p.show_field()
+    }
+    for n in p.scrolled {
+        let node: view Node = p.t.nodes[n.to_u64()]
+        if node.ev & EV_SCROLL != 0u8 || n == p.t.root { out.push("{\"k\":\"ui\",\"id\":${node.id},\"t\":\"scroll\",\"left\":${node.scroll_x},\"top\":${node.scroll_y}}") }
+    }
+    p.scrolled.clear()
+    out
+}
+
+/// Lays out if something changed since the last time.
+fn Page.settle(mut p: Page) needs { Native } {
+    if p.owed == .Layout {
+        // Before the layout, so that what it moves itself is laid out next time.
+        p.owed = p.owed.after(.Laid)
+        p.layout()
+        p.keep_scroll()
+        p.mark()
+    }
+    if p.asked is .Some(_) && p.t.has_root { p.take_pick() }
+}
+
+/// From AppKit, while it resizes a window. w and h are the view's.
+pub fn dm_view_resize(win: u64, w: f64, h: f64, scale: f64) needs { Native } {
+    let .Some((held, p)) = lend(win) else { return }
+    let w = w / p.zoom
+    let h = h / p.zoom
+    let scale = scale * p.zoom
+    if w > 0.0 && h > 0.0 && (p.w != w || p.h != h || p.scale != scale) {
+        p.w = w
+        p.h = h
+        p.scale = scale
+        p.owed = p.owed.after(.Move)
+        p.t.changed = true
+        for i in 0..p.t.nodes.len() { p.t.nodes[i].dirty = true; p.t.nodes[i].ask = Quad { a: -1.0 } }
+        if p.t.has_root { p.settle(); p.owed = p.owed.after(.Shown); p.show(); p.show_field() }
+    }
+    std.hot.box_put<Page>(held, move p)
+}
+
+/// Answers Bridge.sync. With ops 1, `json` is an array of ops to apply first; otherwise it is a SyncRequest, and the answer goes to `out`.
+/// Returns the answer's length, even when it doesn't fit, and 0 when there is none.
+pub fn dm_view_sync(win: u64, ops: u32, json: [u8], mut out: [u8]) -> u64 needs { Native } {
+    let .Some((held, p)) = lend(win) else { return 0 }
+    let n = p.sync(ops, json, mut out)
+    std.hot.box_put<Page>(held, move p)
+    n
+}
+fn Page.sync(mut p: Page, ops: u32, json: [u8], mut out: [u8]) -> u64 needs { Native } {
+    let text = std.bytes.Bytes.new()
+    if ops == 1u32 { p.apply(json) catch { _ => {} } } else { p.answer(json, mut text) catch { _ => text.clear() } }
+    let n = text.len()
+    p.answered = p.answered.after(if ops != 1u32 && n > out.len() { .Long(hash(json)) } else { .Fit })
+    if n <= out.len() { for i in 0..n { out[i] = text.byte(i) } }
+    n
+}
+
+/// What became of the last sync request: its answer was given, or it had no room, and the same request, by its hash, comes again for it.
+@derive(Copy) pub enum Reply { Given, Again(u64) }
+@derive(Copy) pub enum Replied { Fit, Long(u64) }
+
+/// Every way from one state to the next.
+pub fn Reply.after(r: Reply, e: Replied) -> Reply {
+    match (r, e) {
+        (_, .Long(key)) => .Again(key),
+        (_, .Fit) => .Given,
+    }
+}
+/// Whether the request with this hash is the one that comes again, so that its ops are in already.
+pub fn Reply.has(r: Reply, key: u64) -> bool { r is .Again(k) && k == key }
+
+priv fn Page.answer(mut p: Page, json: [u8], mut out: std.bytes.Bytes) needs { Native } fails { std.json.Bad, Bad } {
+    let c = std.json.Cursor.new(json)
+    // The core calls twice when the answer is long. The ops may only count once.
+    if c.get_field("ops")? is .Some(o) && !p.answered.has(hash(json)) { p.apply(o.raw()?)? }
+    p.settle()
+    match c.field("q")?.as_str()? {
+        "rects" | "boxes" => {
+            let flat = c.field("q")?.as_str()? == "boxes"
+            out.push_byte(91u8)
+            let ids = c.field("ids")?.decode<Vec<u64>>()?
+            for i in 0..ids.len() {
+                if i > 0 { out.push_byte(44u8) }
+                let q = match p.t.slot(ids[i]) { .Some(n) => p.bounds(n.to_u64(), !flat), .None => p.shape_bounds(ids[i]) }
+                out.push_str("[${q.a},${q.b},${q.c},${q.d}")
+                if flat && p.t.slot(ids[i]) is .Some(n) {
+                    let e = edge_of(p.t, p.styles, n.to_u64(), 0.0)
+                    out.push_str(",${at_least(q.c - e.l - e.r, 0.0)},${at_least(q.d - e.t - e.b, 0.0)}")
+                }
+                out.push_byte(93u8)
+            }
+            out.push_byte(93u8)
+        }
+        "scroll" => {
+            let .Some(n) = p.t.slot(c.field("id")?.as_u64()?) else { out.push_str("[0,0,0,0,0,0]"); return }
+            let n = n.to_u64()
+            let (sw, sh, cw, ch) = extent_of(p.t, p.styles, n)
+            out.push_str("[${p.t.nodes[n].scroll_x},${p.t.nodes[n].scroll_y},$sw,$sh,$cw,$ch]")
+        }
+        "hit" => match p.hit(c.field("x")?.as_f64()?, c.field("y")?.as_f64()?) {
+            .Some(n) => { let id = p.id_at(n, c.field("x")?.as_f64()?, c.field("y")?.as_f64()?); out.push_str("$id") }
+            .None => out.push_str("0")
+        }
+        "text" => {
+            let raw = c.field("style")?.raw()?
+            let s = read_style(raw, (0, raw.len()))?
+            let text = std.bytes.of_str(c.field("text")?.as_str()?)
+            out.push_str("[${Text.width(s.font, s.ls, text.view_of())},${s.asc},${s.desc}]")
+        }
+        q => fail Bad { at: 0, why: "unknown question $q" }
+    }
+}
+
+priv fn hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3u64) }
+    h
+}

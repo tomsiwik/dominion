@@ -1,0 +1,53 @@
+/// The user's clipboard, or in test automation one that only this app has.
+namespace ui_mac
+
+pub extern service Boards {
+    @objc_class("NSPasteboard") fn class() -> platform_mac.Class
+    @objc("generalPasteboard") fn general(c: platform_mac.Class) -> platform_mac.Id
+    @objc("pasteboardWithUniqueName") fn unique(c: platform_mac.Class) -> platform_mac.Id
+    @objc("stringForType:") fn text(b: platform_mac.Id, kind: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setString:forType:") fn set_text(b: platform_mac.Id, s: platform_mac.Id, kind: platform_mac.Id) -> bool
+    @objc("clearContents") fn clear(b: platform_mac.Id) -> i64
+    @objc("types") fn kinds(b: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("containsObject:") fn has(a: platform_mac.Id, o: platform_mac.Id) -> bool
+}
+priv const CONCEALED: str = "org.nspasteboard.ConcealedType"
+
+/// The app's own clipboard, once there is one, and the text that somebody asked about last.
+pub struct Copied { own: Option<platform_mac.Id>, text: Vec<u8> }
+priv fn own_of(r: Rig) -> Option<platform_mac.Id> { std.hot.with_box<Copied, Option<platform_mac.Id>>(r.copied) { c => c.own } }
+priv fn board(r: Rig) -> platform_mac.Id needs { Boards } { own_of(r) ?? Boards.general(Boards.class()) }
+/// Keeps text for board_text, and returns its length.
+fn keep_text(r: Rig, s: Option<platform_mac.Id>) -> u64 needs { Img } {
+    let b: Vec<u8> = match s { .Some(t) => std.bytes.of_str(Img.utf8(t) ?? ""), .None => [] }
+    let n = b.len()
+    std.hot.with_box_mut<Copied, ()>(r.copied) { mut c => c.text = b.clone() }
+    n
+}
+
+pub layer MacBoard(r: view Rig): ui_view.Board needs { platform_mac.Rt, Ns, Img, Boards, Window, Look, std.Unsafe } {
+    fn copy(text: [u8]) {
+        let b = board(r)
+        let _ = Boards.clear(b)
+        let _ = Boards.set_text(b, ns_text(text), constant(c"NSPasteboardTypeString"))
+    }
+    fn board_read(win: u64, mut size: u64) -> i32 {
+        let own = own_of(r) is .Some(_)
+        if win != 0 && !own {
+            let front = match view_of(r, win) { .Some(v) => match Window.of(v) { .Some(w) => Look.is_key(w), .None => false }, .None => false }
+            if !front { return 0 }
+        }
+        let b = board(r)
+        size = keep_text(r, Boards.text(b, constant(c"NSPasteboardTypeString")))
+        match Boards.kinds(b) { .Some(k) => if Boards.has(k, ns_str(CONCEALED)) { 2 } else { 1 }, .None => 1 }
+    }
+    fn board_text(mut out: [u8]) {
+        std.hot.with_box_mut<Copied, ()>(r.copied) { mut c => { for i in 0..std.num.min(out.len(), c.text.len()) { out[i] = c.text[i] }; c.text.clear() } }
+    }
+    fn conceal_board() { if own_of(r) is .Some(b) { let _ = Boards.set_text(b, ns_str(""), ns_str(CONCEALED)) } }
+    fn own_board() {
+        if own_of(r) is .Some(_) { return }
+        let b = platform_mac.Rt.retain(Boards.unique(Boards.class()))
+        std.hot.with_box_mut<Copied, ()>(r.copied) { mut c => c.own = .Some(b) }
+    }
+}

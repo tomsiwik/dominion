@@ -1,0 +1,189 @@
+// The manifest's rules and the calls follow Electrobun (package/src/core/sidecar_manifest.zig and sidecar_abi.md), MIT License.
+namespace core
+
+const SIDECARS_AT_ONCE: u64 = 16
+
+/// The children the app holds, or that there will be no more. It is one value, and only `after` says what follows what.
+@derive(Eq)
+pub enum Pool {
+    Open(Vec<u64>),
+    /// Shut down. It holds no child, and takes none.
+    Shut,
+}
+
+@derive(Copy, Eq)
+pub enum PoolTurn { Started(u64), Released(u64), Shutdown }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Pool.after(p: Pool, t: PoolTurn) -> Pool {
+    match (p, t) {
+        (.Open(live), .Started(id)) => if live.contains(id) || live.len() >= SIDECARS_AT_ONCE { .Open(live.clone()) } else { let more = live.clone(); more.push(id); .Open(more) },
+        (.Open(live), .Released(id)) => .Open(live.filter { x => x != id }),
+        (.Open(_), .Shutdown) => .Shut,
+        (.Shut, _) => .Shut,
+    }
+}
+
+pub fn Pool.live(p: Pool) -> Vec<u64> { match p { .Open(live) => live.clone(), .Shut => [] } }
+
+pub struct Sidecars { priv pool: Pool = .Open([]) }
+
+pub fn sidecars(mut s: Sidecars, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Sidecars } fails { std.json.Bad } {
+    match name {
+        "electrobunSidecarStart" => .Some(sidecar_start(mut s, args)?)
+        "electrobunSidecarCloseInput" => .Some(match sidecar_id(s, args)? { .Some(id) => { platform.Sidecars.close_input(id); "null" }, .None => sidecar_unknown() })
+        "electrobunSidecarReady" => .Some(match sidecar_id(s, args)? {
+            .Some(id) => {
+                let stream = args.u64_or("stream", 3)?
+                if stream > 2 { failure(.InvalidArgument, "a sidecar's streams are 0, 1 and 2") }
+                else if platform.Sidecars.ready(id, stream, std.num.min(args.u64_or("timeoutMs", 0)?, 5000)) { "null" }
+                else { failure(.WouldBlock, "the stream isn't ready") }
+            }
+            .None => sidecar_unknown()
+        })
+        "electrobunSidecarCancel" => .Some(match sidecar_id(s, args)? { .Some(id) => { platform.Sidecars.kill(id); "null" }, .None => sidecar_unknown() })
+        "electrobunSidecarWait" => .Some(match sidecar_id(s, args)? {
+            .Some(id) => match platform.Sidecars.ended(id, args.u64_or("timeoutMs", 0)?) {
+                .Some(.Exited { code }) => "{\"kind\":\"exited\",\"code\":$code}"
+                .Some(.Signal { number }) => "{\"kind\":\"signal\",\"code\":$number}"
+                .Some(.Unknown) => "{\"kind\":\"unknown\",\"code\":0}"
+                .None => failure(.WouldBlock, "the sidecar still runs")
+            }
+            .None => sidecar_unknown()
+        })
+        "electrobunSidecarRelease" => .Some(match sidecar_id(s, args)? {
+            .Some(id) => {
+                platform.Sidecars.release(id)
+                s.pool = s.pool.after(.Released(id))
+                "null"
+            }
+            .None => sidecar_unknown()
+        })
+        "electrobunSidecarShutdown" => { sidecar_shutdown(mut s, std.num.min(args.u64_or("graceMs", 1000)?, 5000)); .Some("null") }
+        _ => .None
+    }
+}
+
+/// electrobunSidecarRead {id, output, max} and electrobunSidecarWrite {id} with the data. The answer's first byte is 0 for done, 1 for "try later"
+/// and 2 for closed. After a 0, a read has the data and a write has the number of bytes taken, as four bytes, little end first.
+pub fn sidecar_bytes(s: Sidecars, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Sidecars } fails { std.json.Bad } {
+    if name != "electrobunSidecarRead" && name != "electrobunSidecarWrite" { return .None }
+    let .Some(id) = sidecar_id(s, args)? else { return .None }
+    let out: Vec<u8> = [0]
+    if name == "electrobunSidecarWrite" {
+        if data.len() == 0 { return .None }
+        match platform.Sidecars.write(id, data) {
+            .Some(n) => if n == 0 { out[0] = 1 } else { out.push_u32_le(n.to_u32()) }
+            .None => { out[0] = 2 }
+        }
+        return .Some(out)
+    }
+    let output = args.u64_or("output", 0)?
+    let max = args.u64_or("max", 0)?
+    if (output != 1 && output != 2) || max == 0 { return .None }
+    match platform.Sidecars.read(id, output, std.num.min(max, 65536)) {
+        .Data(d) => out.push_bytes(d)
+        .Pending => { out[0] = 1 }
+        .Closed => { out[0] = 2 }
+    }
+    .Some(out)
+}
+
+fn sidecar_unknown() -> str { failure(.InvalidHandle, "no such sidecar") }
+
+fn sidecar_id(s: Sidecars, args: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let id = args.u64_or("id", 0)?
+    if s.pool.live().contains(id) { .Some(id) } else { .None }
+}
+
+fn sidecar_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || (i > 0 && (b == 45 || b == 95))) { return false }
+    }
+    true
+}
+
+/// `path` lies in the folder `first`, with only plain names.
+fn sidecar_path(path: str, first: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() < 2 || parts[0] != first { return false }
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if !extractor.safe_component(p) || p.ends_with(".") || p.ends_with(" ") { return false }
+        for c in ["<", ">", ":", "\"", "|", "?", "*"] { if p.contains(c) { return false } }
+    }
+    true
+}
+
+fn sidecar_variable(name: str) -> bool {
+    if name.len() == 0 || (name.byte(0) >= 48 && name.byte(0) <= 57) { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95) { return false }
+    }
+    true
+}
+
+fn sidecar_start(mut s: Sidecars, args: std.json.Cursor) -> str needs { platform.Sidecars } fails { std.json.Bad } {
+    if s.pool == .Shut { return failure(.Closed, "sidecars have been shut down") }
+    if args.raw()?.len() > 65536 { return failure(.InvalidArgument, "the sidecar's arguments are too large") }
+    let name = args.str_or("name", "")?
+    let resources = args.str_or("resourcesDir", "")?
+    if !sidecar_name(name) || !resources.starts_with("/") { return failure(.InvalidArgument, "not a sidecar name") }
+    if s.pool.live().len() >= SIDECARS_AT_ONCE { return failure(.WouldBlock, "too many sidecars run at once") }
+    let .Some(text) = platform.Sidecars.manifest(resources) else { return failure(.Unavailable, "the app declares no sidecars") }
+    let m = std.json.Cursor.new(text)
+    if m.u64_or("schemaVersion", 0)? != 1 || m.str_or("target", "")? != "macos-arm64" { return failure(.Unavailable, "sidecars.json is for another build") }
+    let .Some(entry) = m.field("sidecars")?.opt_field(name)? else { return failure(.Denied, "the app declares no such sidecar") }
+    let policy = entry.field("launch")?
+    let list: Vec<str> = []
+    if args.opt_field("args")? is .Some(given) {
+        let g = given
+        while g.next_elem()? is .Some(a) {
+            let v = a.as_str()?
+            if v.contains("\0") || list.len() >= 1024 { return failure(.InvalidArgument, "the sidecar's arguments are not valid") }
+            list.push(v)
+        }
+    }
+    if list.len() > 0 && !policy.bool_or("allowArgs", false)? { return failure(.Denied, "this sidecar takes no arguments") }
+    let allowed: Vec<str> = []
+    if policy.opt_field("env")? is .Some(names) {
+        let n = names
+        while n.next_elem()? is .Some(v) { allowed.push(v.as_str()?) }
+    }
+    let vars: Vec<str> = []
+    let seen: Vec<str> = []
+    if args.opt_field("env")? is .Some(given) {
+        let g = given
+        while g.next_field()? is .Some(f) {
+            let v = f.value.as_str()?
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            if !allowed.contains(key) { return failure(.Denied, "this sidecar doesn't take that variable") }
+            if !sidecar_variable(key) || v.contains("\0") || seen.contains(key) || vars.len() >= 256 { return failure(.InvalidArgument, "the sidecar's variables are not valid") }
+            seen.push(key.clone())
+            vars.push("$key=$v")
+        }
+    }
+    let program = entry.str_or("executable", "")?
+    let root = "$resources/sidecars"
+    if !sidecar_path(program, name) || !platform.Sidecars.regular(root, program) { return failure(.Unavailable, "the sidecar's program is missing") }
+    let .Some(id) = platform.Sidecars.start("$root/$program", list, vars, "$root/$name") else { return failure(.Failed, "the sidecar could not start") }
+    s.pool = s.pool.after(.Started(id))
+    "{\"id\":$id}"
+}
+
+/// Closes every input, gives the children `grace_ms` together, then ends the rest.
+fn sidecar_shutdown(mut s: Sidecars, grace_ms: u64) needs { platform.Sidecars } {
+    let live = s.pool.live()
+    s.pool = s.pool.after(.Shutdown)
+    for id in live { platform.Sidecars.close_input(id) }
+    let left = grace_ms
+    for id in live {
+        let waited = 0u64
+        while platform.Sidecars.ended(id, 10) is .None && waited < left { waited = waited + 10 }
+        left = left - std.num.min(left, waited)
+        platform.Sidecars.release(id)
+    }
+}

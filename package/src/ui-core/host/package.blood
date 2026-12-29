@@ -1,0 +1,7 @@
+/// Runs an app whose pages Dominion draws itself: JavaScript contexts, timers, messages and commands. The system is behind services, so all
+/// of it but JavaScriptCore can be a fake. packages/protocol describes the messages.
+Package {
+    name: "ui_host"
+    deps: [Dep { name: "platform" }, Dep { name: "ui_view" }, Dep { name: "ui_js", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {}
+}

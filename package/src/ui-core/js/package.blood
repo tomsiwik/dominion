@@ -1,0 +1,10 @@
+/// JavaScriptCore on macOS: one context for main and one per window, workers on threads of their own, and the network.
+/// Every context has `__dominion`, which packages/protocol describes.
+Package {
+    name: "ui_js"
+    deps: [Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["*", "_Block_copy", "@indirect"]
+        macos: Link { frameworks: ["JavaScriptCore", "AppKit", "Foundation"] }
+    }
+}

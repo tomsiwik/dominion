@@ -1,0 +1,42 @@
+/// Plain Objective-C handles. Unlike `objc.Id` they can be copied and stored, so nothing counts references for you:
+/// use `retain` and `release`, and run inside an autorelease pool.
+namespace platform_mac
+
+@derive(Copy) @repr(transparent) pub struct Id { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Class { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Sel { priv raw: u64 }
+
+pub extern service Rt {
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn class_named(name: std.ffi.CStr) -> Option<Class> = "objc_getClass"
+    fn retain(o: Id) -> Id = "objc_retain"
+    fn release(o: Id) = "objc_release"
+    fn set_associated(o: Class, key: Sel, v: Option<Id>, policy: u64) = "objc_setAssociatedObject"
+    fn associated(o: Class, key: Sel) -> Option<Id> = "objc_getAssociatedObject"
+    fn allocate(parent: Class, name: std.ffi.CStr, extra: std.ffi.CSize) -> Option<Class> = "objc_allocateClassPair"
+    fn register(c: Class) = "objc_registerClassPair"
+    fn add_method(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @objc_class("NSString") fn string_class() -> Class
+    @objc_class("NSObject") fn object_class() -> Class
+    @objc_class("NSMutableArray") fn array_class() -> Class
+    @objc("stringWithUTF8String:") fn string_c(c: Class, s: std.ffi.CStr) -> Id
+    @objc("UTF8String") fn utf8(s: Id) -> Option<str>
+    @objc("new") fn new_of(c: Class) -> Id
+    @objc("addObject:") fn array_add(a: Id, o: Id)
+    @objc("count") fn array_count(a: Id) -> u64
+    @objc("objectAtIndex:") fn array_at(a: Id, i: u64) -> Id
+    @objc("removeObjectAtIndex:") fn array_remove(a: Id, i: u64)
+    @objc_class("NSApplication") fn app_class() -> Class
+    @objc_class("NSEvent") fn event_class() -> Class
+    @objc("sharedApplication") fn app(c: Class) -> Id
+    @objc("postEvent:atStart:") fn post_event(app: Id, e: Id, first: bool)
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn event(c: Class, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Id>, subtype: i16, a: i64, b: i64) -> Id
+}
+
+/// An autoreleased NSString. Text after a NUL byte is dropped.
+pub fn nsstring(s: str) -> Id needs { Rt } {
+    provide { std.mem.Arena } {
+        Rt.string_c(Rt.string_class(), std.ffi.CStr.from_str(s) ?? c"")
+    }
+}

@@ -1,0 +1,304 @@
+// Follows Electrobun (package/src/core/insights.zig and installation_identity.zig), MIT License.
+// Differences: there is no default server, so an app without an endpoint of its own sends nothing; events go to exactly
+// that endpoint; and the server can't change what is collected.
+namespace core
+
+const INSIGHT_EVENTS: u64 = 128
+const INSIGHT_BYTES: u64 = 8192
+const INSIGHT_BATCH: u64 = 32
+const INSIGHT_RETRY_MS: i64 = 60000
+
+struct InsightEvent { id: str, json: str }
+
+/// How far Insights is. It is one value, and only `after` says what follows what.
+@derive(Copy, Eq)
+pub enum Gathering {
+    /// Not set up.
+    Unset,
+    /// Set up, and it collects nothing.
+    Off,
+    /// It collects, and a session is open.
+    On,
+    /// Shut down.
+    Stopped,
+}
+
+/// Set up with collecting on or off, the choice of the user, or the shutdown.
+@derive(Copy, Eq)
+pub enum GatherTurn { Configured(bool), Chose(bool), Stop }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Gathering.after(g: Gathering, t: GatherTurn) -> Gathering {
+    match (g, t) {
+        (.Unset, .Configured(on)) => if on { .On } else { .Off },
+        (.Off, .Chose(true)) => .On,
+        (.On, .Chose(false)) => .Off,
+        (.Off, .Stop) => .Stopped,
+        (.On, .Stop) => .Stopped,
+        (same, _) => same,
+    }
+}
+
+/// The request to the server. A second one never starts while one is open.
+@derive(Copy, Eq)
+pub enum Delivery {
+    Free,
+    /// A request is open, with this many events of the queue's start.
+    Posted(u64),
+    /// The server failed. Nothing goes out before this time.
+    Waiting(i64),
+}
+
+/// A request went out with so many events, the answer came (whether the server took them, and the time now), or the queue
+/// was thrown away.
+@derive(Copy, Eq)
+pub enum DeliveryTurn { Post(u64), Answer(bool, i64), Dropped }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Delivery.after(d: Delivery, t: DeliveryTurn) -> Delivery {
+    match (d, t) {
+        (.Free, .Post(n)) => if n > 0 { .Posted(n) } else { .Free },
+        (.Waiting(until), .Post(n)) => if n > 0 { .Posted(n) } else { .Waiting(until) },
+        (.Posted(_), .Answer(true, _)) => .Free,
+        (.Posted(_), .Answer(false, now)) => .Waiting(now + INSIGHT_RETRY_MS),
+        // The events of the open request are gone, so its answer removes none. A server that failed still gets a rest.
+        (.Posted(_), .Dropped) => .Free,
+        (.Free, .Answer(false, now)) => .Waiting(now + INSIGHT_RETRY_MS),
+        (same, _) => same,
+    }
+}
+
+/// How many events of the queue's start are in the open request.
+pub fn Delivery.sent(d: Delivery) -> u64 { match d { .Posted(n) => n, _ => 0 } }
+
+pub struct Insights {
+    priv storage: str = ""
+    priv installation: str = ""
+    priv phase: Gathering = .Unset
+    /// Whether this build may collect at all. A dev build only may with a server on this Mac.
+    priv allowed: bool = false
+    priv choice: Option<bool> = .None
+    priv user: Option<str> = .None
+    priv url: str = ""
+    priv header: str = ""
+    priv folder: str = ""
+    priv queue: Vec<InsightEvent> = []
+    priv session: str = ""
+    priv sequence: u64 = 0
+    priv since: i64 = 0
+    priv delivery: Delivery = .Free
+}
+
+pub fn insights(mut s: Insights, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Records, platform.Telemetry } fails { std.json.Bad } {
+    match name {
+        "installationConfigure" => .Some("${insight_installation(mut s, args)?}")
+        "getInstallationId" => .Some(if s.installation == "" { "null" } else { quoted(s.installation) })
+        "insightsConfigure" => .Some(insight_configure(mut s, args)?)
+        "insightsTrack" => .Some("${insight_track(mut s, args.str_or("name", "")?, args.opt_field("properties")?)?}")
+        "insightsIdentify" => { insight_identify(mut s, args.opt_str("userId")?); .Some("null") }
+        "insightsReset" => { insight_identify(mut s, .None); .Some("null") }
+        "insightsSetEnabled" => { insight_enable(mut s, args.field("enabled")?.as_bool()?); .Some("null") }
+        "insightsGetInstallationId" => .Some(if s.phase != .Unset { quoted(s.installation) } else { "null" })
+        "insightsFlush" => { insight_send(mut s); .Some("null") }
+        "insightsShutdown" => { insight_stop(mut s); .Some("null") }
+        _ => .None
+    }
+}
+
+fn insight_id(id: str) -> bool { id.len() == 32 && std.enc.is_lower_hex(id) }
+
+fn insight_app(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+/// Reads this installation's id, or makes one. It sends nothing and doesn't start Insights.
+fn insight_installation(mut s: Insights, args: std.json.Cursor) -> bool needs { platform.Records, platform.Telemetry } fails { std.json.Bad } {
+    let folder = args.str_or("storagePath", "")?
+    if !folder.starts_with("/") || folder.contains("\0") { return false }
+    if s.installation != "" { return s.storage == folder }
+    if args.opt_str("appId")? is .Some(app) { if !insight_app(app) { return false } }
+    let path = "$folder/installation.json"
+    if platform.Records.read(path) is .None {
+        let _ = platform.Records.create(path, "{\"installationId\":${quoted(platform.Telemetry.new_id())}}")
+    }
+    // Read back, so that two first launches at once settle on the same id.
+    let .Some(text) = platform.Records.read(path) else { return false }
+    let id = std.json.Cursor.new(text).str_or("installationId", "") ?? ""
+    if !insight_id(id) { return false }
+    s.installation = id
+    s.storage = folder
+    true
+}
+
+/// HTTPS, or HTTP to this Mac. The second answer says which.
+fn insight_url(url: str) -> Option<bool> {
+    let local = url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:")
+    if !local && !url.starts_with("https://") { return .None }
+    let rest = url[(if local { 7u64 } else { 8u64 })..url.len()].clone()
+    let host = rest[0..rest.find("/") ?? rest.len()].clone()
+    if host.len() == 0 || host.contains("@") || url.contains("#") || url.len() > 2048 { return .None }
+    for i in 0u64..url.len() { if url.byte(i) <= 32 || url.byte(i) >= 127 { return .None } }
+    .Some(local)
+}
+
+fn insight_configure(mut s: Insights, args: std.json.Cursor) -> str needs { platform.Records, platform.Telemetry } fails { std.json.Bad } {
+    if s.phase == .Stopped { return failure(.Closed, "Insights has been shut down") }
+    // Setting up twice must not start another session.
+    if s.phase != .Unset { return "true" }
+    let app = args.str_or("appId", "")?
+    let url = args.str_or("apiUrl", "")?
+    if url == "" { return failure(.InvalidArgument, "Insights needs the address of your own server in apiUrl") }
+    let .Some(local) = insight_url(url) else { return failure(.InvalidArgument, "apiUrl must be a plain https address") }
+    if !insight_app(app) { return failure(.InvalidArgument, "Insights needs an appId of letters, digits, - and _") }
+    if !insight_installation(mut s, args)? { return failure(.Unavailable, "the installation id can't be stored") }
+    let channel = args.str_or("channel", "dev")?
+    s.allowed = channel != "dev" || local
+    s.url = url
+    s.folder = "${s.storage}/$app"
+    s.header = "\"schemaVersion\":1,\"appId\":${quoted(app)},\"installationId\":${quoted(s.installation)},\"version\":${quoted(args.str_or("version", "")?)},\"buildHash\":${quoted(args.str_or("buildHash", "")?)},\"channel\":${quoted(channel)},\"platform\":\"macos\",\"arch\":\"arm64\""
+    let lost = ""
+    if platform.Records.read("${s.folder}/state.json") is .Some(text) {
+        let c = std.json.Cursor.new(text)
+        // A damaged file counts as no consent.
+        try {
+            s.choice = c.opt_bool("enabled")?
+            s.user = c.opt_str("userId")?
+            lost = c.str_or("session", "")?
+            if c.opt_field("queue")? is .Some(list) {
+                let l = list
+                while l.next_elem()? is .Some(e) { s.queue.push(InsightEvent { id: e.str_or("id", "")?, json: std.text.from_utf8_lossy(e.raw()?) }) }
+            }
+        } catch { std.json.Bad { .. } => { s.choice = .Some(false); s.queue.clear() } }
+    }
+    // Off unless the app turned it on. What the user chose before wins.
+    s.phase = s.phase.after(.Configured((s.choice ?? args.bool_or("enabled", false)?) && s.allowed))
+    if s.phase != .On { s.queue.clear() } else {
+        if insight_id(lost) { s.session = lost; let _ = insight_push(mut s, "dominion.app.interrupted", "lifecycle", "") }
+        insight_open(mut s)
+    }
+    insight_save(s)
+    "true"
+}
+
+fn insight_open(mut s: Insights) needs { platform.Telemetry } {
+    s.session = platform.Telemetry.new_id()
+    s.sequence = 0
+    s.since = platform.Telemetry.awake_ms()
+    let _ = insight_push(mut s, "dominion.app.open", "lifecycle", "")
+}
+
+fn insight_push(mut s: Insights, name: str, kind: str, extra: str) -> bool needs { platform.Telemetry } {
+    let id = platform.Telemetry.new_id()
+    let user = match s.user { .Some(u) => if kind == "custom" { ",\"userId\":${quoted(u)}" } else { "" }, .None => "" }
+    let json = "{\"id\":\"$id\",\"kind\":\"$kind\",\"name\":${quoted(name)},\"timestampMs\":${platform.Telemetry.wall_ms()},\"sessionId\":\"${s.session}\",\"sequence\":${s.sequence}$user$extra}"
+    if json.len() > INSIGHT_BYTES { return false }
+    s.sequence = s.sequence + 1
+    // The oldest event that isn't being sent makes room.
+    if s.queue.len() >= INSIGHT_EVENTS { let _ = try s.queue.remove(s.delivery.sent()) }
+    s.queue.push(InsightEvent { id, json })
+    true
+}
+
+fn insight_save(s: Insights) -> bool needs { platform.Records } {
+    let list: Vec<str> = []
+    for e in s.queue { list.push(e.json.clone()) }
+    let choice = match s.choice { .Some(c) => "$c", .None => "null" }
+    let user = match s.user { .Some(u) => quoted(u), .None => "null" }
+    let session = if s.phase == .On { s.session.clone() } else { "" }
+    platform.Records.write("${s.folder}/state.json", "{\"enabled\":$choice,\"userId\":$user,\"session\":\"$session\",\"queue\":[${std.text.join(list, ",")}]}")
+}
+
+fn insight_name(name: str, max: u64, spaces: bool) -> bool {
+    if name.len() == 0 || name.len() > max { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let plain = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        let mark = i > 0 && (b == 95 || b == 46 || b == 58 || b == 45 || (spaces && b == 32))
+        if !plain && !mark { return false }
+    }
+    true
+}
+
+fn insight_properties(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Object { return false }
+    let list = c
+    let n = 0u64
+    while list.next_field()? is .Some(f) {
+        n = n + 1
+        if n > 16 || !insight_name(std.text.from_utf8_lossy(f.key_raw), 64, false) { return false }
+        match f.value.kind()? {
+            .Null | .Bool | .Number => {}
+            .Str => if f.value.as_str()?.len() > 256 { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+fn insight_track(mut s: Insights, name: str, properties: Option<std.json.Cursor>) -> bool needs { platform.Records, platform.Telemetry } fails { std.json.Bad } {
+    if s.phase != .On || !insight_name(name, 80, true) || name.starts_with("dominion.app.") { return false }
+    let extra = match properties {
+        .Some(p) => { if !insight_properties(p)? { return false }; ",\"properties\":${std.text.from_utf8_lossy(p.raw()?)}" }
+        .None => ",\"properties\":{}"
+    }
+    if !insight_push(mut s, name, "custom", extra) { return false }
+    insight_save(s)
+}
+
+fn insight_identify(mut s: Insights, user: Option<str>) needs { platform.Records } {
+    if s.phase != .On && s.phase != .Off { return }
+    if user is .Some(u) { if u.len() == 0 || u.len() > 256 || u.contains("\0") { return } }
+    s.user = user.clone()
+    let _ = insight_save(s)
+}
+
+fn insight_enable(mut s: Insights, on: bool) needs { platform.Records, platform.Telemetry } {
+    if s.phase != .On && s.phase != .Off { return }
+    s.choice = .Some(on)
+    let next = s.phase.after(.Chose(on && s.allowed))
+    if next != s.phase {
+        s.phase = next
+        // Opting out also throws away what waits for delivery.
+        s.queue.clear()
+        s.delivery = s.delivery.after(.Dropped)
+        s.session = ""
+        if next == .On { insight_open(mut s) }
+    }
+    let _ = insight_save(s)
+}
+
+/// Takes the last request's answer and starts the next one. It never waits.
+fn insight_send(mut s: Insights) needs { platform.Records, platform.Telemetry } {
+    if s.phase != .On && s.phase != .Off { return }
+    if platform.Telemetry.posted() is .Some(took) {
+        if took { for _ in 0u64..std.num.min(s.delivery.sent(), s.queue.len()) { let _ = try s.queue.remove(0) } }
+        s.delivery = s.delivery.after(.Answer(took, platform.Telemetry.wall_ms()))
+        let _ = insight_save(s)
+    }
+    match s.delivery {
+        .Posted(_) => return
+        .Waiting(until) => if platform.Telemetry.wall_ms() < until { return }
+        .Free => {}
+    }
+    if s.phase != .On || s.queue.len() == 0 { return }
+    let list: Vec<str> = []
+    let size = 0u64
+    for e in s.queue {
+        if list.len() >= INSIGHT_BATCH || size + e.json.len() > 61440 { break }
+        size = size + e.json.len()
+        list.push(e.json.clone())
+    }
+    if platform.Telemetry.post(s.url, "{${s.header},\"events\":[${std.text.join(list, ",")}]}") { s.delivery = s.delivery.after(.Post(list.len())) }
+}
+
+fn insight_stop(mut s: Insights) needs { platform.Records, platform.Telemetry } {
+    if s.phase != .On && s.phase != .Off { return }
+    if s.phase == .On { let _ = insight_push(mut s, "dominion.app.close", "lifecycle", ",\"durationMs\":${platform.Telemetry.awake_ms() - s.since}") }
+    s.phase = s.phase.after(.Stop)
+    let _ = insight_save(s)
+}

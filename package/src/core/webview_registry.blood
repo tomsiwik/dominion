@@ -1,0 +1,621 @@
+/// Every webview by id: creating, removing and steering it, and what may be loaded into it.
+/// Ported from Electrobun (MIT, see NOTICE.md): core/main.zig.
+namespace core
+
+pub struct View {
+    id: u32
+    window: u32
+    /// The view whose page holds the tag, or 0.
+    host: u32
+    sandbox: bool
+    /// Whether the view is restricted or the app's own. Only `change_view` and the two functions that ask the system first change it.
+    restriction: Restriction
+    /// The app answers for these.
+    schemes: Vec<str> = []
+    rules: Vec<str> = []
+    root: str
+    views: bool
+    app_data: bool
+    /// Core gave the page back after a crash, and no page has finished since. It does that once.
+    crashed: bool = false
+    html: str = ""
+    boot: str
+    partition: str
+    secret: Vec<u8>
+    socket_token: str
+    plain: bool = false
+    /// Where the main document is. Only `page_load` changes it.
+    load: Load = .Idle(false)
+}
+/// What the app allows the next view it makes. One value: making a view takes it whole, even when that fails, and a
+/// tag puts it aside whole.
+pub struct NextView { views: bool = true, app_data: bool = false, schemes: Vec<str> = [] }
+/// How far the document of a restricted view has proven itself to core.
+pub enum Proof {
+    /// There is no document, so nothing is answered.
+    None,
+    /// The hidden script was told this challenge, and has to send it back.
+    Asked(str),
+    /// It did, and WebKit named the policy's origin for it. The challenge, and the number of the document, which its requests carry.
+    Proven(str, u64),
+}
+
+/// A new document is challenged, its commit is answered with the document's number or 0, or the document is gone.
+pub enum ProofTurn { Challenge(str), Commit(u64), Close }
+
+/// Every way from one state to the next. A pair that is not here changes nothing: a document is proven once.
+pub fn Proof.after(p: Proof, t: ProofTurn) -> Proof {
+    match (p, t) {
+        (_, .Close) => .None,
+        (_, .Challenge(c)) => .Asked(c.clone()),
+        (.Asked(c), .Commit(0)) => .Asked(c.clone()),
+        (.Asked(c), .Commit(epoch)) => .Proven(c.clone(), epoch),
+        (.None, _) => .None,
+        (.Proven(c, epoch), _) => .Proven(c.clone(), epoch),
+    }
+}
+
+/// Empty while there is no document.
+pub fn Proof.challenge(p: Proof) -> str { match p { .None => "", .Asked(c) => c.clone(), .Proven(c, _) => c.clone() } }
+/// The number of the proven document, or 0.
+pub fn Proof.epoch(p: Proof) -> u64 { match p { .Proven(_, epoch) => epoch, _ => 0 } }
+
+pub struct ViewPolicy { id: u32, policy: Policy, proof: Proof = .None, tickets: Vec<str> = [] }
+pub struct ViewDownloads { id: u32, downloads: Downloads }
+
+pub struct Webviews {
+    views: Vec<View> = []
+    policies: Vec<ViewPolicy> = []
+    downloads: Vec<ViewDownloads> = []
+    /// What WebKit waits for: see webview_questions.blood.
+    questions: Vec<Question> = []
+    lifecycle: PageLifecycle = PageLifecycle {}
+    lifecycle_on: bool = false
+    network: NetworkSessions = NetworkSessions {}
+    outputs: Outputs = Outputs {}
+    transport: Transport = Transport {}
+    next_id: u32 = 1
+    next: NextView = NextView {}
+    next_document: u64 = 1
+    requests: u64 = 0
+    configured: bool = false
+    preload: str = ""
+    preload_sandboxed: str = ""
+}
+
+/// A view is restricted, or it is the app's own to add to, and never both. This is one value, so a guard can't meet
+/// a script of the app or a decision that JavaScript makes, in whatever order they are asked for.
+pub enum Restriction {
+    /// Sandboxed, and nothing was loaded or added yet: a guard or a policy can still be installed.
+    Empty,
+    /// The app's own. First: a script of the app runs in a world of its own. Second: JavaScript decides where the view goes, and about its camera and microphone.
+    Open(bool, bool),
+    /// These patterns decide where the view and its frames go, for good.
+    Guarded(Vec<str>),
+    /// A policy says what the page may ask for, for good.
+    Policed,
+}
+
+/// What is done to a view that its restriction has a say in.
+pub enum Change { Load, Preload, Downloads, Isolate, Hold(bool), Guard(Vec<str>), Policy }
+
+/// Every way from one state to the next. None when the state refuses the change: only an empty view can be restricted,
+/// and a restricted view takes nothing of the app's own.
+pub fn Restriction.step(r: Restriction, c: Change) -> Option<Restriction> {
+    match (r, c) {
+        (.Empty, .Guard(patterns)) => .Some(.Guarded(patterns.clone())),
+        (.Empty, .Policy) => .Some(.Policed),
+        // Not holding is what an empty view does already.
+        (.Empty, .Hold(false)) => .Some(.Empty),
+        (.Empty, .Hold(true)) => .Some(.Open(false, true)),
+        (.Empty, .Isolate) => .Some(.Open(true, false)),
+        (.Empty, .Load) => .Some(.Open(false, false)),
+        (.Empty, .Preload) => .Some(.Open(false, false)),
+        (.Empty, .Downloads) => .Some(.Open(false, false)),
+        (.Open(isolated, held), .Load) => .Some(.Open(isolated, held)),
+        (.Open(isolated, held), .Downloads) => .Some(.Open(isolated, held)),
+        // New start scripts would remove the one in a world of its own.
+        (.Open(false, held), .Preload) => .Some(.Open(false, held)),
+        // The system has one such world per view, and says so itself when it is asked again.
+        (.Open(_, held), .Isolate) => .Some(.Open(true, held)),
+        (.Open(isolated, _), .Hold(on)) => .Some(.Open(isolated, on)),
+        (.Guarded(patterns), .Load) => .Some(.Guarded(patterns.clone())),
+        (.Policed, .Load) => .Some(.Policed),
+        _ => .None,
+    }
+}
+
+pub fn Restriction.guarded(r: Restriction) -> bool { match r { .Guarded(_) | .Policed => true, _ => false } }
+pub fn Restriction.held(r: Restriction) -> bool { match r { .Open(_, held) => held, _ => false } }
+/// Whether the guard lets the view or one of its frames go to `url`.
+pub fn Restriction.lets(r: Restriction, url: str) -> bool { match r { .Guarded(patterns) => navigation_allowed(patterns, url), _ => true } }
+
+/// Where a view's restriction changes. False when it refuses, and then nothing has changed.
+priv fn change_view(mut w: Webviews, i: u64, c: Change) -> bool {
+    let .Some(next) = w.views[i].restriction.step(c) else { return false }
+    w.views[i].restriction = next
+    true
+}
+
+priv fn missing_view(id: u32) -> str { failure(.InvalidHandle, "Webview $id not found") }
+
+priv fn view_index(w: Webviews, id: u32) -> Option<u64> { w.views.find_index { v => v.id == id } }
+
+/// An id from the arguments. A number that can't be an id names nothing.
+priv fn id_arg(args: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } {
+    let n = args.opt_f64(key)? ?? 0.0
+    if n >= 1.0 && n <= 4294967295.0 && n.floor() == n { n.to_u32() } else { 0 }
+}
+
+/// An answer for a function that returns one of the status names.
+priv fn status_answer(name: str, problem: Option<Status>) -> str {
+    match problem { .None => "null", .Some(s) => failure(s, "$name: ${s.name()}") }
+}
+
+priv fn record_answer(name: str, r: Result<str, Status>) -> str {
+    match r { .Ok(json) => json.clone(), .Err(s) => failure(s, "$name: ${s.name()}") }
+}
+
+priv fn yes_no(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// The functions about webviews and sessions. None when `name` belongs to another feature.
+pub fn webviews(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    if webview_transport(mut w, name, args)? is .Some(a) { return .Some(a) }
+    if webview_output(mut w, name, args)? is .Some(a) { return .Some(a) }
+    if session(mut w, name, args)? is .Some(a) { return .Some(a) }
+    let id = id_arg(args, "id")?
+    match name {
+        "setNextWebviewAllowedProtocols" => {
+            w.next.views = args.bool_or("views", true)?
+            w.next.app_data = args.bool_or("appData", false)?
+            return .Some("null")
+        }
+        // For the next view, as above. The app answers their requests, which JavaScript gets as "webviewScheme".
+        "setNextWebviewSchemes" => {
+            let .Some(schemes) = scheme_names(args)? else { return .Some(failure(.InvalidArgument, "schemes must be names of schemes that WebKit and Dominion don't handle")) }
+            w.next.schemes = schemes
+            return .Some("null")
+        }
+        // As `platform.Webviews.allow`: 0 no, 1 yes, 2 asks the user about a "webviewGrant". WebKit waits until then.
+        "answerWebviewDecision" => { answer_allow(mut w, args.u64_or("token", 0)?, match args.u64_or("answer", 0)? { 1 => 1, 2 => 2, _ => 0 }); return .Some("null") }
+        "beginWebviewScheme" => {
+            let headers: Vec<(str, str)> = []
+            if args.opt_field("headers")? is .Some(c) {
+                let list = std.json.decode_value_bytes(c.raw()?, 4)?
+                for n in 0..list.len() {
+                    let .Some(pair) = list.at_view(n) else { continue }
+                    if pair.at_view(0) is .Some(name) && pair.at_view(1) is .Some(value) { headers.push((name.as_str() ?? "", value.as_str() ?? "")) }
+                }
+            }
+            return .Some(yes_no(answer_begin(mut w, args.u64_or("token", 0)?, args.u64_or("status", 200)?.to_u32(), headers)))
+        }
+        "endWebviewScheme" => return .Some(yes_no(answer_end(mut w, args.u64_or("token", 0)?, args.bool_or("ok", true)?)))
+        "createWebview" => return .Some(create_webview(mut w, args)?)
+        "electrobunSetWebviewLifecycleWakeHandler" => {
+            w.lifecycle_on = args.bool_or("enabled", true)?
+            if !w.lifecycle_on { w.lifecycle.clear() }
+            return .Some("null")
+        }
+        "electrobunReadWebviewLifecycleEvent" | "electrobunGetWebviewLifecycleState" => {
+            if id == 0 { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+            if !w.lifecycle_on { return .Some(status_answer(name, .Some(.Unavailable))) }
+            let at: Option<Load> = match view_index(w, id) { .Some(i) => .Some(w.views[i].load), .None => .None }
+            return .Some(record_answer(name, if name == "electrobunReadWebviewLifecycleEvent" { w.lifecycle.read(id, at is .Some(_)) } else { w.lifecycle.snapshot(id, at) }))
+        }
+        "electrobunInstallWebviewResources" | "electrobunReadWebviewResourceEvent" | "electrobunBeginWebviewResourceResponse" | "electrobunWriteWebviewResource" | "electrobunCancelWebviewResource" =>
+            // WebKit does not say which document started a request, so streams can't be limited to one. Electrobun answers the same.
+            return .Some(failure(.Unavailable, "$name needs a renderer that verifies who starts a request"))
+        "getWebviewPointer" => return .Some(if view_index(w, id) is .Some(_) { "$id" } else { "null" })
+        "webviewGetPageZoom" => return .Some(if view_index(w, id) is .Some(_) { "${platform.Webviews.zoom(id)}" } else { "1" })
+        "webviewRemove" => { remove_webview(mut w, id); return .Some("null") }
+        _ => {}
+    }
+    if !view_function(name) { return .None }
+    let .Some(i) = view_index(w, id) else { return .Some(missing_view(id)) }
+    steer(mut w, i, id, name, args)?
+}
+
+priv fn view_function(name: str) -> bool {
+    match name {
+        "resizeWebview" | "loadURLInWebView" | "loadHTMLInWebView" | "setWebviewHTMLContent" | "updatePreloadScriptToWebView" | "webviewCanGoBack" | "webviewCanGoForward"
+        | "webviewFocus" | "webviewGoBack" | "webviewGoForward" | "webviewReload" | "webviewSetTransparent" | "webviewSetPassthrough" | "webviewSetHidden" | "webviewSetSpellCheck"
+        | "setWebviewNavigationRules" | "electrobunSetWebviewNavigationGuard" | "webviewFindInPage" | "webviewStopFind" | "evaluateJavaScriptWithNoCompletion" | "dispatchHostWebviewEvent" | "isolateWebview" | "evaluateInIsolatedWorld" | "holdWebviewDecisions"
+        | "sendInternalMessageToWebview" | "webviewOpenDevTools" | "webviewCloseDevTools" | "webviewToggleDevTools" | "webviewSetPageZoom" | "electrobunConfigureWebviewPolicy"
+        | "electrobunReadWebviewRequest" | "electrobunReplyWebviewRequest" | "electrobunConfigureWebviewDownloads" | "electrobunReadWebviewDownload" | "electrobunControlWebviewDownload" => true
+        _ => false
+    }
+}
+
+priv fn steer(mut w: Webviews, i: u64, id: u32, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    let answer = "null"
+    match name {
+        "resizeWebview" => return .Some(resize_webview(id, args)?)
+        "loadURLInWebView" => { let _ = change_view(mut w, i, .Load); platform.Webviews.load(id, args.str_or("url", "")?) }
+        "loadHTMLInWebView" => { let _ = change_view(mut w, i, .Load); platform.Webviews.load_html(id, args.str_or("html", "")?) }
+        "setWebviewHTMLContent" => w.views[i].html = args.str_or("html", "")?
+        "updatePreloadScriptToWebView" => {
+            // It would replace the scripts of the policy, or the one in a world of its own.
+            if !change_view(mut w, i, .Preload) { return .Some(status_answer(name, .Some(.Denied))) }
+            let custom = custom_preload(w.views[i], args.str_or("script", "")?)
+            platform.Webviews.set_scripts(id, page_scripts(w.views[i].boot, custom))
+        }
+        "webviewCanGoBack" => answer = yes_no(platform.Webviews.can_go(id, true))
+        "webviewCanGoForward" => answer = yes_no(platform.Webviews.can_go(id, false))
+        "webviewGoBack" => platform.Webviews.go(id, true)
+        "webviewGoForward" => platform.Webviews.go(id, false)
+        "webviewReload" => platform.Webviews.reload(id)
+        "webviewFocus" => platform.Webviews.focus(id)
+        "webviewSetTransparent" => platform.Webviews.set_transparent(id, args.bool_or("transparent", true)?)
+        "webviewSetPassthrough" => platform.Webviews.set_passthrough(id, args.bool_or("passthrough", true)?)
+        "webviewSetHidden" => platform.Webviews.set_hidden(id, args.bool_or("hidden", true)?)
+        "webviewSetSpellCheck" => answer = yes_no(platform.Webviews.set_spell_check(id, args.bool_or("enabled", true)?))
+        "webviewOpenDevTools" => platform.Webviews.devtools(id, true)
+        "webviewCloseDevTools" => platform.Webviews.devtools(id, false)
+        "webviewToggleDevTools" => platform.Webviews.devtools(id, !platform.Webviews.devtools_open(id))
+        "webviewSetPageZoom" => {
+            let level = args.f64_or("zoomLevel", 1.0)?
+            if !(level > 0.0) || level > 100.0 { return .Some(failure(.InvalidArgument, "zoomLevel must be above 0 and at most 100")) }
+            platform.Webviews.set_zoom(id, level)
+        }
+        "setWebviewNavigationRules" => {
+            // Rules that can't be read keep the old ones. Electrobun drops them, which allows every address.
+            let .Some(rules) = rules_arg(args, "rulesJson")? else { return .Some(failure(.InvalidArgument, "rulesJson must be an array of strings")) }
+            w.views[i].rules = rules
+        }
+        "electrobunSetWebviewNavigationGuard" => {
+            let .Some(rules) = rules_arg(args, "rulesJson")? else { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+            let .Some(guard) = rules_arg(args, "guardJson")? else { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+            if rules.len() > 128 || guard.len() > 128 || guard.is_empty() { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+            if !change_view(mut w, i, .Guard(guard)) { return .Some(status_answer(name, .Some(.Denied))) }
+            w.views[i].rules = rules
+        }
+        "webviewFindInPage" => {
+            let text = args.str_or("searchText", "")?
+            if text.is_empty() { platform.Webviews.evaluate(id, STOP_FIND) } else {
+                platform.Webviews.evaluate(id, "window.find(${script_text(text)}, ${args.bool_or("matchCase", false)?}, ${!args.bool_or("forward", true)?}, true)")
+            }
+        }
+        "webviewStopFind" => platform.Webviews.evaluate(id, STOP_FIND)
+        "isolateWebview" => {
+            // The hidden script of a policy has that world already.
+            let .Some(next) = w.views[i].restriction.step(.Isolate) else { return .Some(status_answer(name, .Some(.Denied))) }
+            let made = platform.Webviews.isolate(id, args.str_or("script", "")?)
+            if made { w.views[i].restriction = next }
+            answer = yes_no(made)
+        }
+        "holdWebviewDecisions" => {
+            if !change_view(mut w, i, .Hold(args.bool_or("on", true)?)) { return .Some(status_answer(name, .Some(.Denied))) }
+        }
+        "evaluateInIsolatedWorld" => platform.Webviews.evaluate_isolated(id, args.str_or("js", "")?)
+        "evaluateJavaScriptWithNoCompletion" => platform.Webviews.evaluate(id, args.str_or("js", "")?)
+        "dispatchHostWebviewEvent" => {
+            let host = w.views[i].host
+            if host == 0 { return .Some("false") }
+            platform.Webviews.evaluate(host, host_event_script(id, args.str_or("eventName", "")?, args.str_or("detail", "")?))
+            answer = "true"
+        }
+        "sendInternalMessageToWebview" => {
+            let message = args.str_or("messageJson", "")?
+            if !json_text(message) { return .Some(failure(.InvalidArgument, "messageJson must be JSON")) }
+            platform.Webviews.evaluate(id, internal_script(message))
+            answer = "true"
+        }
+        "electrobunConfigureWebviewPolicy" => return .Some(status_answer(name, configure_policy(mut w, i, id, args.str_or("policy", "")?)))
+        "electrobunReadWebviewRequest" => {
+            let .Some(p) = (w.policies.find_index { p => p.id == id }) else { return .Some(status_answer(name, .Some(.Denied))) }
+            return .Some(record_answer(name, w.policies[p].policy.read()))
+        }
+        "electrobunReplyWebviewRequest" => return .Some(status_answer(name, reply_request(mut w, id, args)?))
+        "electrobunConfigureWebviewDownloads" => {
+            if (w.downloads.any { d => d.id == id }) || !change_view(mut w, i, .Downloads) { return .Some(status_answer(name, .Some(.Denied))) }
+            w.downloads.push(ViewDownloads { id, downloads: Downloads {} })
+        }
+        "electrobunReadWebviewDownload" => {
+            let .Some(d) = (w.downloads.find_index { d => d.id == id }) else { return .Some(status_answer(name, .Some(.InvalidHandle))) }
+            return .Some(record_answer(name, w.downloads[d].downloads.read()))
+        }
+        "electrobunControlWebviewDownload" => {
+            let .Some(d) = (w.downloads.find_index { d => d.id == id }) else { return .Some(status_answer(name, .Some(.InvalidHandle))) }
+            let download = id_arg(args, "downloadId")?
+            let action = id_arg(args, "action")?
+            let path = args.str_or("destination", "")?
+            if w.downloads[d].downloads.begin(download, action.to_u64(), path) is .Some(problem) { return .Some(status_answer(name, .Some(problem))) }
+            let ok = platform.Webviews.download(id, download, action, path)
+            w.downloads[d].downloads.end(download, action.to_u64(), ok)
+            return .Some(status_answer(name, if ok { .None } else { .Some(.Failed) }))
+        }
+        _ => return .None
+    }
+    .Some(answer)
+}
+
+const STOP_FIND: str = "window.getSelection().removeAllRanges()"
+
+/// A string for JavaScript. JSON allows two line separators that old JavaScript does not.
+priv fn script_text(s: str) -> str { quoted(s).replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029") }
+
+priv fn json_text(s: str) -> bool { try { let _ = std.json.decode_value_bytes(std.bytes.of_str(s), 128)?; true } catch { _ => false } }
+
+priv fn internal_script(message: str) -> str { "window.__electrobun.receiveInternalMessageFromHost($message);" }
+
+priv fn host_event_script(id: u32, event: str, detail: str) -> str {
+    let d = script_text(detail)
+    let value = if event == "new-window-open" || event == "host-message" { "(() => { try { return JSON.parse($d); } catch { return $d; } })()" } else { d }
+    "document.querySelector('#electrobun-webview-$id')?.emit(${script_text(event)}, $value);"
+}
+
+priv fn rules_arg(args: std.json.Cursor, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(c) = args.opt_field(key)? else { return .Some([]) }
+    let v = std.json.decode_value_bytes(c.raw()?, 8)?
+    navigation_rules(.Some(v))
+}
+
+priv fn scheme_names(args: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(c) = args.opt_field("schemes")? else { return .Some([]) }
+    let list = std.json.decode_value_bytes(c.raw()?, 4)?
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let name = match list.at_view(i) { .Some(v) => v.as_str() ?? "", .None => "" }
+        if !scheme_name(name) { return .None }
+        out.push(name)
+    }
+    .Some(out)
+}
+
+/// Small letters, as WebKit compares them.
+priv fn scheme_name(name: str) -> bool {
+    let first = true
+    for b in std.bytes.of_str(name) {
+        let letter = b >= 97 && b <= 122
+        if !letter && (first || !((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46)) { return false }
+        first = false
+    }
+    for known in ["views", "appdata", "http", "https", "ws", "wss", "file", "about", "data", "blob", "javascript"] { if name == known { return false } }
+    !first
+}
+
+/// A part of an answer to a request of the app's schemes. `[1]`, or `[0]` once nobody waits for it.
+pub fn webview_bytes(mut w: Webviews, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Webviews } fails { std.json.Bad } {
+    if name != "writeWebviewScheme" { return .None }
+    .Some([if answer_write(mut w, args.u64_or("token", 0)?, data) { 1 } else { 0 }])
+}
+
+priv fn finite(n: f64, otherwise: f64) -> f64 { if n.is_finite() { n } else { otherwise } }
+
+priv fn resize_webview(id: u32, args: std.json.Cursor) -> str needs { platform.Webviews } fails { std.json.Bad } {
+    let masks: Option<Vec<f64>> = .None
+    if args.opt_str("masks")? is .Some(text) {
+        if !text.is_empty() {
+            let rects: Vec<f64> = []
+            let list = try { std.json.Value.parse(text)? } catch { _ => return failure(.InvalidArgument, "masks must be a JSON array") }
+            for i in 0..list.len() {
+                let .Some(m) = list.at_view(i) else { return failure(.InvalidArgument, "masks must be a JSON array") }
+                for key in ["x", "y", "width", "height", "borderRadius"] {
+                    let n = match m.get_view(key) { .Some(f) => f.as_f64() ?? 0.0, .None => 0.0 }
+                    rects.push(finite(n, 0.0))
+                }
+            }
+            masks = .Some(rects)
+        }
+    }
+    let width = args.f64_or("width", 100.0)?
+    let height = args.f64_or("height", 100.0)?
+    // -1 by -1 changes the holes and keeps the size the view has now.
+    if !(width == -1.0 && height == -1.0 && masks is .Some(_)) {
+        platform.Webviews.set_frame(id, finite(args.f64_or("x", 0.0)?, 0.0), finite(args.f64_or("y", 0.0)?, 0.0),
+            if width.is_finite() && width > 0.0 { width } else { 100.0 }, if height.is_finite() && height > 0.0 { height } else { 100.0 })
+    }
+    if masks is .Some(rects) { platform.Webviews.set_masks(id, rects) }
+    "null"
+}
+
+/// 32 bytes, written as Electrobun does: `1,2,3`.
+priv fn secret_key(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for part in text.split(",") {
+        let t = part.trim().clone()
+        if t.is_empty() { continue }
+        out.push(std.num.parse_u8(t) ?? return .None)
+    }
+    if out.len() == 32 { .Some(out) } else { .None }
+}
+
+priv fn hex_text(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes { let digits = "0123456789abcdef"; out.push(digits[(b / 16).to_u64()..(b / 16).to_u64() + 1]); out.push(digits[(b % 16).to_u64()..(b % 16).to_u64() + 1]) }
+    out
+}
+
+priv fn page_scripts(boot: str, custom: str) -> Vec<str> { if custom.is_empty() { [boot.clone()] } else { [boot.clone(), custom.clone()] } }
+
+/// A preload may name a file below the views folder.
+priv fn custom_preload(v: View, script: str) -> str needs { platform.WebviewHost } {
+    if !script.starts_with("views://") { return script.clone() }
+    match served_file(v, script) { .Some(f) => std.text.from_utf8_lossy(f.body), .None => "" }
+}
+
+priv fn create_webview(mut w: Webviews, args: std.json.Cursor) -> str needs { platform.Webviews, platform.WebviewHost } fails { std.json.Bad } {
+    // Permissions are used up by the next attempt, even one that fails.
+    let allowed = std.mem.replace(mut w.next, NextView {})
+    if !w.configured { return failure(.Failed, "Webview runtime is not configured") }
+    let window = id_arg(args, "windowId")?
+    let key = args.str_or("secretKey", "")?
+    let secret = if key.is_empty() { platform.WebviewHost.random(32) } else { secret_key(key) ?? return failure(.InvalidArgument, "Webview secret key must contain exactly 32 bytes") }
+    let .Some(rules) = rules_arg(args, "navigationRules")? else { return failure(.InvalidArgument, "navigationRules must be an array of strings") }
+    let url = args.str_or("url", "")?
+    let partition = args.str_or("partition", "")?
+    let sandbox = args.bool_or("sandbox", false)?
+    while w.next_id == 0 || view_index(w, w.next_id) is .Some(_) { w.next_id = w.next_id.wrapping_add(1) }
+    let id = w.next_id
+    let custom = args.str_or("preload", "")?
+    let v = View {
+        id, window, host: id_arg(args, "hostWebviewId")?, sandbox, restriction: if sandbox && url.is_empty() && custom.is_empty() { .Empty } else { .Open(false, false) }, rules
+        root: args.str_or("viewsRoot", "")?, views: allowed.views, app_data: allowed.app_data, boot: "", partition: partition.clone(), secret, socket_token: hex_text(platform.WebviewHost.random(32)), schemes: allowed.schemes.clone()
+    }
+    v.boot = boot_script(w, v)
+    let native = platform.Webview {
+        id, window, sandbox, partition: partition.clone(), schemes: allowed.schemes.clone()
+        x: finite(args.f64_or("x", 0.0)?, 0.0), y: finite(args.f64_or("y", 0.0)?, 0.0)
+        width: args.f64_or("width", 100.0)?, height: args.f64_or("height", 100.0)?, auto_resize: args.bool_or("autoResize", false)?
+        transparent: args.bool_or("startTransparent", false)?, passthrough: args.bool_or("startPassthrough", false)?
+    }
+    if !(native.width > 0.0) || !native.width.is_finite() { native.width = 100.0 }
+    if !(native.height > 0.0) || !native.height.is_finite() { native.height = 100.0 }
+    w.network.touch(partition)
+    if !platform.Webviews.create(native, page_scripts(v.boot, custom_preload(v, custom))) { return failure(.InvalidHandle, "Window $window not found") }
+    w.next_id = id.wrapping_add(1)
+    w.views.push(v)
+    if args.bool_or("spellCheck", false)? { let _ = platform.Webviews.set_spell_check(id, true) }
+    // The view is registered first: loading may ask core for permission or a file at once.
+    if !url.is_empty() { platform.Webviews.load(id, url) }
+    "$id"
+}
+
+const BRIDGES: str = "window.__electrobunEventBridge = window.__electrobunEventBridge || window.webkit?.messageHandlers?.eventBridge;\nwindow.__electrobunInternalBridge = window.__electrobunInternalBridge || window.webkit?.messageHandlers?.internalBridge;\n"
+
+/// What runs first in every page. A sandboxed page learns its ids and how to send events, nothing else.
+priv fn boot_script(w: Webviews, v: View) -> str {
+    let head = "window.__electrobunPlatform = \"macos\";\nwindow.__electrobunWebviewId = ${v.id};\nwindow.__electrobunWindowId = ${v.window};\n"
+    if v.sandbox { return "$head$BRIDGES${w.preload_sandboxed}" }
+    let key = ""
+    for b in v.secret { if !key.is_empty() { key.push(",") }; key.push("$b") }
+    "${head}window.__electrobunHostSocketPort = ${w.transport.port};\nwindow.__electrobunRpcSocketPort = ${w.transport.port};\nwindow.__electrobunHostSocketToken = \"${v.socket_token}\";\nwindow.__electrobunSecretKeyBytes = [$key];\n${BRIDGES}window.__electrobunHostBridge = window.__electrobunHostBridge || window.webkit?.messageHandlers?.hostBridge || window.webkit?.messageHandlers?.bunBridge;\nwindow.__electrobunBunBridge = window.__electrobunBunBridge || window.webkit?.messageHandlers?.bunBridge;\n${w.preload}"
+}
+
+/// Removing a view also removes the views that tags in its page made.
+pub fn remove_webview(mut w: Webviews, id: u32) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    let .Some(i) = view_index(w, id) else { return }
+    let was = w.views[i].load
+    let _ = try w.views.remove(i)
+    drop_view_conn(mut w, id)
+    close_policy(mut w, id)
+    w.policies.retain { p => p.id != id }
+    w.downloads.retain { d => d.id != id }
+    if (w.outputs.jobs.find_index { j => j.owner == id }) is .Some(j) {
+        let token = w.outputs.jobs[j].token
+        let pending = w.outputs.jobs[j].status == .WouldBlock
+        let _ = try w.outputs.jobs.remove(j)
+        if pending { platform.Webviews.cancel_output(token) }
+    }
+    // The system answers what the view still waits for.
+    platform.Webviews.remove(id)
+    w.questions.retain { q => q.view != id }
+    platform.Events.push("{\"type\":\"webviewRemoved\",\"id\":$id}")
+    if w.lifecycle_on {
+        w.lifecycle.record(id, was, .Destroyed, "", 0, "")
+        platform.Events.push("{\"type\":\"webviewLifecycle\",\"id\":$id}")
+    }
+    let children: Vec<u32> = []
+    for v in w.views { if v.host == id { children.push(v.id) } }
+    for c in children { remove_webview(mut w, c) }
+}
+
+/// Call when a window has closed.
+pub fn remove_window_webviews(mut w: Webviews, window: u32) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    let ids: Vec<u32> = []
+    for v in w.views { if v.window == window { ids.push(v.id) } }
+    for id in ids { remove_webview(mut w, id) }
+}
+
+pub struct Served { mime: str, body: Vec<u8> }
+
+/// The file behind a `views://` or `appdata://` address, or None. The real file, after every symbolic link, must lie in the folder.
+priv fn served_file(v: View, url: str) -> Option<Served> needs { platform.WebviewHost } {
+    let app_data = url.starts_with("appdata://")
+    if app_data && !v.app_data { return .None }
+    if !app_data && (!v.views || !url.starts_with("views://")) { return .None }
+    let .Some(path) = views_path(url) else { return .None }
+    if !app_data && path == "internal/index.html" {
+        return if v.html.is_empty() { .None } else { .Some(Served { mime: "text/html", body: std.bytes.of_str(v.html) }) }
+    }
+    let folder = if app_data { platform.WebviewHost.app_data_folder() } else if v.root.is_empty() { platform.WebviewHost.views_folder() } else { v.root.clone() }
+    if folder.is_empty() { return .None }
+    let .Some(root) = platform.WebviewHost.resolve(folder) else { return .None }
+    let .Some(real) = platform.WebviewHost.resolve("$root/$path") else { return .None }
+    if root == "/" || !real.starts_with("$root/") { return .None }
+    let .Some(body) = platform.WebviewHost.read(real) else { return .None }
+    .Some(Served { mime: mime_type(path), body })
+}
+
+priv fn configure_policy(mut w: Webviews, i: u64, id: u32, json: str) -> Option<Status> needs { platform.Webviews } {
+    let .Some(policy) = Policy.parse(json) else { return .Some(.InvalidArgument) }
+    let .Some(next) = w.views[i].restriction.step(.Policy) else { return .Some(.Denied) }
+    // A view that the system could not restrict stays as it was.
+    if !platform.Webviews.restrict(id, HIDDEN_SCRIPT, PAGE_SCRIPT) { return .Some(.Unavailable) }
+    w.views[i].restriction = next
+    w.policies.push(ViewPolicy { id, policy })
+    .None
+}
+
+/// The document is gone: every promise it still waits for ends.
+priv fn close_policy(mut w: Webviews, id: u32) needs { platform.Webviews } {
+    let .Some(p) = (w.policies.find_index { p => p.id == id }) else { return }
+    for token in open_requests(w, id) { answer_reject(mut w, token, "Document closed") }
+    w.policies[p].tickets.clear()
+    w.policies[p].proof = w.policies[p].proof.after(.Close)
+}
+
+priv fn reply_request(mut w: Webviews, id: u32, args: std.json.Cursor) -> Option<Status> needs { platform.Webviews } fails { std.json.Bad } {
+    let request = args.u64_or("requestId", 0)?
+    let result = args.str_or("result", "null")?
+    if request == 0 || !valid_json(result) { return .Some(.InvalidArgument) }
+    let .Some(p) = (w.policies.find_index { p => p.id == id }) else { return .Some(.Denied) }
+    let .Some(token) = w.policies[p].policy.take(request) else { return .Some(.Denied) }
+    answer_reply(mut w, token, "{\"success\":${args.bool_or("success", true)?},\"json\":${quoted(result)}}")
+    .None
+}
+
+/// Only a ticket that works once crosses the page's own events. The page sees neither the challenge nor another page's answers.
+const HIDDEN_SCRIPT: str = "(() => {
+  const handler = window.webkit.messageHandlers.ebDocument;
+  let active, waiting = [];
+  const issue = async id => {
+    const challenge = active;
+    let ticket = null;
+    try { if (challenge) ticket = await handler.postMessage({challenge, kind: 'ticket'}); } catch {}
+    if (active === challenge) document.dispatchEvent(new CustomEvent('eb:ticket', {detail: JSON.stringify([id, ticket])}));
+  };
+  document.addEventListener('eb:request', e => {
+    if (typeof e.detail !== 'string' || e.detail.length > 20) return;
+    if (active !== undefined) issue(e.detail);
+    else if (waiting.length < 64) waiting.push(e.detail);
+  });
+  addEventListener('pagehide', () => { active = undefined; waiting = []; });
+  globalThis.ebCommit = async challenge => {
+    let allowed = false;
+    try { allowed = await handler.postMessage({challenge, kind: 'commit'}); } catch {}
+    active = allowed ? challenge : null;
+    for (const id of waiting.splice(0)) issue(id);
+  };
+})()"
+
+const PAGE_SCRIPT: str = "(() => {
+  const handler = window.webkit.messageHandlers.ebRequest;
+  const pending = new Map();
+  let sequence = 0;
+  document.addEventListener('eb:ticket', e => {
+    const [id, ticket] = JSON.parse(e.detail);
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    if (!ticket) return entry.reject(new Error('Denied'));
+    handler.postMessage({ticket, method: entry.method, params: entry.params}).then(reply => {
+      const value = JSON.parse(reply.json);
+      if (!reply.success) throw value;
+      return value;
+    }).then(entry.resolve, entry.reject);
+  });
+  addEventListener('pagehide', () => {
+    for (const entry of pending.values()) entry.reject(new Error('Document closed'));
+    pending.clear();
+  });
+  const request = (method, params = null) => new Promise((resolve, reject) => {
+    if (pending.size >= 64) throw new Error('Busy');
+    const json = JSON.stringify(params);
+    if (typeof method !== 'string' || !method || method.length > 64 || typeof json !== 'string' || json.length > 32768) throw new Error('Invalid request');
+    const id = String(++sequence);
+    pending.set(id, {resolve, reject, method, params: json});
+    document.dispatchEvent(new CustomEvent('eb:request', {detail: id}));
+  });
+  window.electrobunPolicy = window.dominionPolicy = Object.freeze({request});
+})()"

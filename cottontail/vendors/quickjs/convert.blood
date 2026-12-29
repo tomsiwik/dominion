@@ -1,0 +1,478 @@
+namespace quickjs
+
+pub const HINT_STRING: u8 = 0
+pub const HINT_NUMBER: u8 = 1
+pub const HINT_NONE: u8 = 2
+/// Added to a hint: do not try `Symbol.toPrimitive`.
+pub const HINT_FORCE_ORDINARY: u8 = 16
+
+/// An object's primitive value; other values are returned as they are.
+pub fn js_to_primitive(mut cx: Rt, v: Val, hint1: u8) -> Val needs { Host } fails { Throw } {
+    if !v.is_obj() { return v }
+    let hint = hint1 & 15
+    if (hint1 & HINT_FORCE_ORDINARY) == 0 {
+        let method = js_get_property(mut cx, v, A_Symbol_toPrimitive)?
+        if !method.is_nullish() {
+            let atom = if hint == HINT_STRING { A_string } else if hint == HINT_NUMBER { A_number } else { A_default }
+            let arg = cx.atom_str(atom)
+            let r = js_call(mut cx, method, v, [arg])?
+            if !r.is_obj() { return r }
+            fail cx.type_error("toPrimitive")
+        }
+    }
+    for i in 0u8..2 {
+        let to_string = (i == 0) == (hint == HINT_STRING)
+        let method = js_get_property(mut cx, v, if to_string { A_toString } else { A_valueOf })?
+        if js_is_function(cx, method) {
+            let r = js_call(mut cx, method, v, [])?
+            if !r.is_obj() { return r }
+        }
+    }
+    fail cx.type_error("toPrimitive")
+}
+
+pub fn js_set_is_htmldda(mut cx: Rt, obj: Val) {
+    if obj.is_obj() { cx.objs[obj.payload()].flags |= OF_HTMLDDA }
+}
+pub fn js_is_htmldda(cx: Rt, obj: Val) -> bool {
+    obj.is_obj() && (cx.objs[obj.payload()].flags & OF_HTMLDDA) != 0
+}
+
+pub fn js_to_bool(cx: Rt, v: Val) -> bool {
+    if v.is_int() { return v.as_int() != 0 }
+    if v.is_f64() {
+        let d = v.as_f64()
+        return d == d && d != 0.0
+    }
+    if v.is_str() { return cx.str_len(v) != 0 }
+    if v.is_obj() { return (cx.objs[v.payload()].flags & OF_HTMLDDA) == 0 }
+    if v.is_bigint() { return v.bits != mk_bigint32(0).bits }
+    v == TRUE || v.is_symbol()
+}
+
+pub fn to_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() + 10 }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 10 }
+    36
+}
+
+pub const ATOD_INT_ONLY: u32 = 1
+/// Accept 0o and 0b prefixes besides 0x when the radix is 0.
+pub const ATOD_ACCEPT_BIN_OCT: u32 = 4
+/// Accept a leading 0 as octal when the radix is 0 and the digits allow it.
+pub const ATOD_ACCEPT_LEGACY_OCTAL: u32 = 16
+/// Accept `_` between digits.
+pub const ATOD_ACCEPT_UNDERSCORES: u32 = 32
+/// A suffix `n` makes a BigInt.
+pub const ATOD_ACCEPT_SUFFIX: u32 = 64
+pub const ATOD_TYPE_MASK: u32 = 384
+pub const ATOD_TYPE_FLOAT64: u32 = 0
+pub const ATOD_TYPE_BIG_INT: u32 = 128
+/// Accept -0x1.
+pub const ATOD_ACCEPT_PREFIX_AFTER_SIGN: u32 = 1024
+
+@inline(always)
+fn ch_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+fn starts_at(s: [u8], at: u64, t: str) -> bool {
+    if at + t.len() > s.len() { return false }
+    for i in 0..t.len() { if s[at + i] != t.byte(i) { return false } }
+    true
+}
+
+/// Parses the number at `at` in `s`: the value (NaN for a syntax error), and the offset after it.
+pub fn js_atof(mut cx: Rt, s: [u8], at: u32, radix1: i32, flags: u32) -> (Val, u32) fails { Throw } {
+    let nan = mk_f64(0.0 / 0.0)
+    let radix = radix1
+    let big = (flags & ATOD_TYPE_MASK) == ATOD_TYPE_BIG_INT
+    let sep = (flags & ATOD_ACCEPT_UNDERSCORES) != 0
+    let legacy_octal = false
+    let p = at.to_u64()
+    let neg = false
+    let prefix = true
+    if ch_at(s, p) == '+' || ch_at(s, p) == '-' {
+        neg = ch_at(s, p) == '-'
+        p += 1
+        prefix = (flags & ATOD_ACCEPT_PREFIX_AFTER_SIGN) != 0
+    }
+    if prefix && ch_at(s, p) == '0' {
+        let c = ch_at(s, p + 1)
+        let found = false
+        if (c == 'x' || c == 'X') && (radix == 0 || radix == 16) {
+            p += 2
+            radix = 16
+            found = true
+        } else if (c == 'o' || c == 'O') && radix == 0 && (flags & ATOD_ACCEPT_BIN_OCT) != 0 {
+            p += 2
+            radix = 8
+            found = true
+        } else if (c == 'b' || c == 'B') && radix == 0 && (flags & ATOD_ACCEPT_BIN_OCT) != 0 {
+            p += 2
+            radix = 2
+            found = true
+        } else if c >= '0' && c <= '9' && radix == 0 && (flags & ATOD_ACCEPT_LEGACY_OCTAL) != 0 {
+            legacy_octal = true
+            sep = false
+            let i = p + 1
+            while ch_at(s, i) >= '0' && ch_at(s, i) <= '7' { i += 1 }
+            if ch_at(s, i) != '8' && ch_at(s, i) != '9' {
+                p += 1
+                radix = 8
+                found = true
+            }
+        }
+        if found && to_digit(ch_at(s, p)) >= radix { return (nan, p.to_u32()) }
+    } else if (flags & ATOD_INT_ONLY) == 0 && !big && starts_at(s, p, "Infinity") {
+        let d: f64 = 1.0 / 0.0
+        return (mk_f64(if neg { -d } else { d }), (p + 8).to_u32())
+    }
+    if radix == 0 { radix = 10 }
+    let is_float = false
+    let start = p
+    while to_digit(ch_at(s, p)) < radix || (sep && ch_at(s, p) == '_'
+        && (radix != 10 || p != start + 1 || ch_at(s, p - 1) != '0') && to_digit(ch_at(s, p + 1)) < radix) { p += 1 }
+    if (flags & ATOD_INT_ONLY) == 0 && radix == 10 {
+        if ch_at(s, p) == '.' && (p > start || to_digit(ch_at(s, p + 1)) < radix) {
+            is_float = true
+            p += 1
+            if sep && ch_at(s, p) == '_' { return (nan, p.to_u32()) }
+            while to_digit(ch_at(s, p)) < radix || (sep && ch_at(s, p) == '_' && to_digit(ch_at(s, p + 1)) < radix) { p += 1 }
+        }
+        if p > start && (ch_at(s, p) == 'e' || ch_at(s, p) == 'E') {
+            let p1 = p + 1
+            is_float = true
+            if ch_at(s, p1) == '+' || ch_at(s, p1) == '-' { p1 += 1 }
+            if to_digit(ch_at(s, p1)) < 10 {
+                p = p1 + 1
+                while to_digit(ch_at(s, p)) < 10 || (sep && ch_at(s, p) == '_' && to_digit(ch_at(s, p + 1)) < 10) { p += 1 }
+            }
+        }
+    }
+    if p == start { return (nan, p.to_u32()) }
+    if !is_float && !big && radix == 10 && p - start <= 15 && ch_at(s, p) != 'n' {
+        // Short integers need no rounding.
+        let r: i64 = 0
+        for i in start..p { if s[i] != '_' { r = r * 10 + (s[i] - '0').to_i64() } }
+        if neg && r == 0 { return (mk_f64(-0.0), p.to_u32()) }
+        return (mk_i64(if neg { -r } else { r }), p.to_u32())
+    }
+    let buf = std.bytes.Bytes.with_capacity(p - start + 1)
+    if neg { buf.push_byte('-') }
+    for i in start..p { if s[i] != '_' { buf.push_byte(s[i]) } }
+    if (flags & ATOD_ACCEPT_SUFFIX) != 0 && ch_at(s, p) == 'n' {
+        p += 1
+        big = true
+    }
+    if big {
+        if legacy_octal || is_float { return (nan, p.to_u32()) }
+        let v = js_bigint_from_string(mut cx, buf, radix)?
+        return (v, p.to_u32())
+    }
+    let (d, _) = js_atod(buf, radix, if is_float { 0 } else { JS_ATOD_INT_ONLY })
+    (mk_num(d), p.to_u32())
+}
+
+/// The text of a string value without white space around it, in ASCII; other characters are 0xff.
+priv fn trimmed_ascii(mut cx: Rt, v: Val) -> Vec<u8> {
+    let _ = cx.flat(v)
+    let s = cx.sv(v)
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && lre_is_space(s.at(a)) { a += 1 }
+    while b > a && lre_is_space(s.at(b - 1)) { b -= 1 }
+    let out = Vec.with_capacity<u8>(b - a)
+    for i in a..b {
+        let c = s.at(i)
+        out.push(if c < 128 { c.to_u8() } else { 0xff })
+    }
+    out
+}
+
+/// The numeric value of a string; NaN when it is not a number.
+pub fn js_string_to_number(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    let t = trimmed_ascii(mut cx, v)
+    if t.len() == 0 { return mk_int(0) }
+    let (r, end) = js_atof(mut cx, t, 0, 0, ATOD_ACCEPT_BIN_OCT)?
+    if end.to_u64() != t.len() { return mk_f64(0.0 / 0.0) }
+    r
+}
+
+/// A number or a BigInt.
+pub fn js_to_numeric(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    let x = v
+    if x.is_obj() { x = js_to_primitive(mut cx, x, HINT_NUMBER)? }
+    if x.is_bigint() { return x }
+    js_to_number(mut cx, x)?
+}
+pub fn js_to_number(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    let x = v
+    if x.is_number() { return x }
+    if x.is_obj() {
+        x = js_to_primitive(mut cx, x, HINT_NUMBER)?
+        if x.is_number() { return x }
+    }
+    if x == TRUE { return mk_int(1) }
+    if x == FALSE || x.is_null() { return mk_int(0) }
+    if x.is_str() { return js_string_to_number(mut cx, x)? }
+    if x.is_bigint() { fail cx.type_error("cannot convert bigint to number") }
+    if x.is_symbol() { fail cx.type_error("cannot convert symbol to number") }
+    mk_f64(0.0 / 0.0)
+}
+pub fn js_to_float64(mut cx: Rt, v: Val) -> f64 needs { Host } fails { Throw } {
+    if v.is_number() { return v.num() }
+    let x = js_to_number(mut cx, v)?
+    x.num()
+}
+/// Truncated to an integer; NaN and -0 give 0.
+pub fn js_to_integer(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    if v.is_int() { return v }
+    let d = js_to_float64(mut cx, v)?
+    if d != d { return mk_int(0) }
+    mk_num(d.trunc() + 0.0)
+}
+
+/// Modulo 2^32.
+@overflow(wrap)
+pub fn f64_to_int32(d: f64) -> i32 {
+    let u = std.f64.to_bits(d)
+    let e = (u >> 52) & 0x7ff
+    if e <= 1023 + 30 { return d.to_i32() }
+    if e > 1023 + 30 + 53 { return 0 }
+    let v = (u & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+    let s = e.to_i64() - 1023 - 52
+    let r = (if s < 0 { v >> (-s).to_u64() } else if s >= 64 { 0 } else { v << s.to_u64() }).to_u32().to_i32()
+    if (u >> 63) != 0 { -r } else { r }
+}
+/// Modulo 2^64.
+@overflow(wrap)
+pub fn f64_to_int64(d: f64) -> i64 {
+    let u = std.f64.to_bits(d)
+    let e = (u >> 52) & 0x7ff
+    if e <= 1023 + 62 { return d.to_i64() }
+    if e > 1023 + 62 + 53 { return 0 }
+    let v = (u & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+    let s = e - 1023 - 52
+    let r = (if s >= 64 { 0 } else { v << s }).to_i64()
+    if (u >> 63) != 0 { -r } else { r }
+}
+
+pub fn js_to_int32(mut cx: Rt, v: Val) -> i32 needs { Host } fails { Throw } {
+    if v.is_int() { return v.as_int() }
+    f64_to_int32(js_to_float64(mut cx, v)?)
+}
+pub fn js_to_uint32(mut cx: Rt, v: Val) -> u32 needs { Host } fails { Throw } {
+    js_to_int32(mut cx, v)?.to_u32()
+}
+/// Modulo 2^64.
+pub fn js_to_int64(mut cx: Rt, v: Val) -> i64 needs { Host } fails { Throw } {
+    if v.is_int() { return v.as_int().to_i64() }
+    f64_to_int64(js_to_float64(mut cx, v)?)
+}
+/// As `js_to_int64`, and accepts BigInts.
+pub fn js_to_int64_ext(mut cx: Rt, v: Val) -> i64 needs { Host } fails { Throw } {
+    if v.is_bigint() { return js_to_big_int64(mut cx, v)? }
+    js_to_int64(mut cx, v)?
+}
+/// Truncated and limited to the i32 range.
+pub fn js_to_int32_sat(mut cx: Rt, v: Val) -> i32 needs { Host } fails { Throw } {
+    if v.is_int() { return v.as_int() }
+    js_to_float64(mut cx, v)?.to_i32()
+}
+/// `min_offset` is added to values below `min` first.
+pub fn js_to_int32_clamp(mut cx: Rt, v: Val, min: i32, max: i32, min_offset: i32) -> i32 needs { Host } fails { Throw } {
+    let r = js_to_int32_sat(mut cx, v)?.to_i64()
+    if r < min.to_i64() {
+        r += min_offset.to_i64()
+        if r < min.to_i64() { r = min.to_i64() }
+    } else if r > max.to_i64() {
+        r = max.to_i64()
+    }
+    r.to_i32()
+}
+
+pub const JS_TO_INT64_SAT_INF: i32 = 1
+pub const JS_TO_INT64_SAT_NAN: i32 = 2
+/// Truncated and limited to the i64 range.
+pub fn js_to_int64_sat(mut cx: Rt, v: Val) -> i64 needs { Host } fails { Throw } {
+    if v.is_int() { return v.as_int().to_i64() }
+    js_to_float64(mut cx, v)?.to_i64()
+}
+/// As `js_to_int64_sat`, with `JS_TO_INT64_SAT_*` for infinity and NaN, else 0.
+pub fn js_to_int64_sat_f(mut cx: Rt, v: Val) -> (i64, i32) needs { Host } fails { Throw } {
+    let d = js_to_float64(mut cx, v)?
+    if d != d { return (0, JS_TO_INT64_SAT_NAN) }
+    (d.to_i64(), if std.f64.is_finite(d) { 0 } else { JS_TO_INT64_SAT_INF })
+}
+/// `neg_offset` is added to negative values first.
+pub fn js_to_int64_clamp(mut cx: Rt, v: Val, min: i64, max: i64, neg_offset: i64) -> i64 needs { Host } fails { Throw } {
+    let r = js_to_int64_sat(mut cx, v)?
+    if r < 0 { r += neg_offset }
+    if r < min { min } else if r > max { max } else { r }
+}
+pub fn js_to_uint8_clamp(mut cx: Rt, v: Val) -> i32 needs { Host } fails { Throw } {
+    let d = js_to_float64(mut cx, v)?
+    if d != d || d < 0.0 { return 0 }
+    if d > 255.0 { return 255 }
+    std.f64.round_ties_even(d).to_i32()
+}
+
+/// The value as an array length; throws a RangeError when it is not one.
+pub fn js_to_array_length(mut cx: Rt, v: Val, is_array_ctor: bool) -> u32 needs { Host } fails { Throw } {
+    let d: f64 = 0.0
+    if v.is_number() {
+        d = v.num()
+    } else if is_array_ctor || v.is_bool() || v.is_null() {
+        d = js_to_float64(mut cx, v)?
+    } else {
+        // The conversion runs twice, and both results must agree.
+        let len = js_to_uint32(mut cx, v)?
+        d = js_to_float64(mut cx, v)?
+        if d != len.to_f64() { fail cx.range_error("invalid array length") }
+    }
+    if !(d >= 0.0 && d <= 4294967295.0) || d.to_u32().to_f64() != d { fail cx.range_error("invalid array length") }
+    d.to_u32()
+}
+
+pub const MAX_SAFE_INTEGER: i64 = 9007199254740991
+
+pub fn is_safe_integer(d: f64) -> bool {
+    std.f64.is_finite(d) && d.floor() == d && d.abs() <= 9007199254740991.0
+}
+pub fn js_to_index(mut cx: Rt, v: Val) -> u64 needs { Host } fails { Throw } {
+    let r = js_to_int64_sat(mut cx, v)?
+    if r < 0 || r > MAX_SAFE_INTEGER { fail cx.range_error("invalid array index") }
+    r.to_u64()
+}
+/// Limited to 0..MAX_SAFE_INTEGER.
+pub fn js_to_length(mut cx: Rt, v: Val) -> i64 needs { Host } fails { Throw } {
+    js_to_int64_clamp(mut cx, v, 0, MAX_SAFE_INTEGER, 0)?
+}
+/// `obj.length` modulo 2^32.
+pub fn js_get_length32(mut cx: Rt, obj: Val) -> u32 needs { Host } fails { Throw } {
+    let v = js_get_property(mut cx, obj, A_length)?
+    js_to_uint32(mut cx, v)?
+}
+/// `obj.length` as `js_to_length` gives it.
+pub fn js_get_length64(mut cx: Rt, obj: Val) -> i64 needs { Host } fails { Throw } {
+    if cx.class_of(obj) == CL_ARRAY { return array_length(cx, obj.payload()).to_i64() }
+    let v = js_get_property(mut cx, obj, A_length)?
+    js_to_length(mut cx, v)?
+}
+pub fn js_number_is_integer(v: Val) -> bool {
+    if v.is_int() { return true }
+    if !v.is_f64() { return false }
+    let d = v.as_f64()
+    std.f64.is_finite(d) && d.floor() == d
+}
+pub fn js_number_is_negative_or_minus_zero(cx: Rt, v: Val) -> bool {
+    if v.is_int() { return v.as_int() < 0 }
+    if v.is_f64() { return (v.bits >> 63) != 0 }
+    v.is_bigint() && js_bigint_is_neg(cx, v)
+}
+
+/// `d` as a string value: see `js_dtoa`.
+pub fn js_dtoa2(mut cx: Rt, d: f64, radix: i32, n_digits: i32, flags: i32) -> Val {
+    let b = js_dtoa(d, radix, n_digits, flags)
+    cx.str8(std.bytes.Bytes.into_vec(move b))
+}
+
+fn js_to_string_internal(mut cx: Rt, v1: Val, to_property_key: bool) -> Val needs { Host } fails { Throw } {
+    let v = v1
+    if v.is_obj() { v = js_to_primitive(mut cx, v, HINT_STRING)? }
+    if v.is_str() { return cx.flat(v) }
+    if v.is_int() {
+        return js_int_to_str(mut cx, v.as_int())
+    }
+    if v.is_f64() { return js_dtoa2(mut cx, v.as_f64(), 10, 0, JS_DTOA_FORMAT_FREE) }
+    if v.is_undef() { return cx.atom_str(A_undefined) }
+    if v.is_null() { return cx.atom_str(A_null) }
+    if v == TRUE { return cx.atom_str(A_true) }
+    if v == FALSE { return cx.atom_str(A_false) }
+    if v.is_symbol() {
+        if to_property_key { return v }
+        fail cx.type_error("cannot convert symbol to string")
+    }
+    if v.is_bigint() { return js_bigint_to_string(mut cx, v, 10) }
+    cx.str(if v.cell_kind() == CELL_FUNCB { "[function bytecode]" } else { "[unsupported type]" })
+}
+/// A flat string value.
+pub fn js_to_string(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    if v.is_str() { return cx.flat(v) }
+    js_to_string_internal(mut cx, v, false)?
+}
+pub fn js_int_to_str(mut cx: Rt, i: i32) -> Val {
+    if i >= 0 && i < 10 { return cx.str_char(48 + i.to_u32()) }
+    let n = int_digits(i)
+    let d: [u8; 11] = ['-'; 11]
+    put_digits(mut d, 11, i)
+    cx.str_of(d[11 - n..11], false)
+}
+/// The length of `i` in decimal, with its sign.
+fn int_digits(i: i32) -> u64 {
+    let n: u32 = if i < 0 { (0 - i.to_i64()).to_u32() } else { i.to_u32() }
+    let size: u64 = if i < 0 { 2 } else { 1 }
+    while n >= 10 {
+        n = n / 10
+        size += 1
+    }
+    size
+}
+/// Writes the digits of `i` so that they end before position `end`.
+fn put_digits(mut b: [u8], end: u64, i: i32) {
+    let n: u32 = if i < 0 { (0 - i.to_i64()).to_u32() } else { i.to_u32() }
+    let at = end
+    while true {
+        at -= 1
+        b[at] = '0' + (n % 10).to_u8()
+        n = n / 10
+        if n == 0 { break }
+    }
+}
+/// Appends `i` in decimal.
+pub fn StrBuf.put_int(mut s: StrBuf, i: i32) {
+    let d: [u8; 11] = ['-'; 11]
+    put_digits(mut d, 11, i)
+    let from = 11 - int_digits(i)
+    if !s.wide { s.b.push_bytes(d[from..11]) } else { for k in from..11 { s.put16(d[k].to_u32()) } }
+}
+/// `args` go to the method.
+pub fn js_to_locale_string(mut cx: Rt, v: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    if v.is_nullish() { return js_to_string(mut cx, v)? }
+    let f = js_get_property(mut cx, v, A_toLocaleString)?
+    js_call(mut cx, f, v, args)?
+}
+/// A flat string or a symbol.
+pub fn js_to_property_key(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    js_to_string_internal(mut cx, v, true)?
+}
+pub fn js_to_property_key_string(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    js_to_string_internal(mut cx, v, true)?
+}
+pub fn js_to_string_check_object(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    if v.is_nullish() { fail cx.type_error("null or undefined are forbidden") }
+    js_to_string(mut cx, v)?
+}
+
+/// Appends `v` as a JSON string.
+pub fn js_to_quoted_string(mut cx: Rt, mut b: StrBuf, v: Val) needs { Host } fails { Throw } {
+    let x = js_to_string_check_object(mut cx, v)?
+    let n = cx.sv(x).len()
+    b.put16('"')
+    let i: u64 = 0
+    while i < n {
+        js_poll_units(mut cx, mut b)?
+        let c = cx.sv(x).getc(mut i)
+        let q: u32 = match c { 9 => 't', 13 => 'r', 10 => 'n', 8 => 'b', 12 => 'f', 34 | 92 => c, _ => 0 }
+        if q != 0 {
+            b.put16('\\')
+            b.put16(q)
+        } else if c < 32 || (c >= 0xd800 && c < 0xe000) {
+            b.put16('\\')
+            b.put16('u')
+            for k in 0u32..4 { b.put16(BIG_DIGITS[(c >> (12 - 4 * k)) & 15].to_u32()) }
+        } else {
+            b.putc(c)
+        }
+    }
+    b.put16('"')
+}

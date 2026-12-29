@@ -1,0 +1,41 @@
+namespace platform_fake
+
+/// Sets what the user and the system will answer, for tests that run in JavaScript. A field that isn't given stays as it is:
+///
+///     {"files":["/a"],"button":1,"checked":true,"image":{"width":1,"height":1,"rgba":[1,2,3,4]},
+///      "app":["identifier","channel"],"idle":61.5,"mayRecord":true,
+///      "locale":{"languages":["nl-NL"],"locale":"nl_NL","country":"NL"},"online":false,"reducedTransparency":true}
+pub fn choose(d: DesktopMachine, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_field("files")? is .Some(list) {
+        let files = texts(list)?
+        d.dialogs.with { mut s => s.chosen = files.clone() }
+    }
+    if c.opt_field("button")? is .Some(v) { let n = v.as_i64()?; d.dialogs.with { mut s => s.button = n } }
+    if c.opt_field("checked")? is .Some(v) { let on = v.as_bool()?; d.dialogs.with { mut s => s.checked = on } }
+    if c.opt_field("image")? is .Some(i) {
+        let rgba: Vec<u8> = []
+        let rest = i.field("rgba")?
+        while rest.next_elem()? is .Some(b) { rgba.push(b.as_u64()?.to_u8()) }
+        let image = platform.Decoded { rgba, width: i.field("width")?.as_u64()?.to_u32(), height: i.field("height")?.as_u64()?.to_u32() }
+        d.images.with { mut s => s.decoded = image.clone() }
+    }
+    if c.opt_field("app")? is .Some(a) {
+        let parts = texts(a)?
+        if parts.len() == 2 { d.secrets.with { mut s => s.identity = .Some((parts[0].clone(), parts[1].clone())) } }
+    }
+    if c.opt_field("idle")? is .Some(v) { let n = v.as_f64()?; d.power.with { mut s => s.idle = n } }
+    if c.opt_field("locale")? is .Some(l) {
+        let locale = platform.Locale { languages: texts(l.field("languages")?)?, name: l.str_or("locale", "")?, country: l.opt_str("country")? }
+        d.shell.with { mut s => s.locale = locale.clone() }
+    }
+    if c.opt_field("online")? is .Some(v) { let on = v.as_bool()?; d.shell.with { mut s => s.online = .Some(on) } }
+    if c.opt_field("reducedTransparency")? is .Some(v) { let on = v.as_bool()?; d.appearance.with { mut s => s.look.reduce_transparency = on } }
+    if c.opt_field("mayRecord")? is .Some(v) { let on = v.as_bool()?; d.shell.with { mut s => s.may_record = on } }
+}
+
+priv fn texts(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let rest = list
+    while rest.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}

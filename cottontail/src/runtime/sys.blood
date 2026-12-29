@@ -1,0 +1,262 @@
+namespace cottontail
+
+/// The system calls of the runtime.
+pub shareable extern service Sys {
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn stat(@ptr path: [u8], mut st: FileStat) -> i32 fails { std.os.Errno } = "stat"
+    fn lstat(@ptr path: [u8], mut st: FileStat) -> i32 fails { std.os.Errno } = "lstat"
+    fn fstat(fd: i32, mut st: FileStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    /// 0: it failed.
+    fn realpath(@ptr path: [u8], @ptr mut buf: [u8]) -> u64 = "realpath"
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd"
+    fn getpid() -> i32 = "getpid"
+    fn exit(status: i32) = "_exit"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn getdirentries(fd: i32, mut buf: [u8], mut base: std.sys.DirSeek) -> i64 fails { std.os.Errno } = "__getdirentries64"
+    fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    fn kevent(kq: i32, @ptr changes: [Kev], n: i32, @ptr mut events: [Kev], max: i32, timeout: Option<std.os.Timespec>) -> i32 fails { std.os.Errno } = "kevent"
+    fn getentropy(mut buf: [u8]) -> i32 fails { std.os.Errno } = "getentropy"
+    fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe"
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn actions_init(mut a: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_destroy(mut a: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    fn actions_open(mut a: std.sys.SpawnActions, fd: i32, @ptr path: [u8], flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    fn actions_dup(mut a: std.sys.SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_dir(mut a: std.sys.SpawnActions, @ptr path: [u8]) -> i32 = "posix_spawn_file_actions_addchdir_np"
+    fn attrs_init(mut a: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_init"
+    fn attrs_destroy(mut a: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
+    fn attrs_flags(mut a: std.sys.SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attrs_sigdefault(mut a: std.sys.SpawnAttrs, mut set: std.sys.SigSet) -> i32 = "posix_spawnattr_setsigdefault"
+    /// The answer is the error number.
+    fn posix_spawnp(mut pid: std.sys.SpawnPid, @ptr path: [u8], actions: Option<std.sys.SpawnActions>, attrs: Option<std.sys.SpawnAttrs>, @ptr argv: [u64], @ptr vars: [u64]) -> i32 = "posix_spawnp"
+    /// The address of a copy that `free` frees.
+    fn strdup(@ptr s: [u8]) -> u64 = "strdup"
+    fn free(p: u64) = "free"
+    fn executable_path(@ptr mut buf: [u8], mut size: PathSize) -> i32 = "_NSGetExecutablePath"
+    /// The address of C's `environ`.
+    fn environ_at() -> u64 = "_NSGetEnviron"
+    fn strlen(s: u64) -> u64 = "strlen"
+    /// CommonCrypto. 0: it worked.
+    fn pbkdf2(algorithm: u32, password: [u8], salt: [u8], hash: u32, rounds: u32, mut out: [u8]) -> i32 = "CCKeyDerivationPBKDF"
+
+    // Security and CoreFoundation, for RSA. 0: it failed.
+    fn cf_data(allocator: u64, @ptr b: [u8], n: i64) -> u64 = "CFDataCreate"
+    fn cf_length(d: u64) -> i64 = "CFDataGetLength"
+    fn cf_bytes(d: u64) -> u64 = "CFDataGetBytePtr"
+    fn cf_dictionary(allocator: u64, capacity: i64, keys: u64, values: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn cf_set(d: u64, key: u64, value: u64) = "CFDictionarySetValue"
+    fn cf_release(o: u64) = "CFRelease"
+    fn sec_key(data: u64, attributes: u64, error: u64) -> u64 = "SecKeyCreateWithData"
+    fn sec_decrypt(key: u64, algorithm: u64, data: u64, error: u64) -> u64 = "SecKeyCreateDecryptedData"
+
+    // Network.framework, libdispatch and blocks.
+    fn dlsym(handle: i64, @ptr name: [u8]) -> u64 = "dlsym"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn queue(@ptr label: [u8], attr: u64) -> u64 = "dispatch_queue_create"
+    fn data(@ptr b: [u8], n: u64, queue: u64, free: u64) -> u64 = "dispatch_data_create"
+    fn map(data: u64, mut at: Word, mut n: Word) -> u64 = "dispatch_data_create_map"
+    fn data_retain(o: u64) = "dispatch_retain"
+    fn data_release(o: u64) = "dispatch_release"
+    fn endpoint(@ptr host: [u8], @ptr port: [u8]) -> u64 = "nw_endpoint_create_host"
+    fn parameters(tls: u64, tcp: u64) -> u64 = "nw_parameters_create_secure_tcp"
+    fn no_proxy(p: u64, on: bool) = "nw_parameters_set_prefer_no_proxy"
+    fn connection(endpoint: u64, parameters: u64) -> u64 = "nw_connection_create"
+    fn set_queue(c: u64, queue: u64) = "nw_connection_set_queue"
+    fn on_state(c: u64, f: objc.ObjcBlock<fn(i32, u64) -> ()>) = "nw_connection_set_state_changed_handler"
+    fn start(c: u64) = "nw_connection_start"
+    fn cancel(c: u64) = "nw_connection_cancel"
+    fn nw_receive(c: u64, min: u32, max: u32, f: objc.ObjcBlock<fn(u64, u64, bool, u64) -> ()>) = "nw_connection_receive"
+    fn nw_send(c: u64, data: u64, context: u64, complete: bool, f: objc.ObjcBlock<fn(u64) -> ()>) = "nw_connection_send"
+    fn nw_release(o: u64) = "nw_release"
+    fn tls_options() -> u64 = "nw_tls_create_options"
+    fn http_proxy(endpoint: u64, tls: u64) -> u64 = "nw_proxy_config_create_http_connect"
+    fn proxy_login(p: u64, @ptr user: [u8], @ptr password: [u8]) = "nw_proxy_config_set_username_and_password"
+    fn proxy_failover(p: u64, on: bool) = "nw_proxy_config_set_failover_allowed"
+    fn privacy_context(@ptr name: [u8]) -> u64 = "nw_privacy_context_create"
+    fn add_proxy(context: u64, proxy: u64) = "nw_privacy_context_add_proxy"
+    fn set_privacy_context(parameters: u64, context: u64) = "nw_parameters_set_privacy_context"
+    fn error_domain(e: u64) -> i32 = "nw_error_get_error_domain"
+    fn error_code(e: u64) -> i32 = "nw_error_get_error_code"
+    @objc_block("repeatable") fn state_block(f: (i32, u64) -> ()) -> objc.ObjcBlock<fn(i32, u64) -> ()>
+    @objc_block("repeatable") fn receive_block(f: (u64, u64, bool, u64) -> ()) -> objc.ObjcBlock<fn(u64, u64, bool, u64) -> ()>
+    @objc_block("repeatable") fn send_block(f: (u64) -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+}
+@repr(C) @derive(Copy)
+pub struct Word { v: u64 = 0 }
+@repr(C) @derive(Copy)
+pub struct PathSize { n: u32 }
+
+/// `struct stat` of arm64 macOS.
+@repr(C) @derive(Copy)
+pub struct FileStat {
+    dev: i32 = 0
+    mode: u16 = 0
+    nlink: u16 = 0
+    ino: u64 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    rdev: i32 = 0
+    pad: i32 = 0
+    atime: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    mtime: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    ctime: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    birthtime: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 0 }
+    size: i64 = 0
+    blocks: i64 = 0
+    blksize: i32 = 0
+    flags: u32 = 0
+    generation: u32 = 0
+    lspare: i32 = 0
+    qspare: [i64; 2] = [0; 2]
+}
+/// `struct kevent`.
+@repr(C) @derive(Copy)
+pub struct Kev {
+    ident: u64 = 0
+    filter: i16 = 0
+    flags: u16 = 0
+    fflags: u32 = 0
+    data: i64 = 0
+    udata: u64 = 0
+}
+const EVFILT_READ: i16 = -1
+const EVFILT_WRITE: i16 = -2
+const EVFILT_PROC: i16 = -5
+const EVFILT_USER: i16 = -10
+const EV_ADD: u16 = 1
+const EV_DELETE: u16 = 2
+const EV_ONESHOT: u16 = 16
+const EV_CLEAR: u16 = 32
+const NOTE_TRIGGER: u32 = 0x0100_0000
+const NOTE_EXIT: u32 = 0x8000_0000
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_NONBLOCK: i32 = 4
+const O_APPEND: i32 = 8
+const O_CREAT: i32 = 0x200
+const O_TRUNC: i32 = 0x400
+const O_EXCL: i32 = 0x800
+const O_DIRECTORY: i32 = 0x100000
+const O_CLOEXEC: i32 = 0x1000000
+
+const S_IFMT: u16 = 0xf000
+const S_IFDIR: u16 = 0x4000
+const S_IFREG: u16 = 0x8000
+const S_IFLNK: u16 = 0xa000
+
+/// The name upstream gives to an errno: the errors of Zig's standard library.
+fn error_name(code: i32) -> str {
+    match code {
+        1 => "PermissionDenied"
+        2 => "FileNotFound"
+        3 => "ProcessNotFound"
+        5 => "InputOutput"
+        12 => "SystemResources"
+        13 => "AccessDenied"
+        16 => "DeviceBusy"
+        17 => "PathAlreadyExists"
+        18 => "CrossDevice"
+        20 => "NotDir"
+        21 => "IsDir"
+        22 => "InvalidArgument"
+        23 => "SystemFdQuotaExceeded"
+        24 => "ProcessFdQuotaExceeded"
+        26 => "FileBusy"
+        27 => "FileTooBig"
+        28 => "NoSpaceLeft"
+        30 => "ReadOnlyFileSystem"
+        32 => "BrokenPipe"
+        49 => "AddressUnavailable"
+        50 => "NetworkDown"
+        51 => "NetworkUnreachable"
+        53 | 54 => "ConnectionResetByPeer"
+        60 => "Timeout"
+        61 => "ConnectionRefused"
+        62 => "SymLinkLoop"
+        63 => "NameTooLong"
+        64 | 65 => "HostUnreachable"
+        66 => "DirNotEmpty"
+        69 => "DiskQuota"
+        89 => "Canceled"
+        _ => "Unexpected"
+    }
+}
+/// An error as upstream words it: the name, and what it was about.
+fn failed(name: str, about: str) -> engine.JsError {
+    engine.coded(name, if about.is_empty() { name.clone() } else { "$name: $about" })
+}
+fn os_failed(e: std.os.Errno, about: str) -> engine.JsError { failed(error_name(e.code), about) }
+
+/// Text up to the first zero byte.
+fn c_text(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b[0..n])
+}
+fn real_path(path: str) -> Option<str> needs { Sys } {
+    let buf = Vec.filled<u8>(1024, 0)
+    if Sys.realpath(z(path), mut buf) == 0 { return .None }
+    .Some(c_text(buf))
+}
+fn current_dir() -> str needs { Sys } {
+    let buf = Vec.filled<u8>(1024, 0)
+    if Sys.getcwd(mut buf) == 0 { "." } else { c_text(buf) }
+}
+fn executable() -> str needs { Sys } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let size = PathSize { n: 1024 }
+    if Sys.executable_path(mut buf, mut size) != 0 { return "cottontail" }
+    let p = c_text(buf)
+    real_path(p) ?? p
+}
+/// Writes all of `b`, also to a descriptor that another process made non-blocking.
+fn write_all(fd: i32, b: [u8]) needs { Sys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < b.len {
+        let r = try Sys.write(fd, b[at..b.len])
+        match r {
+            .Ok(n) => { at += n.to_u64() }
+            .Err(e) => {
+                if e.code == 35 {
+                    let none: Vec<Kev> = []
+                    let kq = Sys.kqueue()?
+                    let out: Vec<Kev> = [Kev {}]
+                    let _ = try Sys.kevent(kq, [Kev { ident: fd.to_u64(), filter: EVFILT_WRITE, flags: EV_ADD }], 1, mut out, 1, .None)
+                    let _ = none
+                    let _ = try Sys.close(kq)
+                } else if e.code != 4 { fail e }
+            }
+        }
+    }
+}
+/// Up to `n` bytes; none at the end.
+fn read_some(fd: i32, n: u64) -> Vec<u8> needs { Sys } fails { std.os.Errno } {
+    let buf = Vec.filled<u8>(n, 0)
+    loop {
+        let r = try Sys.read(fd, mut buf)
+        match r {
+            .Ok(k) => { buf.truncate(k.to_u64()); return buf }
+            .Err(e) => { if e.code != 4 { fail e } }
+        }
+    }
+}
+
+/// `s` as C wants it, with a zero at the end.
+fn z(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0)
+    b
+}

@@ -1,0 +1,325 @@
+namespace cottontail
+
+// ML-DSA (FIPS 204). Coefficients are 0 to q - 1.
+
+const DQ: u64 = 8380417
+struct Dsa { k: u64, l: u64, eta: u64, tau: u64, beta: u64, g1_bits: u64, g2: u64, omega: u64, hash: u64, w_bits: u64 }
+fn dsa_level(level: i64) -> Dsa fails { engine.JsError } {
+    match level {
+        44 => Dsa { k: 4, l: 4, eta: 2, tau: 39, beta: 78, g1_bits: 17, g2: 95232, omega: 80, hash: 32, w_bits: 6 }
+        65 => Dsa { k: 6, l: 5, eta: 4, tau: 49, beta: 196, g1_bits: 19, g2: 261888, omega: 55, hash: 48, w_bits: 4 }
+        87 => Dsa { k: 8, l: 7, eta: 2, tau: 60, beta: 120, g1_bits: 19, g2: 261888, omega: 75, hash: 64, w_bits: 4 }
+        _ => { fail engine.type_error("unsupported ML-DSA level") }
+    }
+}
+/// `x` modulo q for x below 2^46: 2^23 is 2^13 - 1.
+fn dsa_mod(x: u64) -> u64 {
+    let r = x
+    for _ in 0u64..3 { r = (r >> 23) * 8191 + (r & 8388607) }
+    let more = (r + (1u64 << 32) - DQ) >> 32
+    r - more * DQ
+}
+fn dsa_zetas() -> Vec<u64> {
+    let powers: Vec<u64> = [1]
+    for i in 1u64..256 { powers.push(dsa_mod(powers[i - 1] * 1753)) }
+    let z: Vec<u64> = []
+    for i in 0u64..256 { z.push(powers[bit_reverse(i, 8)]) }
+    z
+}
+fn dsa_ntt(mut f: Vec<u64>, z: Vec<u64>) {
+    let k: u64 = 1
+    let len: u64 = 128
+    while len >= 1 {
+        let at: u64 = 0
+        while at < 256 {
+            for j in at..at + len {
+                let t = dsa_mod(z[k] * f[j + len])
+                f[j + len] = dsa_mod(f[j] + DQ - t)
+                f[j] = dsa_mod(f[j] + t)
+            }
+            k += 1
+            at += 2 * len
+        }
+        len /= 2
+    }
+}
+fn dsa_back(mut f: Vec<u64>, z: Vec<u64>) {
+    let k: u64 = 255
+    let len: u64 = 1
+    while len <= 128 {
+        let at: u64 = 0
+        while at < 256 {
+            for j in at..at + len {
+                let t = f[j]
+                f[j] = dsa_mod(t + f[j + len])
+                // times minus zeta
+                f[j + len] = dsa_mod(z[k] * dsa_mod(f[j + len] + DQ - t))
+            }
+            k -= 1
+            at += 2 * len
+        }
+        len *= 2
+    }
+    for i in 0u64..256 { f[i] = dsa_mod(f[i] * 8347681) }
+}
+fn dsa_mul(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> { let o: Vec<u64> = []; for i in 0u64..256 { o.push(dsa_mod(a[i] * b[i])) }; o }
+fn dsa_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> { let o: Vec<u64> = []; for i in 0u64..256 { o.push(dsa_mod(a[i] + b[i])) }; o }
+fn dsa_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> { let o: Vec<u64> = []; for i in 0u64..256 { o.push(dsa_mod(a[i] + DQ - b[i])) }; o }
+/// Whether every coefficient is nearer to 0 than `limit`, whichever way is shorter. The signs are secret while signing,
+/// so no branch depends on a coefficient.
+fn dsa_fits(f: Vec<u64>, limit: u64) -> bool {
+    let over: u64 = 0
+    for x in f {
+        let above = std.crypto.ct_borrow_u64(DQ / 2, x, (DQ / 2).wrapping_sub(x))
+        let size = std.crypto.ct_select_u64(above, DQ - x, x)
+        over |= std.crypto.ct_borrow_u64(size, limit, size.wrapping_sub(limit)) ^ 1
+    }
+    over == 0
+}
+
+/// The matrix of `rho`, row by row.
+fn dsa_matrix(p: Dsa, rho: [u8]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for r in 0..p.k { for s in 0..p.l {
+        let seed = to_vec(rho)
+        seed.push(s.to_u8())
+        seed.push(r.to_u8())
+        let size: u64 = 1008
+        loop {
+            let b = std.crypto.shake128(seed, size)
+            let f: Vec<u64> = []
+            let at: u64 = 0
+            while at + 3 <= size && f.len() < 256 {
+                let x = b[at].to_u64() | (b[at + 1].to_u64() << 8) | ((b[at + 2].to_u64() & 127) << 16)
+                if x < DQ { f.push(x) }
+                at += 3
+            }
+            if f.len() == 256 { out.push(f); break }
+            size *= 2
+        }
+    } }
+    out
+}
+fn dsa_short(p: Dsa, seed: [u8], n: u64) -> Vec<u64> {
+    let s = to_vec(seed)
+    s.push((n & 255).to_u8())
+    s.push((n >> 8).to_u8())
+    let size: u64 = 544
+    loop {
+        let b = std.crypto.shake256(s, size)
+        let f: Vec<u64> = []
+        for x in b {
+            for half in [x.to_u64() & 15, x.to_u64() >> 4] {
+                if f.len() == 256 { break }
+                if p.eta == 2 && half < 15 { f.push(dsa_mod(DQ + 2 - (half - 5 * ((half * 205) >> 10)))) }
+                if p.eta == 4 && half < 9 { f.push(dsa_mod(DQ + 4 - half)) }
+            }
+        }
+        if f.len() == 256 { return f }
+        size *= 2
+    }
+}
+/// The matrix times a vector, both transformed; the result is not.
+fn dsa_apply(p: Dsa, a: Vec<Vec<u64>>, v: Vec<Vec<u64>>, z: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for r in 0..p.k {
+        let f = Vec.filled<u64>(256, 0)
+        for s in 0..p.l { f = dsa_add(f, dsa_mul(a[r * p.l + s], v[s])) }
+        dsa_back(mut f, z)
+        out.push(f)
+    }
+    out
+}
+
+struct DsaKey { rho: Vec<u8>, key: Vec<u8>, public: Vec<u8>, s1: Vec<Vec<u64>>, s2: Vec<Vec<u64>>, t0: Vec<Vec<u64>> }
+fn dsa_key(p: Dsa, seed: Vec<u8>) -> DsaKey {
+    let z = dsa_zetas()
+    let input = seed.clone()
+    input.push(p.k.to_u8())
+    input.push(p.l.to_u8())
+    let h = std.crypto.shake256(input, 128)
+    let s1: Vec<Vec<u64>> = []
+    let s2: Vec<Vec<u64>> = []
+    for i in 0..p.l { s1.push(dsa_short(p, h[32..96], i)) }
+    for i in 0..p.k { s2.push(dsa_short(p, h[32..96], p.l + i)) }
+    let hat = s1.clone()
+    for i in 0..p.l { dsa_ntt(mut hat[i], z) }
+    let t = dsa_apply(p, dsa_matrix(p, h[0..32]), hat, z)
+    let public = to_vec(h[0..32])
+    let t0: Vec<Vec<u64>> = []
+    for i in 0..p.k {
+        let high: Vec<u64> = []
+        let low: Vec<u64> = []
+        for x in dsa_add(t[i], s2[i]) {
+            let top = (x + 4095) >> 13
+            high.push(top)
+            low.push(dsa_mod(x + DQ - (top << 13)))
+        }
+        pack_bits(mut public, high, 10)
+        t0.push(low)
+    }
+    DsaKey { rho: to_vec(h[0..32]), key: to_vec(h[96..128]), public, s1, s2, t0 }
+}
+/// The high part of `x`, and the low part modulo q.
+fn dsa_split(p: Dsa, x: u64) -> (u64, u64) {
+    let h = (x + 127) >> 7
+    if p.g2 == 261888 { h = ((h * 1025 + (1u64 << 21)) >> 22) & 15 }
+    else { h = (h * 11275 + (1u64 << 23)) >> 24; h = h * (1 - (h + 20) / 64) }
+    (h, dsa_mod(x + DQ - h * 2 * p.g2))
+}
+fn dsa_challenge(p: Dsa, seed: [u8]) -> Vec<u64> {
+    let b = std.crypto.shake256(seed, 1024)
+    let c = Vec.filled<u64>(256, 0)
+    let at: u64 = 8
+    for i in 256 - p.tau..256 {
+        while b[at].to_u64() > i { at += 1 }
+        let j = b[at].to_u64()
+        at += 1
+        let bit = i + p.tau - 256
+        c[i] = c[j]
+        c[j] = if (b[bit / 8].to_u64() >> (bit % 8)) & 1 == 1 { DQ - 1 } else { 1 }
+    }
+    c
+}
+/// The hash of the message with its context, bound to the public key.
+fn dsa_message(public: Vec<u8>, data: Vec<u8>, context: Vec<u8>) -> Vec<u8> {
+    let b = std.crypto.shake256(public, 64)
+    b.push(0)
+    b.push(context.len().to_u8())
+    b.append_copy(context)
+    b.append_copy(data)
+    std.crypto.shake256(b, 64)
+}
+
+fn mldsa_public(level: i64, seed: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    let p = dsa_level(level)?
+    if seed.len() != 32 { fail plain_error("ML-DSA seed must be 32 bytes") }
+    dsa_key(p, seed).public
+}
+fn mldsa_sign(level: i64, seed: Vec<u8>, data: Vec<u8>, context: Vec<u8>) -> Vec<u8> needs { Sys } fails { engine.JsError } {
+    let p = dsa_level(level)?
+    if seed.len() != 32 { fail plain_error("ML-DSA seed must be 32 bytes") }
+    if context.len() > 255 { fail plain_error("ML-DSA context must be at most 255 bytes") }
+    let z = dsa_zetas()
+    let k = dsa_key(p, seed)
+    let a = dsa_matrix(p, k.rho)
+    let mu = dsa_message(k.public, data, context)
+    let input = k.key.clone()
+    input.append_copy(random_bytes(32)?)
+    input.append_copy(mu)
+    let mask_seed = std.crypto.shake256(input, 64)
+    for i in 0..p.l { dsa_ntt(mut k.s1[i], z) }
+    for i in 0..p.k { dsa_ntt(mut k.s2[i], z); dsa_ntt(mut k.t0[i], z) }
+    let g1 = 1u64 << p.g1_bits
+    let round: u64 = 0
+    loop {
+        let y: Vec<Vec<u64>> = []
+        for i in 0..p.l {
+            let s = mask_seed.clone()
+            let n = round * p.l + i
+            s.push((n & 255).to_u8())
+            s.push((n >> 8).to_u8())
+            let f: Vec<u64> = []
+            for x in unpack_bits(std.crypto.shake256(s, 32 * (p.g1_bits + 1)), p.g1_bits + 1) { f.push(dsa_mod(g1 + DQ - x)) }
+            y.push(f)
+        }
+        round += 1
+        let hat = y.clone()
+        for i in 0..p.l { dsa_ntt(mut hat[i], z) }
+        let w = dsa_apply(p, a, hat, z)
+        let to_hash = mu.clone()
+        for i in 0..p.k {
+            let high: Vec<u64> = []
+            for x in w[i] { high.push(dsa_split(p, x).0) }
+            pack_bits(mut to_hash, high, p.w_bits)
+        }
+        let out = std.crypto.shake256(to_hash, p.hash)
+        let c = dsa_challenge(p, out)
+        dsa_ntt(mut c, z)
+        let good = true
+        for i in 0..p.l {
+            let cs = dsa_mul(c, k.s1[i])
+            dsa_back(mut cs, z)
+            let r = dsa_add(y[i], cs)
+            if !dsa_fits(r, g1 - p.beta) { good = false; break }
+            let packed: Vec<u64> = []
+            for x in r { packed.push(dsa_mod(g1 + DQ - x)) }
+            pack_bits(mut out, packed, p.g1_bits + 1)
+        }
+        if !good { continue }
+        let hints: Vec<u8> = []
+        let ends: Vec<u8> = []
+        for i in 0..p.k {
+            let cs = dsa_mul(c, k.s2[i])
+            dsa_back(mut cs, z)
+            let r = dsa_sub(w[i], cs)
+            let ct = dsa_mul(c, k.t0[i])
+            dsa_back(mut ct, z)
+            let low: Vec<u64> = []
+            for x in r { low.push(dsa_split(p, x).1) }
+            if !dsa_fits(low, p.g2 - p.beta) || !dsa_fits(ct, p.g2) { good = false; break }
+            for j in 0u64..256 { if dsa_split(p, r[j]).0 != dsa_split(p, dsa_mod(r[j] + ct[j])).0 { hints.push(j.to_u8()) } }
+            if hints.len() > p.omega { good = false; break }
+            ends.push(hints.len().to_u8())
+        }
+        if !good { continue }
+        while hints.len() < p.omega { hints.push(0) }
+        out.append_copy(hints)
+        out.append_copy(ends)
+        return out
+    }
+}
+fn mldsa_verify(level: i64, public: Vec<u8>, sig: Vec<u8>, data: Vec<u8>, context: Vec<u8>) -> bool fails { engine.JsError } {
+    let p = dsa_level(level)?
+    let z_size = 32 * (p.g1_bits + 1)
+    if public.len() != 32 + 320 * p.k || sig.len() != p.hash + z_size * p.l + p.omega + p.k || context.len() > 255 { return false }
+    let z = dsa_zetas()
+    let g1 = 1u64 << p.g1_bits
+    let v: Vec<Vec<u64>> = []
+    for i in 0..p.l {
+        let at = p.hash + z_size * i
+        let f: Vec<u64> = []
+        for x in unpack_bits(sig[at..at + z_size], p.g1_bits + 1) { f.push(dsa_mod(g1 + DQ - x)) }
+        if !dsa_fits(f, g1 - p.beta) { return false }
+        dsa_ntt(mut f, z)
+        v.push(f)
+    }
+    // Hints: the places in rising order for each row, then zeros.
+    let at = p.hash + z_size * p.l
+    let h: Vec<Vec<u64>> = []
+    let from: u64 = 0
+    for i in 0..p.k {
+        let end = sig[at + p.omega + i].to_u64()
+        if end < from || end > p.omega { return false }
+        let row = Vec.filled<u64>(256, 0)
+        for j in from..end {
+            if j > from && sig[at + j] <= sig[at + j - 1] { return false }
+            row[sig[at + j].to_u64()] = 1
+        }
+        h.push(row)
+        from = end
+    }
+    for j in from..p.omega { if sig[at + j] != 0 { return false } }
+
+    let c = dsa_challenge(p, sig[0..p.hash])
+    dsa_ntt(mut c, z)
+    let a = dsa_matrix(p, public[0..32])
+    let to_hash = dsa_message(public, data, context)
+    let top: u64 = if p.w_bits == 6 { 44 } else { 16 }
+    for r in 0..p.k {
+        let f = Vec.filled<u64>(256, 0)
+        for s in 0..p.l { f = dsa_add(f, dsa_mul(a[r * p.l + s], v[s])) }
+        let t: Vec<u64> = []
+        for x in unpack_bits(public[32 + 320 * r..32 + 320 * (r + 1)], 10) { t.push(x << 13) }
+        dsa_ntt(mut t, z)
+        f = dsa_sub(f, dsa_mul(c, t))
+        dsa_back(mut f, z)
+        let high: Vec<u64> = []
+        for j in 0u64..256 {
+            let (hi, lo) = dsa_split(p, f[j])
+            high.push(if h[r][j] == 0 { hi } else if lo > 0 && lo <= DQ / 2 { (hi + 1) % top } else { (hi + top - 1) % top })
+        }
+        pack_bits(mut to_hash, high, p.w_bits)
+    }
+    std.crypto.ct_eq(std.crypto.shake256(to_hash, p.hash), sig[0..p.hash])
+}

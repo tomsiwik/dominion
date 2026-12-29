@@ -1,0 +1,93 @@
+/// Floats: where they go, and what room they leave beside them. One list at a time, of the block formatting context being laid out.
+namespace ui_view
+
+/// A float's margin box, from the border box of the node that starts the formatting context.
+@derive(Copy)
+struct Float { left: bool, x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// What is left between l and r beside floats, from y0 on, or anywhere down to y1.
+fn Tree.room(t: Tree, y0: f64, y1: f64, l: f64, r: f64) -> (f64, f64) {
+    let (a, b) = (l, r)
+    for f in t.floats {
+        if f.y1 <= y0 || f.y0 > y0 && f.y0 >= y1 || f.x1 <= f.x0 { continue }
+        if f.left { a = at_least(a, f.x1) } else { b = std.f64.min(b, f.x0) }
+    }
+    (a, b)
+}
+
+/// Where the next float below y ends.
+fn Tree.next_end(t: Tree, y: f64) -> f64 {
+    let end = std.f64.INFINITY
+    for f in t.floats { if f.y1 > y { end = std.f64.min(end, f.y1) } }
+    if end == std.f64.INFINITY { y } else { end }
+}
+
+/// The bottom of the floats that `clear` names.
+fn Tree.cleared(t: Tree, clear: u8) -> f64 {
+    let end = std.f64.NEG_INFINITY
+    for f in t.floats { if clear & (if f.left { 1u8 } else { 2u8 }) != 0u8 { end = at_least(end, f.y1) } }
+    end
+}
+
+/// Lays out float k of container n, and returns its width with margins.
+fn size_float(mut t: Tree, ss: Vec<Style>, k: u64, iw: f64, ih: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, k)
+    let m = s.mar(1, iw) + s.mar(3, iw)
+    let w = used_w(mut t, ss, k, iw, ih, at_least(iw - m, 0.0), true)
+    lay(mut t, ss, k, w, NAN, iw, ih)
+    w + m
+}
+
+/// Puts float k of container n at y or below, as far to its side as it goes.
+fn put_float(mut t: Tree, ss: Vec<Style>, n: u64, k: u64, y: f64, e: Edge, iw: f64, ih: f64) needs { Native } {
+    let wide = size_float(mut t, ss, k, iw, ih)
+    let s: view Style = style_of(t, ss, k)
+    let (ox, oy) = (t.at_x, t.at_y)
+    let (l, r) = (ox + e.l, ox + e.l + iw)
+    let top = at_least(oy + y, t.cleared(s.clear))
+    // Not above one that came before it.
+    for f in t.floats { top = at_least(top, f.y0) }
+    let (a, b) = t.room(top, top, l, r)
+    while wide > b - a + 0.01 && (a > l || b < r) {
+        top = t.next_end(top)
+        let (c, d) = t.room(top, top, l, r)
+        a = c
+        b = d
+    }
+    let x = if s.float == 1u8 { a } else { b - wide }
+    t.floats.push(Float { left: s.float == 1u8, x0: x, y0: top, x1: x + wide, y1: top + t.nodes[k].h + s.mar(0, iw) + s.mar(2, iw) })
+    place(mut t, ss, k, n, x + s.mar(3, iw) - ox, top + s.mar(0, iw) - oy, iw, ih)
+}
+
+/// What a node's layout depends on: the floats that reach below its top, as it sees them.
+fn Tree.beside(t: Tree) -> u64 {
+    let h: u64 = 0
+    for f in t.floats {
+        if f.y1 <= t.at_y { continue }
+        h = mix(h, if f.left { 1 } else { 2 })
+        for v in [f.x0 - t.at_x, f.y0 - t.at_y, f.x1 - t.at_x, f.y1 - t.at_y] { h = mix(h, v.to_bits()) }
+    }
+    h
+}
+
+/// The margin above block k, together with those of its first blocks that touch it. A guess: `lay_block` checks it.
+fn margin_ahead(mut t: Tree, ss: Vec<Style>, k: u64, cw: f64) -> Margin needs { Native } {
+    let m = Margin.of(style_of(t, ss, k).mar(0, cw))
+    let at = k
+    loop {
+        if isolates(t, ss, at) || replaced(t.nodes[at].kind) || own_edge(t, ss, at, cw).t != 0.0 { return m }
+        prepare(mut t, ss, at)
+        let next: Option<u64> = .None
+        for f in t.nodes[at].flow {
+            if f.to > f.from { return m }
+            let c: view Style = style_of(t, ss, f.block.to_u64())
+            if c.is_abs() || c.float != 0u8 { continue }
+            if c.clear != 0u8 { return m }
+            next = .Some(f.block.to_u64())
+            break
+        }
+        let .Some(c) = next else { return m }
+        m = m.with(Margin.of(style_of(t, ss, c).mar(0, cw)))
+        at = c
+    }
+}

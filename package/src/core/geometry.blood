@@ -1,0 +1,51 @@
+/// Display geometry, after Electrobun's display_geometry.zig (MIT). Displays use global points from the top left of the
+/// primary one. Backing pixels are local to one display.
+namespace core
+
+pub fn sound(r: platform.Rect) -> bool {
+    r.width > 0.0 && r.height > 0.0 && std.f64.is_finite(r.x) && std.f64.is_finite(r.y)
+        && std.f64.is_finite(r.x + r.width) && std.f64.is_finite(r.y + r.height) && std.f64.is_finite(r.width * r.height)
+}
+
+pub fn usable(m: platform.Display) -> bool { sound(m.bounds) && m.scaleFactor > 0.0 && std.f64.is_finite(m.scaleFactor) }
+
+pub fn to_physical(m: platform.Display, r: platform.Rect) -> Option<platform.Rect> {
+    if !usable(m) || !sound(r) { return .None }
+    let s = m.scaleFactor
+    let p = platform.Rect { x: (r.x - m.bounds.x) * s, y: (r.y - m.bounds.y) * s, width: r.width * s, height: r.height * s }
+    if sound(p) { .Some(p) } else { .None }
+}
+
+pub fn to_logical(m: platform.Display, p: platform.Rect) -> Option<platform.Rect> {
+    if !usable(m) || !sound(p) { return .None }
+    let s = m.scaleFactor
+    let r = platform.Rect { x: m.bounds.x + p.x / s, y: m.bounds.y + p.y / s, width: p.width / s, height: p.height / s }
+    if sound(r) { .Some(r) } else { .None }
+}
+
+/// The display with the most overlap, otherwise the nearest. A tie goes to the primary one, then to the first.
+pub fn best_display(all: [platform.Display], r: platform.Rect) -> Option<u64> {
+    if !sound(r) { return .None }
+    let best: Option<u64> = .None
+    let best_area = 0.0f64
+    let best_gap = 0.0f64
+    for i in 0..all.len {
+        let m = all[i]
+        if !usable(m) { continue }
+        let b = m.bounds
+        // A negative overlap is the distance on that axis.
+        let dx = std.f64.min(r.x + r.width, b.x + b.width) - std.f64.max(r.x, b.x)
+        let dy = std.f64.min(r.y + r.height, b.y + b.height) - std.f64.max(r.y, b.y)
+        let area = std.f64.max(dx, 0.0) * std.f64.max(dy, 0.0)
+        // Squared, since only the order matters.
+        let gx = std.f64.max(0.0 - dx, 0.0)
+        let gy = std.f64.max(0.0 - dy, 0.0)
+        let gap = if area > 0.0 { 0.0 } else { gx * gx + gy * gy }
+        let better = match best {
+            .None => true
+            .Some(j) => area > best_area || area == best_area && (gap < best_gap || gap == best_gap && m.isPrimary && !all[j].isPrimary)
+        }
+        if better { best = .Some(i); best_area = area; best_gap = gap }
+    }
+    best
+}

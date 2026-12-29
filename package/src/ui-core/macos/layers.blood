@@ -1,0 +1,542 @@
+/// The layers of a page, from the commands of paint.blood. Main thread only.
+namespace ui_mac
+
+pub extern service Ca {
+    @objc_class("CALayer") fn layer_class() -> platform_mac.Class
+    @objc_class("CATransformLayer") fn deep_class() -> platform_mac.Class
+    @objc_class("CAReplicatorLayer") fn many_class() -> platform_mac.Class
+    @objc_class("CATransaction") fn transaction() -> platform_mac.Class
+    @objc("begin") fn begin(c: platform_mac.Class)
+    @objc("commit") fn commit(c: platform_mac.Class)
+    @objc("flush") fn flush(c: platform_mac.Class)
+    @objc("setDisableActions:") fn still(c: platform_mac.Class, on: bool)
+    @objc("layer") fn layer(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setGeometryFlipped:") fn flipped(l: platform_mac.Id, on: bool)
+    @objc("setMasksToBounds:") fn clips(l: platform_mac.Id, on: bool)
+    @objc("masksToBounds") fn is_clipping(l: platform_mac.Id) -> bool
+    @objc("setDelegate:") fn delegate(l: platform_mac.Id, d: Option<platform_mac.Id>)
+    @objc("delegate") fn delegate_of(l: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setContentsFormat:") fn format(l: platform_mac.Id, f: platform_mac.Id)
+    @objc("removeFromSuperlayer") fn remove(l: platform_mac.Id)
+    @objc("addSublayer:") fn add(l: platform_mac.Id, kid: platform_mac.Id)
+    @objc("setSublayers:") fn set_kids(l: platform_mac.Id, kids: Option<platform_mac.Id>)
+    @objc("sublayers") fn kids(l: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("bounds") fn bounds(l: platform_mac.Id) -> objc.CgRect
+    @objc("setBounds:") fn set_bounds(l: platform_mac.Id, move r: objc.CgRect)
+    @objc("setFrame:") fn set_frame(l: platform_mac.Id, move r: objc.CgRect)
+    @objc("position") fn position(l: platform_mac.Id) -> objc.CgPoint
+    @objc("setPosition:") fn set_position(l: platform_mac.Id, move p: objc.CgPoint)
+    @objc("anchorPoint") fn anchor(l: platform_mac.Id) -> objc.CgPoint
+    @objc("setAnchorPoint:") fn set_anchor(l: platform_mac.Id, move p: objc.CgPoint)
+    @objc("setTransform:") fn transform(l: platform_mac.Id, move m: Matrix)
+    @objc("setDoubleSided:") fn two_sided(l: platform_mac.Id, on: bool)
+    @objc("setNeedsDisplay") fn dirty(l: platform_mac.Id)
+    @objc("setOpacity:") fn opacity(l: platform_mac.Id, a: f32)
+    @objc("setBackgroundColor:") fn background(l: platform_mac.Id, c: Option<platform_mac.Id>)
+    @objc("setCornerRadius:") fn radius(l: platform_mac.Id, r: f64)
+    @objc("setMaskedCorners:") fn corners(l: platform_mac.Id, m: u64)
+    @objc("setBorderWidth:") fn border(l: platform_mac.Id, w: f64)
+    @objc("setBorderColor:") fn border_color(l: platform_mac.Id, c: Option<platform_mac.Id>)
+    @objc("setShadowPath:") fn shadow_path(l: platform_mac.Id, p: Option<platform_mac.Id>)
+    @objc("setShadowOffset:") fn shadow_offset(l: platform_mac.Id, move z: objc.CgSize)
+    @objc("setShadowRadius:") fn shadow_radius(l: platform_mac.Id, r: f64)
+    @objc("setShadowColor:") fn shadow_color(l: platform_mac.Id, c: Option<platform_mac.Id>)
+    @objc("setShadowOpacity:") fn shadow_opacity(l: platform_mac.Id, a: f32)
+    @objc("setFilters:") fn filters(l: platform_mac.Id, f: platform_mac.Id)
+    @objc("setCompositingFilter:") fn blend(l: platform_mac.Id, f: Option<platform_mac.Id>)
+    @objc("mask") fn mask(l: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setMask:") fn set_mask(l: platform_mac.Id, m: Option<platform_mac.Id>)
+    @objc("contents") fn contents(l: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setContents:") fn set_contents(l: platform_mac.Id, c: Option<platform_mac.Id>)
+    @objc("setContentsScale:") fn contents_scale(l: platform_mac.Id, k: f64)
+    @objc("setContentsCenter:") fn contents_center(l: platform_mac.Id, move r: objc.CgRect)
+    @objc("setContentsGravity:") fn gravity(l: platform_mac.Id, g: platform_mac.Id)
+    @objc("setInstanceCount:") fn instances(l: platform_mac.Id, n: i64)
+    @objc("setInstanceTransform:") fn instance_transform(l: platform_mac.Id, move m: Matrix)
+    @objc("isKindOfClass:") fn is_kind(o: platform_mac.Id, c: platform_mac.Class) -> bool
+    @objc("filterWithType:") fn filter(c: platform_mac.Class, kind: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setValue:forKey:") fn set_value(o: platform_mac.Id, v: platform_mac.Id, key: platform_mac.Id)
+    @objc_class("NSValue") fn value_class() -> platform_mac.Class
+    @objc("valueWithBytes:objCType:") fn value(c: platform_mac.Class, @ptr bytes: [f32], kind: std.ffi.CStr) -> platform_mac.Id
+    @objc("valueWithCATransform3D:") fn matrix_value(c: platform_mac.Class, move m: Matrix) -> platform_mac.Id
+    @objc_class("CAKeyframeAnimation") fn frames_class() -> platform_mac.Class
+    @objc_class("CABasicAnimation") fn basic_class() -> platform_mac.Class
+    @objc("animationWithKeyPath:") fn animation(c: platform_mac.Class, path: platform_mac.Id) -> platform_mac.Id
+    @objc("setKeyTimes:") fn key_times(a: platform_mac.Id, t: platform_mac.Id)
+    @objc("setValues:") fn values(a: platform_mac.Id, v: platform_mac.Id)
+    @objc("setFromValue:") fn from_value(a: platform_mac.Id, v: platform_mac.Id)
+    @objc("setToValue:") fn to_value(a: platform_mac.Id, v: platform_mac.Id)
+    @objc("setDuration:") fn duration(a: platform_mac.Id, t: f64)
+    @objc("setBeginTime:") fn begin_time(a: platform_mac.Id, t: f64)
+    @objc("setRepeatCount:") fn repeats(a: platform_mac.Id, n: f32)
+    @objc("setAutoreverses:") fn reverses(a: platform_mac.Id, on: bool)
+    @objc("setFillMode:") fn fill_mode(a: platform_mac.Id, m: platform_mac.Id)
+    @objc("setRemovedOnCompletion:") fn removed(a: platform_mac.Id, on: bool)
+    @objc("convertTime:fromLayer:") fn time_in(l: platform_mac.Id, t: f64, from: Option<platform_mac.Id>) -> f64
+    @objc("addAnimation:forKey:") fn animate(l: platform_mac.Id, a: platform_mac.Id, key: platform_mac.Id)
+    @objc("removeAnimationForKey:") fn stop(l: platform_mac.Id, key: platform_mac.Id)
+    fn now() -> f64 = "CACurrentMediaTime"
+    @objc("dataWithBytes:length:") fn numbers(c: platform_mac.Class, @ptr p: [f64], n: u64) -> platform_mac.Id
+    @objc("dataWithBytes:length:") fn bytes(c: platform_mac.Class, @ptr p: [u8], n: u64) -> platform_mac.Id
+    @objc("getBytes:length:") fn read_numbers(d: platform_mac.Id, @ptr mut out: [f64], n: u64)
+}
+pub extern service Gfx { @indirect fn attach(f: u64, canvas: u32, layer: Option<platform_mac.Id>) }
+
+/// CATransform3D, by rows.
+@derive(Copy) @repr(C) pub struct Matrix {
+    m11: f64, m12: f64, m13: f64, m14: f64
+    m21: f64, m22: f64, m23: f64, m24: f64
+    m31: f64, m32: f64, m33: f64, m34: f64
+    m41: f64, m42: f64, m43: f64, m44: f64
+}
+fn matrix(m: [f64]) -> Matrix {
+    Matrix {
+        m11: m[0], m12: m[1], m13: m[2], m14: m[3], m21: m[4], m22: m[5], m23: m[6], m24: m[7]
+        m31: m[8], m32: m[9], m33: m[10], m34: m[11], m41: m[12], m42: m[13], m43: m[14], m44: m[15]
+    }
+}
+fn scaled(k: f64) -> Matrix { matrix([k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]) }
+fn shifted(x: f64, y: f64) -> Matrix { matrix([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, 0.0, 1.0]) }
+fn box(x: f64, y: f64, w: f64, h: f64) -> objc.CgRect { objc.CgRect.new(x, y, w, h) }
+
+/// The services of a commit, for callbacks and layers to provide together.
+pub bundle Drawing = { platform_mac.Rt, Assoc, Ns, Ct, Cg, Img, TextView, TextDraw, Ca, Gfx }
+
+priv fn number_data(p: [f64]) -> platform_mac.Id needs { Ca, Img } { Ca.numbers(Img.data_class(), p, p.len() * 8) }
+priv fn byte_data(p: [u8]) -> platform_mac.Id needs { Ca, Img } { Ca.bytes(Img.data_class(), p, p.len()) }
+
+/// Draws a layer from the program that its delegate has.
+fn ink_draw(ink: platform_mac.Id, c: platform_mac.Id) needs { Drawing, std.Unsafe } {
+    let .Some(r) = rig() else { return }
+    let .Some(program) = attached(ink, c"dm_program") else { return }
+    let p: Vec<f64> = Vec.filled(Img.length(program) / 8, 0.0)
+    let n = p.len()
+    if n == 0 { return }
+    Ca.read_numbers(program, mut p.view_of_mut(), n * 8)
+    let text: Vec<u8> = []
+    if attached(ink, c"dm_text") is .Some(t) {
+        let len = Img.length(t)
+        text = Vec.filled(len, 0)
+        if len > 0 { Img.bytes(t, mut text.view_of_mut(), len) }
+    }
+    // CoreAnimation has already turned the y axis down, as the layers have it.
+    draw(c, Pens { fonts: r.fonts, pictures: r.pictures }, p.view_of(), text.view_of())
+}
+
+priv fn set_program(l: platform_mac.Id, still: platform_mac.Id, scale: f64, program: [f64], text: Option<platform_mac.Id>) needs { Drawing, Classes, std.Unsafe } {
+    Ca.contents_scale(l, scale)
+    Ca.contents_center(l, box(0.0, 0.0, 1.0, 1.0))
+    Ca.set_kids(l, .None)
+    let ink = if plain(l, still) {
+        let i = Ns.autorelease(platform_mac.Rt.new_of(ink_class()))
+        attach(l, c"dm_ink", .Some(i)) // a layer doesn't keep its delegate
+        Ca.delegate(l, .Some(i))
+        i
+    } else { Ca.delegate_of(l) ?? still }
+    attach(ink, c"dm_program", .Some(number_data(program)))
+    attach(ink, c"dm_text", text)
+    Ca.dirty(l)
+}
+/// Whether a layer has no program.
+priv fn plain(l: platform_mac.Id, still: platform_mac.Id) -> bool needs { Ca, Img } { match Ca.delegate_of(l) { .Some(d) => Img.same(d, still), .None => true } }
+
+/// Takes away what set_program or set_picture gave a layer.
+priv fn clear(l: platform_mac.Id, still: platform_mac.Id) needs { Drawing } {
+    if plain(l, still) && Ca.contents(l) is .None && Ca.kids(l) is .None { return }
+    Ca.delegate(l, .Some(still))
+    attach(l, c"dm_ink", .None)
+    Ca.set_contents(l, .None)
+    Ca.contents_center(l, box(0.0, 0.0, 1.0, 1.0))
+    Ca.set_kids(l, .None)
+}
+
+/// Part of what a program draws, with sx by sy pixels per point. Equal small ones are drawn once: a row of cards has the same shadow.
+priv fn drawn(r: Rig, program: [f64], text: [u8], part: objc.CgRect, sx: f64, sy: f64) -> Option<platform_mac.Id> needs { Drawing, std.Unsafe } {
+    let key = ns_array()
+    Ns.add(key, number_data(program))
+    Ns.add(key, byte_data(text))
+    for x in [part.origin.x, part.origin.y, part.size.width, part.size.height, sx, sy] { Ns.add(key, ns_num(x)) }
+    if Ns.at(r.drawn, key) is .Some(known) { return .Some(known) }
+    let w = std.f64.max(1.0, std.f64.round(part.size.width * sx))
+    let h = std.f64.max(1.0, std.f64.round(part.size.height * sy))
+    let .Some(c) = cg_bitmap(w.to_u64(), h.to_u64()) else { return .None }
+    Cg.scale(c, w / part.size.width, -(h / part.size.height))
+    Cg.translate(c, -part.origin.x, -part.origin.y)
+    draw(c, Pens { fonts: r.fonts, pictures: r.pictures }, program, text)
+    let img = Cg.image_of(c)
+    Ct.release(c)
+    let .Some(i) = img else { return .None }
+    Img.keep(r.drawn, i, key, w.to_u64() * h.to_u64() * 4)
+    .Some(Ns.autorelease(i))
+}
+priv fn piece(up: platform_mac.Id, still: platform_mac.Id, frame: objc.CgRect, contents: Option<platform_mac.Id>) needs { Ca } {
+    let l = Ca.layer(Ca.layer_class())
+    Ca.delegate(l, .Some(still))
+    Ca.set_frame(l, frame)
+    Ca.set_contents(l, contents)
+    Ca.add(up, l)
+}
+
+/// What a program draws, with far fewer pixels than the layer covers. a: kind a b c d scale fine from len n program[n]. fine is the
+/// screen's scale. Edges are top, right, bottom, left.
+/// kind 0  smooth: `scale` pixels a point will do, stretched. a b c d are the edges a background repeats under, such as a border: those
+///         get strips of their own.
+/// kind 1  the same all along between the edges a b c d, so only the edges are drawn, for a box with one point between them, and the
+///         rest is stretched. Edges of -1 leave an axis as it is.
+/// kind 2  tiles of c by d, one of them at a b
+priv fn set_picture(r: Rig, l: platform_mac.Id, a: [f64], text: [u8]) needs { Drawing, std.Unsafe } {
+    clear(l, r.still)
+    let scale = a[5]
+    let fine = a[6]
+    let p = a[10..10 + a[9].to_u64()]
+    let (from, to) = span_of(text, a[7], a[8]) ?? (0, 0)
+    let t = text[from..to]
+    let z = Ca.bounds(l).size
+    let w = z.width
+    let h = z.height
+    let top = a[1]
+    let right = a[2]
+    let bottom = a[3]
+    let left = a[4]
+    if a[0] == 0.0 {
+        if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 { Ca.set_contents(l, drawn(r, p, t, box(0.0, 0.0, w, h), scale, scale)); return }
+        let mid = box(left, top, w - left - right, h - top - bottom)
+        piece(l, r.still, mid, drawn(r, p, t, mid, scale, scale))
+        let strips = [box(0.0, 0.0, w, top), box(0.0, h - bottom, w, bottom), box(0.0, top, left, mid.size.height), box(w - right, top, right, mid.size.height)]
+        for i in 0..4 {
+            let s = strips[i]
+            if s.size.width > 0.0 && s.size.height > 0.0 { piece(l, r.still, s, drawn(r, p, t, s, if i < 2 { scale } else { fine }, if i < 2 { fine } else { scale })) }
+        }
+    } else if a[0] == 1.0 {
+        let x = left >= 0.0
+        let y = top >= 0.0
+        let pw = if x { left + right + 1.0 } else { w }
+        let ph = if y { top + bottom + 1.0 } else { h }
+        Ca.set_contents(l, drawn(r, p, t, box(0.0, 0.0, pw, ph), scale, scale))
+        Ca.contents_scale(l, scale)
+        Ca.contents_center(l, box(if x { left / pw } else { 0.0 }, if y { top / ph } else { 0.0 }, if x { 1.0 / pw } else { 1.0 }, if y { 1.0 / ph } else { 1.0 }))
+    } else {
+        let tw = a[3]
+        let th = a[4]
+        let row = Ca.layer(Ca.many_class())
+        let all = Ca.layer(Ca.many_class())
+        Ca.delegate(row, .Some(r.still))
+        Ca.delegate(all, .Some(r.still))
+        piece(row, r.still, box(a[1], a[2], tw, th), drawn(r, p, t, box(0.0, 0.0, tw, th), fine, fine))
+        Ca.instances(row, std.f64.ceil((w - a[1]) / tw).to_i64())
+        Ca.instance_transform(row, shifted(tw, 0.0))
+        Ca.instances(all, std.f64.ceil((h - a[2]) / th).to_i64())
+        Ca.instance_transform(all, shifted(0.0, th))
+        Ca.add(all, row)
+        Ca.add(l, all)
+        Ca.clips(l, true)
+    }
+}
+
+/// CSS blend modes by their index in paint.blood.
+priv fn blend_name(i: u64) -> Option<str> {
+    let names = ["", "multiplyBlendMode", "screenBlendMode", "overlayBlendMode", "darkenBlendMode", "lightenBlendMode", "colorDodgeBlendMode", "colorBurnBlendMode",
+        "hardLightBlendMode", "softLightBlendMode", "differenceBlendMode", "exclusionBlendMode", "hueBlendMode", "saturationBlendMode", "colorBlendMode", "luminosityBlendMode", "plusL"]
+    if i == 0 || i >= names.len() { .None } else { .Some(names[i].clone()) }
+}
+
+/// Filters and backdrops need CAFilter and CABackdropLayer, which WebKit uses too but which aren't public: the public way, Core Image
+/// filters on layers, moves the whole window's compositing into this process. Without the classes the effect is left out.
+priv fn filter(kind: str) -> Option<platform_mac.Id> needs { platform_mac.Rt, Ns, Ca } {
+    match platform_mac.Rt.class_named(c"CAFilter") { .Some(c) => Ca.filter(c, ns_str(kind)), .None => .None }
+}
+priv fn effects(l: platform_mac.Id, a: [f64]) needs { Drawing, std.Unsafe } {
+    Ca.blend(l, match blend_name(a[0].to_u64()) { .Some(n) => Option.Some(ns_str(n)), .None => Option.None })
+    let f = ns_array()
+    if a[6] != 0.0 {
+        if filter("colorMatrix") is .Some(m) {
+            let v: Vec<f32> = []
+            for i in 0..20 { v.push(a[7 + i].to_f32()) }
+            Ca.set_value(m, Ca.value(Ca.value_class(), v.view_of(), c"{CAColorMatrix=ffffffffffffffffffff}"), ns_str("inputColorMatrix"))
+            Ns.add(f, m)
+        }
+    }
+    if a[1] > 0.0 {
+        if filter("gaussianBlur") is .Some(g) {
+            Ca.set_value(g, ns_num(a[1]), ns_str("inputRadius"))
+            if platform_mac.Rt.class_named(c"CABackdropLayer") is .Some(c) { if Ca.is_kind(l, c) { Ca.set_value(g, Ns.int(Ns.number_class(), 1), ns_str("inputNormalizeEdges")) } }
+            Ns.add(f, g)
+        }
+    }
+    Ca.filters(l, f)
+    let k = cg_color(a[5].to_u32())
+    Ca.shadow_color(l, .Some(k))
+    Ca.shadow_opacity(l, if a[5].to_u32() & 255u32 != 0u32 { 1.0f32 } else { 0.0f32 })
+    Ca.shadow_offset(l, objc.CgSize.new(a[2], a[3]))
+    Ca.shadow_radius(l, a[4] / 2.0)
+    Ct.release(k)
+}
+
+priv fn name_at(text: [u8], from: f64, len: f64) -> str { match span_of(text, from, len) { .Some((a, b)) => std.text.from_utf8_lossy(text[a..b]), .None => "" } }
+
+/// Values arrive sampled, so between two of them a straight line will do. a: what command 12 has after its layer.
+fn animate(l: platform_mac.Id, win: u64, a: [f64], text: [u8]) needs { Drawing, Classes, std.Unsafe } {
+    let name = name_at(text, a[1], a[2])
+    let i: u64 = 9
+    for fades in [false, true] {
+        let n = a[i].to_u64()
+        i += 1
+        if n == 0 { continue }
+        let at = ns_array()
+        let values = ns_array()
+        for _ in 0..n {
+            Ns.add(at, ns_num(a[i]))
+            Ns.add(values, if fades { ns_num(a[i + 1]) } else { Ca.matrix_value(Ca.value_class(), matrix(a[i + 1..i + 17])) })
+            i += if fades { 2 } else { 17 }
+        }
+        let k = Ca.animation(Ca.frames_class(), ns_str(if fades { "opacity" } else { "transform" }))
+        Ca.key_times(k, at)
+        Ca.values(k, values)
+        Ca.duration(k, a[3] / 1000.0)
+        Ca.begin_time(k, if a[4] != 0.0 { Ca.time_in(l, Ca.now(), .None) + a[4] / 1000.0 } else { 0.0 })
+        Ca.repeats(k, if a[5] < 0.0 { std.f32.INFINITY } else if a[7] != 0.0 { (a[5] / 2.0).to_f32() } else { a[5].to_f32() })
+        Ca.reverses(k, a[7] != 0.0)
+        let fill = a[8].to_i64()
+        Ca.fill_mode(k, constant(if fill == 3 { c"kCAFillModeBoth" } else if fill == 2 { c"kCAFillModeBackwards" } else if fill == 1 { c"kCAFillModeForwards" } else { c"kCAFillModeRemoved" }))
+        Ca.removed(k, fill & 1 == 0)
+        // One end for both parts.
+        if fades || a[i] == 0.0 {
+            let end = Ns.autorelease(platform_mac.Rt.new_of(end_class()))
+            attach_u64(end, c"dm_win", win)
+            attach_u64(end, c"dm_node", a[0].to_u64())
+            attach(end, c"dm_name", .Some(ns_str(name)))
+            Ca.delegate(k, .Some(end))
+        }
+        Ca.animate(l, k, ns_str(if fades { "$name o" } else { "$name t" }))
+    }
+}
+
+/// Starts the animations that waited for the window.
+fn start_late(r: Rig, win: u64) needs { Drawing, Classes, Window, std.Unsafe } {
+    let h = sheet_of(r, win)
+    if h == 0 || !on_screen(view_of(r, win)) { return }
+    let late = std.hot.with_box_mut<Sheet, Vec<Late>>(h) { mut s => std.mem.take(mut s.late) }
+    for x in late { animate(x.layer, win, x.args.view_of(), x.text.view_of()); platform_mac.Rt.release(x.layer) }
+}
+
+/// A layer stops showing its canvas. The canvas may be on another layer already.
+priv fn release_canvas(r: Rig, h: u64, layer: u64) needs { Gfx } {
+    let gone = std.hot.with_box_mut<Sheet, Option<u32>>(h) { mut s => match s.canvases.remove(layer) {
+        .Some(id) => { for other in s.canvases.values_view() { if other == id { return Option.None } }; Option.Some(id) }
+        .None => Option.None
+    } }
+    if gone is .Some(id) { if r.gfx != 0 { Gfx.attach(r.gfx, id, .None) } }
+}
+
+/// How many numbers a command takes, with its own and its layer's. 0 for one that doesn't exist.
+priv fn size_of(kind: i64, a: [f64]) -> u64 {
+    match kind {
+        1 | 15 | 17 => 3
+        2 => 2
+        3 => 6
+        4 => 10
+        5 | 11 => 6 + a[3].to_u64()
+        6 => 3 + a[0].to_u64()
+        7 | 13 => 4
+        8 => 22
+        9 => 14
+        10 => 29
+        12 => { let moves = a[9].to_u64(); 13 + moves * 17 + a[10 + moves * 17].to_u64() * 2 }
+        14 => 8
+        16 => 12 + a[9].to_u64()
+        _ => 0
+    }
+}
+
+/// Runs the commands of a frame. Each is a number, a layer and its arguments. Layer 0 is the root.
+///  1 make    kind                        2 for one that shows what is behind it
+///  2 drop
+///  3 frame   x y w h
+///  4 box     rgba r[4] borderW borderRgba clip   corners are 0 or all alike
+///  5 draw    scale from len n program[n]         from and len are the program's span of `text`
+///  6 kids    n layer[n]                          in painting order
+///  7 scroll  x y
+///  8 group   opacity ox oy m[16]                 ox and oy are the transform's origin
+///  9 shadow  dx dy blur rgba x y w h r[4]
+/// 10 effects blend blur dx dy sblur srgba matrix m[20]   filters; the shadow is drop-shadow, matrix is 0 or 1
+/// 11 mask    scale from len n program[n]        shows the layer only where the program draws; none when n is 0
+/// 12 animate node from len ms delay count reverse alternate fill nt (at m[16])*nt no (at opacity)*no   from and len are its name
+/// 13 stop    from len
+/// 14 image   from len x y w h            a picture by its source; x y w h is where it goes in the layer
+/// 15 canvas  handle                      its picture comes from ui-core/gfx
+/// 16 picture kind a b c d scale fine from len n program[n]   as 5, with far fewer pixels: set_picture has the kinds
+/// 17 fade    keep                        an overlay scroll bar: it stays, or goes after a moment
+fn commit(r: Rig, win: u64, w: f64, h: f64, p: [f64], text: [u8]) needs { Drawing, Classes, Window, std.Unsafe } {
+    let sheet = sheet_of(r, win)
+    if sheet == 0 { return }
+    let pool = Ns.pool_push()
+    let (root, zoom, view) = std.hot.with_box<Sheet, (platform_mac.Id, f64, Option<platform_mac.Id>)>(sheet) { s => (s.root, s.zoom, s.view) }
+    let shown = on_screen(view)
+    Ca.begin(Ca.transaction())
+    Ca.still(Ca.transaction(), true)
+    Ca.set_bounds(root, box(0.0, 0.0, w, h))
+    Ca.set_position(root, objc.CgPoint.new(w * zoom / 2.0, h * zoom / 2.0))
+    Ca.transform(root, scaled(zoom))
+    // No callback runs the commands of the same page meanwhile, because that has to hold its Blood side.
+    let all = std.hot.with_box_mut<Sheet, Vec<Option<platform_mac.Id>>>(sheet) { mut s => std.mem.take(mut s.layers) }
+    let i: u64 = 0
+    while i + 1 < p.len() {
+        let kind = p[i].to_i64()
+        let at = p[i + 1].to_u64()
+        let a = p[i + 2..p.len()]
+        let size = size_of(kind, a)
+        if size == 0 { break } // a bug in paint.blood
+        i += size
+        if kind == 1 {
+            let c = if a[0] == 2.0 { platform_mac.Rt.class_named(c"CABackdropLayer") ?? Ca.layer_class() } else if a[0] == 3.0 { Ca.deep_class() } else { Ca.layer_class() }
+            let l = platform_mac.Rt.retain(Ca.layer(c))
+            Ca.delegate(l, .Some(r.still))
+            Ca.format(l, constant(c"kCAContentsFormatRGBA8Uint")) // the default follows the screen, and 16 bits a color take twice as long
+            while all.len() <= at { all.push(.None) }
+            if all[at] is .Some(old) { platform_mac.Rt.release(old) }
+            all[at] = .Some(l)
+            continue
+        }
+        if kind == 2 { release_canvas(r, sheet, at) }
+        let slot: Option<platform_mac.Id> = if at < all.len() { all[at] } else { Option.None }
+        let .Some(l) = slot else { continue }
+        match kind {
+            2 => { Ca.remove(l); Ca.delegate(l, .None); platform_mac.Rt.release(l); all[at] = .None }
+            3 => {
+                // By bounds and position, because a frame means something else once there is a transform.
+                let was = Ca.bounds(l)
+                let k = Ca.anchor(l)
+                Ca.set_bounds(l, box(was.origin.x, was.origin.y, a[2], a[3]))
+                Ca.set_position(l, objc.CgPoint.new(a[0] + k.x * a[2], a[1] + k.y * a[3]))
+                if !plain(l, r.still) && (was.size.width != a[2] || was.size.height != a[3]) { Ca.dirty(l) }
+            }
+            4 => {
+                let bg = cg_color(a[0].to_u32())
+                let line = cg_color(a[6].to_u32())
+                Ca.background(l, .Some(bg))
+                let mask: u64 = 0
+                let round = 0.0
+                // Core Animation counts the corners min-min, max-min, min-max, max-max, CSS clockwise.
+                for (j, bit) in [(1u64, 1u64), (2, 2), (3, 8), (4, 4)] { if a[j] > 0.0 { mask = mask | bit; round = a[j] } }
+                Ca.radius(l, round)
+                if mask != 0 { Ca.corners(l, mask) }
+                Ca.border(l, a[5])
+                Ca.border_color(l, .Some(line))
+                Ca.clips(l, a[7] != 0.0)
+                if a[7] == 0.0 { clear(l, r.still) }
+                Ct.release(bg)
+                Ct.release(line)
+            }
+            5 => set_program(l, r.still, a[0], a[4..4 + a[3].to_u64()], match span_of(text, a[1], a[2]) { .Some((from, to)) => Option.Some(byte_data(text[from..to])), .None => Option.None })
+            6 => {
+                let kids = ns_array()
+                for j in 0..a[0].to_u64() { let k = a[1 + j].to_u64(); if k < all.len() { if all[k] is .Some(o) { Ns.add(kids, o) } } }
+                Ca.set_kids(l, .Some(kids))
+            }
+            7 => { let b = Ca.bounds(l).size; Ca.set_bounds(l, box(a[0], a[1], b.width, b.height)) }
+            8 => {
+                let z = Ca.bounds(l).size
+                let was = Ca.anchor(l)
+                let now = objc.CgPoint.new(if z.width > 0.0 { a[1] / z.width } else { 0.0 }, if z.height > 0.0 { a[2] / z.height } else { 0.0 })
+                let o = Ca.position(l)
+                Ca.set_anchor(l, now)
+                Ca.set_position(l, objc.CgPoint.new(o.x + (now.x - was.x) * z.width, o.y + (now.y - was.y) * z.height))
+                Ca.opacity(l, a[0].to_f32())
+                Ca.transform(l, matrix(a[3..19]))
+                Ca.two_sided(l, a[19] == 0.0)
+            }
+            9 => {
+                let round = 0.0
+                for j in 8..12 { if a[j] > 0.0 { round = a[j] } }
+                round = std.f64.min(round, std.f64.min(a[6], a[7]) / 2.0)
+                let path = Cg.p_round(box(a[4], a[5], a[6], a[7]), round, round, 0)
+                let k = cg_color(a[3].to_u32())
+                Ca.shadow_path(l, .Some(path))
+                Ca.shadow_offset(l, objc.CgSize.new(a[0], a[1]))
+                Ca.shadow_radius(l, a[2] / 2.0)
+                Ca.shadow_color(l, .Some(k))
+                Ca.shadow_opacity(l, 1.0f32)
+                Ct.release(path)
+                Ct.release(k)
+            }
+            10 => effects(l, a)
+            11 => {
+                if a[3] == 0.0 { Ca.set_mask(l, .None); continue }
+                let m = match Ca.mask(l) {
+                    .Some(m) => m
+                    .None => { let m = Ca.layer(Ca.layer_class()); Ca.delegate(m, .Some(r.still)); Ca.set_mask(l, .Some(m)); m }
+                }
+                Ca.set_frame(m, Ca.bounds(l))
+                let program = a[4..4 + a[3].to_u64()]
+                let words = span_of(text, a[1], a[2])
+                // A scale of its own means that it is smooth enough for one, and stretched.
+                if a[0] < 1.0 {
+                    clear(m, r.still)
+                    let (from, to) = words ?? (0, 0)
+                    Ca.set_contents(m, drawn(r, program, text[from..to], Ca.bounds(m), a[0], a[0]))
+                } else { set_program(m, r.still, a[0], program, match words { .Some((from, to)) => Option.Some(byte_data(text[from..to])), .None => Option.None }) }
+            }
+            12 => {
+                if shown { animate(l, win, a, text); continue }
+                // CoreAnimation cancels what is added before the window is on screen. start_late starts it then.
+                forget_late(sheet, at, name_at(text, a[1], a[2]))
+                let late = Late { key: "$at ${name_at(text, a[1], a[2])}", layer: platform_mac.Rt.retain(l), args: a[0..size - 2].to_vec(), text: text.to_vec() }
+                std.hot.with_box_mut<Sheet, ()>(sheet) { mut s => s.late.push(late.clone()) }
+            }
+            13 => {
+                let name = name_at(text, a[0], a[1])
+                forget_late(sheet, at, name)
+                Ca.stop(l, ns_str("$name t"))
+                Ca.stop(l, ns_str("$name o"))
+            }
+            14 => {
+                // In a layer of its own, so that object-fit can crop it.
+                let first: Option<platform_mac.Id> = match Ca.kids(l) { .Some(k) => if Ns.count(k) > 0 { Option.Some(Ns.nth(k, 0)) } else { Option.None }, .None => Option.None }
+                let pic = match first {
+                    .Some(x) => x
+                    .None => { let x = Ca.layer(Ca.layer_class()); Ca.delegate(x, .Some(r.still)); Ca.add(l, x); Ca.clips(l, true); x }
+                }
+                Ca.set_contents(pic, match span_of(text, a[0], a[1]) { .Some((from, to)) => picture(r.pictures, text[from..to]), .None => Option.None })
+                Ca.set_frame(pic, box(a[2], a[3], a[4], a[5]))
+            }
+            15 => {
+                release_canvas(r, sheet, at)
+                if r.gfx != 0 { Gfx.attach(r.gfx, a[0].to_u32(), .Some(l)) }
+                Ca.gravity(l, constant(c"kCAGravityResize"))
+                std.hot.with_box_mut<Sheet, ()>(sheet) { mut s => s.canvases.insert(at, a[0].to_u32()) }
+            }
+            16 => set_picture(r, l, a, text)
+            _ => {
+                // Shows it for the time that Chromium does.
+                Ca.stop(l, ns_str("fade"))
+                Ca.opacity(l, if a[0] != 0.0 { 1.0f32 } else { 0.0f32 })
+                if a[0] == 0.0 {
+                    let f = Ca.animation(Ca.basic_class(), ns_str("opacity"))
+                    Ca.from_value(f, ns_num(1.0))
+                    Ca.to_value(f, ns_num(0.0))
+                    Ca.duration(f, 0.2)
+                    Ca.begin_time(f, Ca.time_in(l, Ca.now(), .None) + 0.5)
+                    Ca.fill_mode(f, constant(c"kCAFillModeBackwards"))
+                    Ca.animate(l, f, ns_str("fade"))
+                }
+            }
+        }
+    }
+    let heard = std.hot.with_box_mut<Sheet, bool>(sheet) { mut s => { s.layers = move all; let was = s.heard; s.heard = false; was } }
+    Ca.commit(Ca.transaction())
+    if view is .Some(v) {
+        // Once for each time somebody looked, so that animations don't flood them.
+        if heard { Window.tell(v, constant(c"NSAccessibilityLayoutChangedNotification")) }
+        take_keys(v)
+    }
+    // Sends it to the window server now, not when the run loop gets to it.
+    Ca.flush(Ca.transaction())
+    Ns.pool_pop(pool)
+}
+priv fn forget_late(sheet: u64, at: u64, name: str) needs { platform_mac.Rt } {
+    let gone = std.hot.with_box_mut<Sheet, Option<platform_mac.Id>>(sheet) { mut s => {
+        for i in 0..s.late.len() { if s.late[i].key == "$at $name" { let l = s.late[i].layer; let _ = std.Vec.try_remove(mut s.late, i); return .Some(l) } }
+        Option.None
+    } }
+    if gone is .Some(l) { platform_mac.Rt.release(l) }
+}

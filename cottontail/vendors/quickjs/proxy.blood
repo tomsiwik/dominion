@@ -1,0 +1,421 @@
+namespace quickjs
+
+// A proxy has the target and the handler in `vals`, and `a` is 1 when the target can be called. It
+// is revoked when `vals[1]` is not an object.
+
+const PROXY_FUNCS: [Def; 1] = [Def { name: "revocable", len: 2, id: M_REFL | 21 }]
+
+pub fn b_proxy_init(mut cx: Rt) {
+    let f = js_new_cfunction(mut cx, M_REFL | 20, "Proxy", 2, CF_CTOR, 0)
+    js_set_property_function_list(mut cx, f, PROXY_FUNCS)
+    let a = cx.atom("Proxy")
+    js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, f, PF_WRITABLE | PF_CONFIGURABLE)
+}
+
+fn js_proxy_is_revoked(cx: Rt, o: u32) -> bool { cx.objs[o].vals.len() < 2 || !cx.objs[o].vals[1].is_obj() }
+
+/// What a proxy method works with. The proxy may be revoked while it runs.
+@derive(Copy)
+struct ProxyMethod {
+    target: Val
+    handler: Val
+    /// The trap, or undefined.
+    method: Val
+}
+fn get_proxy_method(mut cx: Rt, obj: Val, name: u32) -> ProxyMethod needs { Host } fails { Throw } {
+    let o = obj.payload()
+    if js_proxy_is_revoked(cx, o) { fail cx.type_error("revoked proxy") }
+    let target = cx.keep(cx.objs[o].vals[0])
+    let handler = cx.keep(cx.objs[o].vals[1])
+    let method = js_get_property(mut cx, handler, name)?
+    ProxyMethod { target, handler, method: if method.is_null() { UNDEFINED } else { method } }
+}
+/// Proxies of proxies recurse: every operation counts as a call. The caller restores `cx.depth`.
+fn proxy_enter(mut cx: Rt) fails { Throw } {
+    if cx.depth >= cx.max_depth { fail cx.stack_overflow() }
+    cx.depth += 1
+}
+/// Keeps the values of a descriptor alive.
+fn keep_desc(mut cx: Rt, d: PropDesc) {
+    let _ = cx.keep(d.value)
+    let _ = cx.keep(d.getter)
+    let _ = cx.keep(d.setter)
+}
+
+/// The prototype: an object or null.
+pub fn js_proxy_get_prototype(mut cx: Rt, obj: Val) -> Val needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_get_prototype(mut cx, obj)
+    cx.depth -= 1
+    r?
+}
+fn proxy_get_prototype(mut cx: Rt, obj: Val) -> Val needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_getPrototypeOf)?
+    if s.method.is_undef() { return js_get_prototype(mut cx, s.target)? }
+    let ret = js_call(mut cx, s.method, s.handler, [s.target])?
+    if !ret.is_null() && !ret.is_obj() { fail cx.type_error("proxy: inconsistent prototype") }
+    if !js_is_extensible(mut cx, s.target)? {
+        let proto = js_get_prototype(mut cx, s.target)?
+        if proto != ret { fail cx.type_error("proxy: inconsistent prototype") }
+    }
+    ret
+}
+
+pub fn js_proxy_set_prototype(mut cx: Rt, obj: Val, proto: Val) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_set_prototype(mut cx, obj, proto)
+    cx.depth -= 1
+    r?
+}
+fn proxy_set_prototype(mut cx: Rt, obj: Val, proto: Val) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_setPrototypeOf)?
+    if s.method.is_undef() { return js_set_prototype_internal(mut cx, s.target, proto, false)? }
+    let ret = js_call(mut cx, s.method, s.handler, [s.target, proto])?
+    if !js_to_bool(cx, ret) { return false }
+    if !js_is_extensible(mut cx, s.target)? {
+        let proto1 = js_get_prototype(mut cx, s.target)?
+        if proto1 != proto { fail cx.type_error("proxy: inconsistent prototype") }
+    }
+    true
+}
+
+pub fn js_proxy_is_extensible(mut cx: Rt, obj: Val) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_is_extensible(mut cx, obj)
+    cx.depth -= 1
+    r?
+}
+fn proxy_is_extensible(mut cx: Rt, obj: Val) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_isExtensible)?
+    if s.method.is_undef() { return js_is_extensible(mut cx, s.target)? }
+    let ret = js_call(mut cx, s.method, s.handler, [s.target])?
+    let res = js_to_bool(cx, ret)
+    if js_is_extensible(mut cx, s.target)? != res { fail cx.type_error("proxy: inconsistent isExtensible") }
+    res
+}
+
+pub fn js_proxy_prevent_extensions(mut cx: Rt, obj: Val) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_prevent_extensions(mut cx, obj)
+    cx.depth -= 1
+    r?
+}
+fn proxy_prevent_extensions(mut cx: Rt, obj: Val) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_preventExtensions)?
+    if s.method.is_undef() { return js_prevent_extensions(mut cx, s.target)? }
+    let ret = js_call(mut cx, s.method, s.handler, [s.target])?
+    let res = js_to_bool(cx, ret)
+    if res && js_is_extensible(mut cx, s.target)? { fail cx.type_error("proxy: inconsistent preventExtensions") }
+    res
+}
+
+pub fn js_proxy_has(mut cx: Rt, obj: Val, atom: u32) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_has(mut cx, obj, atom)
+    cx.depth -= 1
+    r?
+}
+fn proxy_has(mut cx: Rt, obj: Val, atom: u32) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_has)?
+    if s.method.is_undef() { return js_has_property(mut cx, s.target, atom)? }
+    let atom_val = cx.atom_value(atom)
+    let r = js_call(mut cx, s.method, s.handler, [s.target, atom_val])?
+    let ret = js_to_bool(cx, r)
+    if !ret {
+        if js_get_own_property_internal(mut cx, s.target.payload(), atom)? is .Some(d) {
+            if (d.flags & PF_CONFIGURABLE) == 0 || !js_is_extensible(mut cx, s.target)? { fail cx.type_error("proxy: inconsistent has") }
+        }
+    }
+    ret
+}
+
+pub fn js_proxy_get(mut cx: Rt, obj: Val, atom: u32, receiver: Val) -> Val needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_get(mut cx, obj, atom, receiver)
+    cx.depth -= 1
+    r?
+}
+fn proxy_get(mut cx: Rt, obj: Val, atom: u32, receiver: Val) -> Val needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_get)?
+    if s.method.is_undef() { return js_get_property_internal(mut cx, s.target, atom, receiver, false)? }
+    let atom_val = cx.atom_value(atom)
+    let ret = js_call(mut cx, s.method, s.handler, [s.target, atom_val, receiver])?
+    if js_get_own_property_internal(mut cx, s.target.payload(), atom)? is .Some(d) {
+        if (d.flags & (PF_GETSET | PF_CONFIGURABLE | PF_WRITABLE)) == 0 {
+            if !js_same_value(mut cx, d.value, ret) { fail cx.type_error("proxy: inconsistent get") }
+        } else if (d.flags & (PF_GETSET | PF_CONFIGURABLE)) == PF_GETSET {
+            if d.getter.is_undef() && !ret.is_undef() { fail cx.type_error("proxy: inconsistent get") }
+        }
+    }
+    ret
+}
+
+pub fn js_proxy_set(mut cx: Rt, obj: Val, atom: u32, value: Val, receiver: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_set(mut cx, obj, atom, value, receiver, flags)
+    cx.depth -= 1
+    r?
+}
+fn proxy_set(mut cx: Rt, obj: Val, atom: u32, value: Val, receiver: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_set)?
+    if s.method.is_undef() { return js_set_property_internal(mut cx, s.target, atom, value, receiver, flags)? }
+    let atom_val = cx.atom_value(atom)
+    let r = js_call(mut cx, s.method, s.handler, [s.target, atom_val, value, receiver])?
+    if !js_to_bool(cx, r) { return js_throw_type_error_or_false(mut cx, flags, "proxy: cannot set property")? }
+    if js_get_own_property_internal(mut cx, s.target.payload(), atom)? is .Some(d) {
+        if (d.flags & (PF_GETSET | PF_CONFIGURABLE | PF_WRITABLE)) == 0 {
+            if !js_same_value(mut cx, d.value, value) { fail cx.type_error("proxy: inconsistent set") }
+        } else if (d.flags & (PF_GETSET | PF_CONFIGURABLE)) == PF_GETSET && d.setter.is_undef() {
+            fail cx.type_error("proxy: inconsistent set")
+        }
+    }
+    true
+}
+
+/// The descriptor object with the fields that `flags` (`PF_HAS_*`) names.
+fn js_create_desc(mut cx: Rt, val: Val, getter: Val, setter: Val, flags: u32) -> Val {
+    let ret = js_new_object(mut cx)
+    if (flags & PF_HAS_GET) != 0 { js_init_property(mut cx, ret, A_get, getter, PF_C_W_E) }
+    if (flags & PF_HAS_SET) != 0 { js_init_property(mut cx, ret, A_set, setter, PF_C_W_E) }
+    if (flags & PF_HAS_VALUE) != 0 { js_init_property(mut cx, ret, A_value, val, PF_C_W_E) }
+    if (flags & PF_HAS_WRITABLE) != 0 { js_init_property(mut cx, ret, A_writable, mk_bool((flags & PF_WRITABLE) != 0), PF_C_W_E) }
+    if (flags & PF_HAS_ENUMERABLE) != 0 { js_init_property(mut cx, ret, A_enumerable, mk_bool((flags & PF_ENUMERABLE) != 0), PF_C_W_E) }
+    if (flags & PF_HAS_CONFIGURABLE) != 0 { js_init_property(mut cx, ret, A_configurable, mk_bool((flags & PF_CONFIGURABLE) != 0), PF_C_W_E) }
+    ret
+}
+/// Property `d` accepts the change to the given values and `flags`.
+fn check_define_prop_desc(mut cx: Rt, d: PropDesc, val: Val, getter: Val, setter: Val, flags: u32) -> bool {
+    if !check_define_prop_flags(d.flags, flags) { return false }
+    if (d.flags & PF_CONFIGURABLE) != 0 { return true }
+    if (d.flags & PF_TMASK) == PF_GETSET {
+        if (flags & PF_HAS_GET) != 0 && getter != d.getter { return false }
+        if (flags & PF_HAS_SET) != 0 && setter != d.setter { return false }
+    } else if (d.flags & PF_WRITABLE) == 0 {
+        if (flags & PF_HAS_VALUE) != 0 && !js_same_value(mut cx, val, d.value) { return false }
+    }
+    true
+}
+
+pub fn js_proxy_get_own_property(mut cx: Rt, obj: Val, prop: u32) -> Option<PropDesc> needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_get_own_property(mut cx, obj, prop)
+    cx.depth -= 1
+    r?
+}
+fn proxy_get_own_property(mut cx: Rt, obj: Val, prop: u32) -> Option<PropDesc> needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_getOwnPropertyDescriptor)?
+    let p = s.target.payload()
+    if s.method.is_undef() { return js_get_own_property_internal(mut cx, p, prop)? }
+    let prop_val = cx.atom_value(prop)
+    let trap = js_call(mut cx, s.method, s.handler, [s.target, prop_val])?
+    if !trap.is_obj() && !trap.is_undef() { fail cx.type_error("proxy: inconsistent getOwnPropertyDescriptor") }
+    let target_desc = js_get_own_property_internal(mut cx, p, prop)?
+    if target_desc is .Some(d) { keep_desc(mut cx, d) }
+    if trap.is_undef() {
+        if target_desc is .Some(d) {
+            if (d.flags & PF_CONFIGURABLE) == 0 || !js_is_extensible(mut cx, s.target)? { fail cx.type_error("proxy: inconsistent getOwnPropertyDescriptor") }
+        }
+        return .None
+    }
+    let extensible_target = js_is_extensible(mut cx, s.target)?
+    let r = js_obj_to_desc(mut cx, trap)?
+    keep_desc(mut cx, r)
+    let accessor = (r.flags & (PF_HAS_GET | PF_HAS_SET)) != 0
+    r.flags &= PF_C_W_E
+    if accessor { r.flags |= PF_GETSET }
+    let ok = extensible_target
+    let target_flags = PF_CONFIGURABLE
+    if target_desc is .Some(d) {
+        target_flags = d.flags
+        let flags = r.flags | PF_HAS_CONFIGURABLE | PF_HAS_ENUMERABLE | (if accessor { PF_HAS_GET | PF_HAS_SET } else { PF_HAS_VALUE | PF_HAS_WRITABLE })
+        ok = check_define_prop_desc(mut cx, d, r.value, r.getter, r.setter, flags)
+    }
+    if (r.flags & PF_CONFIGURABLE) == 0 {
+        if (target_flags & PF_CONFIGURABLE) != 0 { ok = false }
+        if (r.flags & (PF_GETSET | PF_WRITABLE)) == 0 && (target_flags & PF_WRITABLE) != 0 { ok = false }
+    }
+    if !ok { fail cx.type_error("proxy: inconsistent getOwnPropertyDescriptor") }
+    .Some(r)
+}
+
+pub fn js_proxy_define_own_property(mut cx: Rt, obj: Val, prop: u32, val: Val, getter: Val, setter: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_define_own_property(mut cx, obj, prop, val, getter, setter, flags)
+    cx.depth -= 1
+    r?
+}
+fn proxy_define_own_property(mut cx: Rt, obj: Val, prop: u32, val: Val, getter: Val, setter: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_defineProperty)?
+    if s.method.is_undef() { return js_define_property(mut cx, s.target, prop, val, getter, setter, flags)? }
+    let prop_val = cx.atom_value(prop)
+    let desc_val = js_create_desc(mut cx, val, getter, setter, flags)
+    let r = js_call(mut cx, s.method, s.handler, [s.target, prop_val, desc_val])?
+    if !js_to_bool(cx, r) {
+        if (flags & PF_THROW) != 0 { fail cx.type_error("proxy: defineProperty exception") }
+        return false
+    }
+    let desc = js_get_own_property_internal(mut cx, s.target.payload(), prop)?
+    if desc is .Some(d) { keep_desc(mut cx, d) }
+    let ok = js_is_extensible(mut cx, s.target)?
+    let not_configurable = (flags & (PF_HAS_CONFIGURABLE | PF_CONFIGURABLE)) == PF_HAS_CONFIGURABLE
+    if desc is .Some(d) {
+        ok = check_define_prop_desc(mut cx, d, val, getter, setter, flags)
+        if (d.flags & PF_CONFIGURABLE) != 0 && not_configurable { ok = false }
+        if (d.flags & PF_TMASK) != PF_GETSET && (d.flags & (PF_CONFIGURABLE | PF_WRITABLE)) == PF_WRITABLE
+            && (flags & (PF_HAS_WRITABLE | PF_WRITABLE)) == PF_HAS_WRITABLE { ok = false }
+    } else if not_configurable {
+        ok = false
+    }
+    if !ok { fail cx.type_error("proxy: inconsistent defineProperty") }
+    true
+}
+
+pub fn js_proxy_delete_property(mut cx: Rt, obj: Val, atom: u32) -> bool needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_delete_property(mut cx, obj, atom)
+    cx.depth -= 1
+    r?
+}
+fn proxy_delete_property(mut cx: Rt, obj: Val, atom: u32) -> bool needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_deleteProperty)?
+    if s.method.is_undef() { return js_delete_property(mut cx, s.target, atom, 0)? }
+    let atom_val = cx.atom_value(atom)
+    let r = js_call(mut cx, s.method, s.handler, [s.target, atom_val])?
+    if !js_to_bool(cx, r) { return false }
+    if js_get_own_property_internal(mut cx, s.target.payload(), atom)? is .Some(d) {
+        if (d.flags & PF_CONFIGURABLE) == 0 || !js_is_extensible(mut cx, s.target)? { fail cx.type_error("proxy: inconsistent deleteProperty") }
+    }
+    true
+}
+
+/// The position of `atom` in `order`, which is sorted by atom.
+fn find_prop_key(order: Vec<(u32, u32)>, atom: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if order[mid].0 == atom { return .Some(order[mid].1) }
+        if order[mid].0 < atom { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+/// `is_enumerable` is not set.
+pub fn js_proxy_get_own_property_names(mut cx: Rt, obj: Val) -> Vec<PropEnum> needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_get_own_property_names(mut cx, obj)
+    cx.depth -= 1
+    r?
+}
+fn proxy_get_own_property_names(mut cx: Rt, obj: Val) -> Vec<PropEnum> needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, obj, A_ownKeys)?
+    let p = s.target.payload()
+    if s.method.is_undef() { return js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SYMBOL_MASK)? }
+    let prop_array = js_call(mut cx, s.method, s.handler, [s.target])?
+    if !prop_array.is_obj() { fail cx.type_error("proxy: ownKeys must return an object") }
+    let len = js_get_length64(mut cx, prop_array)?
+    if len > INT32_MAX.to_i64() { fail cx.out_of_memory() }
+    let tab: Vec<PropEnum> = []
+    let order: Vec<(u32, u32)> = []
+    for i in 0..len.to_u32() {
+        js_poll_native(mut cx, i.to_u64() * 16)?
+        let m = cx.mark()
+        let val = js_get_property_uint32(mut cx, prop_array, i)?
+        if !val.is_str() && !val.is_symbol() { fail cx.type_error("proxy: properties must be strings or symbols") }
+        let atom = js_value_to_atom(mut cx, val)?
+        cx.release(m)
+        tab.push(PropEnum { atom: cx.keep_atom(atom) })
+        order.push((atom, i))
+    }
+    order.sort_by { (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }
+    for i in 1..order.len() {
+        if order[i].0 == order[i - 1].0 { fail cx.type_error("proxy: duplicate property") }
+    }
+    let is_extensible = js_is_extensible(mut cx, s.target)?
+    if js_proxy_is_revoked(cx, obj.payload()) { fail cx.type_error("revoked proxy") }
+    let tab2 = js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    for e in tab2 { let _ = cx.keep_atom(e.atom) }
+    for e in tab2 {
+        if js_proxy_is_revoked(cx, obj.payload()) { fail cx.type_error("revoked proxy") }
+        let .Some(d) = js_get_own_property_internal(mut cx, p, e.atom)? else { continue }
+        if (d.flags & PF_CONFIGURABLE) == 0 || !is_extensible {
+            let .Some(i) = find_prop_key(order, e.atom) else { fail cx.type_error("proxy: target property must be present in proxy ownKeys") }
+            // Marks it as found.
+            if !is_extensible { tab[i].is_enumerable = true }
+        }
+    }
+    if !is_extensible {
+        for i in 0..tab.len() {
+            if !tab[i].is_enumerable { fail cx.type_error("proxy: property not present in target were returned by non extensible proxy") }
+            tab[i].is_enumerable = false
+        }
+    }
+    tab
+}
+
+fn js_proxy_call_constructor(mut cx: Rt, func_obj: Val, new_target: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let s = get_proxy_method(mut cx, func_obj, A_construct)?
+    if !js_is_constructor(cx, s.target) { fail cx.not_a_constructor(s.target) }
+    if s.method.is_undef() { return js_call_constructor2(mut cx, s.target, new_target, args)? }
+    let arg_array = js_create_array(mut cx, args.to_vec())
+    let ret = js_call(mut cx, s.method, s.handler, [s.target, arg_array, new_target])?
+    if !ret.is_obj() { fail cx.not_an_object() }
+    ret
+}
+/// Calls a proxy, or with `is_construct` constructs with new.target `this`.
+pub fn js_proxy_call(mut cx: Rt, func_obj: Val, this: Val, args: [Val], is_construct: bool) -> Val needs { Host } fails { Throw } {
+    proxy_enter(mut cx)?
+    let r = try proxy_call(mut cx, func_obj, this, args, is_construct)
+    cx.depth -= 1
+    r?
+}
+fn proxy_call(mut cx: Rt, func_obj: Val, this: Val, args: [Val], is_construct: bool) -> Val needs { Host } fails { Throw } {
+    if is_construct { return js_proxy_call_constructor(mut cx, func_obj, this, args)? }
+    let s = get_proxy_method(mut cx, func_obj, A_apply)?
+    if cx.objs[func_obj.payload()].a == 0 { fail cx.type_error("not a function") }
+    if s.method.is_undef() { return js_call(mut cx, s.target, this, args)? }
+    let arg_array = js_create_array(mut cx, args.to_vec())
+    js_call(mut cx, s.method, s.handler, [s.target, this, arg_array])?
+}
+
+/// The object behind any number of proxies.
+pub fn js_resolve_proxy(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    let x = v
+    let depth: u32 = 0
+    while cx.class_of(x) == CL_PROXY {
+        if depth > 1000 { fail cx.stack_overflow() }
+        depth += 1
+        if js_proxy_is_revoked(cx, x.payload()) { fail cx.type_error("revoked proxy") }
+        x = cx.objs[x.payload()].vals[0]
+    }
+    x
+}
+
+fn js_proxy_constructor(mut cx: Rt, _this: Val, args: Args) -> Val fails { Throw } {
+    let target = cx.arg(args, 0)
+    let handler = cx.arg(args, 1)
+    if !target.is_obj() || !handler.is_obj() { fail cx.not_an_object() }
+    let obj = js_new_object_proto_class(mut cx, 0, CL_PROXY)
+    let o = obj.payload()
+    cx.objs[o].vals = [target, handler]
+    cx.objs[o].a = if js_is_function(cx, target) { 1 } else { 0 }
+    let _ = js_set_constructor_bit(mut cx, obj, js_is_constructor(cx, target))
+    obj
+}
+fn js_proxy_revoke(mut cx: Rt, _this: Val, args: Args) -> Val {
+    let f = args.func.payload()
+    let p = cx.objs[f].vals[0]
+    if p.is_obj() {
+        cx.objs[p.payload()].vals[1] = NULL
+        cx.objs[f].vals[0] = NULL
+    }
+    UNDEFINED
+}
+fn js_proxy_revocable(mut cx: Rt, _this: Val, args: Args) -> Val fails { Throw } {
+    let proxy_obj = js_proxy_constructor(mut cx, UNDEFINED, args)?
+    let revoke_obj = js_new_cfunction_data(mut cx, NF_PROXY_REVOKE, 0, 0, [proxy_obj])
+    let obj = js_new_object(mut cx)
+    js_init_property(mut cx, obj, A_proxy, proxy_obj, PF_C_W_E)
+    let a = cx.atom("revoke")
+    js_init_property(mut cx, obj, a, revoke_obj, PF_C_W_E)
+    obj
+}

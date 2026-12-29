@@ -1,0 +1,100 @@
+/// The app's own small files, and its events' way to the app's server.
+namespace platform_mac
+
+pub layer Records: platform.Records needs { std.sys.Fs, std.sys.Random } {
+    fn read(path: str) -> Option<str> {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) ?? return .None
+        .Some(std.text.from_utf8_slice(raw) ?? return .None)
+    }
+    fn write(path: str, text: str) -> bool {
+        if !private_folder(path) { return false }
+        // Written whole beside the old file with mode 0600, then put in its place.
+        let next = "$path.${random_id()}"
+        if !new_private(next, text) { return false }
+        try { std.sys.Fs.rename(next, path)?; true } catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove(next); false } }
+    }
+    fn create(path: str, text: str) -> bool {
+        if !private_folder(path) { return false }
+        new_private(path, text)
+    }
+}
+
+/// False when the file is there already.
+priv fn new_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs } {
+    let folder = std.path.parent(path) ?? return false
+    if std.sys.Fs.exists(folder) ?? false { return true }
+    let above = std.path.parent(folder) ?? return false
+    try { std.sys.Fs.make_dir_all(above)?; std.sys.Fs.create_dir_mode(folder, 448)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub extern service HttpSys {
+    @objc_class("NSURL") fn url_class() -> Class
+    @objc_class("NSData") fn data_class() -> Class
+    @objc_class("NSMutableURLRequest") fn request_class() -> Class
+    @objc_class("NSURLSession") fn session_class() -> Class
+    @objc_class("NSURLSessionConfiguration") fn config_class() -> Class
+    @objc("URLWithString:") fn url(c: Class, s: Id) -> Option<Id>
+    @objc("dataWithBytes:length:") fn data(c: Class, bytes: [u8]) -> Id
+    @objc("requestWithURL:") fn request(c: Class, url: Id) -> Id
+    @objc("setHTTPMethod:") fn set_method(r: Id, m: Id)
+    @objc("setHTTPBody:") fn set_body(r: Id, d: Id)
+    @objc("setTimeoutInterval:") fn set_timeout(r: Id, s: f64)
+    @objc("setValue:forHTTPHeaderField:") fn set_header(r: Id, v: Id, k: Id)
+    /// Keeps no cookies, cache or credentials.
+    @objc("ephemeralSessionConfiguration") fn ephemeral(c: Class) -> Id
+    @objc("sessionWithConfiguration:") fn session(c: Class, config: Id) -> Id
+    @objc("finishTasksAndInvalidate") fn finish_session(s: Id)
+    @objc("dataTaskWithRequest:") fn task(s: Id, r: Id) -> Id
+    @objc("resume") fn resume(t: Id)
+    @objc("state") fn state(t: Id) -> i64
+    @objc("error") fn error(t: Id) -> Option<Id>
+    @objc("response") fn response(t: Id) -> Option<Id>
+    @objc("statusCode") fn status(r: Id) -> i64
+}
+
+/// 32 lowercase hex digits from the system's random source.
+pub fn random_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) ?? []
+    // Without random bytes there's no id worth having.
+    assert raw.len() == 16
+    std.enc.hex_str(raw)
+}
+
+/// The open request, if any.
+pub struct TelemetryTask { priv task: Option<Id> = .None }
+
+pub layer Telemetry(st: view std.sync.Mutex<TelemetryTask>): platform.Telemetry needs { Rt, HttpSys, std.sys.Clock, std.sys.Random } {
+    fn post(url: str, body: str) -> bool {
+        let .Some(address) = HttpSys.url(HttpSys.url_class(), nsstring(url)) else { return false }
+        let r = HttpSys.request(HttpSys.request_class(), address)
+        HttpSys.set_method(r, nsstring("POST"))
+        HttpSys.set_header(r, nsstring("application/json"), nsstring("Content-Type"))
+        HttpSys.set_timeout(r, 30.0)
+        HttpSys.set_body(r, HttpSys.data(HttpSys.data_class(), std.bytes.of_str(body)))
+        let session = HttpSys.session(HttpSys.session_class(), HttpSys.ephemeral(HttpSys.config_class()))
+        let task = Rt.retain(HttpSys.task(session, r))
+        HttpSys.resume(task)
+        HttpSys.finish_session(session)
+        let old = st.with { mut s => let o = s.task; s.task = Option.Some(task); o }
+        if old is .Some(o) { Rt.release(o) }
+        true
+    }
+    fn posted() -> Option<bool> {
+        let .Some(task) = st.with { s => s.task } else { return .None }
+        // 3 is NSURLSessionTaskStateCompleted.
+        if HttpSys.state(task) != 3 { return .None }
+        let good = HttpSys.error(task) is .None && match HttpSys.response(task) { .Some(r) => HttpSys.status(r) / 100 == 2, .None => false }
+        st.with { mut s => s.task = Option.None }
+        Rt.release(task)
+        .Some(good)
+    }
+    fn wall_ms() -> i64 { std.time.wall_ns() / 1000000 }
+    fn awake_ms() -> i64 { (std.sys.Clock.now() / 1000000).to_i64() }
+    fn new_id() -> str { random_id() }
+}

@@ -1,0 +1,317 @@
+// Ported from Electrobun (package/src/extractor/stream_patch.zig and blackboardsh/zig-bsdiff), MIT License.
+// The algorithm is BSDiff. Copyright 2003-2005 Colin Percival, 2024 Yoav Givati. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+// 1. Redistributions of source code must retain the above copyright notice,
+//    this list of conditions and the following disclaimer.
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+// THIS SOFTWARE IS PROVIDED BY THE AUTHOR "AS IS" AND ANY EXPRESS OR IMPLIED
+// WARRANTIES ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+// DAMAGES ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE.
+//
+// TRDIFF10: the magic, three signed-magnitude lengths (control, diff, new size), then
+// the control, diff and extra blocks, each exactly one zstd frame.
+namespace extractor
+
+@derive(Eq, Show, Copy)
+pub enum PatchError { Corrupt, TooLarge }
+
+const PATCH_HEADER: u64 = 32
+const SEEK_MAX: i64 = 1 << 60
+
+fn put_offset(mut out: Vec<u8>, x: i64) {
+    let mag = if x < 0 { (0 - x).to_u64() | (1u64 << 63) } else { x.to_u64() }
+    out.push_u64_le(mag)
+}
+
+fn get_offset(d: [u8], at: u64) -> i64 {
+    let raw: u64 = 0
+    for i in 0u64..8 { raw = raw | (d[at + i].to_u64() << (i * 8)) }
+    let mag = (raw & ((1u64 << 63) - 1)).to_i64()
+    if raw >> 63 == 1 { 0 - mag } else { mag }
+}
+
+fn swap(mut v: Vec<i64>, a: i64, b: i64) {
+    let t = v[a.to_u64()]
+    v[a.to_u64()] = v[b.to_u64()]
+    v[b.to_u64()] = t
+}
+
+/// Larsson and Sadakane's ternary split, sorting I[start..start+len] by V[I[i] + h].
+fn split(mut idx: Vec<i64>, mut rank: Vec<i64>, start0: i64, len0: i64, h: i64) {
+    let start = start0
+    let len = len0
+    loop {
+        if len < 16 {
+            let k = start
+            while k < start + len {
+                let j: i64 = 1
+                let x = rank[(idx[k.to_u64()] + h).to_u64()]
+                let i: i64 = 1
+                while k + i < start + len {
+                    let y = rank[(idx[(k + i).to_u64()] + h).to_u64()]
+                    if y < x { x = y; j = 0 }
+                    if y == x { swap(mut idx, k + j, k + i); j = j + 1 }
+                    i = i + 1
+                }
+                for m in 0i64..j { rank[idx[(k + m).to_u64()].to_u64()] = k + j - 1 }
+                if j == 1 { idx[k.to_u64()] = -1 }
+                k = k + j
+            }
+            return
+        }
+        let x = rank[(idx[(start + len / 2).to_u64()] + h).to_u64()]
+        let jj: i64 = 0
+        let kk: i64 = 0
+        for i in start..start + len {
+            let y = rank[(idx[i.to_u64()] + h).to_u64()]
+            if y < x { jj = jj + 1 }
+            if y == x { kk = kk + 1 }
+        }
+        jj = jj + start
+        kk = kk + jj
+        let i = start
+        let j: i64 = 0
+        let k: i64 = 0
+        while i < jj {
+            let y = rank[(idx[i.to_u64()] + h).to_u64()]
+            if y < x { i = i + 1 }
+            else if y == x { swap(mut idx, i, jj + j); j = j + 1 }
+            else { swap(mut idx, i, kk + k); k = k + 1 }
+        }
+        while jj + j < kk {
+            if rank[(idx[(jj + j).to_u64()] + h).to_u64()] == x { j = j + 1 }
+            else { swap(mut idx, jj + j, kk + k); k = k + 1 }
+        }
+        if jj > start { split(mut idx, mut rank, start, jj - start, h) }
+        for m in 0i64..kk - jj { rank[idx[(jj + m).to_u64()].to_u64()] = kk - 1 }
+        if jj == kk - 1 { idx[jj.to_u64()] = -1 }
+        if start + len <= kk { return }
+        len = start + len - kk
+        start = kk
+    }
+}
+
+/// The suffix array of `old`, with the empty suffix first.
+fn suffix_array(old: [u8]) -> Vec<i64> {
+    let n = old.len().to_i64()
+    let buckets = Vec.filled<i64>(256, 0)
+    for b in old { buckets[b.to_u64()] = buckets[b.to_u64()] + 1 }
+    for i in 1u64..256 { buckets[i] = buckets[i] + buckets[i - 1] }
+    let i = 255u64
+    while i > 0 { buckets[i] = buckets[i - 1]; i = i - 1 }
+    buckets[0] = 0
+    let idx = Vec.filled<i64>(old.len() + 1, 0)
+    let rank = Vec.filled<i64>(old.len() + 1, 0)
+    for p in 0i64..n {
+        let b = old[p.to_u64()].to_u64()
+        buckets[b] = buckets[b] + 1
+        idx[buckets[b].to_u64()] = p
+    }
+    idx[0] = n
+    for p in 0i64..n { rank[p.to_u64()] = buckets[old[p.to_u64()].to_u64()] }
+    rank[old.len()] = 0
+    for b in 1u64..256 { if buckets[b] == buckets[b - 1] + 1 { idx[buckets[b].to_u64()] = -1 } }
+    idx[0] = -1
+    let h: i64 = 1
+    while idx[0] != 0 - (n + 1) {
+        let len: i64 = 0
+        let p: i64 = 0
+        while p < n + 1 {
+            if idx[p.to_u64()] < 0 {
+                len = len - idx[p.to_u64()]
+                p = p - idx[p.to_u64()]
+            } else {
+                if len > 0 { idx[(p - len).to_u64()] = 0 - len }
+                len = rank[idx[p.to_u64()].to_u64()] + 1 - p
+                split(mut idx, mut rank, p, len, h)
+                p = p + len
+                len = 0
+            }
+        }
+        if len > 0 { idx[(p - len).to_u64()] = 0 - len }
+        h = h + h
+    }
+    for p in 0i64..n + 1 { idx[rank[p.to_u64()].to_u64()] = p }
+    idx
+}
+
+/// The longest match of `target` in `old`: (length, position).
+fn search(idx: Vec<i64>, old: [u8], target: [u8]) -> (u64, u64) {
+    let st = 0u64
+    let en = old.len()
+    while en - st >= 2 {
+        let mid = st + (en - st) / 2
+        let from = idx[mid].to_u64()
+        let suffix = old[from..old.len()]
+        let same = std.bytes.common_prefix_len(suffix, target)
+        // As memcmp over the shorter length: equal prefixes send the search left.
+        let less = same < suffix.len() && same < target.len() && suffix[same] < target[same]
+        if less { st = mid } else { en = mid }
+    }
+    let a = idx[st].to_u64()
+    let b = idx[en].to_u64()
+    let la = std.bytes.common_prefix_len(old[a..old.len()], target)
+    let lb = std.bytes.common_prefix_len(old[b..old.len()], target)
+    if la > lb { (la, a) } else { (lb, b) }
+}
+
+/// A patch that turns `old` into `new`.
+pub fn diff(old: [u8], new: [u8]) -> Vec<u8> {
+    let idx = suffix_array(old)
+    let n = new.len().to_i64()
+    let m = old.len().to_i64()
+    let control: Vec<u8> = []
+    let delta: Vec<u8> = []
+    let extra: Vec<u8> = []
+    let scan: i64 = 0
+    let len: i64 = 0
+    let pos: i64 = 0
+    let last_scan: i64 = 0
+    let last_pos: i64 = 0
+    let last_offset: i64 = 0
+    while scan < n {
+        let score: i64 = 0
+        scan = scan + len
+        let ahead = scan
+        while scan < n {
+            let (l, p) = search(idx, old, new[scan.to_u64()..new.len()])
+            len = l.to_i64()
+            pos = p.to_i64()
+            while ahead < scan + len {
+                let o = ahead + last_offset
+                if o >= 0 && o < m && old[o.to_u64()] == new[ahead.to_u64()] { score = score + 1 }
+                ahead = ahead + 1
+            }
+            if (len == score && len != 0) || len > score + 8 { break }
+            let o = scan + last_offset
+            if o >= 0 && o < m && old[o.to_u64()] == new[scan.to_u64()] { score = score - 1 }
+            scan = scan + 1
+        }
+        if len != score || scan == n {
+            let s: i64 = 0
+            let best: i64 = 0
+            let forward: i64 = 0
+            let i: i64 = 0
+            while last_scan + i < scan && last_pos + i < m {
+                if old[(last_pos + i).to_u64()] == new[(last_scan + i).to_u64()] { s = s + 1 }
+                i = i + 1
+                if s * 2 - i > best * 2 - forward { best = s; forward = i }
+            }
+            let back: i64 = 0
+            if scan < n {
+                s = 0
+                best = 0
+                i = 1
+                while scan >= last_scan + i && pos >= i {
+                    if old[(pos - i).to_u64()] == new[(scan - i).to_u64()] { s = s + 1 }
+                    if s * 2 - i > best * 2 - back { best = s; back = i }
+                    i = i + 1
+                }
+            }
+            if last_scan + forward > scan - back {
+                let overlap = last_scan + forward - (scan - back)
+                s = 0
+                best = 0
+                let keep: i64 = 0
+                for k in 0i64..overlap {
+                    if new[(last_scan + forward - overlap + k).to_u64()] == old[(last_pos + forward - overlap + k).to_u64()] { s = s + 1 }
+                    if new[(scan - back + k).to_u64()] == old[(pos - back + k).to_u64()] { s = s - 1 }
+                    if s > best { best = s; keep = k + 1 }
+                }
+                forward = forward + keep - overlap
+                back = back - keep
+            }
+            for k in 0i64..forward {
+                delta.push(new[(last_scan + k).to_u64()].wrapping_sub(old[(last_pos + k).to_u64()]))
+            }
+            let gap = scan - back - (last_scan + forward)
+            extra.push_bytes(new[(last_scan + forward).to_u64()..(scan - back).to_u64()])
+            put_offset(mut control, forward)
+            put_offset(mut control, gap)
+            put_offset(mut control, pos - back - (last_pos + forward))
+            last_scan = scan - back
+            last_pos = pos - back
+            last_offset = pos - scan
+        }
+    }
+    let c = std.compress.zstd.compress(control)
+    let d = std.compress.zstd.compress(delta)
+    let e = std.compress.zstd.compress(extra)
+    let out: Vec<u8> = []
+    out.push_bytes(b"TRDIFF10")
+    put_offset(mut out, c.len().to_i64())
+    put_offset(mut out, d.len().to_i64())
+    put_offset(mut out, n)
+    out.push_bytes(c)
+    out.push_bytes(d)
+    out.push_bytes(e)
+    out
+}
+
+/// One block: exactly one frame with no bytes after it, at most `max` bytes decoded.
+fn block(d: [u8], max: u64) -> Vec<u8> fails { PatchError } {
+    try {
+        let (info, used) = std.compress.zstd.scan_frame(d)?
+        if used != d.len() || info.dict_id != 0 { fail PatchError.Corrupt }
+        std.compress.zstd.decompress(d, max)?
+    } catch {
+        std.compress.zstd.Error.OutputTooLarge => fail PatchError.TooLarge
+        PatchError.Corrupt => fail PatchError.Corrupt
+        _ => fail PatchError.Corrupt
+    }
+}
+
+/// Rebuilds the new file. The caller has checked the patch's signature and hash, and checks the result's hash.
+pub fn patch(old: [u8], p: [u8], max_new: u64) -> Vec<u8> fails { PatchError } {
+    if p.len() < PATCH_HEADER || !std.bytes.starts_with(p, b"TRDIFF10") { fail .Corrupt }
+    let cl = get_offset(p, 8)
+    let dl = get_offset(p, 16)
+    let nl = get_offset(p, 24)
+    if cl < 0 || dl < 0 || nl < 0 { fail .Corrupt }
+    let room = p.len() - PATCH_HEADER
+    if cl.to_u64() > room || dl.to_u64() > room - cl.to_u64() { fail .Corrupt }
+    let size = nl.to_u64()
+    if size > max_new { fail .TooLarge }
+    let de = PATCH_HEADER + cl.to_u64()
+    let ee = de + dl.to_u64()
+    // Each triple but a seek-only one makes output, so a control block has an upper limit.
+    let control = block(p[PATCH_HEADER..de], (size * 2 + 1024) * 24)?
+    let delta = block(p[de..ee], size)?
+    let extra = block(p[ee..p.len()], size)?
+    if control.len() % 24 != 0 { fail .Corrupt }
+    let out = Vec.with_capacity<u8>(size)
+    let pos: i64 = 0
+    let da = 0u64
+    let ea = 0u64
+    let at = 0u64
+    let m = old.len().to_i64()
+    while at < control.len() {
+        let x = get_offset(control, at)
+        let y = get_offset(control, at + 8)
+        let z = get_offset(control, at + 16)
+        at = at + 24
+        if x < 0 || y < 0 { fail .Corrupt }
+        if x.to_u64() > delta.len() - da || y.to_u64() > extra.len() - ea { fail .Corrupt }
+        if x.to_u64() > size - out.len() || y.to_u64() > size - out.len() - x.to_u64() { fail .Corrupt }
+        for i in 0i64..x {
+            // BSDiff reads bytes outside the old file as zero.
+            let o = pos + i
+            let base = if o >= 0 && o < m { old[o.to_u64()] } else { 0u8 }
+            out.push(delta[da + i.to_u64()].wrapping_add(base))
+        }
+        da = da + x.to_u64()
+        out.push_bytes(extra[ea..ea + y.to_u64()])
+        ea = ea + y.to_u64()
+        // Both stay far from overflow: x is at most `size`, and seeks are bounded here.
+        if z > SEEK_MAX || z < 0 - SEEK_MAX { fail .Corrupt }
+        pos = pos + x + z
+        if pos > SEEK_MAX || pos < 0 - SEEK_MAX { fail .Corrupt }
+    }
+    if out.len() != size || da != delta.len() || ea != extra.len() { fail .Corrupt }
+    out
+}

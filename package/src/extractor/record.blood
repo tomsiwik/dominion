@@ -1,0 +1,8 @@
+/// The text of ROOT/.electrobun-uninstall.json, which says which bundle is the installed app. `nonce` is 32 hex digits.
+// The fields and the token follow Electrobun (package/src/extractor/main.zig), MIT License.
+namespace extractor
+
+pub fn record_text(identifier: str, name: str, channel: str, version: str, app: str, nonce: str) -> str {
+    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$nonce\0$identifier\0$channel\0$app\0")))
+    "{\"schema_version\":1,\"install_nonce\":\"$nonce\",\"identifier\":${std.json.encode(identifier)},\"name\":${std.json.encode(name)},\"channel\":\"$channel\",\"version\":${std.json.encode(version)},\"app_bundle_path\":${std.json.encode(app)},\"app_path_token\":\"$token\",\"data_path_versions\":[1],\"install_root_name\":\"$channel\"}"
+}

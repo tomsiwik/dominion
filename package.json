@@ -1,0 +1,3 @@
+{ "name": "dominion-workspace", "private": true, "type": "module",
+  "scripts": { "test": "pnpm -r --no-sort --no-bail --if-present test", "test:blood": "cd package && blood test && cd ../cottontail && blood test" },
+  "devDependencies": { "typescript": "^6.0.2", "@types/node": "^22.10.2" } }

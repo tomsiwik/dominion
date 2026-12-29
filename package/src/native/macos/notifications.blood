@@ -1,0 +1,221 @@
+/// The notification center, after Electrobun's native/macos/notifications.h. Copyright Blackboard Technologies Inc., MIT
+/// license; see NOTICE.md. The system calls back on its own threads, and the answers are passed to the main one.
+namespace platform_mac
+
+pub extern service NoteSys {
+    @c_symbol("dm_note_shown") fn shown_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_note_clicked") fn clicked_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_note_old_shown") fn old_shown_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> bool>
+    @c_symbol("dm_note_old_clicked") fn old_clicked_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_note_post") fn post_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    fn add_v3(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_v2(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_b2(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @objc_class("UNUserNotificationCenter") fn center_class() -> Class
+    @objc_class("UNMutableNotificationContent") fn content_class() -> Class
+    @objc_class("UNNotificationRequest") fn request_class() -> Class
+    @objc_class("UNNotificationSound") fn sound_class() -> Class
+    @objc_class("UNNotificationCategory") fn category_class() -> Class
+    @objc_class("NSSet") fn set_class() -> Class
+    @objc("categoryWithIdentifier:actions:intentIdentifiers:options:") fn category(c: Class, id: Id, actions: Id, intents: Id, options: u64) -> Id
+    @objc("setWithObject:") fn set_of(c: Class, o: Id) -> Id
+    @objc("setNotificationCategories:") fn set_categories(c: Id, all: Id)
+    @objc("setCategoryIdentifier:") fn set_category(n: Id, id: Id)
+    @objc("removePendingNotificationRequestsWithIdentifiers:") fn remove_pending(c: Id, ids: Id)
+    @objc("removeDeliveredNotificationsWithIdentifiers:") fn remove_delivered(c: Id, ids: Id)
+    @objc("deliveredNotifications") fn old_delivered(c: Id) -> Id
+    @objc("identifier") fn old_id_of(n: Id) -> Option<Id>
+    @objc("removeDeliveredNotification:") fn old_remove(c: Id, n: Id)
+    @objc_class("NSIndexSet") fn index_class() -> Class
+    @objc_class("NSBlockOperation") fn operation_class() -> Class
+    @objc("currentNotificationCenter") fn center(c: Class) -> Id
+    @objc("setDelegate:") fn set_delegate(c: Id, d: Id)
+    @objc("requestAuthorizationWithOptions:completionHandler:") fn ask(c: Id, options: u64, done: objc.ObjcBlock<fn(bool, Option<Id>) -> ()>)
+    @objc_block("repeatable") fn asked(f: (bool, Option<Id>) -> ()) -> objc.ObjcBlock<fn(bool, Option<Id>) -> ()>
+    @objc("addNotificationRequest:withCompletionHandler:") fn add(c: Id, r: Id, done: Option<Id>)
+    @objc("requestWithIdentifier:content:trigger:") fn request(c: Class, id: Id, content: Id, trigger: Option<Id>) -> Id
+    @objc("setTitle:") fn set_title(n: Id, s: Id)
+    @objc("setBody:") fn set_body(n: Id, s: Id)
+    @objc("setSubtitle:") fn set_subtitle(n: Id, s: Id)
+    @objc("setSound:") fn set_sound(n: Id, s: Id)
+    @objc("defaultSound") fn default_sound(c: Class) -> Id
+    @objc("setUserInfo:") fn set_info(n: Id, d: Id)
+    @objc("userInfo") fn info(n: Id) -> Option<Id>
+    @objc("sound") fn sound(n: Id) -> Option<Id>
+    @objc("notification") fn notification(response: Id) -> Id
+    @objc("request") fn request_of(notification: Id) -> Id
+    @objc("content") fn content(request: Id) -> Id
+    @objc("actionIdentifier") fn action(response: Id) -> Id
+    @objc("performSelectorOnMainThread:withObject:waitUntilDone:") fn on_main(o: Id, s: Sel, arg: Id, wait: bool)
+    // The older center, for a program that isn't an app bundle.
+    @objc("defaultUserNotificationCenter") fn old_center(c: Class) -> Option<Id>
+    @objc("deliverNotification:") fn old_deliver(c: Id, n: Id)
+    @objc("setIdentifier:") fn old_id(n: Id, s: Id)
+    @objc("setInformativeText:") fn old_body(n: Id, s: Id)
+    @objc("setSoundName:") fn old_sound(n: Id, s: Id)
+    @objc("activationType") fn old_activation(n: Id) -> i64
+    // How Blood calls a block that it was handed.
+    @objc("indexSetWithIndex:") fn index(c: Class, i: u64) -> Id
+    @objc("enumerateIndexesUsingBlock:") fn call_with_index(set: Id, block: Id)
+    @objc("blockOperationWithBlock:") fn operation(c: Class, block: Id) -> Id
+    @objc("start") fn call_plain(operation: Id)
+}
+
+/// Calls a `void (^)(NSUInteger)`. NSIndexSet calls its block with every index of the set, and this set has one.
+fn call_number_block(block: Id, n: u64) needs { NoteSys } { NoteSys.call_with_index(NoteSys.index(NoteSys.index_class(), n), block) }
+/// Calls a `void (^)(void)`.
+fn call_block(block: Id) needs { NoteSys } { NoteSys.call_plain(NoteSys.operation(NoteSys.operation_class(), block)) }
+
+/// Banner and list, with a sound if it has one, or nothing.
+fn note_options(info: Option<Id>, sound: bool) -> u64 needs { Rt, DeskSys } {
+    let .Some(d) = info else { return 0 }
+    let shown = match DeskSys.dict_get(d, nsstring("dominionWhenFocused")) { .Some(n) => DeskSys.as_bool(n), .None => false }
+    if !shown { 0 } else if sound { 26 } else { 24 }
+}
+
+priv fn note_click(info: Option<Id>, action: str) -> Option<str> needs { Rt, DeskSys } {
+    let .Some(d) = info else { return .None }
+    let .Some(m) = DeskSys.dict_get(d, nsstring("dominionNotification")) else { return .None }
+    let .Some(text) = Rt.utf8(m) else { return .None }
+    .Some("{\"type\":\"notification-click\",\"metadata\":${std.json.encode<str>(text)},\"action\":${std.json.encode<str>(action)}}")
+}
+
+@c_fn("dm_note_post")
+pub fn on_note_post(_this: Id, _cmd: Sel, json: Option<Id>) { provide { Rt } { if json is .Some(s) { post(Rt.utf8(s) ?? "") } } }
+
+/// A notification arrives while the app is in front.
+@c_fn("dm_note_shown")
+pub fn on_note_shown(_this: Id, _cmd: Sel, _center: Option<Id>, n: Option<Id>, done: Option<Id>) {
+    provide { Rt, DeskSys, NoteSys } {
+        let Option.Some(reply) = done else { return }
+        let Option.Some(note) = n else { return }
+        let c = NoteSys.content(NoteSys.request_of(note))
+        call_number_block(reply, note_options(NoteSys.info(c), NoteSys.sound(c) is .Some(_)))
+    }
+}
+
+@c_fn("dm_note_clicked")
+pub fn on_note_clicked(this: Id, _cmd: Sel, _center: Option<Id>, response: Option<Id>, done: Option<Id>) {
+    provide { Rt, DeskSys, NoteSys } {
+        if response is .Some(r) {
+            let c = NoteSys.content(NoteSys.request_of(NoteSys.notification(r)))
+            if note_click(NoteSys.info(c), Rt.utf8(NoteSys.action(r)) ?? "") is .Some(json) { NoteSys.on_main(this, Rt.sel(c"dmPost:"), nsstring(json), false) }
+        }
+        if done is .Some(block) { call_block(block) }
+    }
+}
+
+@c_fn("dm_note_old_shown")
+pub fn on_note_old_shown(_this: Id, _cmd: Sel, _center: Option<Id>, n: Option<Id>) -> bool {
+    provide { Rt, DeskSys, NoteSys } { match n { .Some(note) => note_options(NoteSys.info(note), false) != 0, .None => false } }
+}
+
+@c_fn("dm_note_old_clicked")
+pub fn on_note_old_clicked(this: Id, _cmd: Sel, _center: Option<Id>, n: Option<Id>) {
+    provide { Rt, DeskSys, NoteSys } {
+        let Option.Some(note) = n else { return }
+        if NoteSys.old_activation(note) == 0 { return }
+        if note_click(NoteSys.info(note), "com.apple.UNNotificationDefaultActionIdentifier") is .Some(json) { NoteSys.on_main(this, Rt.sel(c"dmPost:"), nsstring(json), false) }
+    }
+}
+
+/// The delegate of either center. Centers don't retain it.
+fn note_target() -> Id needs { Rt, NoteSys } {
+    if kept_object(c"dm_note_target") is .Some(t) { return t }
+    let c = Rt.allocate(Rt.object_class(), c"DominionNotificationTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"dmPost:"), NoteSys.post_ptr(), c"v@:@")
+    let _ = NoteSys.add_v3(c, Rt.sel(c"userNotificationCenter:willPresentNotification:withCompletionHandler:"), NoteSys.shown_ptr(), c"v@:@@@?")
+    let _ = NoteSys.add_v3(c, Rt.sel(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"), NoteSys.clicked_ptr(), c"v@:@@@?")
+    let _ = NoteSys.add_b2(c, Rt.sel(c"userNotificationCenter:shouldPresentNotification:"), NoteSys.old_shown_ptr(), c"B@:@@")
+    let _ = NoteSys.add_v2(c, Rt.sel(c"userNotificationCenter:didActivateNotification:"), NoteSys.old_clicked_ptr(), c"v@:@@")
+    Rt.register(c)
+    let t = Rt.new_of(c)
+    keep_object(c"dm_note_target", .Some(t))
+    t
+}
+
+/// The current center raises an exception in a program without a bundle identifier.
+priv fn note_center() -> Option<Id> needs { Rt, DeskSys, NoteSys } {
+    if DeskSys.bundle_id(DeskSys.main_bundle(DeskSys.bundle_class())) is .None { return .None }
+    let c = NoteSys.center(NoteSys.center_class())
+    NoteSys.set_delegate(c, note_target())
+    .Some(c)
+}
+priv fn old_note_center() -> Option<Id> needs { Rt, NoteSys } {
+    let .Some(cls) = Rt.class_named(c"NSUserNotificationCenter") else { return .None }
+    let .Some(c) = NoteSys.old_center(cls) else { return .None }
+    NoteSys.set_delegate(c, note_target())
+    .Some(c)
+}
+
+fn note_info(n: platform.Notification) -> Id needs { Rt, DeskSys } {
+    let d = DeskSys.dictionary(DeskSys.dictionary_class())
+    DeskSys.dict_set(d, nsstring(n.metadata), nsstring("dominionNotification"))
+    DeskSys.dict_set(d, DeskSys.truth(DeskSys.number_class(), n.when_focused), nsstring("dominionWhenFocused"))
+    d
+}
+
+/// The system tells about a dismissal only for a category with UNNotificationCategoryOptionCustomDismissAction.
+fn close_category() -> Id needs { Rt, DeskSys, NoteSys } {
+    let none = DeskSys.array(Rt.array_class())
+    NoteSys.category(NoteSys.category_class(), nsstring("dominion"), none, none, 1)
+}
+
+/// The request for the current center.
+fn note_request(n: platform.Notification) -> Id needs { Rt, DeskSys, NoteSys } {
+    let c = DeskSys.autorelease(Rt.new_of(NoteSys.content_class()))
+    NoteSys.set_title(c, nsstring(n.title))
+    NoteSys.set_body(c, nsstring(n.body))
+    NoteSys.set_subtitle(c, nsstring(n.subtitle))
+    if n.sound { NoteSys.set_sound(c, NoteSys.default_sound(NoteSys.sound_class())) }
+    NoteSys.set_info(c, note_info(n))
+    if n.tells_close { NoteSys.set_category(c, nsstring("dominion")) }
+    NoteSys.request(NoteSys.request_class(), nsstring(n.id), c, .None)
+}
+
+pub layer Notifications: platform.Notifications needs { Rt, DeskSys, NoteSys, objc.BlockRuntime } {
+    fn kind() -> u32 { if note_center() is .Some(_) { 2 } else if old_note_center() is .Some(_) { 1 } else { 0 } }
+    fn ask() {
+        let .Some(c) = note_center() else { return }
+        let t = note_target()
+        let b = NoteSys.asked({ granted, error =>
+            let yes = granted && error is .None
+            NoteSys.on_main(t, Rt.sel(c"dmPost:"), nsstring("{\"type\":\"notification-allowed\",\"granted\":$yes}"), false)
+        })
+        // Badge, sound and alert.
+        NoteSys.ask(c, 7, b)
+        objc.block_release(move b)
+    }
+    fn deliver(n: platform.Notification) {
+        if note_center() is .Some(c) {
+            if n.tells_close { NoteSys.set_categories(c, NoteSys.set_of(NoteSys.set_class(), close_category())) }
+            NoteSys.add(c, note_request(n), .None)
+            return
+        }
+        let .Some(c) = old_note_center() else { return }
+        let .Some(cls) = Rt.class_named(c"NSUserNotification") else { return }
+        let o = DeskSys.autorelease(Rt.new_of(cls))
+        NoteSys.old_id(o, nsstring(n.id))
+        NoteSys.set_title(o, nsstring(n.title))
+        NoteSys.set_subtitle(o, nsstring(n.subtitle))
+        NoteSys.old_body(o, nsstring(n.body))
+        if n.sound { NoteSys.old_sound(o, nsstring("DefaultSoundName")) }
+        NoteSys.set_info(o, note_info(n))
+        NoteSys.old_deliver(c, o)
+    }
+    fn remove(id: str) {
+        if note_center() is .Some(c) {
+            let ids = DeskSys.array(Rt.array_class())
+            Rt.array_add(ids, nsstring(id))
+            NoteSys.remove_pending(c, ids)
+            NoteSys.remove_delivered(c, ids)
+            return
+        }
+        let .Some(c) = old_note_center() else { return }
+        let all = NoteSys.old_delivered(c)
+        for i in 0..Rt.array_count(all) {
+            let n = Rt.array_at(all, i)
+            if NoteSys.old_id_of(n) is .Some(s) { if Rt.utf8(s) == .Some(id.clone()) { NoteSys.old_remove(c, n) } }
+        }
+    }
+}

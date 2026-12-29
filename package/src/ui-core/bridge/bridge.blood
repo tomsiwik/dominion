@@ -1,0 +1,388 @@
+/// The functions of `__dominion.native`, and classes written in JavaScript. Ported from Dominion's earlier Objective-C version, native.m.
+///
+/// The types of a C function or a block are written by hand, and a wrong one can crash.
+namespace ui_bridge
+
+priv const NAMES: [str; 21] = ["load", "symbol", "fn", "method", "cls", "block", "callBlock", "callback", "free", "dispose", "define", "tag", "read", "write", "bytes", "address", "pointer", "is", "errno", "prototype", "async"]
+priv const NEEDED: [u64; 21] = [1, 1, 2, 1, 1, 2, 1, 2, 1, 1, 4, 1, 2, 3, 2, 1, 1, 1, 0, 1, 1]
+
+/// The function that a script called, by its place in NAMES.
+pub fn own_function(at: u64, which: u64, n: u64, argv: u64, e: u64) -> Option<Val> needs { All } {
+    let b = get<Bridge>(at)
+    let js = b.js
+    if n < NEEDED[which] { let _ = type_error(js, e, "Expected ${NEEDED[which]} arguments, got $n"); return .None }
+    let a: [Val; 4] = [Jsc.undefined(js); 4]
+    for i in 0..std.num.min(n, 4) { a[i] = Val { raw: get<u64>(argv + i * 8) } }
+    match NAMES[which] {
+        "load" => {
+            let path = c_text(text_of(js, a[0]))
+            let h = Rt.open_library(path, 9) // RTLD_LAZY | RTLD_GLOBAL
+            Heap.free(path)
+            if h == 0 { let _ = refuse(js, e, "ERR_NATIVE_LOAD", text_at(Rt.open_error())) }
+            .None
+        }
+        "symbol" => .Some(js_pointer(b, exported(text_of(js, a[0]))))
+        "fn" => {
+            let name = text_of(js, a[0])
+            let address = if Jsc.is_of(js, a[0], b.ptr_class) { Jsc.private(a[0]) } else { exported(name) }
+            if address == 0 { let _ = refuse(js, e, "ERR_NATIVE_NO_SYMBOL", "There is no function $name"); return .None }
+            let types = c_text(text_of(js, a[1]))
+            let sig = signature_or(js, types, e)
+            Heap.free(types)
+            if sig == 0 { return .None }
+            .Some(make_fn(b, Fn { bridge: at, which: 0, address, sig, name: 0, exact: false, methods: 0 }))
+        }
+        // method(name, exact): a function that sends the message to its `this`
+        "method" => .Some(make_fn(b, Fn { bridge: at, which: 1, address: 0, sig: 0, name: c_text(text_of(js, a[0])), exact: Jsc.to_boolean(js, a[1]), methods: 0 }))
+        "cls" => .Some(wrap(b, class_(text_of(js, a[0])).raw, false))
+        // block(types, function, sync)
+        "block" => {
+            // The block itself is its function's first argument
+            let types = with_first(text_of(js, a[0]), "@?")
+            let c = make_callback(at, types, a[1], 1, Jsc.to_boolean(js, a[2]), e)
+            if c == 0 { Heap.free(types); return .None }
+            .Some(wrap(b, make_block(c, types), true))
+        }
+        // callBlock(block, ...arguments), with the types that the compiler stored in it
+        "callBlock" => {
+            let o = held(b, a[0])
+            let types = if o != 0 && !Rt.is_class(o) && Rt.is_kind(Obj { raw: o }, class_("NSBlock")) { block_types(o) } else { 0 }
+            if types == 0 { let _ = type_error(js, e, "Expected a block that knows its types"); return .None }
+            let sig = signature_or(js, types, e)
+            if sig == 0 { return .None }
+            let takes = get<Sig>(sig).n
+            let out: Option<Val> = .None
+            if takes != n { let _ = type_error(js, e, "The block takes ${takes.to_i64() - 1} arguments, got ${n - 1}") }
+            else { out = invoke(at, get<Block>(o).invoke, sig, [o, 0], 1, n - 1, argv + 8, 0, false, e) }
+            free_sig(sig)
+            out
+        }
+        // callback(types, function, sync): a C function pointer. It lives until free()
+        "callback" => {
+            let types = c_text(text_of(js, a[0]))
+            let c = make_callback(at, types, a[1], 0, Jsc.to_boolean(js, a[2]), e)
+            Heap.free(types)
+            if c == 0 { return .None }
+            let k = get<Callback>(c)
+            k.next = b.callbacks
+            put(c, k)
+            b.callbacks = c
+            put(at, b)
+            .Some(js_pointer(b, k.code))
+        }
+        "free" => {
+            let code = pointed(b, a[0])
+            let before: u64 = 0
+            let c = b.callbacks
+            while c != 0 && get<Callback>(c).code != code { before = c; c = get<Callback>(c).next }
+            if code == 0 || c == 0 { let _ = type_error(js, e, "Expected a pointer from callback()"); return .None }
+            let next = get<Callback>(c).next
+            if before == 0 { b.callbacks = next; put(at, b) } else { let p = get<Callback>(before); p.next = next; put(before, p) }
+            let _ = Jsc.set_private(a[0], 0)
+            free_callback(c)
+            .None
+        }
+        "dispose" => {
+            if !Jsc.is_of(js, a[0], b.obj_class) { let _ = type_error(js, e, "Expected a native object"); return .None }
+            let o = Jsc.private(a[0])
+            let _ = Jsc.set_private(a[0], 0)
+            Rt.release(o)
+            .None
+        }
+        "define" => define(at, a, e)
+        // tag(object) reads the number, tag(object, number) sets it
+        "tag" => {
+            let o = held(b, a[0])
+            let ivar = if o == 0 || Rt.is_class(o) { 0 } else { tag_of(Rt.class_of(o)) }
+            if ivar == 0 { let _ = type_error(js, e, "Expected an instance of a class from define()"); return .None }
+            let cell = o + Rt.ivar_offset(ivar).to_u64()
+            if n > 1 { put(cell, Jsc.to_number(js, a[1], 0).to_u64()) }
+            .Some(Jsc.number(js, get<u64>(cell).to_f64()))
+        }
+        // read(pointer, type, offset = 0), write(pointer, type, value, offset = 0)
+        "read" | "write" => {
+            let reads = NAMES[which] == "read"
+            let p = address(b, a[0], e)
+            if p == 0 { return .None }
+            let types = c_text(text_of(js, a[1]))
+            let t = parse(types).0
+            if t == 0 { let _ = type_error(js, e, "Unsupported type \"${text_at(types)}\"") }
+            Heap.free(types)
+            if t == 0 { return .None }
+            let by = Jsc.to_number(js, if reads { a[2] } else { a[3] }, 0) // NaN without one
+            let offset: i64 = if by.is_nan() { 0 } else { by.to_i64() }
+            let from = p.wrapping_add(offset.to_u64())
+            let out: Option<Val> = .None
+            if reads { out = .Some(to_js(b, t, from, false)) } else { let _ = to_c(b, t, a[2], from, 0, e) }
+            free_type(t)
+            out
+        }
+        // bytes(pointer, length): a copy
+        "bytes" => {
+            let size = Jsc.to_number(js, a[1], 0).to_u64()
+            let p = if size == 0 { 0 } else { address(b, a[0], e) }
+            if get<u64>(e) != 0 { return .None }
+            let copy = Heap.calloc(std.num.max(size, 1), 1)
+            if copy == 0 { let _ = type_error(js, e, "There is no memory for $size bytes"); return .None }
+            if size > 0 { let _ = Heap.copy(copy, p, size) }
+            Jsc.buffer_over(js, copy, size, Hooks.cb_bytes(), 0, e)
+        }
+        // address(pointer or object) as a BigInt
+        "address" => { let p = address(b, a[0], e); if p == 0 { .None } else { .Some(Jsc.big_unsigned(js, p, e)) } }
+        // pointer(address), for addresses that came back in a typed array
+        "pointer" => {
+            let cell = Heap.calloc(1, 8)
+            let fine = integer(js, a[0], 64, false, cell, e)
+            let p = get<u64>(cell)
+            Heap.free(cell)
+            if fine { .Some(js_pointer(b, p)) } else { .None }
+        }
+        "is" => .Some(Jsc.boolean(js, Jsc.is_of(js, a[0], b.obj_class)))
+        "errno" => .Some(Jsc.number(js, b.errno.to_f64()))
+        // The object that every native object inherits from
+        "prototype" => {
+            Jsc.protect(js, a[0])
+            if b.proto != 0 { Jsc.unprotect(js, Val { raw: b.proto }) }
+            b.proto = if is_object(js, a[0]) { a[0].raw } else { 0 }
+            put(at, b)
+            .None
+        }
+        _ => run_async(at, n, argv, a[0], e)
+    }
+}
+/// Types with another argument, or two, in front. The caller frees it.
+priv fn with_first(types: str, first: str) -> u64 needs { Heap, std.Unsafe } {
+    let t = c_text(types)
+    let rest = skip(t)
+    let out = c_text("${text_between(t, rest)}$first${text_at(rest)}")
+    Heap.free(t)
+    out
+}
+priv fn address(b: Bridge, v: Val, e: u64) -> u64 needs { Base } {
+    let p: u64 = 0
+    if Jsc.is_of(b.js, v, b.ptr_class) || Jsc.is_of(b.js, v, b.obj_class) { p = Jsc.private(v) }
+    else if is_object(b.js, v) { if bytes_of(b.js, v) is .Some(m) { p = m.0 } }
+    if p == 0 { let _ = type_error(b.js, e, "Expected a pointer") }
+    p
+}
+@c_fn("dm_native_cb_bytes") pub fn on_bytes(p: u64, info: u64) { provide { Heap } { Heap.free(p) } }
+
+// Classes written in JavaScript. Each instance carries a number, by which packages/native finds its state.
+
+priv fn tag_of(class: u64) -> u64 needs { Rt, Heap, std.Unsafe } { let t = c_text("dominion_tag"); let i = Rt.ivar(class, t); Heap.free(t); i }
+priv fn bridge_key() -> u64 needs { Rt, Heap, std.Unsafe } { sel_("dm_native_bridge") }
+
+@derive(Copy) @repr(C) priv struct Dead { bridge: u64, tag: u64 }
+@c_fn("dm_native_cb_dead") pub fn on_dead(at: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Heap } {
+        let d = get<Dead>(at)
+        Heap.free(at)
+        let b = get<Bridge>(d.bridge)
+        if b.closed { return }
+        let f = get_of(b.js, b.object, "ondealloc")
+        if is_function(b.js, f) { let _ = Jsc.call(b.js, f, 0, 1, [Jsc.number(b.js, d.tag.to_f64())], 0) }
+    } }
+}
+@c_fn("dm_native_cb_dealloc") pub fn on_dealloc(o: u64, sel: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Hooks, Heap } {
+        // The class that define() made: the topmost one with this method
+        let mine = Hooks.cb_dealloc().raw()
+        let k = Rt.class_of(o)
+        while Rt.implementation(k, sel) != mine { k = Rt.super_of(k) }
+        while Rt.implementation(Rt.super_of(k), sel) == mine { k = Rt.super_of(k) }
+        let tag = get<u64>(o + Rt.ivar_offset(tag_of(k)).to_u64())
+        let bridge = Rt.kept(k, bridge_key())
+        if tag != 0 && bridge != 0 {
+            let d = room<Dead>()
+            put(d, Dead { bridge, tag })
+            if Rt.on_main() != 0 { on_dead(d) } else { Rt.later(main_queue(), d, Hooks.cb_dead().raw()) }
+        }
+        Rt.send_super(Super { receiver: o, class: Rt.super_of(k) }, sel)
+    } }
+}
+/// A method's types from the superclass or a protocol, 0 when they don't have it.
+priv fn known_types(parent: u64, protocols: Vec<u64>, sel: u64) -> u64 needs { Rt } {
+    let m = Rt.method(parent, sel)
+    if m != 0 { return Rt.method_types(m) }
+    for p in protocols { for required in [false, true] { let t = Rt.protocol_method(p, sel, required, true).types; if t != 0 { return t } } }
+    0
+}
+/// define(name, parent, protocols, { 'selector:': function | [types, function] }). The functions get self first.
+priv fn define(at: u64, a: [Val; 4], e: u64) -> Option<Val> needs { All } {
+    let b = get<Bridge>(at)
+    let js = b.js
+    let name = text_of(js, a[0])
+    let parent = held(b, a[1])
+    if parent != 0 && !Rt.is_class(parent) { parent = 0 }
+    let k = if parent == 0 { 0 } else { named(name, { n => Rt.allocate(parent, n, 0) }) }
+    if k == 0 { let _ = type_error(js, e, "Cannot create the class $name"); return .None }
+    let protocols: Vec<u64> = []
+    for i in 0u32..16u32 {
+        if !is_object(js, a[2]) { break }
+        let p = Jsc.at(js, a[2], i, 0) ?? Jsc.undefined(js)
+        if Jsc.kind(js, p) == 0 { break }
+        // The runtime only knows the protocols that some loaded library mentions
+        let found = named(text_of(js, p), { n => Rt.protocol(n) })
+        if found != 0 { let _ = Rt.add_protocol(k, found); protocols.push(found) }
+    }
+    let made: Vec<u64> = []
+    let names = if is_object(js, a[3]) { Jsc.names(js, a[3]) } else { 0 }
+    for i in 0..(if names == 0 { 0 } else { Jsc.names_count(names) }) {
+        let key = Jsc.names_at(names, i)
+        let name = string_text(key)
+        let sel = sel_(name)
+        let v = Jsc.get(js, a[3], key, 0) ?? Jsc.undefined(js)
+        let known = known_types(parent, protocols, sel)
+        let types = if known == 0 { 0 } else { c_text(text_at(known)) }
+        if is_object(js, v) && Jsc.is_array(js, v) {
+            let full = with_first(text_of(js, Jsc.at(js, v, 0, 0) ?? Jsc.undefined(js)), "@:")
+            v = Jsc.at(js, v, 1, 0) ?? Jsc.undefined(js)
+            if types != 0 && !same_types(types, full) { let _ = type_error(js, e, "$name has the types ${text_at(types)}, not ${text_at(full)}") }
+            Heap.free(types)
+            types = full
+        }
+        if types == 0 { let _ = type_error(js, e, "$name is in no superclass or loaded protocol. Give its types: [types, function]") }
+        let c = if get<u64>(e) != 0 { 0 } else { make_callback(at, types, v, 2, false, e) }
+        if c != 0 {
+            made.push(c)
+            let colons: u64 = 0
+            for j in 0..name.len() { if name.byte(j) == ':' { colons += 1 } }
+            let takes = get<Sig>(get<Callback>(c).sig).n
+            if takes != colons + 2 { let _ = type_error(js, e, "$name takes $colons arguments, but its types have ${takes.to_i64() - 2}") }
+            else { let _ = Rt.add_method(k, sel, get<Callback>(c).code, types) }
+        }
+        Heap.free(types)
+        if get<u64>(e) != 0 { break }
+    }
+    if names != 0 { Jsc.names_release(names) }
+    if get<u64>(e) != 0 {
+        Rt.dispose_class(k)
+        for c in made { free_callback(c) }
+        return .None
+    }
+    if tag_of(parent) == 0 {
+        let t = c_text("dominion_tag")
+        let v = c_text("^v")
+        let _ = Rt.add_ivar(k, t, 8, 3, v)
+        Heap.free(t)
+        Heap.free(v)
+        let d = c_text("v@:")
+        let _ = Rt.add_method(k, sel_("dealloc"), Hooks.cb_dealloc().raw(), d)
+        Heap.free(d)
+    }
+    Rt.register(k)
+    Rt.keep(k, bridge_key(), at, 0) // 0: only the number
+    .Some(wrap(b, k, false))
+}
+
+// Calls on another thread
+
+@derive(Copy) @repr(C) priv struct Work { bridge: u64, f: Fn, values: u64, temps: u64, ret: u64, errno: i32, keep: Val, resolve: Val }
+
+priv fn free_work(at: u64) needs { Heap, std.Unsafe } {
+    let w = get<Work>(at)
+    for i in 0..MOST { Heap.free(get<u64>(w.values + i * 8)) }
+    free_temps(w.temps)
+    Heap.free(w.values)
+    Heap.free(w.temps)
+    Heap.free(w.ret)
+    Heap.free(at)
+}
+/// async(function, ...arguments): calls a C function on another thread. A promise for [result, errno].
+priv fn run_async(at: u64, n: u64, argv: u64, f: Val, e: u64) -> Option<Val> needs { All } {
+    let b = get<Bridge>(at)
+    let js = b.js
+    let cell = if Jsc.is_of(js, f, b.fn_class) { Jsc.private(f) } else { 0 }
+    if cell == 0 || get<Fn>(cell).which != 0 || get<Sig>(get<Fn>(cell).sig).n != n - 1 { let _ = type_error(js, e, "Expected a C function and its arguments"); return .None }
+    let s = get<Sig>(get<Fn>(cell).sig)
+    let m = room<Work>()
+    let w = Work { bridge: at, f: get<Fn>(cell), values: Heap.calloc(MOST, 8), temps: room<Temps>(), ret: Heap.calloc(1, std.num.max(bytes_of_type(s.ret), 16)), errno: 0, keep: f, resolve: f }
+    put(m, w)
+    for i in 0..s.n {
+        let v = Heap.calloc(1, bytes_of_type(s.args[i]))
+        put(w.values + i * 8, v)
+        if !to_c(b, s.args[i], Val { raw: get<u64>(argv + (i + 1) * 8) }, v, w.temps, e) { free_work(m); return .None }
+    }
+    let ends = Heap.calloc(2, 8)
+    let promise = Jsc.promise(js, ends, ends + 8, e)
+    w.resolve = get<Val>(ends)
+    if get<u64>(e) != 0 || w.resolve.raw == 0 { Heap.free(ends); free_work(m); return .None }
+    Jsc.protect(js, w.resolve)
+    Heap.free(ends)
+    for i in 0..s.n { if code_of(s.args[i]) == '@' { let o = get<u64>(get<u64>(w.values + i * 8)); if o != 0 { let _ = Rt.retain(o) } } }
+    // Keeps the function and the memory of typed arrays
+    w.keep = Jsc.array(js, n, argv, 0)
+    Jsc.protect(js, w.keep)
+    put(m, w)
+    Rt.later(Rt.queue(25, 0), m, Hooks.cb_work().raw()) // 25: QOS_CLASS_USER_INITIATED
+    promise
+}
+@c_fn("dm_native_cb_work") pub fn on_work(at: u64) {
+    provide { std.Unsafe } { provide { Rt, Hooks, Heap } {
+        let w = get<Work>(at)
+        put(Rt.errno_at(), 0i32)
+        Rt.call(w.f.sig, w.f.address, w.ret, w.values)
+        w.errno = get<i32>(Rt.errno_at())
+        put(at, w)
+        Rt.later(main_queue(), at, Hooks.cb_worked().raw())
+    } }
+}
+@c_fn("dm_native_cb_worked") pub fn on_worked(at: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Heap } {
+        let w = get<Work>(at)
+        let b = get<Bridge>(w.bridge)
+        if b.closed { return } // the function's signature went with the context
+        let s = get<Sig>(w.f.sig)
+        let pool = Rt.pool_push()
+        let pair = Jsc.array_of(b.js, 2, [to_js(b, s.ret, w.ret, s.owns), Jsc.number(b.js, w.errno.to_f64())], 0)
+        for i in 0..s.n { if code_of(s.args[i]) == '@' { Rt.release(get<u64>(get<u64>(w.values + i * 8))) } }
+        let _ = Jsc.call(b.js, w.resolve, 0, 1, [pair], 0)
+        Jsc.unprotect(b.js, w.resolve)
+        Jsc.unprotect(b.js, w.keep)
+        free_work(at)
+        wake(w.bridge)
+        Rt.pool_pop(pool)
+    } }
+}
+
+/// A JSClassDefinition with a name, a finalizer and what calls it, or 0
+priv fn js_class(name: str, gone: u64, called: u64) -> u64 needs { Base } {
+    let d = Heap.calloc(1, 128)
+    let t = c_text(name)
+    put(d + 8, t)
+    put(d + 48, gone)
+    put(d + 96, called)
+    let k = Jsc.class(d)
+    Heap.free(t)
+    Heap.free(d)
+    k
+}
+/// Adds `native` to the `__dominion` of a JSGlobalContextRef. For the main context only, and only once: whoever has it can do anything that the
+/// user can.
+pub fn install(js: u64) needs { All } {
+    let home = class_("NSObject").raw
+    if js == 0 || Rt.kept(home, bridge_key()) != 0 { return }
+    let at = install_in(Js { raw: js }, false)
+    if at != 0 { Rt.keep(home, bridge_key(), at, 0) }
+}
+/// Before the main context is released. Native code may hold on to blocks, callbacks and objects from it: from now on they answer 0.
+pub fn close() needs { All } { let at = Rt.kept(class_("NSObject").raw, bridge_key()); if at != 0 { close_in(at) } }
+pub fn close_in(at: u64) needs { std.Unsafe } { let b = get<Bridge>(at); b.closed = true; put(at, b) }
+/// `quiet`: don't post an event after a callback. The Bridge, 0 when there is no `__dominion`.
+pub fn install_in(js: Js, quiet: bool) -> u64 needs { All } {
+    let to = get_of(js, Jsc.global(js), "__dominion")
+    if !is_object(js, to) { return 0 }
+    let at = room<Bridge>()
+    let b = Bridge {
+        js, object: Jsc.object(js, 0, 0)
+        obj_class: js_class("NativeObject", Hooks.cb_gone_object().raw(), 0), ptr_class: js_class("Pointer", 0, 0), fn_class: js_class("NativeFunction", Hooks.cb_gone_fn().raw(), Hooks.cb_called().raw())
+        proto: 0, pending: 0, depth: 0, errno: 0, quiet, closed: false, wakes: 0, callbacks: 0, queue: main_queue()
+        yes: get<u64>(exported("kCFBooleanTrue")), no: get<u64>(exported("kCFBooleanFalse")), none: get<u64>(exported("kCFNull"))
+        strings: class_("NSString"), numbers: class_("NSNumber")
+    }
+    Jsc.protect(js, b.object)
+    put(at, b)
+    set(js, to, "native", b.object)
+    for i in 0..NAMES.len() { set(js, b.object, NAMES[i], make_fn(b, Fn { bridge: at, which: i + 2, address: 0, sig: 0, name: 0, exact: false, methods: 0 })) }
+    at
+}

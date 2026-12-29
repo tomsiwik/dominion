@@ -1,0 +1,24 @@
+namespace platform
+
+pub struct Notification {
+    pub id: str
+    pub title: str
+    pub body: str = ""
+    pub subtitle: str = ""
+    pub sound: bool = true
+    pub when_focused: bool = true
+    /// Comes back with the click.
+    pub metadata: str = ""
+    /// Asks the system to tell when the user dismisses it.
+    pub tells_close: bool = false
+}
+
+/// Posts `notification-allowed` {granted} and `notification-click` {metadata, action}.
+pub service Notifications {
+    /// 0 without a notification center, 1 when no permission is needed, 2 when the user must allow it.
+    fn kind() -> u32
+    fn ask()
+    fn deliver(n: Notification)
+    /// Takes it off the screen and out of Notification Center.
+    fn remove(id: str)
+}

@@ -1,0 +1,10 @@
+namespace platform
+
+/// 0 is off, 1 on, 2 waits for the user's approval, 3 not found, and 99 anything else.
+pub service LoginItem {
+    /// False when this isn't an app bundle.
+    fn supported() -> bool
+    fn state() -> u32
+    /// 0, or the error code of ServiceManagement.
+    fn set(on: bool) -> i64
+}

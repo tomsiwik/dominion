@@ -1,0 +1,1 @@
+{ "name": "@dominion/cli", "version": "0.0.0", "private": true, "type": "module", "bin": { "dominion": "./src/main.ts" }, "scripts": { "test": "node --test" }, "dependencies": { "@dominion/protocol": "workspace:*" } }

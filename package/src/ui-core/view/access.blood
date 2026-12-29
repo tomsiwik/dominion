@@ -1,0 +1,92 @@
+/// What a screen reader meets, as a flat list in reading order. view.m turns each entry into an NSAccessibilityElement.
+namespace ui_view
+
+/// Lists the page as JSON: id, role (ARIA's, or "text"), name, value, box, states, and whether it has the focus.
+/// Returns the length, even when it doesn't fit.
+pub fn dm_view_access(win: u64, mut out: [u8]) -> u64 needs { Native } {
+    let .Some((held, p)) = lend(win) else { return 0 }
+    p.settle()
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    if p.t.has_root { p.meet(p.t.root.to_u64(), mut b) }
+    b.push_byte(93u8)
+    std.hot.box_put<Page>(held, move p)
+    let n = b.len()
+    if n <= out.len() { for i in 0..n { out[i] = b.byte(i) } }
+    n
+}
+
+priv fn Page.meet(mut p: Page, n: u64, mut b: std.bytes.Bytes) {
+    if unseen(p.t, p.styles, n) { return }
+    let role = role_of(p.t, n)
+    let whole = role == "" && p.t.nodes[n].label == "" && !p.t.nodes[n].kids.is_empty() && only_text(p.t, p.styles, n)
+    if whole || role != "" && role != "group" {
+        let name = p.t.nodes[n].label.clone()
+        let field = p.t.nodes[n].kind == .Input || p.t.nodes[n].kind == .Area
+        if name == "" && !field { name_of(p.t, p.styles, n, mut name) }
+        if name == "" && field { name = std.text.from_utf8_lossy(p.t.nodes[n].placeholder.view_of()) }
+        name = name.trim()
+        // Spaces between elements, and pictures without a name, say nothing.
+        if name == "" && (whole || role == "text" || role == "img") { return }
+        let q = p.bounds(n, true)
+        if b.len() > 1 { b.push_byte(44u8) }
+        b.push_str("{\"id\":${p.t.nodes[n].id},\"role\":\"")
+        b.push_str(if whole { "text" } else { role })
+        b.push_str("\",\"name\":")
+        std.json.push_str(mut b, name)
+        // What is typed into a password field is nobody's business.
+        if field && !p.t.nodes[n].password { b.push_str(",\"value\":"); std.json.push_str(mut b, std.text.from_utf8_lossy(p.t.nodes[n].text.view_of())) }
+        if p.t.nodes[n].password { b.push_str(",\"secret\":true") }
+        if p.t.nodes[n].disabled { b.push_str(",\"disabled\":true") }
+        if p.t.nodes[n].id == p.focus { b.push_str(",\"focus\":true") }
+        if p.t.nodes[n].aria != "" { b.push_str(",\"aria\":"); b.push_str(p.t.nodes[n].aria) }
+        b.push_str(",\"box\":[${q.a},${q.b},${q.c},${q.d}]}")
+        // A heading can hold links. Everything else reads as one.
+        if role != "heading" || only_text(p.t, p.styles, n) { return }
+    }
+    let kids = p.t.nodes[n].kids.clone()
+    for k in kids { p.meet(k.to_u64(), mut b) }
+}
+
+priv fn unseen(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    if t.nodes[n].aria.contains("\"hidden\":\"true\"") { return true }
+    if t.nodes[n].kind == .Text { return false }
+    let s: view Style = style_of(t, ss, n)
+    s.disp == .None || s.hidden && t.nodes[n].kids.is_empty()
+}
+
+/// "" for a plain container.
+priv fn role_of(t: Tree, n: u64) -> str {
+    let role = t.nodes[n].role
+    match t.nodes[n].kind {
+        .Text => "text"
+        .Input | .Area => if role == "" { "textbox" } else { role.clone() }
+        .Image => if role == "" { "img" } else { role.clone() }
+        _ => match role {
+            "button" | "link" | "heading" | "img" | "checkbox" | "radio" | "switch" | "tab" | "menuitem" | "option" | "slider" | "progressbar" | "textbox" | "combobox" => role.clone()
+            // Landmarks and lists only hold others.
+            _ => if t.nodes[n].tab >= 0 && role == "" && !t.nodes[n].kids.is_empty() { "button" } else { "" }
+        }
+    }
+}
+
+/// Whether a node holds nothing but text and plain inline elements, so that it reads as one.
+priv fn only_text(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    for k in t.nodes[n].kids {
+        let k = k.to_u64()
+        if t.nodes[k].kind == .Text { continue }
+        if t.nodes[k].kind != .View || style_of(t, ss, k).disp != .Inline || role_of(t, k) != "" || !only_text(t, ss, k) { return false }
+    }
+    true
+}
+
+priv fn name_of(t: Tree, ss: Vec<Style>, n: u64, mut out: str) {
+    if unseen(t, ss, n) { return }
+    if t.nodes[n].label != "" { out.push(t.nodes[n].label); return }
+    if t.nodes[n].kind == .Text { out.push(std.text.from_utf8_lossy(t.nodes[n].text.view_of())) }
+    for k in t.nodes[n].kids {
+        // Blocks don't run into each other.
+        if t.nodes[k.to_u64()].kind != .Text && style_of(t, ss, k.to_u64()).disp != .Inline && out != "" { out.push(" ") }
+        name_of(t, ss, k.to_u64(), mut out)
+    }
+}

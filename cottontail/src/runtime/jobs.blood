@@ -1,0 +1,66 @@
+namespace cottontail
+
+/// Work that blocks, for another thread.
+enum Work {
+    Fs(FsRequest)
+    /// Reads a descriptor that may block, such as the program's own stdin.
+    Read(i32)
+    Derive(Pbkdf2)
+    /// `x` to the power `e` modulo `n`.
+    Pow { n: Vec<u8>, e: Vec<u8>, x: Vec<u8>, secret: bool }
+    /// The private operation of an RSA key, by macOS.
+    Rsa { n: Vec<u8>, key: Vec<u8>, d: Vec<u8>, x: Vec<u8> }
+}
+struct Job { op: u32, work: Work }
+
+fn work_run(w: Work) -> Result<engine.Value, engine.JsError> needs { Sys } {
+    match w {
+        .Fs(r) => fs_run(r)
+        .Derive(p) => { let r = try p.run(); match move r { .Ok(b) => .Ok(.Bytes(move b)), .Err(e) => .Err(move e) } }
+        .Pow { n, e, x, secret } => { let r = try mod_pow(n, e, x, secret); match move r { .Ok(b) => .Ok(.Bytes(move b)), .Err(e) => .Err(move e) } }
+        .Rsa { n, key, d, x } => { let r = try rsa_private(n, key, d, x); match move r { .Ok(b) => .Ok(.Bytes(move b)), .Err(e) => .Err(move e) } }
+        .Read(fd) => {
+            let r = try read_some(fd, 65536)
+            match move r {
+                .Ok(b) => .Ok(if b.is_empty() { .Null } else { .Bytes(move b) })
+                .Err(e) => .Err(os_failed(e, "read"))
+            }
+        }
+    }
+}
+
+/// Where other threads leave their results. Leaving one wakes the event queue `kq`.
+linear struct Inbox {
+    kq: i32
+    box: std.sync.Shared<std.sync.Mutex<Vec<Settled>>>
+}
+fn Inbox.new(kq: i32) -> Inbox { Inbox { kq, box: std.sync.Shared.new_mutex<Vec<Settled>>([]) } }
+fn Inbox.share(i: Inbox) -> Inbox { Inbox { kq: i.kq, box: i.box.share() } }
+fn Inbox.release(move i: Inbox) {
+    let Inbox { box, .. } = move i
+    std.sync.Shared.release_mutex(move box)
+}
+fn Inbox.put(i: Inbox, move s: Settled) needs { Sys } {
+    std.sync.Shared.with_mutex(i.box, { mut list => list.push(move s) })
+    wake(i.kq)
+}
+fn Inbox.take(i: Inbox) -> Vec<Settled> { std.sync.Shared.with_mutex(i.box, { mut list => std.mem.take(mut list) }) }
+
+/// The queue's own event, which any thread can trigger.
+const WAKE: u64 = 1
+fn wake(kq: i32) needs { Sys } { let _ = try watch(kq, Kev { ident: WAKE, filter: EVFILT_USER, fflags: NOTE_TRIGGER }) }
+fn watch(kq: i32, k: Kev) needs { Sys } fails { std.os.Errno } {
+    let none: Vec<Kev> = []
+    let _ = Sys.kevent(kq, [k], 1, mut none, 0, .None)?
+}
+
+const THREAD_STACK: u64 = 1048576
+
+linear struct Task { job: Job, inbox: Inbox }
+
+fn task_main(move t: Task) needs { Sys } {
+    let Task { job, inbox } = move t
+    let result = work_run(job.work)
+    inbox.put(Settled { op: job.op, result: move result })
+    Inbox.release(move inbox)
+}

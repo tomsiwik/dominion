@@ -1,0 +1,671 @@
+namespace quickjs
+
+/// The value `k` below the top of the running frame's stack; 1 is the top.
+@inline(always)
+fn Rt.top(cx: Rt, k: u32) -> Val { cx.stack[cx.sp - k] }
+@inline(always)
+fn Rt.set_top(mut cx: Rt, k: u32, v: Val) { cx.stack[cx.sp - k] = v }
+/// Operands of the running opcode.
+fn Rt.next_u8(mut cx: Rt) -> u32 {
+    cx.pc += 1
+    cx.code[cx.pc - 1].to_u32()
+}
+fn Rt.next_u16(mut cx: Rt) -> u32 {
+    cx.pc += 2
+    code_u16(cx.code, cx.pc - 2)
+}
+fn Rt.next_u32(mut cx: Rt) -> u32 {
+    cx.pc += 4
+    code_u32(cx.code, cx.pc - 4)
+}
+/// Argument `i` of frame `fr`, also when a closure shares it.
+fn frame_arg(cx: Rt, fr: Frame, i: u32) -> Val {
+    let v = cx.stack[fr.ap + i]
+    if v.cell_kind() == CELL_VREF { cx.vrefs[v.payload()].v } else { v }
+}
+
+/// JS_CallInternal, second half: one opcode that `js_run` does not handle itself. Registers are in
+/// `cx.sp` and `cx.pc`; the operands of the opcode are at `cx.pc`.
+@inline(never)
+fn js_run_slow(mut cx: Rt, op: u8) needs { Host } fails { Throw } {
+    let fr = cx.frames[cx.frames.len() - 1]
+    let fb = fr.fb
+    match op {
+        OP_push_bigint_i32 => {
+            let i = cx.next_u32().to_i32()
+            cx.push(mk_bigint32(i))
+        },
+        OP_push_empty_string => { cx.push(cx.empty()) },
+        OP_push_atom_value => {
+            let a = cx.next_u32()
+            let v = cx.atom_value(a)
+            cx.push(v)
+        },
+        OP_fclosure | OP_fclosure8 => {
+            let i = if op == OP_fclosure { cx.next_u32() } else { cx.next_u8() }
+            let f = js_closure(mut cx, cx.funcs[fb].cpool[i], false)?
+            cx.push(f)
+        },
+        OP_push_this => {
+            let v = fr.this
+            if !cx.funcs[fb].strict && !v.is_obj() {
+                v = if v.is_nullish() { cx.realms[cx.realm].global_obj } else { js_to_object(mut cx, v)? }
+            }
+            cx.push(v)
+        },
+        OP_special_object => {
+            let arg = cx.next_u8().to_u8()
+            let v = js_special_object(mut cx, fr, arg)?
+            cx.push(v)
+        },
+        OP_rest => {
+            let first = cx.next_u16()
+            let v = Vec.new<Val>()
+            for i in first..fr.argc { v.push(frame_arg(cx, fr, i)) }
+            let a = js_create_array(mut cx, move v)
+            cx.push(a)
+        },
+        OP_nip1 => {
+            cx.set_top(3, cx.top(2))
+            cx.set_top(2, cx.top(1))
+            cx.sp -= 1
+        },
+        OP_dup3 => {
+            for _ in 0..3 { cx.push(cx.top(3)) }
+        },
+        OP_dup1 => {
+            cx.push(cx.top(1))
+            cx.set_top(2, cx.top(3))
+        },
+        OP_insert4 => {
+            let a = cx.top(1)
+            cx.push(a)
+            cx.set_top(2, cx.top(3))
+            cx.set_top(3, cx.top(4))
+            cx.set_top(4, cx.top(5))
+            cx.set_top(5, a)
+        },
+        OP_perm3 => { stack_rotate_right(mut cx, 2, 2) },
+        OP_perm4 => { stack_rotate_right(mut cx, 2, 3) },
+        OP_perm5 => { stack_rotate_right(mut cx, 2, 4) },
+        OP_rot3r => { stack_rotate_right(mut cx, 1, 3) },
+        OP_rot3l => { stack_rotate_left(mut cx, 3) },
+        OP_rot4l => { stack_rotate_left(mut cx, 4) },
+        OP_rot5l => { stack_rotate_left(mut cx, 5) },
+        OP_swap2 => {
+            let a = cx.top(4)
+            let b = cx.top(3)
+            cx.set_top(4, cx.top(2))
+            cx.set_top(3, cx.top(1))
+            cx.set_top(2, a)
+            cx.set_top(1, b)
+        },
+        OP_array_from => {
+            let n = cx.next_u16()
+            let a = js_array_from_stack(mut cx, cx.sp - n, n)
+            cx.sp -= n
+            cx.push(a)
+        },
+        OP_apply => {
+            let magic = cx.next_u16()
+            js_op_apply(mut cx, magic)?
+        },
+        OP_check_ctor_return => {
+            let v = cx.top(1)
+            if !v.is_obj() && !v.is_undef() {
+                cx.realm = fr.realm
+                fail cx.type_error("derived class constructor must return an object or undefined")
+            }
+            cx.push(mk_bool(!v.is_obj()))
+        },
+        OP_check_ctor => {
+            if fr.nt.is_undef() { fail cx.type_error("class constructors must be invoked with 'new'") }
+        },
+        OP_init_ctor => {
+            if fr.nt.is_undef() { fail cx.type_error("class constructors must be invoked with 'new'") }
+            let parent = js_get_prototype(mut cx, fr.func)?
+            let base = cx.sp
+            cx.need_stack(fr.argc)?
+            for i in 0..fr.argc { cx.push(frame_arg(cx, fr, i)) }
+            js_begin_construct(mut cx, parent, fr.nt, fr.argc, base)?
+        },
+        OP_check_brand => {
+            if !js_check_brand(mut cx, cx.top(2), cx.top(1))? { fail cx.type_error("invalid brand on object") }
+        },
+        OP_add_brand => {
+            js_add_brand(mut cx, cx.top(2), cx.top(1))?
+            cx.sp -= 2
+        },
+        OP_throw => {
+            cx.sp -= 1
+            fail cx.throw(cx.stack[cx.sp])
+        },
+        OP_throw_error => {
+            let atom = cx.next_u32()
+            let type = cx.next_u8().to_u8()
+            js_throw_error_op(mut cx, atom, type)?
+        },
+        OP_eval => {
+            let n = cx.next_u16()
+            let scope_idx = cx.next_u16().to_i32() + ARG_SCOPE_END
+            let base = cx.sp - n - 1
+            let f = cx.stack[base]
+            if f == cx.realms[cx.realm].eval_obj {
+                let obj = if n >= 1 { cx.stack[base + 1] } else { UNDEFINED }
+                let r = js_eval_object(mut cx, UNDEFINED, obj, EVAL_TYPE_DIRECT, scope_idx)?
+                cx.sp = base
+                cx.push(r)
+            } else {
+                let _ = js_begin_call(mut cx, f, UNDEFINED, n, base, 0)?
+            }
+        },
+        OP_apply_eval => {
+            let scope_idx = cx.next_u16().to_i32() + ARG_SCOPE_END
+            let base = cx.sp - 2
+            let f = cx.stack[base]
+            let tab = build_arg_list(mut cx, cx.top(1))?
+            if f == cx.realms[cx.realm].eval_obj {
+                let obj = if tab.len() >= 1 { tab[0] } else { UNDEFINED }
+                let r = js_eval_object(mut cx, UNDEFINED, obj, EVAL_TYPE_DIRECT, scope_idx)?
+                cx.sp = base
+                cx.push(r)
+            } else {
+                let n = push_args(mut cx, tab)?
+                let _ = js_begin_call(mut cx, f, UNDEFINED, n, base, 0)?
+            }
+        },
+        OP_regexp => {
+            let r = js_new_regexp(mut cx, cx.top(2), cx.top(1))?
+            cx.sp -= 1
+            cx.set_top(1, r)
+        },
+        OP_get_super => {
+            let p = js_get_prototype(mut cx, cx.top(1))?
+            cx.set_top(1, p)
+        },
+        OP_import => {
+            let v = js_dynamic_import(mut cx, cx.top(2), cx.top(1))?
+            cx.sp -= 1
+            cx.set_top(1, v)
+        },
+        OP_make_loc_ref | OP_make_arg_ref | OP_make_var_ref_ref => {
+            let atom = cx.next_u32()
+            let idx = cx.next_u16()
+            let cell = if op == OP_make_var_ref_ref { cx.objs[fr.func.payload()].vals[idx] } else if op == OP_make_arg_ref { cx.stack[fr.ap + idx] } else { cx.stack[fr.bp + idx] }
+            let o = js_new_object_proto(mut cx, NULL)
+            add_property(mut cx, o.payload(), atom, PF_WRITABLE | PF_VARREF, cell)
+            cx.push(o)
+            let name = cx.atom_value(atom)
+            cx.push(name)
+        },
+        OP_make_var_ref => {
+            let atom = cx.next_u32()
+            let r = js_get_global_var_ref(mut cx, atom)?
+            cx.push(r.0)
+            cx.push(r.1)
+        },
+        OP_catch => {
+            let at = cx.pc
+            let diff = cx.next_u32()
+            cx.push(mk_cell(CELL_CATCH, wrap_add(at, diff) - cx.funcs[fb].code))
+        },
+        OP_gosub => {
+            let at = cx.pc
+            let diff = cx.next_u32()
+            cx.push(mk_int((cx.pc - cx.funcs[fb].code).to_i32()))
+            cx.pc = wrap_add(at, diff)
+        },
+        OP_ret => {
+            let v = cx.top(1)
+            if !v.is_int() || v.as_int().to_u32() >= cx.funcs[fb].code_len { fail cx.internal_error("invalid ret value") }
+            cx.sp -= 1
+            cx.pc = cx.funcs[fb].code + v.as_int().to_u32()
+        },
+        OP_nip_catch => {
+            let v = cx.top(1)
+            cx.sp -= 1
+            while cx.sp > fr.op && cx.top(1).cell_kind() != CELL_CATCH { cx.sp -= 1 }
+            if cx.sp == fr.op { fail cx.internal_error("nip_catch") }
+            cx.set_top(1, v)
+        },
+        OP_for_in_start => { js_for_in_start(mut cx)? },
+        OP_for_in_next => { js_for_in_next(mut cx)? },
+        OP_for_of_start => { js_for_of_start(mut cx, false)? },
+        OP_for_await_of_start => { js_for_of_start(mut cx, true)? },
+        OP_for_of_next => {
+            let depth = cx.next_u8()
+            js_for_of_next(mut cx, cx.sp - 3 - depth)?
+        },
+        OP_for_await_of_next => { js_for_await_of_next(mut cx)? },
+        OP_iterator_get_value_done => { js_iterator_get_value_done(mut cx)? },
+        OP_iterator_check_object => {
+            if !cx.top(1).is_obj() { fail cx.type_error("iterator must return an object") }
+        },
+        OP_iterator_close => {
+            // Without the catch offset an exception here does not close the iterator again.
+            cx.sp -= 2
+            let it = cx.top(1)
+            if !it.is_undef() { js_iterator_close(mut cx, it, false)? }
+            cx.sp -= 1
+        },
+        OP_iterator_next => {
+            let r = js_call(mut cx, cx.top(3), cx.top(4), [cx.top(1)])?
+            cx.set_top(1, r)
+        },
+        OP_iterator_call => {
+            let flags = cx.next_u8()
+            let it = cx.top(4)
+            let method = js_get_property(mut cx, it, if (flags & 1) != 0 { A_throw } else { A_return })?
+            if method.is_nullish() {
+                cx.push(TRUE)
+            } else {
+                let r = if (flags & 2) != 0 { js_call(mut cx, method, it, [])? } else { js_call(mut cx, method, it, [cx.top(1)])? }
+                cx.set_top(1, r)
+                cx.push(FALSE)
+            }
+        },
+        OP_using_dispose_init => { cx.push(UNINIT) },
+        OP_using_dispose => {
+            let idx = cx.next_u16()
+            js_op_using_dispose(mut cx, frame_loc(cx, fr, idx), frame_loc(cx, fr, idx + 1))?
+        },
+        OP_using_dispose_async => {
+            let idx = cx.next_u16()
+            let v = frame_loc(cx, fr, idx)
+            let r = UNDEFINED
+            if !v.is_nullish() && !v.is_uninit() { r = js_call(mut cx, frame_loc(cx, fr, idx + 1), v, [])? }
+            cx.push(r)
+        },
+        OP_using_dispose_merge => {
+            let e = cx.top(1)
+            cx.sp -= 1
+            js_merge_dispose_error(mut cx, e)
+        },
+        OP_using_dispose_end => {
+            let e = cx.top(1)
+            cx.sp -= 1
+            if !e.is_uninit() { fail cx.throw(e) }
+        },
+        OP_using_check => {
+            let hint = cx.next_u8()
+            let m = js_op_using_check(mut cx, cx.top(1), hint)?
+            cx.push(m)
+        },
+        OP_private_symbol => {
+            let atom = cx.next_u32()
+            let desc = cx.atom_str(atom)
+            let a = cx.new_symbol(desc, ATOM_PRIVATE)
+            cx.push(mk_symbol(a))
+        },
+        OP_get_private_field => {
+            let v = js_get_private_field(mut cx, cx.top(2), cx.top(1))?
+            cx.sp -= 1
+            cx.set_top(1, v)
+        },
+        OP_put_private_field => {
+            js_set_private_field(mut cx, cx.top(3), cx.top(1), cx.top(2))?
+            cx.sp -= 3
+        },
+        OP_define_private_field => {
+            js_define_private_field(mut cx, cx.top(3), cx.top(2), cx.top(1))?
+            cx.sp -= 2
+        },
+        OP_set_name => {
+            let atom = cx.next_u32()
+            js_define_object_name(mut cx, cx.top(1), atom, PF_CONFIGURABLE)?
+        },
+        OP_set_name_computed => { js_define_object_name_computed(mut cx, cx.top(1), cx.top(2), PF_CONFIGURABLE)? },
+        OP_set_proto => {
+            let p = cx.top(1)
+            if p.is_obj() || p.is_null() { let _ = js_set_prototype_internal(mut cx, cx.top(2), p, true)? }
+            cx.sp -= 1
+        },
+        OP_set_home_object => { js_method_set_home_object(mut cx, cx.top(1), cx.top(2)) },
+        OP_define_method | OP_define_method_computed => { js_op_define_method(mut cx, op == OP_define_method_computed)? },
+        OP_define_class | OP_define_class_computed => {
+            let atom = cx.next_u32()
+            let flags = cx.next_u8()
+            js_op_define_class(mut cx, atom, flags, op == OP_define_class_computed)?
+        },
+        OP_get_array_el3 => {
+            let v = get_el_fast(cx, cx.top(2), cx.top(1))
+            if v.is_uninit() {
+                let k = cx.top(1)
+                if !k.is_int() && !k.is_str() && !k.is_symbol() {
+                    // Tested before the conversion of the key.
+                    if cx.top(2).is_nullish() { fail cx.type_error("value has no property") }
+                    let key = js_to_property_key(mut cx, k)?
+                    cx.set_top(1, key)
+                }
+                v = js_get_property_value(mut cx, cx.top(2), cx.top(1))?
+            }
+            cx.push(v)
+        },
+        OP_get_ref_value => {
+            let atom = js_value_to_atom(mut cx, cx.top(1))?
+            let o = cx.top(2)
+            if o.is_undef() { fail cx.not_defined_error(atom) }
+            let v = js_get_binding(mut cx, o, atom)?
+            cx.push(v)
+        },
+        OP_put_ref_value => {
+            let atom = js_value_to_atom(mut cx, cx.top(2))?
+            if cx.top(3).is_undef() {
+                if is_strict_mode(cx) { fail cx.not_defined_error(atom) }
+                cx.set_top(3, cx.realms[cx.realm].global_obj)
+            }
+            js_set_binding(mut cx, cx.top(3), atom, cx.top(1))?
+            cx.sp -= 3
+        },
+        OP_get_super_value => {
+            let atom = js_value_to_atom(mut cx, cx.top(1))?
+            let v = js_get_property_internal(mut cx, cx.top(2), atom, cx.top(3), false)?
+            cx.sp -= 2
+            cx.set_top(1, v)
+        },
+        OP_put_super_value => {
+            if !cx.top(3).is_obj() { fail cx.type_error("not an object") }
+            let atom = js_value_to_atom(mut cx, cx.top(2))?
+            let _ = js_set_property_internal(mut cx, cx.top(3), atom, cx.top(1), cx.top(4), PF_THROW_STRICT)?
+            cx.sp -= 4
+        },
+        OP_define_array_el => {
+            let _ = js_define_property_value_value(mut cx, cx.top(3), cx.top(2), cx.top(1), PF_C_W_E | PF_THROW)?
+            cx.sp -= 1
+        },
+        OP_append => {
+            js_append_enumerate(mut cx)?
+            cx.sp -= 1
+        },
+        OP_copy_data_properties => {
+            let mask = cx.next_u8()
+            js_copy_data_properties(mut cx, cx.top(1 + (mask & 3)), cx.top(1 + ((mask >> 2) & 7)), cx.top(1 + ((mask >> 5) & 7)), false)?
+        },
+        OP_pow => {
+            let v = js_binary_arith_slow(mut cx, op, cx.top(2), cx.top(1))?
+            cx.sp -= 1
+            cx.set_top(1, v)
+        },
+        OP_in | OP_private_in | OP_instanceof | OP_delete => {
+            let a = cx.top(2)
+            let b = cx.top(1)
+            let v = match op {
+                OP_in => js_operator_in(mut cx, a, b)?,
+                OP_private_in => js_operator_private_in(mut cx, a, b)?,
+                OP_instanceof => js_operator_instanceof(mut cx, a, b)?,
+                _ => js_operator_delete(mut cx, a, b)?,
+            }
+            cx.sp -= 1
+            cx.set_top(1, v)
+        },
+        OP_typeof => {
+            let v = cx.atom_str(js_operator_typeof(cx, cx.top(1)))
+            cx.set_top(1, v)
+        },
+        OP_delete_var => {
+            let atom = cx.next_u32()
+            let r = js_delete_global_var(mut cx, atom)?
+            cx.push(mk_bool(r))
+        },
+        OP_to_object => {
+            if !cx.top(1).is_obj() {
+                let v = js_to_object(mut cx, cx.top(1))?
+                cx.set_top(1, v)
+            }
+        },
+        OP_to_propkey => {
+            let k = cx.top(1)
+            if !k.is_int() && !k.is_str() && !k.is_symbol() {
+                let v = js_to_property_key(mut cx, k)?
+                cx.set_top(1, v)
+            }
+        },
+        OP_with_get_var | OP_with_put_var | OP_with_delete_var | OP_with_make_ref | OP_with_get_ref => { js_op_with(mut cx, op)? },
+        OP_nop => {},
+        _ => {
+            let at = cx.pc - cx.funcs[fb].code - 1
+            fail cx.internal_error("invalid opcode: pc=$at opcode=$op")
+        },
+    }
+}
+
+@overflow(wrap)
+fn wrap_add(a: u32, b: u32) -> u32 { a + b }
+
+/// Local variable `i` of frame `fr`, also when a closure shares it.
+fn frame_loc(cx: Rt, fr: Frame, i: u32) -> Val {
+    let v = cx.stack[fr.bp + i]
+    if v.cell_kind() == CELL_VREF { cx.vrefs[v.payload()].v } else { v }
+}
+/// Moves the value at depth `top` below the `n - 1` values under it.
+fn stack_rotate_right(mut cx: Rt, top: u32, n: u32) {
+    let v = cx.top(top)
+    for i in 0..n - 1 { cx.set_top(top + i, cx.top(top + i + 1)) }
+    cx.set_top(top + n - 1, v)
+}
+/// Moves the value at depth `n` to the top.
+fn stack_rotate_left(mut cx: Rt, n: u32) {
+    let v = cx.top(n)
+    for i in 1..n { cx.set_top(n + 1 - i, cx.top(n - i)) }
+    cx.set_top(1, v)
+}
+/// Pushes the values of `tab`; returns how many.
+fn push_args(mut cx: Rt, tab: [Val]) -> u32 fails { Throw } {
+    let n = tab.len().to_u32()
+    cx.need_stack(n)?
+    for v in tab { cx.push(v) }
+    n
+}
+
+/// `f this args -> result` (js_function_apply). `magic` 1: construct with new.target `this`.
+fn js_op_apply(mut cx: Rt, magic: u32) needs { Host } fails { Throw } {
+    let base = cx.sp - 3
+    let f = cx.top(3)
+    let this = cx.top(2)
+    let arr = cx.top(1)
+    if !js_is_function(cx, f) { fail cx.type_error("not a function") }
+    if arr.is_nullish() && magic != 2 {
+        let _ = js_begin_call(mut cx, f, this, 0, base, 0)?
+        return
+    }
+    let tab = build_arg_list(mut cx, arr)?
+    let n = push_args(mut cx, tab)?
+    if (magic & 1) != 0 {
+        js_begin_construct(mut cx, f, this, n, base)?
+    } else {
+        let _ = js_begin_call(mut cx, f, this, n, base, 0)?
+    }
+}
+
+fn js_throw_error_op(mut cx: Rt, atom: u32, type: u8) fails { Throw } {
+    match type {
+        JS_THROW_VAR_RO => { let _ = js_throw_read_only(mut cx, PF_THROW, atom)? },
+        JS_THROW_VAR_REDECL => { fail redeclaration_error(mut cx, atom) },
+        JS_THROW_VAR_UNINITIALIZED => { fail cx.uninitialized_error(atom) },
+        JS_THROW_ERROR_DELETE_SUPER => { fail cx.reference_error("unsupported reference to 'super'") },
+        JS_THROW_ERROR_ITERATOR_THROW => { fail cx.type_error("iterator does not have a throw method") },
+        JS_THROW_ERROR_INVALID_LVALUE_CALL => { fail cx.reference_error("invalid assignment left-hand side") },
+        _ => { fail cx.internal_error("invalid throw var type $type") },
+    }
+}
+
+fn js_special_object(mut cx: Rt, fr: Frame, arg: u8) -> Val fails { Throw } {
+    match arg {
+        OP_SPECIAL_OBJECT_ARGUMENTS => js_build_arguments(mut cx, fr),
+        OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS => js_build_mapped_arguments(mut cx, fr),
+        OP_SPECIAL_OBJECT_THIS_FUNC => fr.func,
+        OP_SPECIAL_OBJECT_NEW_TARGET => fr.nt,
+        OP_SPECIAL_OBJECT_HOME_OBJECT => {
+            let h = cx.objs[fr.func.payload()].b
+            if h == 0 { UNDEFINED } else { mk_obj(h) }
+        },
+        OP_SPECIAL_OBJECT_VAR_OBJECT => js_new_object_proto(mut cx, NULL),
+        OP_SPECIAL_OBJECT_IMPORT_META => js_import_meta(mut cx)?,
+        _ => { fail cx.internal_error("invalid special object") },
+    }
+}
+/// `length`, `Symbol.iterator` and `callee` of a new arguments object.
+fn js_new_arguments(mut cx: Rt, class: u16, argc: u32) -> Val {
+    let r = cx.realm
+    let mapped = class == CL_MAPPED_ARGUMENTS
+    let shape = if mapped { cx.realms[r].mapped_arguments_shape } else { cx.realms[r].arguments_shape }
+    let h = cx.new_obj(shape, class)
+    cx.objs[h].flags = OF_EXTENSIBLE | OF_EXOTIC | OF_FAST_ARRAY
+    set_prop_value(mut cx, h, 0, mk_u32(argc))
+    set_prop_value(mut cx, h, 1, cx.realms[r].array_proto_values)
+    cx.alloc += argc.to_u64() * 8
+    mk_obj(h)
+}
+fn js_build_arguments(mut cx: Rt, fr: Frame) -> Val {
+    let o = js_new_arguments(mut cx, CL_ARGUMENTS, fr.argc)
+    let t = cx.realms[cx.realm].throw_type_error
+    let g = cx.new_getset(t, t)
+    set_prop_value(mut cx, o.payload(), 2, mk_cell(CELL_GETSET, g))
+    let vals = Vec.with_capacity<Val>(fr.argc.to_u64())
+    for i in 0..fr.argc { vals.push(frame_arg(cx, fr, i)) }
+    cx.objs[o.payload()].vals = move vals
+    o
+}
+/// The arguments object of a sloppy function: its elements are the argument variables.
+fn js_build_mapped_arguments(mut cx: Rt, fr: Frame) -> Val {
+    let o = js_new_arguments(mut cx, CL_MAPPED_ARGUMENTS, fr.argc)
+    set_prop_value(mut cx, o.payload(), 2, fr.func)
+    let vals = Vec.with_capacity<Val>(fr.argc.to_u64())
+    for i in 0..fr.argc {
+        let v = cx.stack[fr.ap + i]
+        if v.cell_kind() != CELL_VREF {
+            let r = cx.new_vref(v)
+            v = mk_cell(CELL_VREF, r)
+        }
+        vals.push(v)
+    }
+    cx.objs[o.payload()].vals = move vals
+    o
+}
+
+/// GetBindingValue of an object environment record.
+fn js_get_binding(mut cx: Rt, o: Val, atom: u32) -> Val needs { Host } fails { Throw } {
+    if !js_has_property(mut cx, o, atom)? {
+        if is_strict_mode(cx) { fail cx.not_defined_error(atom) }
+        return UNDEFINED
+    }
+    js_get_property(mut cx, o, atom)?
+}
+/// SetMutableBinding of an object environment record.
+fn js_set_binding(mut cx: Rt, o: Val, atom: u32, v: Val) needs { Host } fails { Throw } {
+    if !js_has_property(mut cx, o, atom)? && is_strict_mode(cx) { fail cx.not_defined_error(atom) }
+    let _ = js_set_property_internal(mut cx, o, atom, v, o, PF_THROW_STRICT)?
+}
+/// The `with_*` opcodes: act on the object and jump when it has the variable, else drop it.
+fn js_op_with(mut cx: Rt, op: u8) needs { Host } fails { Throw } {
+    let atom = cx.next_u32()
+    let at = cx.pc
+    let diff = cx.next_u32()
+    let is_with = cx.next_u8() != 0
+    let o = cx.top(1)
+    if !js_has_property(mut cx, o, atom)? || (is_with && js_has_unscopable(mut cx, o, atom)?) {
+        cx.sp -= 1
+        return
+    }
+    match op {
+        OP_with_get_var => {
+            let v = js_get_binding(mut cx, o, atom)?
+            cx.set_top(1, v)
+        },
+        OP_with_put_var => {
+            js_set_binding(mut cx, o, atom, cx.top(2))?
+            cx.sp -= 2
+        },
+        OP_with_delete_var => {
+            let r = js_delete_property(mut cx, o, atom, 0)?
+            cx.set_top(1, mk_bool(r))
+        },
+        OP_with_make_ref => {
+            let n = cx.atom_value(atom)
+            cx.push(n)
+        },
+        _ => {
+            let v = UNDEFINED
+            if js_has_property(mut cx, o, atom)? { v = js_get_property(mut cx, o, atom)? }
+            cx.push(v)
+        },
+    }
+    cx.pc = wrap_add(at, diff)
+}
+
+fn js_op_define_method(mut cx: Rt, is_computed: bool) needs { Host } fails { Throw } {
+    let atom: u32 = 0
+    let k: u32 = 0
+    if is_computed {
+        atom = js_value_to_atom(mut cx, cx.top(2))?
+        k = 1
+    } else {
+        atom = cx.next_u32()
+    }
+    let op_flags = cx.next_u8().to_u8()
+    let obj = cx.top(2 + k)
+    let f = cx.top(1)
+    let flags = PF_HAS_CONFIGURABLE | PF_CONFIGURABLE | PF_HAS_ENUMERABLE | PF_THROW
+    if (op_flags & OP_DEFINE_METHOD_ENUMERABLE) != 0 { flags |= PF_ENUMERABLE }
+    let value = UNDEFINED
+    let getter = UNDEFINED
+    let setter = UNDEFINED
+    match op_flags & 3 {
+        OP_DEFINE_METHOD_METHOD => {
+            value = f
+            flags |= PF_HAS_VALUE | PF_HAS_WRITABLE | PF_WRITABLE
+        },
+        OP_DEFINE_METHOD_GETTER => {
+            getter = f
+            flags |= PF_HAS_GET
+        },
+        _ => {
+            setter = f
+            flags |= PF_HAS_SET
+        },
+    }
+    js_method_set_properties(mut cx, f, atom, flags, obj)?
+    let _ = js_define_property(mut cx, obj, atom, value, getter, setter, flags)?
+    cx.sp -= 1 + k
+}
+
+/// Calls the dispose method of a `using` variable; an exception goes to the error state on top.
+fn js_op_using_dispose(mut cx: Rt, v: Val, method: Val) needs { Host } fails { Throw } {
+    if v.is_nullish() || v.is_uninit() { return }
+    let r = try js_call(mut cx, method, v, [])
+    if r is .Err(_) {
+        if cx.exc_uncatchable { fail Throw {} }
+        let e = cx.take_exc()
+        js_merge_dispose_error(mut cx, e)
+    }
+}
+/// Adds `e` to the error state on top of the stack.
+fn js_merge_dispose_error(mut cx: Rt, e: Val) {
+    let state = cx.top(1)
+    if state.is_uninit() {
+        cx.set_top(1, e)
+        return
+    }
+    let s = js_new_suppressed_error(mut cx, e, state)
+    cx.set_top(1, s)
+}
+/// The dispose method of `val`, or undefined for null and undefined. `hint` 1: async.
+fn js_op_using_check(mut cx: Rt, val: Val, hint: u32) -> Val needs { Host } fails { Throw } {
+    if val.is_nullish() { return UNDEFINED }
+    if !val.is_obj() { fail cx.type_error("not an object") }
+    let method = UNDEFINED
+    let is_sync_fallback = false
+    if hint == 1 {
+        method = js_get_property(mut cx, val, A_Symbol_asyncDispose)?
+        if method.is_nullish() {
+            method = js_get_property(mut cx, val, A_Symbol_dispose)?
+            is_sync_fallback = true
+        }
+    } else {
+        method = js_get_property(mut cx, val, A_Symbol_dispose)?
+    }
+    if method.is_nullish() { fail cx.type_error("value is not disposable") }
+    if !js_is_function(cx, method) { fail cx.type_error("dispose method is not a function") }
+    if is_sync_fallback { return js_new_cfunction_data(mut cx, ID_SYNC_DISPOSE_WRAPPER, 0, 0, [method]) }
+    method
+}

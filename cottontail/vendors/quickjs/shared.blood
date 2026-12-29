@@ -1,0 +1,349 @@
+namespace quickjs
+
+// Memory of SharedArrayBuffers that several threads use, each with its own runtime. The embedder
+// makes a `SharedMemory` for each runtime and passes `Host.shared`, `Host.shared_load` and `Host.shared_store` on to it.
+// A runtime names a block by its slot in its own `SharedMemory`.
+
+/// Runtimes that can share memory at the same time.
+const SHARED_MAX_THREADS: u64 = 256
+
+const SHARED_OP_STORE: i32 = 8
+/// Load and store of ordinary code: no order between threads.
+const SHARED_OP_PLAIN_LOAD: i32 = 9
+const SHARED_OP_PLAIN_STORE: i32 = 10
+
+/// What the engine asks of shared memory. The answer is a number, 0 when there is none.
+@derive(Copy)
+pub enum SharedRequest {
+    /// `len` zero bytes. Answers the slot, or 0: this program does not share memory.
+    New { len: u64 }
+    Free { slot: u32 }
+    /// Reads or changes the `1 << shift` bytes at `at`, and answers the old value. `op`: `ATOMICS_OP_*`, `SHARED_OP_*`.
+    Access { slot: u32, op: i32, shift: u8, at: u64, v: u64, rep: u64 }
+    /// Holds the block for a runtime that asks for it with `Receive`. Answers a ticket.
+    Send { slot: u32 }
+    /// The slot of a block that was sent; each ticket is good for one time.
+    Receive { ticket: u64 }
+    /// Starts to wait when the element is `v`. Answers the number of the waiter; 0: not equal.
+    Wait { slot: u32, shift: u8, at: u64, v: u64, is_async: bool }
+    /// Blocks until the waiter is notified, for `ns` nanoseconds at most.
+    Block { ns: u64 }
+    /// 1: the waiter was notified, and is gone.
+    Notified { waiter: u64 }
+    /// Removes a waiter. 1: it had been notified.
+    Leave { waiter: u64 }
+    /// Wakes up to `count` waiters, and answers how many. Then `SharedMemory.take_wakes` has the
+    /// other threads whose `Atomics.waitAsync` is done.
+    Notify { slot: u32, at: u64, count: u64 }
+}
+
+struct SharedBlock {
+    /// Unique among the threads.
+    id: u64
+    words: Vec<std.sync.Atomic<u64>>
+}
+linear struct SharedParcel {
+    ticket: u64
+    block: std.sync.Shared<SharedBlock>
+}
+@derive(Copy)
+struct SharedWaiter {
+    id: u64
+    block: u64
+    at: u64
+    thread: u32
+    is_async: bool
+    notified: bool = false
+}
+/// What all threads share, besides the blocks.
+linear struct SharedRoot {
+    next_id: u64
+    parcels: Vec<SharedParcel>
+    waiters: Vec<SharedWaiter>
+    /// The numbers of the threads in use.
+    threads: Vec<bool>
+}
+linear enum SharedSlot { Empty, Used(std.sync.Shared<SharedBlock>) }
+linear struct SharedSlots {
+    list: Vec<SharedSlot>
+    free: Vec<u32>
+    /// Threads to wake after a `Notify`.
+    wakes: Vec<u32>
+}
+
+/// One runtime's access to shared memory. Release it after the runtime's last use.
+pub linear struct SharedMemory {
+    priv root: std.sync.Shared<std.sync.Mutex<SharedRoot>>
+    /// One for each thread: a blocked thread waits for a permit of its own.
+    priv sems: std.sync.Shared<Vec<std.sync.Semaphore>>
+    priv own: std.sync.Mutex<SharedSlots>
+    /// The number of this runtime among those that share memory.
+    pub thread: u32
+}
+
+fn new_shared_slots() -> std.sync.Mutex<SharedSlots> {
+    let list = Vec.new_linear<SharedSlot>()
+    list.push_linear(SharedSlot.Empty)
+    std.sync.Mutex.new(SharedSlots { list: move list, free: [], wakes: [] })
+}
+/// Shared memory for a program's first runtime, thread number 0.
+pub fn SharedMemory.new() -> SharedMemory {
+    let sems: Vec<std.sync.Semaphore> = []
+    for _ in 0..SHARED_MAX_THREADS { sems.push(std.sync.Semaphore.new(0)) }
+    let root = SharedRoot { next_id: 1, parcels: Vec.new_linear<SharedParcel>(), waiters: [], threads: [true] }
+    SharedMemory { root: std.sync.Shared.new_mutex(move root), sems: std.sync.Shared.new(move sems), own: new_shared_slots(), thread: 0 }
+}
+/// Access to the same memory for a runtime on another thread. None: there are too many.
+pub fn SharedMemory.share(m: SharedMemory) -> Option<SharedMemory> {
+    let n = m.root.with_mutex { mut r =>
+        let n: u64 = 0
+        while n < r.threads.len() && r.threads[n] { n += 1 }
+        if n < SHARED_MAX_THREADS { if n == r.threads.len() { r.threads.push(true) } else { r.threads[n] = true } }
+        n
+    }
+    if n >= SHARED_MAX_THREADS { return .None }
+    .Some(SharedMemory { root: m.root.share(), sems: m.sems.share(), own: new_shared_slots(), thread: n.to_u32() })
+}
+pub fn SharedMemory.release(move m: SharedMemory) {
+    let SharedMemory { root, sems, own, thread } = move m
+    let SharedSlots { list, .. } = std.sync.Mutex.into_inner(move own)
+    list.drain_with { move s =>
+        match move s {
+            .Empty => {}
+            .Used(b) => std.sync.Shared.release(move b)
+        }
+    }
+    root.with_mutex { mut r =>
+        r.threads[thread] = false
+        r.waiters = r.waiters.filter { w => w.thread != thread }
+    }
+    std.sync.Shared.release_mutex_with(move root) { move r =>
+        let SharedRoot { parcels, .. } = move r
+        parcels.drain_with { move p =>
+            let SharedParcel { block, .. } = move p
+            std.sync.Shared.release(move block)
+        }
+    }
+    std.sync.Shared.release(move sems)
+}
+/// The threads that the last `Notify` made ready: their event loops must call
+/// `js_atomics_poll_waiters`.
+pub fn SharedMemory.take_wakes(m: SharedMemory) -> Vec<u32> { m.own.with { mut o => std.mem.take(mut o.wakes) } }
+
+/// Answers `Host.shared`.
+pub fn SharedMemory.request(m: SharedMemory, r: SharedRequest) -> u64 {
+    match r {
+        .Access { slot, op, shift, at, v, rep } => m.own.with { mut o =>
+            if o.list[slot] is .Used(b) { b.with { k => shared_access(k.words, op, shift, at, v, rep) } } else { 0 }
+        }
+        .New { len } => {
+            let id = shared_next_id(m)
+            shared_add(m, std.sync.Shared.new(SharedBlock { id, words: Vec.zeroed_atomic_u64((len + 7) / 8) }))
+        }
+        .Free { slot } => {
+            let old = m.own.with { mut o =>
+                o.free.push(slot)
+                std.mem.replace(mut o.list[slot], SharedSlot.Empty)
+            }
+            match move old {
+                .Empty => {}
+                .Used(b) => std.sync.Shared.release(move b)
+            }
+            0
+        }
+        .Send { slot } => shared_send(m, slot)
+        .Receive { ticket } => {
+            let got = m.root.with_mutex { mut r =>
+                let i: u64 = 0
+                while i < r.parcels.len_linear() && r.parcels.view_linear()[i].ticket != ticket { i += 1 }
+                r.parcels.try_remove(i)
+            }
+            match move got {
+                .Some(p) => {
+                    let SharedParcel { block, .. } = move p
+                    shared_add(m, move block)
+                }
+                .None => 0
+            }
+        }
+        .Wait { slot, shift, at, v, is_async } => {
+            // The value is read under the lock that `Notify` takes, so no wake is lost.
+            let thread = m.thread
+            m.own.with { mut o =>
+                if o.list[slot] is .Used(b) {
+                    b.with { k =>
+                        m.root.with_mutex { mut r =>
+                            if shared_access(k.words, ATOMICS_OP_LOAD, shift, at, 0, 0) != v { return 0 }
+                            let id = r.next_id
+                            r.next_id += 1
+                            r.waiters.push(SharedWaiter { id, block: k.id, at, thread, is_async })
+                            id
+                        }
+                    }
+                } else { 0 }
+            }
+        }
+        .Block { ns } => {
+            let t = m.thread
+            // The permit stays for `Leave` or `Notified`.
+            let got = m.sems.with { s => s[t].acquire_timeout(1, std.time.nanos(ns)) }
+            if got { m.sems.with { s => s[t].release(1) } }
+            if got { 1 } else { 0 }
+        }
+        .Notified { waiter } => shared_leave(m, waiter, false)
+        .Leave { waiter } => shared_leave(m, waiter, true)
+        .Notify { slot, at, count } => {
+            let id = m.own.with { mut o => if o.list[slot] is .Used(b) { b.with { k => k.id } } else { 0 } }
+            shared_notify(m, id, at, count)
+        }
+    }
+}
+fn shared_next_id(m: SharedMemory) -> u64 {
+    m.root.with_mutex { mut r =>
+        r.next_id += 1
+        r.next_id - 1
+    }
+}
+fn shared_add(m: SharedMemory, move b: std.sync.Shared<SharedBlock>) -> u64 {
+    m.own.with { mut o =>
+        if o.free.try_pop() is .Some(i) {
+            let old = std.mem.replace(mut o.list[i], SharedSlot.Used(move b))
+            match move old {
+                .Empty => {}
+                .Used(x) => std.sync.Shared.release(move x)
+            }
+            i.to_u64()
+        } else {
+            o.list.push_linear(SharedSlot.Used(move b))
+            o.list.len_linear() - 1
+        }
+    }
+}
+fn shared_send(m: SharedMemory, slot: u32) -> u64 {
+    m.own.with { mut o =>
+        if o.list[slot] is .Used(b) {
+            m.root.with_mutex { mut r =>
+                let ticket = r.next_id
+                r.next_id += 1
+                r.parcels.push_linear(SharedParcel { ticket, block: b.share() })
+                ticket
+            }
+        } else { 0 }
+    }
+}
+/// Removes the waiter if it was notified, or always. 1: it was.
+fn shared_leave(m: SharedMemory, waiter: u64, always: bool) -> u64 {
+    let t = m.thread
+    m.root.with_mutex { mut r =>
+        for i in 0..r.waiters.len() {
+            let w = r.waiters[i]
+            if w.id != waiter { continue }
+            if w.notified || always { let _ = try r.waiters.remove(i) }
+            if !w.notified { return 0 }
+            if !w.is_async { let _ = m.sems.with { s => s[t].try_acquire(1) } }
+            return 1
+        }
+        0
+    }
+}
+fn shared_notify(m: SharedMemory, block: u64, at: u64, count: u64) -> u64 {
+    let wakes: Vec<u32> = []
+    let n = m.root.with_mutex { mut r =>
+        let n: u64 = 0
+        for i in 0..r.waiters.len() {
+            if n >= count { break }
+            let w = r.waiters[i]
+            if w.block != block || w.at != at || w.notified { continue }
+            r.waiters[i].notified = true
+            n += 1
+            if !w.is_async { m.sems.with { s => s[w.thread].release(1) } }
+            else if w.thread != m.thread { wakes.push(w.thread) }
+        }
+        n
+    }
+    m.own.with { mut o => o.wakes = move wakes }
+    n
+}
+
+/// One access to little-endian memory. An access inside a word is atomic.
+fn shared_access(words: [std.sync.Atomic<u64>], op: i32, shift: u8, at: u64, v: u64, rep: u64) -> u64 {
+    let w = at >> 3
+    if shift == 3 && (at & 7) == 0 {
+        return match op {
+            SHARED_OP_PLAIN_LOAD => words[w].load(.Relaxed)
+            SHARED_OP_PLAIN_STORE => {
+                words[w].store(v, .Relaxed)
+                0
+            }
+            ATOMICS_OP_LOAD => words[w].load(.SeqCst)
+            SHARED_OP_STORE | ATOMICS_OP_EXCHANGE => words[w].swap(v, .SeqCst)
+            ATOMICS_OP_COMPARE_EXCHANGE => words[w].compare_exchange(v, rep, .SeqCst, .SeqCst).0
+            ATOMICS_OP_ADD => words[w].fetch_add(v, .SeqCst)
+            ATOMICS_OP_SUB => words[w].fetch_sub(v, .SeqCst)
+            ATOMICS_OP_AND => words[w].fetch_and(v, .SeqCst)
+            ATOMICS_OP_OR => words[w].fetch_or(v, .SeqCst)
+            _ => shared_update(words[w], op, 0, std.u64.MAX, v, rep)
+        }
+    }
+    let size = 1u64 << shift.to_u64()
+    if (at & 7) + size > 8 {
+        // Only a DataView has elements across words, and its accesses are not atomic.
+        let r: u64 = 0
+        for i in 0..size { r |= shared_access(words, op, 0, at + i, (v >> (8 * i)) & 0xff, 0) << (8 * i) }
+        return r
+    }
+    let bit = 8 * (at & 7)
+    let mask = if shift == 3 { std.u64.MAX } else { (1u64 << (8 * size)) - 1 }
+    if op == SHARED_OP_PLAIN_LOAD { return (words[w].load(.Relaxed) >> bit) & mask }
+    if op == ATOMICS_OP_LOAD { return (words[w].load(.SeqCst) >> bit) & mask }
+    shared_update(words[w], op, bit, mask, v, rep)
+}
+/// Changes the bits `mask << bit` of a word, and returns what they were.
+fn shared_update(word: std.sync.Atomic<u64>, op: i32, bit: u64, mask: u64, v: u64, rep: u64) -> u64 {
+    let old = word.load(.Relaxed)
+    loop {
+        let a = (old >> bit) & mask
+        let x = v
+        if op == ATOMICS_OP_COMPARE_EXCHANGE { x = if a == v & mask { rep } else { a } } else { x = atomics_apply(op, a, v) }
+        let (now, ok) = word.compare_exchange(old, (old & ~(mask << bit)) | ((x & mask) << bit), .SeqCst, .Relaxed)
+        if ok { return a }
+        old = now
+    }
+}
+
+/// Answers `Host.shared_load`: `n` bytes from `at`.
+pub fn SharedMemory.load(m: SharedMemory, slot: u32, at: u64, n: u64) -> Vec<u8> {
+    m.own.with { mut o => if o.list[slot] is .Used(b) { b.with { k => shared_load_bytes(k.words, at, n) } } else { [] } }
+}
+/// Answers `Host.shared_store`: stores `b` at `at`.
+pub fn SharedMemory.store(m: SharedMemory, slot: u32, at: u64, b: [u8]) {
+    m.own.with { mut o => if o.list[slot] is .Used(k) { k.with { k => shared_store_bytes(k.words, at, b) } } }
+}
+fn shared_load_bytes(words: [std.sync.Atomic<u64>], at: u64, n: u64) -> Vec<u8> {
+    let r = Vec.zeroed_u8(n)
+    let i: u64 = 0
+    while i < n {
+        let p = at + i
+        if (p & 7) == 0 && n - i >= 8 {
+            r.put_u64_le(i, words[p >> 3].load(.Relaxed))
+            i += 8
+        } else {
+            r[i] = shared_access(words, SHARED_OP_PLAIN_LOAD, 0, p, 0, 0).to_u8()
+            i += 1
+        }
+    }
+    r
+}
+fn shared_store_bytes(words: [std.sync.Atomic<u64>], at: u64, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len {
+        let p = at + i
+        if (p & 7) == 0 && b.len - i >= 8 {
+            words[p >> 3].store(std.bytes.load_u64_le(b, i), .Relaxed)
+            i += 8
+        } else {
+            let _ = shared_access(words, SHARED_OP_PLAIN_STORE, 0, p, b[i].to_u64(), 0)
+            i += 1
+        }
+    }
+}

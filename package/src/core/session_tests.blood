@@ -1,0 +1,54 @@
+namespace core
+
+priv fn cookie_filter(filter: str) -> str { "{\"partition\":\"persist:x\",\"filter\":${quoted(filter)}}" }
+
+const COOKIE: str = "{\\\"name\\\":\\\"token\\\",\\\"value\\\":\\\"v\\\",\\\"domain\\\":\\\".a.test\\\",\\\"path\\\":\\\"/app\\\",\\\"secure\\\":true}"
+
+test "sessionSetCookie, sessionGetCookies and sessionRemoveCookie keep partitions apart" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let set = "{\"partition\":\"persist:x\",\"cookie\":\"$COOKIE\"}"
+    assert fake_call(m, mut c, "sessionSetCookie", set) == "true"
+    assert fake_call(m, mut c, "sessionSetCookie", "{\"partition\":\"persist:x\",\"cookie\":\"{\\\"name\\\":\\\"n\\\"}\"}") == "false"
+    assert fake_call(m, mut c, "sessionGetCookies", "{\"partition\":\"persist:y\"}") == "[]"
+    assert fake_call(m, mut c, "sessionGetCookies", cookie_filter("{}")).contains("\"token\"")
+    for hit in ["{\"url\":\"https://www.a.test/app/x?y\"}", "{\"url\":\"https://A.test/app\"}", "{\"domain\":\"a.test\"}", "{\"domain\":\".a.test\"}"] { assert fake_call(m, mut c, "sessionGetCookies", cookie_filter(hit)) != "[]" }
+    for miss in ["{\"url\":\"https://xa.test/app\"}", "{\"url\":\"https://a.test/apple\"}", "{\"url\":\"https://a.test@evil.test/app\"}", "{\"domain\":\"b.test\"}"] { assert fake_call(m, mut c, "sessionGetCookies", cookie_filter(miss)) == "[]" }
+    assert fake_call(m, mut c, "sessionRemoveCookie", "{\"partition\":\"persist:x\",\"url\":\"https://b.test\",\"name\":\"token\"}") == "false"
+    assert fake_call(m, mut c, "sessionRemoveCookie", "{\"partition\":\"persist:x\",\"url\":\"https://a.test\",\"name\":\"token\"}") == "true"
+    assert fake_call(m, mut c, "sessionGetCookies", "{\"partition\":\"persist:x\"}") == "[]"
+    m.drop()
+}
+
+test "cookies are checked before the system sees them" {
+    assert cookie_json("{\"name\":\"a\",\"value\":\"b\",\"url\":\"https://H.test/x\"}") == .Some("{\"name\":\"a\",\"value\":\"b\",\"domain\":\"h.test\",\"path\":\"/\",\"secure\":false,\"httpOnly\":false}")
+    for bad in ["[]", "{\"value\":\"b\",\"domain\":\"h\"}", "{\"name\":\"a\"}", "{\"name\":\"a\",\"domain\":\"h\",\"path\":\"x\"}", "{\"name\":\"a\",\"domain\":\"h\",\"sameSite\":\"laxx\"}", "{\"name\":\"a\",\"value\":\"b;Domain=evil\",\"domain\":\"h\"}", "{\"name\":\"a\",\"value\":\"b\\r\\n\",\"domain\":\"h\"}"] { assert cookie_json(bad) is .None }
+}
+
+test "sessionClearCookies and sessionClearStorageData clear what they name" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "sessionSetCookie", "{\"partition\":\"p\",\"cookie\":\"$COOKIE\"}")
+    assert fake_call(m, mut c, "sessionClearCookies", "{\"partition\":\"p\"}") == "null"
+    assert fake_call(m, mut c, "sessionGetCookies", "{\"partition\":\"p\"}") == "[]"
+    assert fake_call(m, mut c, "sessionClearStorageData", "{\"partition\":\"p\"}") == "null"
+    assert fake_call(m, mut c, "sessionClearStorageData", "{\"partition\":\"p\",\"types\":\"[\\\"cache\\\",\\\"unknown\\\"]\"}") == "null"
+    // Only unknown names clear nothing. They must not mean everything.
+    assert fake_call(m, mut c, "sessionClearStorageData", "{\"partition\":\"p\",\"types\":\"[\\\"unknown\\\"]\"}") == "null"
+    assert m.webviews.with { s => s.cleared.clone() } == ["p cookies", "p all", "p cache"]
+    m.drop()
+}
+
+test "electrobunConfigureSessionNetwork sets a proxy before first use, and electrobunReadSessionNetwork answers" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let proxy = "\"config\":\"{\\\"proxy\\\":\\\"http://127.0.0.1:8080\\\"}\"}"
+    assert fake_call(m, mut c, "electrobunConfigureSessionNetwork", "{\"partition\":\"persist:office\",$proxy") == "null"
+    assert m.webviews.with { s => s.proxies.clone() } == ["persist:office 127.0.0.1 8080"]
+    assert fake_call(m, mut c, "electrobunReadSessionNetwork", "{\"partition\":\"persist:office\"}") == "{\"matches\":[]}"
+    assert fake_call(m, mut c, "electrobunConfigureSessionNetwork", "{\"partition\":\"persist:office\",$proxy").contains("denied")
+    let _ = fake_call(m, mut c, "sessionGetCookies", "{\"partition\":\"used\"}")
+    assert fake_call(m, mut c, "electrobunConfigureSessionNetwork", "{\"partition\":\"used\",$proxy").contains("denied")
+    assert fake_call(m, mut c, "electrobunConfigureSessionNetwork", "{\"partition\":\"rules\",\"config\":\"{\\\"rules\\\":[{\\\"origin\\\":\\\"https://a.test\\\",\\\"action\\\":\\\"block\\\"}]}\"}").contains("unavailable")
+    m.drop()
+}

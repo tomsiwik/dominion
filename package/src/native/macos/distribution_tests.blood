@@ -1,0 +1,162 @@
+namespace platform_mac
+
+priv fn drop_folder(move t: std.r#test.TempDir) needs { std.sys.Fs } { try { t.close()? } catch { std.sys.IoError { .. } => {} } }
+
+test "Records keeps private files and creates an id only once" {
+    provide { std.sys.Host, Records } {
+        let t = std.r#test.TempDir.with_prefix("dominion-records")?
+        let d = t.path().clone()
+        defer drop_folder(move t)
+        assert platform.Records.read("$d/a/one.json") is .None
+        assert platform.Records.create("$d/a/one.json", "first")
+        assert !platform.Records.create("$d/a/one.json", "second")
+        assert platform.Records.read("$d/a/one.json") == .Some("first")
+        assert platform.Records.write("$d/a/one.json", "third")
+        assert platform.Records.read("$d/a/one.json") == .Some("third")
+        assert std.sys.Fs.stat("$d/a/one.json")?.mode.to_u64() & 511 == 384
+        assert std.sys.Fs.stat("$d/a")?.mode.to_u64() & 511 == 448
+    }
+}
+
+test "an installed app is known only by a matching record" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-installed")?
+        let d = t.path().clone()
+        defer drop_folder(move t)
+        let app = "$d/Example.app"
+        std.sys.Fs.make_dir_all("$app/Contents/Resources")?
+        let root = channel_root(d, "dev.example.app", "stable")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$app/Contents/Resources/version.json", "{\"identifier\":\"dev.example.app\",\"channel\":\"stable\"}")?
+        let exe = "$app/Contents/MacOS/launcher"
+        assert installed_identity(exe, d) is .None
+        std.sys.write_text("$root/.electrobun-uninstall.json", "{\"schema_version\":1,\"identifier\":\"dev.example.app\",\"channel\":\"stable\",\"app_bundle_path\":\"$app\"}")?
+        assert installed_identity(exe, d) == .Some(("dev.example.app", "stable"))
+        // A copy of the app elsewhere is not the installed one.
+        assert installed_identity("$d/Other.app/Contents/MacOS/launcher", d) is .None
+        assert installed_identity("$app/launcher", d) is .None
+        std.sys.write_text("$root/.electrobun-uninstall.json", "{\"schema_version\":1,\"identifier\":\"dev.example.app\",\"channel\":\"stable\",\"app_bundle_path\":\"$d/Other.app\"}")?
+        assert installed_identity(exe, d) is .None
+    }
+}
+
+test "Telemetry posts to a server on this Mac and reads its answer" {
+    let st = std.sync.Mutex.new(TelemetryTask {})
+    let port = "${20000 + std.perf.now_ns() % 20000}"
+    let got: (str, Option<bool>) = ("", .None)
+    let refused: Option<bool> = .None
+    provide { std.sys.Host, Rt, HttpSys, Telemetry(st) } {
+        got = exchange(port) ?? ("", .None)
+        let _ = platform.Telemetry.post("http://127.0.0.1:1/in", "{}")
+        refused = answer_of()
+    }
+    let _ = st.into_inner()
+    assert got.0.starts_with("POST /in HTTP/1.1")
+    assert got.0.contains("application/json") && got.0.ends_with("{\"a\":1}")
+    assert got.1 == .Some(true)
+    assert refused == .Some(false)
+}
+
+priv fn answer_of() -> Option<bool> needs { platform.Telemetry, std.sys.Clock } {
+    for _ in 0u64..500 {
+        if platform.Telemetry.posted() is .Some(ok) { return .Some(ok) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+/// The system's nc is the server: it prints the request and sends what it is given.
+priv fn exchange(port: str) -> (str, Option<bool>) needs { platform.Telemetry, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let c = std.sys.command("/usr/bin/nc")
+    c.args = ["-l", "127.0.0.1", port.clone()]
+    let nc = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    errdefer std.sys.IoChild.abort(move nc)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = platform.Telemetry.post("http://127.0.0.1:$port/in", "{\"a\":1}")
+    let seen = std.bytes.Bytes.new()
+    for _ in 0u64..100 { if seen.view_of().find_byte(0, seen.len(), 125) < seen.len() { break }; let _ = std.sys.IoChild.read_stdout_within(mut nc, mut seen, 50000000)? }
+    std.sys.IoChild.write_all(mut nc, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?
+    let ok = answer_of()
+    std.sys.IoChild.abort(move nc)
+    (std.text.from_utf8_lossy(seen.view_of()), ok)
+}
+
+test "Sidecars run, echo, get only their own variables, and end" {
+    let st = std.sync.Mutex.new(ChildTable {})
+    provide { std.sys.Host, std.os.Libc, Rt, TaskSys, Sidecars(st) } {
+        let id = platform.Sidecars.start("/bin/cat", [], [], "/") ?? 0
+        assert id != 0
+        assert platform.Sidecars.read(id, 1, 10) is .Pending
+        assert platform.Sidecars.ready(id, 0, 0) && !platform.Sidecars.ready(id, 1, 20)
+        assert platform.Sidecars.write(id, b"hello") == .Some(5)
+        assert text_from(id) == "hello"
+        assert platform.Sidecars.ended(id, 0) is .None
+        platform.Sidecars.close_input(id)
+        assert platform.Sidecars.ready(id, 1, 3000)
+        assert platform.Sidecars.write(id, b"x") is .None
+        assert platform.Sidecars.ended(id, 3000) == .Some(.Exited { code: 0 })
+        assert platform.Sidecars.read(id, 1, 10) is .Closed
+        platform.Sidecars.release(id)
+        let e = platform.Sidecars.start("/usr/bin/env", [], ["MODE=a b"], "/") ?? 0
+        let _ = platform.Sidecars.ended(e, 3000)
+        // The app's PATH, HOME and secrets are not passed on. macOS itself may add variables that start with two underscores.
+        for l in text_from(e).lines() { assert l == "MODE=a b" || l.starts_with("__") }
+        platform.Sidecars.release(e)
+        let s = platform.Sidecars.start("/bin/sleep", ["60"], [], "/") ?? 0
+        platform.Sidecars.kill(s)
+        assert platform.Sidecars.ended(s, 3000) == .Some(.Signal { number: 9 })
+        // The pipe to a child that is gone answers "closed" and doesn't end the app.
+        assert platform.Sidecars.write(s, b"x") is .None
+        platform.Sidecars.release(s)
+        assert platform.Sidecars.start("/nonexistent/program", [], [], "/") is .None
+    }
+    let _ = st.into_inner()
+}
+
+priv fn text_from(id: u64) -> str needs { platform.Sidecars, std.sys.Clock } {
+    for _ in 0u64..300 {
+        if platform.Sidecars.read(id, 1, 4096) is .Data(d) { return std.text.from_utf8_lossy(d) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    ""
+}
+
+test "Updates starts nothing outside a bundle with its helper" {
+    let st = std.sync.Mutex.new(UpdateWork {})
+    provide { std.sys.Host, std.os.Libc, Rt, TaskSys, Updates(st) } {
+        assert platform.Updates.resources() is .None
+        assert !platform.Updates.start("check", "/nonexistent/A.app/Contents/Resources", "")
+        assert platform.Updates.next() is .Ended { ok: false }
+        platform.Updates.cancel()
+        assert platform.Updates.new_id().len() == 32
+    }
+    let _ = st.into_inner()
+}
+
+test "Updates reads a program's lines, its end, and can stop it" {
+    let st = std.sync.Mutex.new(UpdateWork {})
+    provide { std.sys.Host, std.os.Libc, Rt, TaskSys, Updates(st) } {
+        assert start_work(st, helper_task("/bin/echo", ["one\ntwo"], []))
+        assert next_work() is .Line("one")
+        assert next_work() is .Line("two")
+        assert next_work() is .Ended { ok: true }
+        assert start_work(st, helper_task("/usr/bin/false", [], []))
+        assert next_work() is .Ended { ok: false }
+        // It never waits for a program that says nothing.
+        assert start_work(st, helper_task("/bin/sleep", ["60"], []))
+        assert platform.Updates.next() is .Pending
+        platform.Updates.cancel()
+        assert platform.Updates.next() is .Ended { ok: false }
+        assert !start_work(st, helper_task("/nonexistent/program", [], []))
+    }
+    let _ = st.into_inner()
+}
+
+priv fn next_work() -> platform.Work needs { platform.Updates, std.sys.Clock } {
+    for _ in 0u64..300 {
+        let w = platform.Updates.next()
+        if !(w is .Pending) { return w }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    platform.Work.Pending
+}

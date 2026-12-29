@@ -1,0 +1,479 @@
+/// WebGPU against a fake device that writes down each call. MetalLive itself has never been run.
+namespace ui_gfx
+
+// Buffers 1 to 5: all usages, copy source, copy target, vertex and index, uniform. Textures 11: rgba8, 12: depth, 13: 4 samples, 14: 3D, 15: bc1, 16: with levels and layers.
+priv const GPU_SETUP: str = "var g = __dominion.gfx.gpu, F = v => new Int32Array(new Float32Array([v]).buffer)[0];
+var S = (...o) => { o = o.flat(); return g(11, new Int32Array(o), o.length) };
+var U = { src: 4, dst: 8, index: 16, vertex: 32, uniform: 64, storage: 128, indirect: 256 };
+var made = [g(2, 1, 256), g(2, 2, 256, 4), g(2, 3, 256, 8), g(2, 4, 256, 48), g(2, 5, 256, 64), g(3, 11, 'rgba8unorm', 2, 16, 8, 1, 1, 1, 23), g(3, 12, 'depth24plus-stencil8', 2, 16, 8, 1, 1, 1, 23), g(3, 13, 'rgba8unorm', 2, 16, 8, 1, 1, 4, 16),
+  g(3, 14, 'rgba8unorm', 3, 8, 8, 8, 1, 1, 23), g(3, 15, 'bc1-rgba-unorm', 2, 16, 8, 1, 2, 1, 7), g(3, 16, 'rgba8unorm', 2, 16, 16, 6, 3, 1, 23)].join();
+var P = (id, more) => g(6, id, JSON.stringify({ vertex: 'v', fragment: 'f', topology: 'triangle-list', targets: [{ format: 'rgba8unorm' }], ...more }));
+var pipes = [P(21), P(22, { needs: [[0, 0, 0, 64], [1, 1, 3, 0], [1, 2, 2, 0]], fetches: [[0, 0, 16, 12], [1, 1, 4, 4]] }), g(7, 23, 'c', 4, 4, 1), g(7, 24, 'c', 1, 1, 1, JSON.stringify({ needs: [[2, 0, 1, 16]] })), g(5, 31, 0, 1, 2, 1, 1, 0, 0, 32, 9, 4)].join();
+var color = (t, r = 0, plane = 0) => [t, r, 1, 1, F(1), 0, 0, F(1), plane], none = [0, 0, 0, 0, 0, 0, 0], PASS = (c = [color(11)], d = none, q = 0) => [0, c.length, c.flat(), d, q].flat(), END = [2];
+made + ' ' + pipes"
+
+priv fn start(p: Page) needs { All } {
+    assert run(p, GPU_SETUP) == "true,true,true,true,true,true,true,true,true,true,true ,,,,"
+    let _ = run(p, "S()") // sends the clearing of the textures
+    let _ = heard(p.root)
+    count_from(p.root, 1000) // the numbers of new objects from here on
+}
+/// A stream that is refused, of which the device hears nothing.
+priv fn refuses(p: Page, stream: str, why: str) needs { All } {
+    let said = run(p, "S$stream")
+    assert said == why
+    assert heard(p.root) == ""
+}
+
+test "every command of a submit" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        assert run(p, "S(PASS(), 3, 21, 16, 0, 0, F(16), F(8), 0, F(1), 17, 1, 2, 3, 4, 18, F(0.5), 0, 0, 0, 19, 7, 10, 3, 1, 0, 0, END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nRender c1001 t7 r0 0 0 0 2 1 1.0 d0 0 0 0.0 s0 0 q0\nCmd.SetRender { e: 1002, pipeline: 80, depth: 0, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0 }\nCmd.Viewport { e: 1002, x: 0.0, y: 0.0, w: 16.0, h: 8.0, near: 0.0, far: 1.0 }\nCmd.Scissor { e: 1002, x: 1, y: 2, w: 3, h: 4 }\nCmd.Blend { e: 1002, r: 0.5, g: 0.0, b: 0.0, a: 0.0 }\nCmd.Stencil { e: 1002, v: 7 }\nSetBytes 1002 0 124 22 0 0\nSetBytes 1002 1 124 22 0 0\nCmd.Draw { e: 1002, kind: 3, first: 0, count: 3, instances: 1, base: 0 }\nCmd.End { encoder: 1002 }\nCmd.Commit { commands: 1001 }\nCmd.Release { o: 8 }\n"
+        assert run(p, "S(PASS(), 3, 22, 5, 0, 0, 5, 128, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 16, 240, 8, 1, 4, 0, 8, 9, 4, 0, 32, 64, 10, 3, 2, 1, 0, 11, 6, 1, 2, -5, 0, END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nRender c1014 t7 r0 0 0 0 2 1 1.0 d0 0 0 0.0 s0 0 q0\nCmd.SetRender { e: 1015, pipeline: 85, depth: 0, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0 }\nCmd.SetBuffer { e: 1015, stage: 0, buffer: 6, offset: 128, slot: 0 }\nCmd.SetTexture { e: 1015, stage: 1, texture: 40, slot: 3 }\nCmd.SetSampler { e: 1015, stage: 1, sampler: 94, slot: 2 }\nCmd.SetBuffer { e: 1015, stage: 0, buffer: 5, offset: 16, slot: 30 }\nCmd.SetBuffer { e: 1015, stage: 0, buffer: 5, offset: 0, slot: 29 }\nSetBytes 1015 0 124 22 64 0\nSetBytes 1015 1 124 22 0 0\nCmd.Draw { e: 1015, kind: 3, first: 1, count: 3, instances: 2, base: 0 }\nCmd.DrawIndexed { e: 1015, kind: 3, count: 6, wide: 0, buffer: 5, offset: 36, instances: 1, vertex: -5, base: 0 }\nCmd.End { encoder: 1015 }\nCmd.Commit { commands: 1014 }\nCmd.Release { o: 1001 }\n"
+        assert run(p, "S(PASS(), 3, 21, 9, 1, 1, 0, 40, 12, 1, 16, 13, 1, 236, END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nBuffer 40 true\nFunction 3 405\nComputePipeline\nCmd.Release { o: 1031 }\nCmd.Compute { commands: 1029 }\nCmd.SetCompute { e: 1034, pipeline: 1032 }\nCmd.SetBuffer { e: 1034, stage: 2, buffer: 2, offset: 16, slot: 28 }\nCmd.SetBuffer { e: 1034, stage: 2, buffer: 1030, offset: 0, slot: 29 }\nSetBytes 1034 2 8 30 4 10\nCmd.Dispatch { e: 1034, x: 1, y: 1, z: 1, gx: 1, gy: 1, gz: 1 }\nCmd.SetCompute { e: 1034, pipeline: 1032 }\nCmd.SetBuffer { e: 1034, stage: 2, buffer: 2, offset: 236, slot: 28 }\nCmd.SetBuffer { e: 1034, stage: 2, buffer: 1030, offset: 20, slot: 29 }\nSetBytes 1034 2 8 30 5 10\nCmd.Dispatch { e: 1034, x: 1, y: 1, z: 1, gx: 1, gy: 1, gz: 1 }\nCmd.End { encoder: 1034 }\nRender c1029 t7 r0 0 0 0 2 1 1.0 d0 0 0 0.0 s0 0 q0\nCmd.SetRender { e: 1046, pipeline: 80, depth: 0, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0 }\nSetBytes 1046 0 124 22 0 0\nSetBytes 1046 1 124 22 0 0\nCmd.DrawIndirect { e: 1046, kind: 3, from: 1030, at: 0 }\nCmd.DrawIndexedIndirect { e: 1046, kind: 3, wide: 1, buffer: 2, offset: 0, from: 1030, at: 20 }\nCmd.End { encoder: 1046 }\nCmd.Release { o: 1030 }\nCmd.Commit { commands: 1029 }\nCmd.Release { o: 1014 }\n"
+        assert run(p, "S(PASS([color(11)], none, 1), 3, 21, 25, 3, 10, 3, 1, 0, 0, 26, END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nRender c1056 t7 r0 0 0 0 2 1 1.0 d0 0 0 0.0 s0 0 q2\nCmd.SetRender { e: 1057, pipeline: 80, depth: 0, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0 }\nCmd.Count { e: 1057, mode: 2, offset: 24 }\nSetBytes 1057 0 124 22 0 0\nSetBytes 1057 1 124 22 0 0\nCmd.Draw { e: 1057, kind: 3, first: 0, count: 3, instances: 1, base: 0 }\nCmd.Count { e: 1057, mode: 0, offset: 0 }\nCmd.End { encoder: 1057 }\nCmd.Commit { commands: 1056 }\nCmd.Release { o: 1029 }\n"
+        assert run(p, "S(PASS([color(11)], [12, 1, 1, F(0.5), 1, 0, 9]), END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nRender c1067 t7 r0 0 0 0 2 1 1.0 d11 2 1 0.5 s11 2 q0\nCmd.End { encoder: 1068 }\nCmd.Commit { commands: 1067 }\nCmd.Release { o: 1056 }\n"
+        assert run(p, "S(1, 4, 23, 14, 2, 3, 4, 4, 24, 5, 2, 1, 1, 0, 16, 14, 1, 1, 1, 15, 1, 4, END)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nCmd.Compute { commands: 1072 }\nCmd.SetCompute { e: 1073, pipeline: 89 }\nSetBytes 1073 2 124 22 0 0\nCmd.Dispatch { e: 1073, x: 2, y: 3, z: 4, gx: 4, gy: 4, gz: 1 }\nCmd.SetCompute { e: 1073, pipeline: 92 }\nCmd.SetBuffer { e: 1073, stage: 2, buffer: 2, offset: 0, slot: 1 }\nSetBytes 1073 2 124 22 0 16\nCmd.Dispatch { e: 1073, x: 1, y: 1, z: 1, gx: 1, gy: 1, gz: 1 }\nBuffer 16 false\nCmd.SetCompute { e: 1073, pipeline: 1032 }\nCmd.SetBuffer { e: 1073, stage: 2, buffer: 2, offset: 4, slot: 28 }\nCmd.SetBuffer { e: 1073, stage: 2, buffer: 1081, offset: 0, slot: 29 }\nSetBytes 1073 2 8 30 3 0\nCmd.Dispatch { e: 1073, x: 1, y: 1, z: 1, gx: 1, gy: 1, gz: 1 }\nCmd.SetCompute { e: 1073, pipeline: 92 }\nCmd.DispatchIndirect { e: 1073, from: 1081, at: 0, gx: 1, gy: 1, gz: 1 }\nCmd.Release { o: 1081 }\nCmd.End { encoder: 1073 }\nCmd.Commit { commands: 1072 }\nCmd.Release { o: 1067 }\n"
+        assert run(p, "S(20, 2, 4, 3, 8, 12, 21, 2, 0, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0, 22, 3, 4, 4, 4, 14, 0, 1, 2, 3, 1, 1, 2, 0, 24, 3, 8, 16)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nCmd.Blit { commands: 1093 }\nCmd.CopyBuffer { e: 1094, from: 3, at: 4, to: 4, there: 8, size: 12 }\nCmd.CopyIn { e: 1094, buffer: 3, offset: 0, row: 64, image: 0, w: 16, h: 1, d: 1, texture: 7, layer: 0, mip: 0, x: 0, y: 0, z: 0, part: 0 }\nCmd.CopyOut { e: 1094, texture: 17, layer: 0, mip: 0, x: 1, y: 2, z: 3, w: 1, h: 1, d: 2, buffer: 4, offset: 4, row: 4, image: 4, part: 0 }\nCmd.Fill { e: 1094, buffer: 4, offset: 8, size: 16 }\nCmd.End { encoder: 1094 }\nCmd.Commit { commands: 1093 }\nCmd.Release { o: 1072 }\n"
+        assert run(p, "S(23, 11, 0, 1, 2, 0, 16, 0, 3, 4, 5, 2, 2, 1, 23, 16, 1, 0, 0, 1, 16, 1, 0, 0, 3, 8, 8, 2)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nCmd.Blit { commands: 1102 }\nCmd.CopyTexture { e: 1103, from: 7, layer: 0, mip: 0, x: 1, y: 2, z: 0, w: 2, h: 2, to: 40, tlayer: 5, tmip: 0, tx: 3, ty: 4, tz: 0 }\nCmd.CopyTexture { e: 1103, from: 40, layer: 1, mip: 1, x: 0, y: 0, z: 0, w: 8, h: 8, to: 40, tlayer: 3, tmip: 1, tx: 0, ty: 0, tz: 0 }\nCmd.CopyTexture { e: 1103, from: 40, layer: 2, mip: 1, x: 0, y: 0, z: 0, w: 8, h: 8, to: 40, tlayer: 4, tmip: 1, tx: 0, ty: 0, tz: 0 }\nCmd.End { encoder: 1103 }\nCmd.Commit { commands: 1102 }\nCmd.Release { o: 1093 }\n"
+        assert run(p, "S(PASS(), 3, 21, 10, 0, 1, 0, 0, 10, 3, 0, 0, 0, END, 20, 2, 0, 3, 0, 0)") == "undefined"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nRender c1110 t7 r0 0 0 0 2 1 1.0 d0 0 0 0.0 s0 0 q0\nCmd.SetRender { e: 1111, pipeline: 80, depth: 0, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0 }\nCmd.End { encoder: 1111 }\nCmd.Commit { commands: 1110 }\nCmd.Release { o: 1102 }\n"
+        close(p)
+    } }
+}
+
+test "refused: streams" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(99)", "a stream with the unknown command 99, or one that ends too early")
+        refuses(p, "(-1)", "a stream with the unknown command -1, or one that ends too early")
+        refuses(p, "(10, 1)", "a stream with the unknown command 10, or one that ends too early")
+        refuses(p, "(0)", "a stream with the unknown command 0, or one that ends too early")
+        refuses(p, "(0, 9)", "a stream with the unknown command 0, or one that ends too early")
+        refuses(p, "(0, -1)", "a stream with the unknown command 0, or one that ends too early")
+        refuses(p, "(0, 8, 1)", "a stream with the unknown command 0, or one that ends too early")
+        refuses(p, "(2)", "the end of a pass that wasn't started")
+        refuses(p, "(0, 0, 0,0,0,0,0,0,0, 0, 2)", "a pass that draws to nothing")
+        close(p)
+    } }
+}
+
+test "refused: passes" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(PASS())", "a pass that doesn't end")
+        refuses(p, "(PASS(), PASS(), END)", "a pass inside of another one")
+        refuses(p, "(1, 1, 2)", "a pass inside of another one")
+        refuses(p, "(PASS([color(99)]), END)", "an attachment that isn't there")
+        refuses(p, "(PASS([color(13), color(11)]), END)", "attachments of different sizes or samples")
+        refuses(p, "(PASS([color(16)]), END)", "an attachment with more than one level or layer")
+        refuses(p, "(PASS([color(12)]), END)", "a color attachment of another format, or a slice that isn't there")
+        refuses(p, "(PASS([color(11, 0, 1)]), END)", "a color attachment of another format, or a slice that isn't there")
+        refuses(p, "(PASS([color(15)]), END)", "an attachment that can't be drawn to")
+        refuses(p, "(PASS([color(11), color(11)]), END)", "one texture as two attachments")
+        refuses(p, "(PASS([color(11)], [11, 0, 0, 0, 0, 0, 0]), END)", "a depth attachment of another format")
+        refuses(p, "(PASS([color(11)], [99, 0, 0, 0, 0, 0, 0]), END)", "an attachment that isn't there")
+        refuses(p, "(PASS([color(11, 11)]), END)", "a resolve target that doesn't fit")
+        refuses(p, "(PASS([color(13, 99)]), END)", "a resolve target that isn't there")
+        refuses(p, "(PASS([color(13, 14)]), END)", "a resolve target that doesn't fit")
+        refuses(p, "(PASS([color(11)], none, 99), END)", "queries that aren't there")
+        refuses(p, "(PASS([color(14, 0, 8)]), END)", "a color attachment of another format, or a slice that isn't there")
+        close(p)
+    } }
+}
+
+test "refused: pipelines" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(3, 21)", "a pipeline that isn't there, or outside of a pass")
+        refuses(p, "(1, 3, 21, END)", "a pipeline that isn't there, or outside of a pass")
+        refuses(p, "(PASS(), 3, 99, END)", "a pipeline that isn't there, or outside of a pass")
+        refuses(p, "(PASS(), 3, 23, END)", "a pipeline that doesn't fit the pass")
+        refuses(p, "(PASS(), 4, 23, END)", "a pipeline that isn't there, or outside of a pass")
+        refuses(p, "(1, 4, 21, END)", "a pipeline that doesn't fit the pass")
+        refuses(p, "(PASS([color(11)], [12, 1, 1, 0, 1, 1, 0]), 3, 21, END)", "a pipeline that doesn't fit the pass")
+        refuses(p, "(PASS([color(13)]), 3, 21, END)", "a pipeline that doesn't fit the pass")
+        close(p)
+    } }
+}
+
+test "refused: bindings" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(5, 0, 0, 1, 0, 16)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 5, 3, 0, 1, 0, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 5, 0, 22, 1, 0, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 5, 0, -1, 1, 0, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 5, 0, 0, 99, 0, 16, END)", "a buffer that isn't there")
+        refuses(p, "(PASS(), 5, 0, 0, 1, 2, 16, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 0, 0, 1, 0, 257, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 0, 0, 1, 256, 4, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 0, 0, 1, -4, 4, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 0, 0, 1, 4, -4, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 0, 0, 4, 0, 16, END)", "a buffer binding outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 5, 2, 0, 1, 0, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(1, 5, 0, 0, 1, 0, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 6, 1, 0, 99, END)", "a texture that isn't there")
+        refuses(p, "(PASS(), 6, 1, 128, 16, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 6, 1, 0, 13, END)", "a texture of another usage")
+        refuses(p, "(PASS(), 6, 1, 0, 11, END)", "a texture that the same pass draws to")
+        refuses(p, "(PASS(), 7, 1, 16, 31, END)", "a binding to a slot that isn't there")
+        refuses(p, "(PASS(), 7, 1, 0, 99, END)", "a sampler that isn't there")
+        refuses(p, "(6, 1, 0, 11)", "a binding to a slot that isn't there")
+        refuses(p, "(7, 1, 0, 31)", "a binding to a slot that isn't there")
+        close(p)
+    } }
+}
+
+test "refused: vertices" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(PASS(), 8, 8, 4, 0, 16, END)", "a vertex buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 8, 0, 99, 0, 16, END)", "a vertex buffer that isn't there")
+        refuses(p, "(PASS(), 8, 0, 4, 2, 16, END)", "a vertex buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 8, 0, 4, 0, 257, END)", "a vertex buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 8, 0, 5, 0, 16, END)", "a vertex buffer outside of its buffer, or of another usage")
+        refuses(p, "(8, 0, 4, 0, 16)", "a vertex buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 9, 4, 0, 1, 16, END)", "an index buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 9, 4, 1, 2, 16, END)", "an index buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 9, 4, 1, 0, 260, END)", "an index buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 9, 99, 1, 0, 16, END)", "an index buffer outside of its buffer, or of another usage")
+        refuses(p, "(PASS(), 9, 5, 1, 0, 16, END)", "an index buffer outside of its buffer, or of another usage")
+        refuses(p, "(9, 4, 1, 0, 16)", "an index buffer outside of a pass")
+        close(p)
+    } }
+}
+
+test "refused: draws" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(10, 3, 1, 0, 0)", "a draw without a pipeline")
+        refuses(p, "(PASS(), 10, 3, 1, 0, 0, END)", "a draw without a pipeline")
+        refuses(p, "(PASS(), 3, 21, 11, 3, 1, 0, 0, 0, END)", "a draw with more indexes than there are")
+        refuses(p, "(PASS(), 3, 21, 9, 4, 0, 0, 12, 11, 7, 1, 0, 0, 0, END)", "a draw with more indexes than there are")
+        refuses(p, "(PASS(), 3, 21, 9, 4, 0, 0, 12, 11, 3, 1, 4, 0, 0, END)", "a draw with more indexes than there are")
+        refuses(p, "(PASS(), 3, 21, 9, 4, 0, 0, 12, 11, 1, 1, -1, 0, 0, END)", "a draw with more indexes than there are")
+        refuses(p, "(PASS(), 3, 22, 10, 3, 1, 0, 0, END)", "a draw or dispatch without all that its shader reads")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 10, 3, 1, 0, 0, END)", "a draw or dispatch without all that its shader reads")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 60, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 8, 1, 4, 0, 8, 10, 3, 1, 0, 0, END)", "a draw or dispatch without all that its shader reads")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 10, 3, 1, 0, 0, END)", "a draw without a vertex buffer")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 8, 1, 4, 0, 8, 10, 17, 1, 0, 0, END)", "a draw with more vertices or instances than there are")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 8, 1, 4, 0, 8, 10, 3, 1, 14, 0, END)", "a draw with more vertices or instances than there are")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 8, 1, 4, 0, 8, 10, 3, 1, 0, 2, END)", "a draw with more vertices or instances than there are")
+        refuses(p, "(PASS(), 3, 22, 5, 0, 0, 5, 0, 64, 6, 1, 3, 16, 7, 1, 2, 31, 8, 0, 4, 0, 256, 8, 1, 4, 0, 8, 10, -1, -1, -1, -1, END)", "a draw with more vertices or instances than there are")
+        close(p)
+    } }
+}
+
+test "refused: indirect" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(PASS(), 3, 21, 12, 1, 2, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(PASS(), 3, 21, 12, 1, 244, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(PASS(), 3, 21, 12, 99, 0, END)", "indirect arguments that aren't there")
+        refuses(p, "(PASS(), 3, 21, 12, 4, 0, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(PASS(), 3, 21, 13, 1, 0, END)", "a draw without indexes")
+        refuses(p, "(PASS(), 3, 21, 9, 1, 1, 0, 40, 13, 1, 240, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(PASS(), 12, 1, 0, END)", "a draw without a pipeline")
+        refuses(p, "(1, 4, 24, 15, 1, 0, END)", "a draw or dispatch without all that its shader reads")
+        refuses(p, "(1, 4, 23, 15, 1, 248, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(1, 4, 23, 15, 1, 2, END)", "indirect arguments outside of their buffer, or of another usage")
+        refuses(p, "(1, 4, 23, 15, 99, 0, END)", "indirect arguments that aren't there")
+        refuses(p, "(1, 4, 23, 15, 5, 0, END)", "indirect arguments outside of their buffer, or of another usage")
+        close(p)
+    } }
+}
+
+test "refused: dispatches" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(14, 1, 1, 1)", "a dispatch without a pipeline")
+        refuses(p, "(1, 14, 1, 1, 1, END)", "a dispatch without a pipeline")
+        refuses(p, "(1, 4, 23, 14, 65536, 1, 1, END)", "a dispatch of more than 65535 workgroups")
+        refuses(p, "(1, 4, 23, 14, 1, -1, 1, END)", "a dispatch of more than 65535 workgroups")
+        refuses(p, "(1, 4, 24, 14, 1, 1, 1, END)", "a draw or dispatch without all that its shader reads")
+        refuses(p, "(1, 4, 24, 5, 2, 1, 1, 0, 12, 14, 1, 1, 1, END)", "a draw or dispatch without all that its shader reads")
+        close(p)
+    } }
+}
+
+test "refused: state" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(PASS(), 16, F(NaN), 0, 0, 0, 0, 0, END)", "a viewport out of range")
+        refuses(p, "(PASS(), 16, 0, 0, F(-1), 0, 0, 0, END)", "a viewport out of range")
+        refuses(p, "(PASS(), 16, 0, 0, F(1e9), 0, 0, 0, END)", "a viewport out of range")
+        refuses(p, "(PASS(), 16, 0, 0, 0, 0, F(1), F(0.5), END)", "a viewport out of range")
+        refuses(p, "(PASS(), 16, 0, 0, 0, 0, 0, F(2), END)", "a viewport out of range")
+        refuses(p, "(PASS(), 17, 0, 0, 17, 8, END)", "a scissor rectangle outside of the attachments")
+        refuses(p, "(PASS(), 17, 1, 0, 16, 8, END)", "a scissor rectangle outside of the attachments")
+        refuses(p, "(PASS(), 17, 0, -1, 1, 1, END)", "a scissor rectangle outside of the attachments")
+        refuses(p, "(16, 0, 0, 0, 0, 0, 0)", "a viewport out of range")
+        refuses(p, "(17, 0, 0, 1, 1)", "a scissor rectangle outside of the attachments")
+        refuses(p, "(18, 0, 0, 0, 0)", "a blend color outside of a pass")
+        refuses(p, "(19, 0)", "a stencil reference outside of a pass")
+        close(p)
+    } }
+}
+
+test "refused: queries" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(PASS(), 25, 0, END)", "an occlusion query that isn't there, or that runs already")
+        refuses(p, "(PASS([color(11)], none, 1), 25, 32, 26, END)", "an occlusion query that isn't there, or that runs already")
+        refuses(p, "(PASS([color(11)], none, 1), 25, 0, 25, 1, 26, END)", "an occlusion query that isn't there, or that runs already")
+        refuses(p, "(PASS([color(11)], none, 1), 25, 0, 26, 25, 0, 26, END)", "an occlusion query that isn't there, or that runs already")
+        refuses(p, "(PASS([color(11)], none, 1), 25, 0, END)", "an occlusion query that doesn't end")
+        refuses(p, "(PASS([color(11)], none, 1), 26, END)", "the end of an occlusion query that wasn't started")
+        close(p)
+    } }
+}
+
+test "refused: buffer copies" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(20, 1, 0, 3, 0, 2)", "a copy between buffers")
+        refuses(p, "(20, 1, 2, 3, 0, 4)", "a copy between buffers")
+        refuses(p, "(20, 1, 0, 3, 2, 4)", "a copy between buffers")
+        refuses(p, "(20, 1, 0, 3, 0, 260)", "a copy between buffers")
+        refuses(p, "(20, 1, 252, 3, 0, 8)", "a copy between buffers")
+        refuses(p, "(20, 1, 0, 3, 252, 8)", "a copy between buffers")
+        refuses(p, "(20, 1, -4, 3, 0, 4)", "a copy between buffers")
+        refuses(p, "(20, 1, 0, 3, 0, -4)", "a copy between buffers")
+        refuses(p, "(20, 99, 0, 3, 0, 4)", "a copy from a buffer that isn't there")
+        refuses(p, "(20, 1, 0, 99, 0, 4)", "a copy to a buffer that isn't there")
+        refuses(p, "(20, 1, 0, 1, 128, 4)", "a copy between buffers")
+        refuses(p, "(20, 3, 0, 1, 0, 4)", "a copy between buffers")
+        refuses(p, "(20, 1, 0, 2, 0, 4)", "a copy between buffers")
+        refuses(p, "(PASS(), 20, 1, 0, 3, 0, 4, END)", "a copy between buffers")
+        refuses(p, "(24, 1, 2, 4)", "clearing a buffer outside of it")
+        refuses(p, "(24, 1, 0, 6)", "clearing a buffer outside of it")
+        refuses(p, "(24, 1, 252, 8)", "clearing a buffer outside of it")
+        refuses(p, "(24, 1, -4, 4)", "clearing a buffer outside of it")
+        refuses(p, "(24, 99, 0, 4)", "clearing a buffer that isn't there")
+        refuses(p, "(24, 2, 0, 4)", "clearing a buffer outside of it")
+        refuses(p, "(1, 24, 1, 0, 4, END)", "clearing a buffer outside of it")
+        close(p)
+    } }
+}
+
+test "refused: image copies" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 0, 0, 17, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 1, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 8, 0, 1, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 0, 1, 1, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 1, 0, 0, 0, 1, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, -1, 0, 0, 1, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 0, 0, 0, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 60, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 65, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 2, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 64, 11, 0, 0, 0, 0, 16, 2, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 0, 0, 16, 5, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 196, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, -4, -4, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 3, 0, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(22, 2, 0, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 13, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 1)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 12, 0, 0, 0, 0, 16, 1, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 12, 0, 0, 0, 0, 16, 1, 1, 3)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 99, 0, 64, 512, 11, 0, 0, 0, 0, 1, 1, 1, 0)", "a copy with a buffer that isn't there")
+        refuses(p, "(21, 1, 0, 64, 512, 99, 0, 0, 0, 0, 1, 1, 1, 0)", "a copy with a texture that isn't there")
+        refuses(p, "(21, 1, 0, 32, 32, 15, 0, 2, 0, 0, 4, 4, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 32, 32, 15, 0, 0, 0, 0, 6, 4, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 4, 4, 15, 0, 0, 0, 0, 4, 4, 1, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(21, 1, 0, 64, 512, 14, 0, 0, 0, 7, 1, 1, 2, 0)", "a copy between a buffer and a texture")
+        refuses(p, "(PASS(), 21, 1, 0, 64, 512, 11, 0, 0, 0, 0, 16, 1, 1, 0, END)", "a copy between a buffer and a texture")
+        close(p)
+    } }
+}
+
+test "refused: texture copies" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        refuses(p, "(23, 11, 0, 0, 0, 0, 16, 0, 0, 0, 0, 17, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 15, 0, 0, 16, 0, 0, 0, 0, 2, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 1, 0, 0, 0, 16, 0, 0, 0, 0, 1, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 0, 0, 0, 16, 3, 0, 0, 0, 1, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 0, 0, 0, 16, 0, 15, 0, 0, 2, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 0, 0, 0, 16, 0, 0, 0, 6, 1, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 0, 0, 0, 12, 0, 0, 0, 0, 1, 1, 1)", "a copy between textures")
+        refuses(p, "(23, 11, 0, 0, 0, 0, 99, 0, 0, 0, 0, 1, 1, 1)", "a copy to a texture that isn't there")
+        refuses(p, "(23, 99, 0, 0, 0, 0, 11, 0, 0, 0, 0, 1, 1, 1)", "a copy from a texture that isn't there")
+        refuses(p, "(23, 16, 0, 0, 0, 1, 16, 0, 4, 4, 2, 1, 1, 2)", "a copy of a texture onto itself")
+        refuses(p, "(23, 14, 0, 0, 0, 0, 14, 0, 0, 0, 4, 1, 1, 1)", "a copy of a texture onto itself")
+        refuses(p, "(23, 13, 0, 0, 0, 0, 13, 0, 0, 0, 0, 16, 8, 1)", "a copy between textures")
+        refuses(p, "(23, 12, 0, 1, 0, 0, 16, 0, 0, 0, 0, 1, 1, 1)", "a copy between textures")
+        refuses(p, "(PASS(), 23, 11, 0, 0, 0, 0, 16, 0, 0, 0, 0, 1, 1, 1, END)", "a copy between textures")
+        close(p)
+    } }
+}
+
+/// Calls that give false, or do nothing, and of which the device hears nothing.
+priv fn quiet(p: Page, call: str, gives: str) needs { All } {
+    let got = run(p, call)
+    assert "$call $got" == "$call $gives"
+    assert heard(p.root) == ""
+}
+
+test "buffers: sizes, writes and mapping" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        for size in ["-1", "NaN", "undefined", "1e300", "100000001", "Infinity", "{}"] { quiet(p, "g(2, 50, $size)", "false") }
+        quiet(p, "g(2, 50, 16, 0)", "false") // no usage
+        assert run(p, "g(2, 50, 0)") == "true" && heard(p.root) == "Buffer 16 true\n"
+        // mapped memory is the buffer's, and starts as zeros
+        assert run(p, "var m = new Uint8Array(g(12, 1, 0, 256)); m.length + ' ' + m.every(v => v == 0)") == "256 true"
+        assert heard(p.root) == "Cmd.Retain { o: 2 }\n"
+        for range in ["1, 1, 256", "1, 0, 257", "1, -1, 4", "1, 0, -1", "1, 256, 1", "99, 0, 4", "1, 1e300, 1e300"] { quiet(p, "g(12, $range)", "null") }
+        // idle: straight into memory
+        quiet(p, "g(9, 1, 4, new Uint8Array([1, 2, 3, 4])); m.slice(3, 9).join()", "0,1,2,3,4,0")
+        for write in ["1, 253, new Uint8Array(4)", "1, 256, new Uint8Array(4)", "1, -4, new Uint8Array(4)", "1, 2, new Uint8Array(4)", "1, 0, new Uint8Array(3)", "1, 0, new Uint8Array(260)", "2, 0, new Uint8Array(4)", "99, 0, new Uint8Array(4)", "1, 0, 5", "1, 0, null", "1, 0, new Uint8Array(0)", "1, 1e300, new Uint8Array(4)", "1"] {
+            quiet(p, "g(9, $write); m.reduce((a, b) => a + b)", "10")
+        }
+        // busy: in order with the work before it
+        let _ = run(p, "S(20, 1, 0, 3, 0, 4)")
+        let _ = heard(p.root)
+        break_next(p.root, 3)
+        assert run(p, "g(9, 1, 8, new Uint8Array(8)); S()") == "undefined"
+        assert heard(p.root) == "Buffer 8 true\nCmd.Commands { queue: 1 }\nCmd.Blit { commands: 1010 }\nCmd.CopyBuffer { e: 1011, from: 1009, at: 0, to: 2, there: 8, size: 8 }\nCmd.Release { o: 1009 }\nCmd.End { encoder: 1011 }\nCmd.Commit { commands: 1010 }\nCmd.Release { o: 1003 }\n"
+        break_next(p.root, 1)
+        assert run(p, "g(2, 50, 64)") == "false" && heard(p.root) == "Buffer 64 true\n" // no memory left
+        // a free one is gone, and no longer in a stream
+        break_next(p.root, 0)
+        assert run(p, "g(8, 1); g(8, 1); S(20, 1, 0, 3, 0, 4)") == "a copy from a buffer that isn't there"
+        assert heard(p.root) == "Cmd.Release { o: 2 }\n"
+        close(p)
+    } }
+}
+
+test "textures: formats, sizes, levels, samples and usages" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        // format, dimension, w, h, layers, mips, samples, usage
+        for t in ["'nope', 2, 4, 4, 1, 1, 1, 4", "{}, 2, 4, 4, 1, 1, 1, 4", "'rgba8unorm', 0, 4, 4, 1, 1, 1, 4", "'rgba8unorm', 4, 4, 4, 1, 1, 1, 4", "'rgba8unorm', 2, 0, 4, 1, 1, 1, 4", "'rgba8unorm', 2, 4, 0, 1, 1, 1, 4", "'rgba8unorm', 2, 4, 4, 0, 1, 1, 4",
+            "'rgba8unorm', 2, 16385, 4, 1, 1, 1, 4", "'rgba8unorm', 2, 4, -1, 1, 1, 1, 4", "'rgba8unorm', 2, 4, NaN, 1, 1, 1, 4", "'rgba8unorm', 3, 2049, 1, 1, 1, 1, 4", "'rgba8unorm', 2, 4, 4, 2049, 1, 1, 4", "'rgba8unorm', 2, 4, 4, 1, 0, 1, 4", "'rgba8unorm', 2, 4, 4, 1, 4, 1, 4", "'rgba8unorm', 2, 4, 4, 1, 64, 1, 4",
+            "'rgba8unorm', 1, 4, 2, 1, 1, 1, 4", "'rgba8unorm', 1, 4, 1, 1, 2, 1, 4", "'rgba8unorm', 1, 4, 1, 1, 1, 1, 16", "'depth32float', 3, 4, 4, 4, 1, 1, 4", "'bc1-rgba-unorm', 2, 5, 4, 1, 1, 1, 4", "'bc1-rgba-unorm', 3, 4, 4, 4, 1, 1, 4", "'bc1-rgba-unorm', 2, 4, 4, 1, 1, 1, 16",
+            "'rgba8unorm', 2, 4, 4, 1, 1, 2, 16", "'rgba8unorm', 2, 4, 4, 1, 1, 0, 16", "'rgba8unorm', 2, 4, 4, 2, 1, 4, 16", "'rgba8unorm', 2, 4, 4, 1, 2, 4, 16", "'rgba8unorm', 2, 4, 4, 1, 1, 4, 4", "'rgba32float', 2, 4, 4, 1, 1, 4, 16", "'rgba8unorm', 2, 4, 4, 1, 1, 4, 24",
+            "'rgba8unorm', 2, 4, 4, 1, 1, 1, 0", "'rgba8unorm', 2, 4, 4, 1, 1, 1, 32", "'depth32float', 2, 4, 4, 1, 1, 1, 8", "'rgba8unorm-srgb', 2, 4, 4, 1, 1, 1, 8", "'rgb9e5ufloat', 2, 4, 4, 1, 1, 1, 16", "'rgba32float', 2, 16384, 16384, 2048, 1, 1, 4"] {
+            quiet(p, "g(3, 60, $t)", "false")
+        }
+        // each part of a new texture is cleared: by passes, or by copies where it can't be drawn to
+        assert run(p, "g(3, 60, 'r8unorm', 2, 4, 4, 2, 2, 1, 4)") == "true"
+        assert heard(p.root) == "Texture f10 k3 4 4 1 2 2 1 u21 false\nCmd.Commands { queue: 1 }\nRender c1002 t1001 r0 0 0 0 2 1 0.0 d0 0 0 0.0 s0 0 q0\nCmd.End { encoder: 1003 }\nRender c1002 t1001 r0 0 1 0 2 1 0.0 d0 0 0 0.0 s0 0 q0\nCmd.End { encoder: 1005 }\nRender c1002 t1001 r0 1 0 0 2 1 0.0 d0 0 0 0.0 s0 0 q0\nCmd.End { encoder: 1007 }\nRender c1002 t1001 r0 1 1 0 2 1 0.0 d0 0 0 0.0 s0 0 q0\nCmd.End { encoder: 1009 }\n"
+        assert run(p, "g(3, 61, 'bc3-rgba-unorm', 2, 8, 4, 1, 2, 1, 6)") == "true"
+        assert heard(p.root) == "Texture f134 k2 8 4 1 1 2 1 u17 false\nBuffer 32 true\nCmd.Blit { commands: 1002 }\nCmd.CopyIn { e: 1013, buffer: 1012, offset: 0, row: 32, image: 0, w: 8, h: 4, d: 1, texture: 1011, layer: 0, mip: 0, x: 0, y: 0, z: 0, part: 0 }\nCmd.CopyIn { e: 1013, buffer: 1012, offset: 0, row: 32, image: 0, w: 4, h: 2, d: 1, texture: 1011, layer: 0, mip: 1, x: 0, y: 0, z: 0, part: 0 }\nCmd.Release { o: 1012 }\n"
+        // views: texture, format, dimension, mip, mips, layer, layers, part
+        for v in ["99, 'rgba8unorm', '2d', 0, 1, 0, 1, 0", "16, 'rgba8uint', '2d', 0, 1, 0, 1, 0", "16, 'nope', '2d', 0, 1, 0, 1, 0", "16, 'rgba8unorm', '2x', 0, 1, 0, 1, 0", "16, 'rgba8unorm', '1d', 0, 1, 0, 1, 0", "16, 'rgba8unorm', '3d', 0, 1, 0, 1, 0", "14, 'rgba8unorm', '2d', 0, 1, 0, 1, 0", "16, 'rgba8unorm', '2d', 3, 1, 0, 1, 0",
+            "16, 'rgba8unorm', '2d', 0, 4, 0, 1, 0", "16, 'rgba8unorm', '2d', 0, 0, 0, 1, 0", "16, 'rgba8unorm', '2d', 0, 1, 6, 1, 0", "16, 'rgba8unorm', '2d-array', 0, 1, 0, 7, 0", "16, 'rgba8unorm', '2d-array', 0, 1, 0, 0, 0", "16, 'rgba8unorm', '2d', 0, 1, 0, 2, 0", "16, 'rgba8unorm', 'cube', 0, 1, 0, 5, 0", "16, 'rgba8unorm', 'cube-array', 0, 1, 1, 5, 0",
+            "11, 'rgba8unorm', 'cube', 0, 1, 0, 6, 0", "13, 'rgba8unorm', '2d-array', 0, 1, 0, 1, 0", "16, 'rgba8unorm', '2d', -1, 1, 0, 1, 0", "16, 'rgba8unorm', '2d', 0, 1, 0, 1, 1", "16, 'rgba8unorm', '2d', 0, 1, 0, 1, 7"] { quiet(p, "g(4, 70, $v)", "false") }
+        assert run(p, "g(4, 70, 16, 'rgba8unorm-srgb', '2d', 1, 1, 2, 1, 0)") == "true" && heard(p.root) == "Cmd.View { texture: 40, format: 71, kind: 2, mip: 1, mips: 1, layer: 2, layers: 1 }\n"
+        assert run(p, "g(4, 71, 12, 'stencil8', '2d', 0, 1, 0, 1, 2)") == "true" && heard(p.root) == "Cmd.View { texture: 11, format: 261, kind: 2, mip: 0, mips: 1, layer: 0, layers: 1 }\n"
+        assert run(p, "g(4, 72, 16, 'rgba8unorm', 'cube', 0, 3, 0, 6, 0)") == "true" && heard(p.root) == "Cmd.View { texture: 40, format: 70, kind: 5, mip: 0, mips: 3, layer: 0, layers: 6 }\n"
+        // sampling another level of a texture than the one drawn to is fine, the same one is not
+        let _ = run(p, "S()")
+        let _ = heard(p.root)
+        refuses(p, "(PASS([color(70)]), 6, 1, 0, 72, END)", "a texture that the same pass draws to")
+        assert run(p, "g(4, 73, 16, 'rgba8unorm', '2d', 0, 1, 2, 1, 0); S(PASS([color(70)]), 6, 1, 0, 73, END)") == "undefined"
+        let _ = heard(p.root)
+        refuses(p, "(23, 73, 0, 0, 0, 0, 11, 0, 0, 0, 0, 1, 1, 1)", "a copy between textures") // views can't be copied
+        close(p)
+    } }
+}
+
+test "writes and pictures into textures" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        // texture, mip, x, y, z, w, h, d, row, image, part, data
+        for w in ["11, 0, 0, 0, 0, 16, 2, 1, 64, 128, 0, new Uint8Array(127)", "11, 0, 1, 0, 0, 16, 1, 1, 64, 64, 0, new Uint8Array(64)", "11, 0, 0, 0, 0, 16, 1, 1, 63, 64, 0, new Uint8Array(64)", "11, 0, 0, 0, 0, 16, 2, 1, 64, 64, 0, new Uint8Array(128)", "11, 1, 0, 0, 0, 1, 1, 1, 4, 4, 0, new Uint8Array(4)", "99, 0, 0, 0, 0, 1, 1, 1, 4, 4, 0, new Uint8Array(4)",
+            "11, 0, 0, 0, 0, 1, 1, 1, 4, 4, 0, null", "11, 0, -1, 0, 0, 1, 1, 1, 4, 4, 0, new Uint8Array(4)", "11, 0, 0, 0, 0, 1, 1, 1, 1e300, 1e300, 0, new Uint8Array(4)", "11, 0, NaN, 0, 0, 0, 1, 1, 4, 4, 0, new Uint8Array(4)", "13, 0, 0, 0, 0, 1, 1, 1, 4, 4, 0, new Uint8Array(4)", "15, 0, 0, 0, 0, 4, 4, 1, 8, 8, 0, new Uint8Array(7)", "12, 0, 0, 0, 0, 1, 1, 1, 4, 4, 0, new Uint8Array(4)", "11, 0, 0, 0, 0, 1, 1, 1, 4, 4, 2, new Uint8Array(4)", ""] {
+            quiet(p, "g(10, $w)", "undefined")
+        }
+        assert run(p, "g(10, 16, 1, 1, 2, 3, 2, 2, 2, 12, 36, 0, new Uint8Array(60))") == "undefined"
+        assert heard(p.root) == "Buffer 60 true\nCmd.Commands { queue: 1 }\nCmd.Blit { commands: 1002 }\nCmd.CopyIn { e: 1003, buffer: 1001, offset: 0, row: 12, image: 0, w: 2, h: 2, d: 1, texture: 40, layer: 3, mip: 1, x: 1, y: 2, z: 0, part: 0 }\nCmd.CopyIn { e: 1003, buffer: 1001, offset: 36, row: 12, image: 0, w: 2, h: 2, d: 1, texture: 40, layer: 4, mip: 1, x: 1, y: 2, z: 0, part: 0 }\nCmd.Release { o: 1001 }\n"
+        // canvas, texture, mip, x, y, z, w, h, source x, source y, flip, premultiplied
+        assert run(p, "var G = __dominion.gfx, c = G.create(4, 4); G.start2d(c, false); G.draw(new Float64Array([0, c, 21, 1, 0, 0, 1, 18, 0, 0, 4, 1]), 14, []); g(3, 80, 'bgra8unorm', 2, 4, 4, 1, 1, 1, 6)") == "true"
+        let _ = heard(p.root)
+        for w in ["c, 11, 0, 0, 0, 0, 5, 1, 0, 0, 0, 0", "c, 11, 0, 0, 0, 0, 1, 1, 4, 0, 0, 0", "c, 11, 0, 0, 0, 0, 1, 1, 0, -1, 0, 0", "c, 11, 0, 14, 0, 0, 4, 4, 0, 0, 0, 0", "c, 11, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0", "c, 99, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0", "99, 11, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0", "c, 13, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0", "c, 12, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0", "c, 11, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0", ""] {
+            quiet(p, "g(16, $w)", "false")
+        }
+        assert run(p, "g(16, c, 80, 0, 0, 0, 0, 2, 2, 0, 0, 1, 1)") == "true"
+        assert heard(p.root) == "Buffer 16 true\nCmd.Blit { commands: 1002 }\nCmd.CopyIn { e: 1012, buffer: 1011, offset: 0, row: 8, image: 0, w: 2, h: 2, d: 1, texture: 1007, layer: 0, mip: 0, x: 0, y: 0, z: 0, part: 0 }\nCmd.Release { o: 1011 }\n"
+        let sent = table_get(get<Fake>(get<Root>(p.root).device).memory, 1011)
+        assert get<u32>(sent) == 0 && get<u32>(sent + 8) == 0xffff0000 // flipped, so the red row is the last one. As BGRA
+        close(p)
+    } }
+}
+
+test "pipelines and samplers" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        assert run(p, "P(90, { fragment: 'f', targets: [{ format: 'bgra8unorm', writeMask: 1, blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one' } } }], topology: 'line-strip', samples: 4, depth: { format: 'depth24plus-stencil8', depthCompare: 'less', depthWriteEnabled: true, stencilFront: { compare: 'equal' }, stencilBack: { passOp: 'replace' }, stencilReadMask: 15 } })") == "null"
+        assert heard(p.root) == "Function 1 1\nFunction 2 1\nDepthState 1 1 1 2 2 15\nRenderPipeline 80 8 1 260 260 2 4\nCmd.Release { o: 1001 }\nCmd.Release { o: 1002 }\n"
+        quiet(p, "g(6, 91, 'nonsense')", "The description isn't an object.")
+        quiet(p, "g(6, 91)", "The description isn't an object.")
+        quiet(p, "g(6, 91, '[]')", "The description isn't an object.")
+        quiet(p, "P(91, { targets: [], fragment: undefined })", "The pipeline draws to nothing.")
+        quiet(p, "P(91, { targets: Array(9).fill({ format: 'r8unorm' }) })", "A pipeline can have 8 color targets.")
+        quiet(p, "P(91, { targets: Array(3).fill({ format: 'rgba32float' }) })", "The color targets have more than 32 bytes for each sample.")
+        quiet(p, "P(91, { targets: [{ format: 'depth32float' }] })", "The format of a color target can't be drawn to.")
+        quiet(p, "P(91, { targets: [{ format: 5 }] })", "The format of a color target can't be drawn to.")
+        quiet(p, "P(91, { targets: [{ format: 'rgba8uint', blend: {} }] })", "Integers can't be blended.")
+        quiet(p, "P(91, { samples: 2 })", "A pipeline can have 1 or 4 samples.")
+        quiet(p, "P(91, { samples: 4, targets: [{ format: 'rgba32float' }] })", "The format of a color target can't have samples.")
+        quiet(p, "P(91, { depth: { format: 'rgba8unorm' } })", "This isn't a depth or stencil format.")
+        quiet(p, "P(91, { vertex: null })", "The shader has no source.")
+        quiet(p, "P(91, { fragment: 7 })", "The shader has no source.")
+        for n in ["needs: [[3, 0, 0, 0]]", "needs: [[0, 0, 22, 0]]", "needs: [[0, 1, 128, 0]]", "needs: [[0, 2, 16, 0]]", "needs: [[0, 0, -1, 0]]", "needs: [5]", "fetches: [[8, 0, 4, 4]]", "fetches: [[0, 0, 4096, 4]]", "fetches: [['x', 0, 4, 4]]"] { quiet(p, "P(91, { $n })", "The pipeline reads what can't be bound.") }
+        assert run(p, "P(91, { vertex: 'broken' })") == "1:1 broken"
+        let _ = heard(p.root)
+        refuses(p, "(PASS(), 3, 91, END)", "a pipeline that isn't there, or outside of a pass")
+        for w in ["0, 1, 1", "1, 0, 1", "1, 1, 0", "1025, 1, 1", "1, -1, 1", "1, 1, NaN", "1e300, 1, 1"] { quiet(p, "g(7, 91, 'c', $w).slice(0, 27)", "The workgroup has no size, ") }
+        quiet(p, "g(7, 91, '', 1, 1, 1)", "The shader has no source.")
+        assert run(p, "g(7, 91, 'c', 64, 64, 1)") == "The workgroup is larger than the 1024 this shader can have."
+        let _ = heard(p.root)
+        refuses(p, "(1, 4, 91, END)", "a pipeline that isn't there, or outside of a pass")
+        // Nothing that a sampler can be given is wrong for Metal.
+        assert run(p, "g(5, 95, 1, 2, 77, 1, 1, 1, NaN, NaN, -1, 99); g(5, 96, NaN, -1, 1e300, 0, 0, 0, 50, 2, 8, 16)") == "undefined"
+        assert heard(p.root) == "Sampler 2 3 0 1 1 2 0.0 0.0 0 16\nSampler 0 0 0 0 0 1 32.0 32.0 0 1\n"
+        close(p)
+    } }
+}
+
+test "a canvas's texture, waiting, exceptions and the end of a window" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        start(p)
+        assert run(p, "[g(0).join('/'), g(1)].join()") == "100000000/1/1/32768/1024/1,Fake"
+        assert run(p, "var G = __dominion.gfx, c = G.create(32, 16), two = G.create(4, 4); G.start2d(two, true); g(15, c, 200)") == "0"
+        quiet(p, "g(14, c, 'rgba8unorm', 1, 16); g(14, c, 'bgra8unorm', 1, 0); g(14, two, 'bgra8unorm', 1, 16); g(14, 99, 'bgra8unorm', 1, 16); [g(15, c, 200), g(15, two, 200), g(15, 99, 200)].join()", "0,0,0")
+        assert run(p, "g(14, c, 'bgra8unorm', 1, 16); [g(15, c, 200), g(15, c, 201)].join()") == "200,200" // one texture until it is shown
+        assert heard(p.root) == "Texture f80 k2 32 16 1 1 1 1 u21 true\nCmd.Commands { queue: 1 }\nRender c1002 t1001 r0 0 0 0 2 1 0.0 d0 0 0 0.0 s0 0 q0\nCmd.End { encoder: 1003 }\n"
+        assert run(p, "S(PASS([color(200)]), END)") == "undefined"
+        let _ = heard(p.root)
+        assert run(p, "G.resize(c, 0, 0); g(15, c, 202)") == "0"
+        // an exception ends the submit and nothing else
+        break_next(p.root, 2)
+        assert run(p, "S(PASS(), END)") == "a submit: Metal raised an exception"
+        break_next(p.root, 0)
+        assert run(p, "S(PASS(), END)") == "undefined"
+        let _ = heard(p.root)
+        quiet(p, "[g(13), g(13, 5), g(13, {}), g(99), g(-1), g(NaN), g({})].map(v => v && v.length || v).join()", ",,,,,6,6")
+        assert run(p, "var done = 0; g(13, () => done++); done") == "0"
+        assert heard(p.root) == "Cmd.Commands { queue: 1 }\nNotify 1014\nCmd.Commit { commands: 1014 }\nCmd.Release { o: 1014 }\n"
+        for call in 0..17 { let _ = run(p, "for (var a of [undefined, null, NaN, -1, 0, 1, 11, 1e300, 'x', {}, [], new Uint8Array(3)]) for (var b of [undefined, NaN, -1, 1, 1e300, '{}', new Int32Array(8)]) for (var n of [0, 1, 2, 5, 13]) g($call, ...[a, b, a, b, a, b, a, b, a, b, a, b, a].slice(0, n))") }
+        assert run(p, "'alive'") == "alive"
+        close(p) // lets go of everything
+        assert get<Root>(p.root).device != 0
+    } }
+}

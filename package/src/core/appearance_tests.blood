@@ -1,0 +1,53 @@
+namespace core
+
+test "electrobunGetSystemAppearance reads the scheme, the accent color and the accessibility settings" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.appearance.with { mut s => s.look = platform.Appearance { readable: true, style: .Some("Dark"), contrast: true, accent: .Some([1.0, 0.5, 0.0, 1.0]) } }
+    assert fake_call(m, mut c, "electrobunGetSystemAppearance", "{}") == "{\"available\":15,\"flags\":5,\"accent\":4286578943}"
+    m.drop()
+    assert look_of(platform.Appearance { readable: true, reduce_motion: true }) == Look { available: 13, flags: 8 }
+    assert look_of(platform.Appearance { readable: true, style: .Some("Sepia") }) == Look { available: 12 }
+    assert look_of(platform.Appearance { style: .Some("Dark") }) == Look { available: 12 }
+    assert look_of(platform.Appearance { accent: .Some([-1.0, 2.0, 0.0, 1.0]) }).accent == 0x00ff00ff
+}
+
+test "electrobunSetSystemAppearanceChangeHandler reports changes only" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let push = "{\"type\":\"appearance\"}"
+    m.desktop.appearance.with { mut s => s.status = 1 }
+    assert why(fake_call(m, mut c, "electrobunSetSystemAppearanceChangeHandler", "{\"enabled\":true}")) == "unavailable"
+    m.desktop.appearance.with { mut s => s.status = 0; s.look = platform.Appearance { readable: true } }
+    assert fake_call(m, mut c, "electrobunSetSystemAppearanceChangeHandler", "{\"enabled\":true}") == "null"
+    fake_push(m, mut c, push)
+    assert fake_next(m, mut c) == "none"
+    m.desktop.appearance.with { mut s => s.look.style = .Some("Dark") }
+    fake_push(m, mut c, push)
+    fake_push(m, mut c, push)
+    assert fake_next(m, mut c) == "{\"type\":\"system-appearance-changed\",\"available\":13,\"flags\":1,\"accent\":0}"
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "electrobunSetSystemAppearanceChangeHandler", "{\"enabled\":false}") == "null"
+    m.desktop.appearance.with { mut s => s.look.style = .None }
+    fake_push(m, mut c, push)
+    assert fake_next(m, mut c) == "none"
+    m.drop()
+}
+
+test "setAppAppearance changes the app's look and not the system's" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let before = fake_call(m, mut c, "electrobunGetSystemAppearance", "{}")
+    for (source, look) in [("dark", 2u32), ("light", 1), ("system", 0)] {
+        assert fake_call(m, mut c, "setAppAppearance", "{\"source\":\"$source\"}") == "null"
+        assert m.desktop.appearance.with { s => s.forced } == look
+    }
+    assert why(fake_call(m, mut c, "setAppAppearance", "{\"source\":\"blue\"}")) == "invalid_argument"
+    assert fake_call(m, mut c, "electrobunGetSystemAppearance", "{}") == before
+    m.drop()
+}
+
+test "the flags Electrobun doesn't have leave available alone" {
+    let v = look_of(platform.Appearance { reduce_transparency: true, without_color: true, inverted: true })
+    assert v.flags == 112 && v.available == 12
+}

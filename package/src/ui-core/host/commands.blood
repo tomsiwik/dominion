@@ -1,0 +1,278 @@
+/// Answers `call` messages. packages/protocol/src/commands.md lists them.
+namespace ui_host
+
+/// Why a command failed. JS gets an Error with this code and message.
+pub struct Refused { pub code: str, pub message: str }
+
+/// Whether context `from` may run `name`. Main may run everything. A page gets what "What pages may call" lists, and no
+/// custom commands: anything else would let a script in a page read files or control other windows.
+priv fn allowed(c: Core, from: u64, name: str, a: std.json.Cursor) -> bool {
+    if from == 0 { return true }
+    match name {
+        "storage.save" => true
+        "menu.popup" | "window.close" | "window.setTitle" => (a.u64_or("id", 0) ?? 0) == from
+        "clipboard.writeText" => c.gesture == .Some(from)
+        _ => false
+    }
+}
+
+/// Runs command `name` with arguments `a` for context `from`. Writes the reply's JSON to `out`, or nothing for null.
+pub fn call(mut c: Core, from: u64, name: str, a: std.json.Cursor, mut out: std.bytes.Bytes) needs { Os } fails { Refused, std.json.Bad } {
+    if !allowed(c, from, name, a) { fail refused("ERR_ACCESS_DENIED", "A page may not call $name") }
+    let id = a.u64_or("id", 0)?
+    match name {
+        "window.create" => {
+            if id == 0 || c.find(id) is .Some(_) { fail refused("ERR_INVALID_ARG_VALUE", "Window id $id is taken") }
+            let (w, h) = (a.f64_or("width", 800.0)?, a.f64_or("height", 600.0)?)
+            c.wins.push(Win {
+                id
+                title: a.str_or("title", c.app.name)?
+                w, h
+                min: platform.Point { x: a.f64_or("minWidth", 0.0)?, y: a.f64_or("minHeight", 0.0)? }
+                origin: match a.opt_f64("x")? { .Some(x) => .Some(platform.Point { x, y: a.f64_or("y", 0.0)? }), .None => .None }
+                visible: a.bool_or("show", true)?
+                frame: a.bool_or("frame", true)?
+                on_top: a.bool_or("alwaysOnTop", false)?
+                background: color_of(a.str_or("backgroundColor", "")?)
+            })
+        }
+        "window.load" => {
+            let i = win(c, id)?
+            let page = a.field("page")?.as_str()?
+            let .Some(script) = c.app.pages.lookup(page) else { fail refused("ERR_FILE_NOT_FOUND", "$page is not a page of this app") }
+            if c.wins[i].life.loaded() { c.close_context(id) }
+            c.wins[i].life = c.wins[i].life.after(.Load)
+            ui_view.open(id, c.wins[i].w, c.wins[i].h, c.wins[i].scale, c.wins[i].zoom)
+            let b = std.bytes.Bytes.new()
+            b.push_str(c.wins[i].measures())
+            for key in ["query", "hash"] {
+                if a.opt_field(key)? is .Some(v) {
+                    b.push_str(",\"$key\":")
+                    b.push_bytes(v.raw()?)
+                }
+            }
+            if stored(c) is .Some(json) { b.push_str(",\"storage\":"); b.push_str(json) }
+            let extra = b.into_str_lossy()
+            let ran = c.open_context(id, extra)
+            if a.opt_str("preload")? is .Some(p) {
+                if !a.bool_or("isolate", false)? { ran = ran && c.run(id, p) } else if ran {
+                    // As in Electron, the page runs whatever comes of this script.
+                    let _ = c.open_context(ui_js.preload(id), extra) && c.run(ui_js.preload(id), p)
+                }
+            }
+            if !(ran && c.run(id, script)) { fail refused("ERR_FAILED", "$page did not load") }
+            if c.trace { c.trace_line("window-evaluated:$id") }
+        }
+        "window.close" => c.close(id, false)
+        "window.destroy" => c.close(id, true)
+        "window.show" | "window.hide" => {
+            let i = win(c, id)?
+            let show = name == "window.show"
+            if c.wins[i].visible != show {
+                c.wins[i].visible = show
+                c.wins[i].quiet = show && a.bool_or("inactive", false)?
+                // A window that isn't open yet appears as soon as it is.
+                if c.wins[i].life.opened() { if show { c.appear(i) } else { platform.Windows.hide(c.native(id)) } }
+                c.event(if show { "window:show" } else { "window:hide" }, id, "{}")
+            }
+        }
+        // A window that isn't open yet opens later this turn, already in front.
+        "window.focus" | "window.minimize" | "window.maximize" | "window.fullscreen" => if c.wins[win(c, id)?].life.opened() {
+            let n = c.native(id)
+            match name {
+                "window.focus" => platform.Windows.show(n, true)
+                "window.minimize" => platform.Windows.set_flag(n, .Minimized, true)
+                "window.maximize" => platform.Windows.set_flag(n, .Maximized, true)
+                _ => platform.Windows.set_flag(n, .FullScreen, a.bool_or("on", true)?)
+            }
+        }
+        "window.setTitle" => {
+            let i = win(c, id)?
+            c.wins[i].title = a.field("title")?.as_str()?
+            if c.wins[i].life.opened() { platform.Windows.set_title(c.native(id), c.wins[i].title) }
+        }
+        "window.setSize" => {
+            let i = win(c, id)?
+            let w = a.field("width")?.as_f64()?
+            let h = a.field("height")?.as_f64()?
+            // An open window reports its new size itself.
+            if c.wins[i].life.opened() { Desk.resize(c.native(id), w, h) } else { c.wins[i].w = w; c.wins[i].h = h }
+        }
+        "window.setBackground" => {
+            let i = win(c, id)?
+            c.wins[i].background = color_of(a.field("color")?.as_str()?)
+            if c.wins[i].life.opened() { Desk.background(c.native(id), c.wins[i].background) }
+        }
+        "window.setZoom" => {
+            let i = win(c, id)?
+            // Chromium's limits.
+            let zoom = std.f64.min(std.f64.max(a.field("factor")?.as_f64()?, 0.25), 5.0)
+            if zoom != c.wins[i].zoom {
+                c.wins[i].zoom = zoom
+                ui_view.zoom(id, c.wins[i].w, c.wins[i].h, c.wins[i].scale, zoom)
+                let sizes = c.wins[i].measures()
+                c.event("window:resize", id, "{$sizes}")
+            }
+        }
+        "window.preventClose" => { let i = win(c, id)?; c.wins[i].prevent_close = a.field("on")?.as_bool()? }
+
+        "app.quit" | "app.exit" => c.exit = .Some((a.u64_or("code", 0)? & 255).to_u8())
+        "app.setBadge" => platform.Dock.set_badge(a.opt_str("text")? ?? "")
+
+        "dialog.open" => {
+            let picked = Desk.open_files(a.opt_str("title")?, platform.OpenPanel {
+                folder: a.str_or("defaultPath", "")?
+                types: strings(a, "extensions")?
+                files: a.bool_or("files", true)?
+                directories: a.bool_or("directories", false)?
+                multiple: a.bool_or("multiple", false)?
+            })
+            if !picked.is_empty() { push_strings(mut out, picked) }
+        }
+        "dialog.save" => {
+            // defaultPath is a directory, a file name, or both.
+            let path = a.str_or("defaultPath", "")?
+            let is_dir = std.sys.Fs.exists(path) ?? false
+            let parent = std.path.parent(path) ?? ""
+            let picked = Desk.save_file(a.opt_str("title")?, platform.SavePanel {
+                folder: if is_dir { path.clone() } else { parent }
+                name: if is_dir || path.is_empty() { "" } else { std.path.file_name(path) ?? path.clone() }
+                extensions: strings(a, "extensions")?
+            })
+            if picked is .Some(p) { std.json.push_str(mut out, p) }
+        }
+        "dialog.message" => {
+            let buttons = strings(a, "buttons")?
+            if buttons.is_empty() { buttons.push("OK") }
+            out.push_i64(Desk.message(Alert {
+                critical: a.str_or("type", "none")? == "error"
+                title: a.str_or("title", "")?, message: a.str_or("message", "")?, detail: a.str_or("detail", "")?
+                buttons, default: a.i64_or("defaultId", 0)?, cancel: a.i64_or("cancelId", 0)?
+            }))
+        }
+
+        "shell.openExternal" => {
+            let url = a.field("url")?.as_str()?
+            if !has_scheme(url) { fail refused("ERR_INVALID_URL", "$url is not a URL") }
+            if !platform.Shell.open_url(url) { fail refused("ERR_FAILED", "No app opens $url") }
+        }
+        "shell.showItem" => platform.Shell.reveal(a.field("path")?.as_str()?)
+        "notification.show" => {
+            let note = platform.Notification { id: "ui-${c.notes}", title: a.str_or("title", "")?, body: a.str_or("body", "")? }
+            c.notes += 1
+            match platform.Notifications.kind() {
+                0 => fail refused("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "Not available. Notifications need an app bundle.")
+                1 => platform.Notifications.deliver(note)
+                _ => { c.asked.push(note); platform.Notifications.ask() }
+            }
+        }
+
+        "clipboard.readText" => std.json.push_str(mut out, ui_view.read_board())
+        "clipboard.writeText" => ui_view.write_board(a.field("text")?.as_str()?)
+
+        "storage.save" => {
+            // Decoded, so that the file always holds an object of strings.
+            let data = a.field("data")?.decode<Map<str, str>>()?
+            let path = storage_file(c)
+            std.sys.Fs.make_dir_all(c.user_data) catch { std.sys.IoError { kind, .. } => fail io(kind, c.user_data) }
+            try { std.sys.write_text(path, std.json.encode(data))? } catch { std.sys.IoError { kind, .. } => fail io(kind, path) }
+        }
+        "menu.popup" => {
+            let zoom = c.wins[win(c, id)?].zoom
+            let items: Vec<PopupItem> = []
+            let list = a.field("items")?
+            while list.next_elem()? is .Some(item) {
+                items.push(PopupItem {
+                    separator: item.bool_or("separator", false)?, enabled: !item.bool_or("disabled", false)?
+                    checked: item.bool_or("checked", false)?, label: item.str_or("label", "")?
+                })
+            }
+            let picked = Desk.popup(c.native(id), a.f64_or("x", 0.0)? * zoom, a.f64_or("y", 0.0)? * zoom, items)
+            if picked is .Some(i) { out.push_i64(i.to_i64()) }
+        }
+
+        "fs.readText" => { let p = a.field("path")?.as_str()?; std.json.push_str(mut out, read_text(p)?) }
+        "fs.writeText" => {
+            let p = a.field("path")?.as_str()?
+            let text = a.field("text")?.as_str()?
+            // Apps expect their own data directory to exist.
+            if p.starts_with(c.user_data) { std.sys.Fs.make_dir_all(c.user_data) catch { std.sys.IoError { kind, .. } => fail io(kind, c.user_data) } }
+            try { std.sys.write_text(p, text)? } catch { std.sys.IoError { kind, .. } => fail io(kind, p) }
+        }
+        "fs.exists" => { let p = a.field("path")?.as_str()?; out.push_str(if std.sys.Fs.exists(p) ?? false { "true" } else { "false" }) }
+        "fs.readDir" => {
+            let p = a.field("path")?.as_str()?
+            let entries = try { std.sys.Fs.list(p)? } catch { std.sys.IoError { kind, .. } => fail io(kind, p) }
+            push_strings(mut out, [e.name.clone() for e in entries])
+        }
+
+        _ => if !custom(name, a, mut out)? { fail refused("ERR_DOMINION_NOT_IMPLEMENTED", "$name is not implemented") }
+    }
+}
+
+pub fn refused(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
+
+priv fn io(kind: std.sys.IoKind, path: str) -> Refused {
+    let code = match kind {
+        .NotFound => "ENOENT"
+        .Denied => "EACCES"
+        _ => "EIO"
+    }
+    refused(code, "$code: $path")
+}
+
+/// localStorage as JSON, when the file holds an object of strings.
+priv fn stored(c: Core) -> Option<str> needs { std.sys.Fs } {
+    let text = try { read_text(storage_file(c))? } catch { Refused { .. } => return .None }
+    try { .Some(std.json.encode(std.json.decode<Map<str, str>>(text)?)) } catch { _ => .None }
+}
+
+/// Where localStorage of all windows is kept.
+pub fn storage_file(c: Core) -> str { std.path.join(c.user_data, "localStorage.json") }
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail io(kind, path)
+        std.Malformed { .. } => fail refused("ERR_ENCODING_INVALID_ENCODED_DATA", "$path is not UTF-8")
+    }
+}
+
+/// Whether a URL starts with a scheme, as RFC 3986 spells one.
+priv fn has_scheme(url: str) -> bool {
+    let b = std.bytes.of_str(url)
+    for i in 0..b.len() {
+        let c = b.byte(i)
+        if c == ':' { return i > 0 }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+priv fn win(c: Core, id: u64) -> u64 fails { Refused } {
+    let .Some(i) = c.find(id) else { fail refused("ERR_WINDOW_DESTROYED", "There is no window $id") }
+    i
+}
+
+priv fn strings(a: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    match a.opt_field(key)? {
+        .Some(v) => v.decode<Vec<str>>()?
+        .None => []
+    }
+}
+
+priv fn push_strings(mut out: std.bytes.Bytes, items: Vec<str>) { out.push_str(std.json.encode(items)) }
+
+/// `#rgb`, `#rrggbb` or Electron's `#aarrggbb`. Anything else is white, Electron's default.
+priv fn color_of(s: str) -> u32 {
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { "" }
+    if hex.len() == 3 {
+        let long: str = ""
+        for ch in hex.chars() { long.push_scalar(ch); long.push_scalar(ch) }
+        hex = long
+    }
+    let rgb = std.text.from_hex(hex) ?? []
+    let n = rgb.len()
+    if n < 3 { return 0xffffffu32 }
+    rgb[n - 3].to_u32() << 16u32 | rgb[n - 2].to_u32() << 8u32 | rgb[n - 1].to_u32()
+}

@@ -1,0 +1,123 @@
+namespace cli
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct FileAssociation { pub name: str, pub ext: Vec<str>, pub role: str = "Viewer", pub uti: str = "", pub icon: str = "" }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct AppConfig {
+    pub name: str
+    pub identifier: str
+    pub version: str
+    pub description: str = ""
+    @std.Json(rename: "urlSchemes") pub url_schemes: Vec<str> = []
+    @std.Json(rename: "fileAssociations") pub files: Vec<FileAssociation> = []
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct View { pub root: str, pub output: str = "", pub index: str = "", pub server: str = "" }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct SidecarConfig { pub source: str, pub executable: str = "", @std.Json(rename: "allowArgs") pub allow_args: bool = false, pub env: Vec<str> = [] }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct MacConfig {
+    pub icon: str = ""
+    @std.Json(rename: "minimumSystemVersion") pub minimum: str = "14.0"
+    pub entitlements: Map<str, std.json.Value> = Map.new()
+    @std.Json(rename: "infoPlist") pub info: Map<str, std.json.Value> = Map.new()
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct BuildConfig {
+    pub main: str = "src/main/index.ts"
+    pub views: Map<str, View> = Map.new()
+    pub copy: Map<str, str> = Map.new()
+    pub engine: str = "quickjs"
+    pub sidecars: Map<str, SidecarConfig> = Map.new()
+    pub mac: MacConfig = MacConfig {}
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct RuntimeConfig { @std.Json(rename: "exitOnLastWindowClosed") pub exit_on_last: bool = true }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct ReleaseConfig { @std.Json(rename: "baseUrl") pub base_url: str = "", @std.Json(rename: "publicKey") pub public_key: str = "" }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct InsightsConfig { @std.Json(rename: "appId") pub app_id: str, @std.Json(rename: "apiUrl") pub api_url: str, pub enabled: bool = false }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Config {
+    pub app: AppConfig
+    pub build: BuildConfig = BuildConfig {}
+    pub runtime: RuntimeConfig = RuntimeConfig {}
+    pub release: ReleaseConfig = ReleaseConfig {}
+    pub insights: Option<InsightsConfig> = .None
+}
+
+fn bad(text: str) -> Trouble { Trouble { text: "dominion.config.ts: $text" } }
+
+/// The config from its JSON, with the defaults filled in and every rule checked.
+pub fn parse_config(text: str) -> Config fails { Trouble } {
+    let c = try { std.json.decode<Config>(text)? } catch {
+        std.json.Bad { expected, found, field, .. } => fail bad("${field ?? "the config"} should be $expected, not $found")
+    }
+    if c.build.views.len() == 0 { c.build.views.insert("main", View { root: "src/view" }) }
+    let a = c.app
+    if a.name.len() > 80 || !extractor.valid_file(a.name) { fail bad("app.name may have letters, digits, spaces, dots, - and _") }
+    if !extractor.valid_identifier(a.identifier) { fail bad("app.identifier must look like com.example.my-app") }
+    if !extractor.valid_version(a.version) { fail bad("app.version must be a semantic version such as 1.0.0") }
+    for s in a.url_schemes { if !scheme(s) { fail bad("\"$s\" is not a URL scheme. Leave out the ://") } }
+    for f in a.files {
+        if f.ext.len() == 0 || !f.ext.all({ e => word(e, "-_") }) { fail bad("fileAssociations: \"${f.name}\" needs extensions without a dot") }
+        if !one_of(f.role, ["Editor", "Viewer", "Shell", "None"]) { fail bad("fileAssociations: ${f.role} is not a role") }
+        if f.icon != "" && (!inside(f.icon) || !f.icon.ends_with(".icns")) { fail bad("fileAssociations: the icon must be an .icns file in the project") }
+    }
+    let b = c.build
+    if !inside(b.main) { fail bad("build.main must be a file in the project") }
+    if b.engine != "quickjs" && b.engine != "javascriptcore" { fail bad("build.engine is \"quickjs\" or \"javascriptcore\"") }
+    for (name, v) in b.views.entries() {
+        if !word(name, "-_") { fail bad("build.views: \"$name\" may have letters, digits, - and _") }
+        if !inside(v.root) || (v.output != "" && !inside(v.output)) || (v.index != "" && !inside(v.index)) || (v.server != "" && !inside(v.server)) { fail bad("build.views.$name must stay in the project") }
+    }
+    for (from, to) in b.copy.entries() { if !inside(from) || !inside(to) || to == "." { fail bad("build.copy: \"$from\" and \"$to\" must be paths without ..") } }
+    for (name, s) in b.sidecars.entries() {
+        if !word(name, "-_") { fail bad("build.sidecars: \"$name\" may have letters, digits, - and _") }
+        if !inside(s.source) || (s.executable != "" && !inside(s.executable)) { fail bad("build.sidecars.$name must stay in the project") }
+        for e in s.env { if !word(e, "_") { fail bad("build.sidecars.$name.env: \"$e\" is not a variable name") } }
+    }
+    let m = b.mac
+    if m.icon != "" && (!inside(m.icon) || !(m.icon.ends_with(".icns") || m.icon.ends_with(".iconset"))) { fail bad("build.mac.icon must be an .icns file or an .iconset folder in the project") }
+    if !m.minimum.split(".").all({ p => p.len() < 4 && (p.parse_u64() ?? 9999) < 9999 }) { fail bad("build.mac.minimumSystemVersion must look like 14.0") }
+    let r = c.release
+    if r.base_url != "" && !r.base_url.starts_with("https://") && !r.base_url.starts_with("http://127.0.0.1:") { fail bad("release.baseUrl must start with https://") }
+    if r.base_url != "" && !extractor.valid_hash(r.public_key) { fail bad("release.publicKey is missing. \"dominion keygen\" makes one") }
+    if c.insights is .Some(i) { if !i.api_url.starts_with("https://") && !i.api_url.starts_with("http://127.0.0.1:") { fail bad("insights.apiUrl must be your own https address") } }
+    c
+}
+
+fn word(s: str, marks: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        if !plain && !(marks.contains(s[i..i + 1]) && (i > 0 || b == 95)) { return false }
+    }
+    true
+}
+
+fn scheme(s: str) -> bool {
+    if s.len() < 2 || s.len() > 64 || !((s.byte(0) >= 97 && s.byte(0) <= 122) || (s.byte(0) >= 65 && s.byte(0) <= 90)) { return false }
+    word(s, "+-.") && !one_of(s.lower(), ["http", "https", "file", "views", "javascript", "data", "blob", "about"])
+}
+
+/// Runs dominion.config.ts and returns its JSON.
+pub fn load_config(p: Place) -> Config needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let file = "${p.project}/dominion.config.ts"
+    if !exists(file) { fail Trouble { text: "There is no dominion.config.ts here. \"dominion init NAME\" starts a project" } }
+    let out = run_tool("node", ["${p.sdk}/config/load.mjs", file], p.project, p.channel)?
+    let mark = "\ndominion-config:"
+    let at = out.find(mark) ?? fail bad("it gave no answer")
+    let rest = out[at + mark.len()..out.len()]
+    parse_config(rest[0..rest.find("\n") ?? rest.len()])?
+}

@@ -1,0 +1,158 @@
+namespace quickjs
+
+pub const DEFINE_GLOBAL_LEX_VAR: u32 = 128
+pub const DEFINE_GLOBAL_FUNC_VAR: u32 = 64
+
+/// The object that holds the references to global variables which are used but not defined.
+fn uninitialized_vars(cx: Rt, global: u32) -> u32 { cx.objs[global].vals[0].payload() }
+
+/// Global variable `i` of the global object goes away: code that refers to it sees it as not
+/// defined, and finds it again if it is defined later.
+fn remove_global_object_property(mut cx: Rt, global: u32, i: u32) {
+    let c = prop_value(cx, global, i)
+    let atom = cx.shapes[cx.objs[global].shape].props[i].atom
+    let r = c.payload()
+    add_property(mut cx, uninitialized_vars(cx, global), atom, PF_C_W_E | PF_VARREF, c)
+    cx.vrefs[r].is_lexical = false
+    cx.vrefs[r].is_const = false
+    cx.vrefs[r].v = UNINIT
+}
+
+/// The reference to an undefined global variable, made when there is none.
+fn js_global_object_get_uninitialized_var(mut cx: Rt, global: u32, atom: u32) -> u32 {
+    let u = uninitialized_vars(cx, global)
+    let i = find_own_property(cx, u, atom)
+    if i != NO_PROP { return prop_value(cx, u, i).payload() }
+    let r = cx.new_vref(UNINIT)
+    add_property(mut cx, u, atom, PF_C_W_E | PF_VARREF, mk_cell(CELL_VREF, r))
+    r
+}
+/// A reference for a global variable that is about to be defined: the one that code uses already,
+/// or a new one.
+fn js_global_object_find_uninitialized_var(mut cx: Rt, global: u32, atom: u32, is_lexical: bool) -> u32 {
+    let u = uninitialized_vars(cx, global)
+    let i = find_own_property(cx, u, atom)
+    if i == NO_PROP { return cx.new_vref(if is_lexical { UNINIT } else { UNDEFINED }) }
+    let c = cx.keep(prop_value(cx, u, i))
+    let _ = delete_own_property(mut cx, u, atom)
+    if !is_lexical { cx.vrefs[c.payload()].v = UNDEFINED }
+    c.payload()
+}
+
+/// Defines the global variable `cv` that a script declares; its reference.
+pub fn js_closure_define_global_var(mut cx: Rt, cv: ClosureVar, is_direct_or_indirect_eval: bool) -> Val {
+    let g = cx.realms[cx.realm].global_obj.payload()
+    let o = g
+    let flags = PF_ENUMERABLE | PF_WRITABLE
+    let r: u32 = 0
+    if cv.is_lexical {
+        o = cx.realms[cx.realm].global_var_obj.payload()
+        flags = PF_ENUMERABLE | PF_CONFIGURABLE
+        if !cv.is_const { flags |= PF_WRITABLE }
+        let i = find_own_property(cx, o, cv.name)
+        if i != NO_PROP { return prop_value(cx, o, i) }
+        // Code that uses the global object's variable of this name means the new one from now on.
+        i = find_own_property(cx, g, cv.name)
+        if i != NO_PROP && (prop_flags(cx, g, i) & PF_TMASK) == PF_VARREF {
+            r = prop_value(cx, g, i).payload()
+            let r1 = cx.new_vref(cx.vrefs[r].v)
+            cx.vrefs[r].v = UNINIT
+            set_prop_value(mut cx, g, i, mk_cell(CELL_VREF, r1))
+        }
+    } else {
+        if is_direct_or_indirect_eval { flags |= PF_CONFIGURABLE }
+        let i = find_own_property(cx, o, cv.name)
+        if i != NO_PROP {
+            if (prop_flags(cx, o, i) & PF_TMASK) == PF_AUTOINIT {
+                js_auto_init_builtin(mut cx, o, i)
+                i = find_own_property(cx, o, cv.name)
+            }
+            let f = prop_flags(cx, o, i)
+            let c = if (f & PF_TMASK) == PF_VARREF { prop_value(cx, o, i) } else {
+                mk_cell(CELL_VREF, js_global_object_get_uninitialized_var(mut cx, o, cv.name))
+            }
+            if cv.kind == VK_GLOBAL_FUNCTION_DECL && (f & PF_CONFIGURABLE) != 0 {
+                js_update_property_flags(mut cx, o, i, flags | PF_VARREF)
+                set_prop_value(mut cx, o, i, c)
+                cx.vrefs[c.payload()].is_const = false
+            }
+            return c
+        }
+        if (cx.objs[o].flags & OF_EXTENSIBLE) == 0 {
+            return mk_cell(CELL_VREF, js_global_object_get_uninitialized_var(mut cx, o, cv.name))
+        }
+    }
+    if r == 0 { r = js_global_object_find_uninitialized_var(mut cx, g, cv.name, cv.is_lexical) }
+    if cv.is_lexical {
+        cx.vrefs[r].is_lexical = true
+        cx.vrefs[r].is_const = cv.is_const
+    }
+    let c = mk_cell(CELL_VREF, r)
+    add_property(mut cx, o, cv.name, flags | PF_VARREF, c)
+    c
+}
+/// The reference to global variable `cv` that code uses. Its value is `UNINIT` when the variable
+/// is not defined, or is a getter.
+pub fn js_closure_global_var(mut cx: Rt, cv: ClosureVar) -> Val {
+    let o = cx.realms[cx.realm].global_var_obj.payload()
+    let i = find_own_property(cx, o, cv.name)
+    if i != NO_PROP { return prop_value(cx, o, i) }
+    o = cx.realms[cx.realm].global_obj.payload()
+    i = find_own_property(cx, o, cv.name)
+    if i != NO_PROP {
+        if (prop_flags(cx, o, i) & PF_TMASK) == PF_AUTOINIT {
+            js_auto_init_builtin(mut cx, o, i)
+            i = find_own_property(cx, o, cv.name)
+        }
+        if (prop_flags(cx, o, i) & PF_TMASK) == PF_VARREF { return prop_value(cx, o, i) }
+    }
+    mk_cell(CELL_VREF, js_global_object_get_uninitialized_var(mut cx, o, cv.name))
+}
+
+fn redeclaration_error(mut cx: Rt, atom: u32) -> Throw {
+    let n = js_atom_get_str(mut cx, atom)
+    cx.syntax_error("redeclaration of '$n'")
+}
+/// Throws when a script may not declare `atom`. `flags`: 0 or `DEFINE_GLOBAL_*`.
+pub fn js_check_define_global_var(mut cx: Rt, atom: u32, flags: u32) fails { Throw } {
+    let p = cx.realms[cx.realm].global_obj.payload()
+    let i = find_own_property(cx, p, atom)
+    let f = if i == NO_PROP { 0 } else { prop_flags(cx, p, i) }
+    if (flags & DEFINE_GLOBAL_LEX_VAR) != 0 {
+        if i != NO_PROP && (f & PF_CONFIGURABLE) == 0 { fail redeclaration_error(mut cx, atom) }
+    } else {
+        let bad = false
+        if i == NO_PROP {
+            bad = (cx.objs[p].flags & OF_EXTENSIBLE) == 0
+        } else if (flags & DEFINE_GLOBAL_FUNC_VAR) != 0 && (f & PF_CONFIGURABLE) == 0 {
+            bad = (f & PF_TMASK) == PF_GETSET || (f & (PF_WRITABLE | PF_ENUMERABLE)) != (PF_WRITABLE | PF_ENUMERABLE)
+        }
+        if bad {
+            let n = js_atom_get_str(mut cx, atom)
+            fail cx.type_error("cannot define variable '$n'")
+        }
+    }
+    if find_own_property(cx, cx.realms[cx.realm].global_var_obj.payload(), atom) != NO_PROP { fail redeclaration_error(mut cx, atom) }
+}
+
+/// The object that holds global variable `atom` (undefined: there is none), and the name's value.
+pub fn js_get_global_var_ref(mut cx: Rt, atom: u32) -> (Val, Val) needs { Host } fails { Throw } {
+    let v = cx.realms[cx.realm].global_var_obj
+    let p = v.payload()
+    let i = find_own_property(cx, p, atom)
+    if i != NO_PROP {
+        if cx.vrefs[prop_value(cx, p, i).payload()].v.is_uninit() { fail cx.uninitialized_error(atom) }
+        if (prop_flags(cx, p, i) & PF_WRITABLE) == 0 { let _ = js_throw_read_only(mut cx, PF_THROW, atom)? }
+    } else {
+        v = cx.realms[cx.realm].global_obj
+        if !js_has_property(mut cx, v, atom)? { v = UNDEFINED }
+    }
+    (v, cx.atom_value(atom))
+}
+/// `delete name` for a global variable.
+pub fn js_delete_global_var(mut cx: Rt, atom: u32) -> bool needs { Host } fails { Throw } {
+    if find_own_property(cx, cx.realms[cx.realm].global_var_obj.payload(), atom) != NO_PROP { return false }
+    let g = cx.realms[cx.realm].global_obj
+    if !js_has_property(mut cx, g, atom)? { return true }
+    js_delete_property(mut cx, g, atom, 0)?
+}

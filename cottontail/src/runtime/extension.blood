@@ -1,0 +1,35 @@
+namespace cottontail
+
+/// What the program that embeds the runtime adds: the module `dominion:core`, with `call(name, args)`,
+/// `bytes(name, args, data)` and `onEvent(handler)`. The methods run while the runtime's state is locked, so they must
+/// not call the runtime.
+pub service Extension {
+    /// JSON in, JSON out.
+    fn call(name: str, args: str) -> str
+    /// Like `call`, for binary data.
+    fn bytes(name: str, args: str, data: [u8]) -> Vec<u8>
+    /// The next event as JSON. Asked on every turn until None, once JavaScript has a handler.
+    fn next_event() -> Option<str>
+    /// JavaScript for the TypeScript file `path`. None: the import fails.
+    fn compiled(_path: str) -> Option<str> { .None }
+}
+/// No extension.
+pub layer Extension.None: Extension {
+    fn call(_name: str, _args: str) -> str { "null" }
+    fn bytes(_name: str, _args: str, _data: [u8]) -> Vec<u8> { [] }
+    fn next_event() -> Option<str> { .None }
+}
+
+const CORE_JS: str = r#"import { native } from "cottontail:internal";
+const { parse, stringify } = JSON;
+export const call = (name, args = {}) => parse(native.extensionCall(String(name), stringify(args)));
+export const bytes = (name, args = {}, data) => native.extensionBytes(String(name), stringify(args), data);
+const handlers = [];
+export function onEvent(handler) {
+  if (typeof handler !== "function") throw new TypeError("onEvent: handler must be a function");
+  if (handlers.push(handler) === 1) native.extensionEvents(text => {
+    const event = parse(text);
+    for (const h of [...handlers]) h(event);
+  });
+}
+"#

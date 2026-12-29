@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 10:10:00 +0100
+Subject: [PATCH] Line numbers are counted from marks
+
+A function is compiled after the functions inside it, so finding the line of its
+first position went back over their whole source, once for every level. The
+parser now keeps the line and column at every 512 bytes. Compiling a script of
+380 KB takes half the time.
+---
+--- a/parse_lex.blood
++++ b/parse_lex.blood
+@@ -138,46 +138,44 @@
+     }
+     (line, col)
+ }
+-/// `get_line_col`, counting from the position of the previous call.
++const LC_STEP: u32 = 512
++
++/// The line and column at `to`, counted from those at `from`.
++fn count_line_col(src: [u8], from: u32, to: u32, line0: u32, col0: u32) -> (u32, u32) {
++    let line = line0
++    let col = col0
++    for i in from..to {
++        let c = b_at(src, i)
++        if c == '\n' {
++            line += 1
++            col = 0
++        } else if c < 0x80 || c >= 0xc0 {
++            col += 1
++        }
++    }
++    (line, col)
++}
++/// `get_line_col`, counting from the position of the previous call or from the nearest mark before `ptr`.
++/// A function's positions come after those of the functions inside it, so that `ptr` often lies far back.
+ pub fn get_line_col_cached(mut s: Parser, ptr: u32) -> (u32, u32) {
+-    if ptr < s.lc_at {
+-        let q = ptr
+-        let lines: u32 = 0
+-        let cols: u32 = 0
+-        while q < s.lc_at {
+-            let c = b_at(s.src, q)
+-            if c == '\n' { lines += 1 } else if c < 0x80 || c >= 0xc0 { cols += 1 }
+-            q += 1
++    if ptr < s.lc_at || ptr - s.lc_at > LC_STEP {
++        let k = (ptr / LC_STEP).to_u64()
++        if s.lc_marks.is_empty() { s.lc_marks.push((0, 0)) }
++        while s.lc_marks.len() <= k {
++            let n = s.lc_marks.len().to_u32()
++            let (l, c) = s.lc_marks[s.lc_marks.len() - 1]
++            s.lc_marks.push(count_line_col(s.src, (n - 1) * LC_STEP, n * LC_STEP, l, c))
+         }
+-        if lines == 0 {
+-            s.lc_col -= cols
+-        } else {
+-            s.lc_line -= lines
+-            let col: u32 = 0
+-            let i = ptr
+-            while i > 0 {
+-                i -= 1
+-                let c = b_at(s.src, i)
+-                if c == '\n' { break }
+-                if c < 0x80 || c >= 0xc0 { col += 1 }
+-            }
+-            s.lc_col = col
+-        }
+-    } else {
+-        let q = s.lc_at
+-        while q < ptr {
+-            let c = b_at(s.src, q)
+-            if c == '\n' {
+-                s.lc_line += 1
+-                s.lc_col = 0
+-            } else if c < 0x80 || c >= 0xc0 {
+-                s.lc_col += 1
+-            }
+-            q += 1
+-        }
++        let (l, c) = s.lc_marks[k]
++        s.lc_at = k.to_u32() * LC_STEP
++        s.lc_line = l
++        s.lc_col = c
+     }
++    let (line, col) = count_line_col(s.src, s.lc_at, ptr, s.lc_line, s.lc_col)
+     s.lc_at = ptr
+-    (s.lc_line, s.lc_col)
++    s.lc_line = line
++    s.lc_col = col
++    (line, col)
+ }
+ 
+ /// Sets the position properties of the pending exception from a source offset.
+--- a/parse_lex_tests.blood
++++ b/parse_lex_tests.blood
+@@ -121,4 +121,13 @@
+         assert get_line_col_cached(mut s, p) == get_line_col(s.src, p)
+     }
+     assert get_line_col(s.src, 9) == (3, 0)
++    // Far jumps both ways, over many lines and inside a long one.
++    let text = std.bytes.Bytes.new()
++    for i in 0..300 { text.push_str(if i % 7 == 0 { "é\n" } else { "let ü = 1; " }) }
++    for _ in 0..400 { text.push_str("f(é);") }
++    let long = test_parser(mut cx, text.into_str_lossy())
++    let end = long.src.len().to_u32()
++    for p in [end, 0u32, 511, 512, 513, 3000, 1024, 1023, end - 1, 2048, 5, end / 2, end] {
++        assert get_line_col_cached(mut long, p) == get_line_col(long.src, p)
++    }
+ }
+--- a/parse_types.blood
++++ b/parse_types.blood
+@@ -48,6 +48,8 @@
+     pub lc_at: u32 = 0
+     pub lc_line: u32 = 0
+     pub lc_col: u32 = 0
++    /// The line and column at every multiple of LC_STEP so far.
++    pub lc_marks: Vec<(u32, u32)> = []
+ }
+ 
+ /// break/continue target (BlockEnv). `FuncDef.breaks` is the stack; the last one is the innermost.

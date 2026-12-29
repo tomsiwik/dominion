@@ -1,0 +1,2 @@
+/// Our own renderer's page: ops in, layout and painting programs out. It reaches the system only through the services in host.blood.
+Package { name: "ui_view", caps: [] }

@@ -1,0 +1,22 @@
+namespace platform
+
+pub struct PowerSource {
+    pub kind: Option<str> = .None
+    pub present: Option<bool> = .None
+    pub charging: Option<bool> = .None
+    pub now: Option<f64> = .None
+    pub max: Option<f64> = .None
+}
+/// What the system reports, unread. `sources` is None when it could not list them.
+pub struct PowerSupply { pub providing: str = "", pub sources: Option<Vec<PowerSource>> = .None }
+
+pub service Power {
+    fn supply() -> PowerSupply
+    /// Seconds since the user last touched the keyboard, the mouse or the like.
+    fn idle() -> f64
+    /// Posts `power` {event}: 0 when the supply changed, 1 before sleep, 2 after waking.
+    fn watch(on: bool) -> u32
+    /// Kind 1 keeps the system awake, 2 the display as well. Answers a status code and a handle.
+    fn acquire(kind: u32, reason: str) -> (u32, u64)
+    fn release(handle: u64) -> u32
+}

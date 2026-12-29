@@ -1,0 +1,263 @@
+/// The NSView that shows a page and takes what the user does. Its methods run in AppKit's callbacks.
+namespace ui_mac
+
+/// Everything a callback may need besides std.Unsafe.
+pub bundle Mac = { Drawing, Classes, Window, App, Look, Ev, ViewSys, Things, Work, Boards, Fields, Png, Metal }
+
+/// A message to the superclass: objc_msgSendSuper takes the receiver and the class to start from.
+@derive(Copy) @repr(C) pub struct Super { receiver: platform_mac.Id, class: platform_mac.Class }
+
+pub extern service ViewSys {
+    fn super_plain(s: Super, sel: platform_mac.Sel) = "objc_msgSendSuper"
+    fn super_with(s: Super, sel: platform_mac.Sel, a: Option<platform_mac.Id>) = "objc_msgSendSuper"
+    fn super_asks(s: Super, sel: platform_mac.Sel, a: platform_mac.Id) -> bool = "objc_msgSendSuper"
+    fn super_size(s: Super, sel: platform_mac.Sel, move z: objc.CgSize) = "objc_msgSendSuper"
+    fn add_plain(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_with(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    /// For a method whose argument may be nil.
+    fn add_action(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_yes(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_asks(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_size(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move objc.CgSize) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_gets(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_hit(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move objc.CgPoint) -> Option<platform_mac.Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_view_mouse") fn mouse() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> ()>
+    @c_symbol("dm_view_key") fn key() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> ()>
+    @c_symbol("dm_view_edit") fn edit() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_view_note") fn note() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>
+    @c_symbol("dm_view_refresh") fn refresh() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> ()>
+    @c_symbol("dm_view_yes") fn yes() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> bool>
+    @c_symbol("dm_view_never") fn never() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> bool>
+    @c_symbol("dm_view_shortcut") fn shortcut() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> bool>
+    @c_symbol("dm_view_size") fn size() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move objc.CgSize) -> ()>
+    @c_symbol("dm_view_track") fn track() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>
+    @c_symbol("dm_view_backing") fn backing() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>
+    @c_symbol("dm_view_moved") fn moved() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>
+    @c_symbol("dm_view_role") fn role() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>
+    @c_symbol("dm_view_kids") fn kids() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>
+    @c_symbol("dm_view_focused") fn focused() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>
+    @c_symbol("dm_view_hit") fn hit() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move objc.CgPoint) -> Option<platform_mac.Id>>
+    fn same_sel(a: platform_mac.Sel, b: platform_mac.Sel) -> bool = "sel_isEqual"
+}
+
+fn page_view_class() -> platform_mac.Class needs { platform_mac.Rt, Window, ViewSys } {
+    if platform_mac.Rt.class_named(c"DmBloodView") is .Some(c) { return c }
+    let .Some(c) = platform_mac.Rt.allocate(Window.view_class(), c"DmBloodView", std.ffi.CSize.from_u64(0)) else { return Window.view_class() }
+    for s in [c"mouseDown:", c"mouseUp:", c"mouseMoved:", c"mouseDragged:", c"rightMouseDown:", c"rightMouseUp:", c"rightMouseDragged:", c"otherMouseDown:", c"otherMouseUp:", c"otherMouseDragged:", c"mouseExited:", c"cursorUpdate:", c"scrollWheel:"] {
+        let _ = ViewSys.add_with(c, platform_mac.Rt.sel(s), ViewSys.mouse(), c"v@:@")
+    }
+    for s in [c"keyDown:", c"keyUp:", c"flagsChanged:"] { let _ = ViewSys.add_with(c, platform_mac.Rt.sel(s), ViewSys.key(), c"v@:@") }
+    for s in [c"copy:", c"cut:", c"paste:", c"selectAll:"] { let _ = ViewSys.add_action(c, platform_mac.Rt.sel(s), ViewSys.edit(), c"v@:@") }
+    for s in [c"dmKeyChanged", c"dmBarsChanged", c"dmWindowUpdated"] { let _ = ViewSys.add_plain(c, platform_mac.Rt.sel(s), ViewSys.note(), c"v@:") }
+    for s in [c"isFlipped", c"acceptsFirstResponder", c"isAccessibilityElement"] { let _ = ViewSys.add_yes(c, platform_mac.Rt.sel(s), ViewSys.yes(), c"B@:") }
+    let _ = ViewSys.add_asks(c, platform_mac.Rt.sel(c"acceptsFirstMouse:"), ViewSys.never(), c"B@:@")
+    let _ = ViewSys.add_asks(c, platform_mac.Rt.sel(c"performKeyEquivalent:"), ViewSys.shortcut(), c"B@:@")
+    let _ = ViewSys.add_with(c, platform_mac.Rt.sel(c"dmRefresh:"), ViewSys.refresh(), c"v@:@")
+    let _ = ViewSys.add_size(c, platform_mac.Rt.sel(c"setFrameSize:"), ViewSys.size(), c"v@:{CGSize=dd}")
+    let _ = ViewSys.add_plain(c, platform_mac.Rt.sel(c"updateTrackingAreas"), ViewSys.track(), c"v@:")
+    let _ = ViewSys.add_plain(c, platform_mac.Rt.sel(c"viewDidChangeBackingProperties"), ViewSys.backing(), c"v@:")
+    let _ = ViewSys.add_plain(c, platform_mac.Rt.sel(c"viewDidMoveToWindow"), ViewSys.moved(), c"v@:")
+    let _ = ViewSys.add_gets(c, platform_mac.Rt.sel(c"accessibilityRole"), ViewSys.role(), c"@@:")
+    let _ = ViewSys.add_gets(c, platform_mac.Rt.sel(c"accessibilityChildren"), ViewSys.kids(), c"@@:")
+    let _ = ViewSys.add_gets(c, platform_mac.Rt.sel(c"accessibilityFocusedUIElement"), ViewSys.focused(), c"@@:")
+    let _ = ViewSys.add_hit(c, platform_mac.Rt.sel(c"accessibilityHitTest:"), ViewSys.hit(), c"@@:{CGPoint=dd}")
+    platform_mac.Rt.register(c)
+    c
+}
+fn is_sel(a: platform_mac.Sel, name: std.ffi.CStr) -> bool needs { platform_mac.Rt, ViewSys } { ViewSys.same_sel(a, platform_mac.Rt.sel(name)) }
+priv fn above(v: platform_mac.Id) -> Super needs { Window } { Super { receiver: v, class: Window.view_class() } }
+fn win_of(v: platform_mac.Id) -> u64 needs { platform_mac.Rt, Assoc } { attached_u64(v, c"dm_win") }
+
+/// Makes the view of a window's page, for whoever has the window to put into it. Retained by the page until Screen.close. None without a page.
+pub fn make_view(r: Rig, win: u64, w: f64, h: f64) -> Option<platform_mac.Id> needs { Mac } {
+    let sheet = sheet_of(r, win)
+    if sheet == 0 { return .None }
+    if view_of(r, win) is .Some(v) { return .Some(v) }
+    let v = Ev.init_frame(Ns.alloc(page_view_class()), box(0.0, 0.0, w, h))
+    attach_u64(v, c"dm_win", win)
+    Ev.resizing(v, 18) // as wide and as high as what it is in
+    Ev.wants_layer(v, true)
+    let root = std.hot.with_box_mut<Sheet, platform_mac.Id>(sheet) { mut s => { s.view = .Some(v); s.root } }
+    Ca.flipped(root, false) // the view is flipped, and its layer with it
+    if Ev.layer(v) is .Some(l) { Ca.add(l, root) }
+    .Some(v)
+}
+
+/// Where the pointer is, in CSS pixels.
+priv fn pointer(r: Rig, v: platform_mac.Id, win: u64, e: platform_mac.Id) -> objc.CgPoint needs { Ev } {
+    let p = Ev.from_view(v, Ev.place(e), .None)
+    let z = zoom_of(r, win)
+    objc.CgPoint.new(p.x / z, p.y / z)
+}
+/// kind: 1 down, 2 move, 3 up
+fn push_mouse(r: Rig, v: platform_mac.Id, win: u64, e: platform_mac.Id, kind: i32) needs { Ev, App } {
+    let p = pointer(r, v, win, e)
+    // DOM: 0 left, 1 middle, 2 right. AppKit: 0 left, 1 right, 2 middle.
+    let n = std.num.max(Ev.button(e), 0).to_u64()
+    let button: u64 = if kind == 2 { 0 } else if n == 1 { 2 } else if n == 2 { 1 } else { n }
+    // DOM's buttons happen to be numbered as AppKit's: left 1, right 2, middle 4.
+    let held = Ev.held(App.event_class())
+    let bit = 1u64 << std.num.min(n, 31)
+    if kind == 1 { held = held | bit }
+    if kind == 3 { held = held & ~bit }
+    push(r, kind, win, [p.x, p.y, button.to_f64(), held.to_f64(), mods_of(Ev.flags(e)), if kind == 2 { 0.0 } else { Ev.clicks(e).to_f64() }], [], .None)
+}
+fn push_wheel(r: Rig, v: platform_mac.Id, win: u64, e: platform_mac.Id) needs { Ev, App } {
+    let p = pointer(r, v, win, e)
+    // A notched wheel counts lines. Browsers take about 40 points for one.
+    let k = (if Ev.precise(e) { -1.0 } else { -40.0 }) / zoom_of(r, win)
+    let x = Ev.dx(e)
+    let y = Ev.dy(e)
+    if x != 0.0 || y != 0.0 { push(r, 4, win, [p.x, p.y, x * k, y * k, mods_of(Ev.flags(e))], [], .None) }
+}
+@c_fn("dm_view_mouse") pub fn dm_view_mouse(v: platform_mac.Id, cmd: platform_mac.Sel, e: platform_mac.Id) {
+    provide { Mac } {
+        let .Some(r) = rig() else { return }
+        let win = win_of(v)
+        if is_sel(cmd, c"cursorUpdate:") { return }
+        if is_sel(cmd, c"scrollWheel:") { push_wheel(r, v, win, e); return }
+        if is_sel(cmd, c"mouseExited:") {
+            let ours = attached(v, c"dm_area")
+            if Ev.area(e) is .Some(a) { if ours is .Some(o) { if Img.same(a, o) { push(r, 7, win, [], [], .None) } } }
+            return
+        }
+        let down = is_sel(cmd, c"mouseDown:") || is_sel(cmd, c"rightMouseDown:") || is_sel(cmd, c"otherMouseDown:")
+        let up = is_sel(cmd, c"mouseUp:") || is_sel(cmd, c"rightMouseUp:") || is_sel(cmd, c"otherMouseUp:")
+        if is_sel(cmd, c"mouseDown:") { attach(v, c"dm_pressed", .Some(e)) }
+        if is_sel(cmd, c"mouseUp:") { attach(v, c"dm_pressed", .None) }
+        push_mouse(r, v, win, e, if down { 1 } else if up { 3 } else { 2 })
+    }
+}
+
+/// KeyboardEvent.key
+fn key_of(e: platform_mac.Id) -> str needs { Ev, Img } {
+    let name = named_key(code_of(Ev.key_code(e).to_u64()))
+    if name != "" { return name }
+    if Ev.kind(e) == 12 { return "Unidentified" } // only a modifier changed
+    // With Command or Control held, the letter; with Option, what it types.
+    let s = if Ev.flags(e) & (COMMAND | CONTROL) != 0 { Ev.plain_characters(e) } else { Ev.characters(e) }
+    let text = match s { .Some(t) => Img.utf8(t) ?? "", .None => "" }
+    if text == "" { "Dead" } else { text }
+}
+fn push_key(r: Rig, win: u64, e: platform_mac.Id, up: bool) needs { Ev, Img, App, platform_mac.Rt } {
+    let text = std.bytes.of_str(key_of(e))
+    text.push(0u8)
+    text.append_copy(std.bytes.of_str(code_of(Ev.key_code(e).to_u64())))
+    push(r, if up { 6 } else { 5 }, win, [mods_of(Ev.flags(e)), if Ev.kind(e) != 12 && Ev.repeated(e) { 1.0 } else { 0.0 }], move text, .Some(platform_mac.Rt.retain(e)))
+}
+@c_fn("dm_view_key") pub fn dm_view_key(v: platform_mac.Id, cmd: platform_mac.Sel, e: platform_mac.Id) {
+    provide { Mac } {
+        let .Some(r) = rig() else { return }
+        if !is_sel(cmd, c"flagsChanged:") { push_key(r, win_of(v), e, is_sel(cmd, c"keyUp:")); return }
+        let f = match key_of(e) { "Shift" => SHIFT, "Control" => CONTROL, "Alt" => OPTION, "Meta" => COMMAND, _ => 0 }
+        if f != 0 { push_key(r, win_of(v), e, Ev.flags(e) & f == 0) }
+    }
+}
+/// The page may use or refuse the editing keys, as in a browser. An app may have them in its menu, so they can't wait for that.
+fn edits(e: platform_mac.Id) -> bool needs { Ev, Img } {
+    let s = match Ev.plain_characters(e) { .Some(t) => Img.utf8(t) ?? "", .None => "" }
+    s == "z" || s == "x" || s == "c" || s == "v" || s == "a" || s == "Z" || s == "X" || s == "C" || s == "V" || s == "A"
+}
+/// Whether the app's menu has this shortcut. Then it has run.
+fn menu_takes(e: platform_mac.Id) -> bool needs { Ev, App } { match Ev.menu(App.shared(App.class())) { .Some(m) => Ev.shortcut(m, e), .None => false } }
+/// Whether `v` has the keyboard and Command is held.
+fn commands(v: platform_mac.Id, e: platform_mac.Id) -> bool needs { Window, Ev, Img } {
+    let .Some(w) = Window.of(v) else { return false }
+    let first = match Window.first(w) { .Some(f) => Img.same(f, v), .None => false }
+    first && Ev.flags(e) & COMMAND != 0
+}
+/// Other shortcuts of the app's menu win. The rest go to the page, which doesn't get them as key presses otherwise.
+@c_fn("dm_view_shortcut") pub fn dm_view_shortcut(v: platform_mac.Id, cmd: platform_mac.Sel, e: platform_mac.Id) -> bool {
+    provide { Mac } {
+        if !commands(v, e) { return ViewSys.super_asks(above(v), cmd, e) }
+        if !edits(e) && menu_takes(e) { return true }
+        if rig() is .Some(r) { push_key(r, win_of(v), e, false) }
+        true
+    }
+}
+/// From the Edit menu.
+fn push_edit(r: Rig, win: u64, cmd: platform_mac.Sel) needs { platform_mac.Rt, ViewSys, App } {
+    let what = if is_sel(cmd, c"copy:") { "c" } else if is_sel(cmd, c"cut:") { "x" } else if is_sel(cmd, c"selectAll:") { "a" } else { "v" }
+    push(r, 13, win, [], std.bytes.of_str(what), .None)
+}
+@c_fn("dm_view_edit") pub fn dm_view_edit(v: platform_mac.Id, cmd: platform_mac.Sel, _sender: Option<platform_mac.Id>) { provide { Mac } { if rig() is .Some(r) { push_edit(r, win_of(v), cmd) } } }
+
+@c_fn("dm_view_note") pub fn dm_view_note(v: platform_mac.Id, cmd: platform_mac.Sel) {
+    provide { std.Unsafe } { provide { Mac } {
+        let .Some(r) = rig() else { return }
+        let win = win_of(v)
+        // AppKit says dmWindowUpdated after every event, and so right after the window opened.
+        if is_sel(cmd, c"dmWindowUpdated") { take_keys(v); start_late(r, win) } else { push(r, if is_sel(cmd, c"dmKeyChanged") { 15 } else { 16 }, win, [], [], .None) }
+    } }
+}
+@c_fn("dm_view_yes") pub fn dm_view_yes(_v: platform_mac.Id, _cmd: platform_mac.Sel) -> bool { true }
+@c_fn("dm_view_never") pub fn dm_view_never(_v: platform_mac.Id, _cmd: platform_mac.Sel, _e: platform_mac.Id) -> bool { false }
+
+/// Lays the page out for the view's size, if it is in a window.
+priv fn resized(v: platform_mac.Id, w: f64, h: f64) needs { Mac, ui_view.Native } {
+    let .Some(window) = Window.of(v) else { return }
+    let win = win_of(v)
+    let scale = Ev.backing(window)
+    ui_view.dm_view_resize(win, w, h, scale)
+}
+/// Right away, because AppKit doesn't return to the core while the user drags the window's edge.
+@c_fn("dm_view_size") pub fn dm_view_size(v: platform_mac.Id, cmd: platform_mac.Sel, move z: objc.CgSize) {
+    provide { std.Unsafe } { provide { Mac, objc.BlockSys, objc.DarwinBlockRuntime } { ViewSys.super_size(above(v), cmd, z); if rig() is .Some(r) { provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } { resized(v, z.width, z.height) } } } }
+}
+@c_fn("dm_view_backing") pub fn dm_view_backing(v: platform_mac.Id, cmd: platform_mac.Sel) {
+    provide { std.Unsafe } { provide { Mac, objc.BlockSys, objc.DarwinBlockRuntime } { ViewSys.super_plain(above(v), cmd); let z = Ev.bounds(v).size; if rig() is .Some(r) { provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } { resized(v, z.width, z.height) } } } }
+}
+@c_fn("dm_view_track") pub fn dm_view_track(v: platform_mac.Id, cmd: platform_mac.Sel) {
+    provide { Mac } {
+        ViewSys.super_plain(above(v), cmd)
+        if attached(v, c"dm_area") is .Some(a) { Ev.untrack(v, a) }
+        // Moved, entered and exited, in the key window, wherever the view shows.
+        let a = Ns.autorelease(Ev.init_area(Ns.alloc(Ev.area_class()), objc.CgRect.zero(), 1 | 2 | 32 | 512, v, .None))
+        attach(v, c"dm_area", .Some(a))
+        Ev.track(v, a)
+    }
+}
+
+@c_fn("dm_view_refresh") pub fn dm_view_refresh(v: platform_mac.Id, _cmd: platform_mac.Sel, link: platform_mac.Id) {
+    provide { Mac } {
+        let .Some(r) = rig() else { return }
+        let win = win_of(v)
+        let sheet = sheet_of(r, win)
+        let asked = if sheet == 0 { false } else { std.hot.with_box_mut<Sheet, bool>(sheet) { mut s => { let was = s.asked; s.asked = false; was } } }
+        if !asked { Ev.pause(link, true); return }
+        push(r, 8, win, [Ev.target(link) * 1000.0], [], .None)
+    }
+}
+/// Asks for one event 8 at the window's next refresh.
+fn want_refresh(r: Rig, win: u64) needs { Mac, std.Unsafe } {
+    let sheet = sheet_of(r, win)
+    let view = view_of(r, win)
+    // Scripts run before there is a window. Screen.attach asks again.
+    let .Some(v) = view else { std.hot.with_box_mut<Sheets, ()>(r.sheets) { mut s => { let _ = s.early.insert(win) } }; return }
+    std.hot.with_box_mut<Sheet, ()>(sheet) { mut s => s.asked = true }
+    let link = match attached(v, c"dm_link") {
+        .Some(l) => l
+        .None => {
+            let l = Ev.link(v, v, platform_mac.Rt.sel(c"dmRefresh:"))
+            attach(v, c"dm_link", .Some(l))
+            Ev.schedule(l, Ev.main_loop(Ev.loop_class()), constant(c"NSRunLoopCommonModes"))
+            l
+        }
+    }
+    Ev.pause(link, false)
+}
+@c_fn("dm_view_moved") pub fn dm_view_moved(v: platform_mac.Id, _cmd: platform_mac.Sel) {
+    provide { std.Unsafe } { provide { Mac } {
+        let c = Ev.center(Ev.center_class())
+        Ev.ignore(c, v)
+        let .Some(w) = Window.of(v) else {
+            if attached(v, c"dm_link") is .Some(l) { Ev.invalidate(l) }
+            attach(v, c"dm_link", .None)
+            return
+        }
+        Ev.observe(c, v, platform_mac.Rt.sel(c"dmWindowUpdated"), constant(c"NSWindowDidUpdateNotification"), .Some(w))
+        Ev.observe(c, v, platform_mac.Rt.sel(c"dmKeyChanged"), constant(c"NSWindowDidBecomeKeyNotification"), .Some(w))
+        Ev.observe(c, v, platform_mac.Rt.sel(c"dmKeyChanged"), constant(c"NSWindowDidResignKeyNotification"), .Some(w))
+        Ev.observe(c, v, platform_mac.Rt.sel(c"dmBarsChanged"), constant(c"NSPreferredScrollerStyleDidChangeNotification"), .None)
+    } }
+}

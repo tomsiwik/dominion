@@ -1,0 +1,27 @@
+/// Ported from Electrobun (core/file_paths.zig, core/file_drag.zig). Copyright Blackboard Technologies Inc., MIT
+/// license; see NOTICE.md.
+namespace core
+
+pub const MAX_PATH: u64 = 131072
+pub const MAX_PATHS: u64 = 64
+pub const MAX_PATH_BYTES: u64 = 1048576
+
+pub fn valid_path(path: str) -> bool { path.starts_with("/") && path.len() <= MAX_PATH && !path.contains("\0") }
+
+/// 1 to 64 absolute paths, a megabyte together.
+pub fn valid_paths(paths: Vec<str>) -> bool {
+    if paths.is_empty() || paths.len() > MAX_PATHS { return false }
+    let total: u64 = 0
+    for p in paths {
+        if !valid_path(p) { return false }
+        total = total + p.len()
+    }
+    total <= MAX_PATH_BYTES
+}
+
+pub fn strings(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let rest = list
+    while rest.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}

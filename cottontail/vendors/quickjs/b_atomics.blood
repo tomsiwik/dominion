@@ -1,0 +1,321 @@
+namespace quickjs
+
+// Memory that only this runtime uses (`shm` is 0) needs no atomic operations. The host does those
+// on memory that other threads use: see "Shared memory" in docs/DESIGN.md.
+
+const M_ATOMICS: u32 = MOD_ATOMICS << 16
+const ATOMICS_FUNCS: [Def; 15] = [
+    Def { name: "add", len: 3, id: M_ATOMICS | 1, magic: 0 },
+    Def { name: "and", len: 3, id: M_ATOMICS | 1, magic: 1 },
+    Def { name: "or", len: 3, id: M_ATOMICS | 1, magic: 2 },
+    Def { name: "sub", len: 3, id: M_ATOMICS | 1, magic: 3 },
+    Def { name: "xor", len: 3, id: M_ATOMICS | 1, magic: 4 },
+    Def { name: "exchange", len: 3, id: M_ATOMICS | 1, magic: 5 },
+    Def { name: "compareExchange", len: 4, id: M_ATOMICS | 1, magic: 6 },
+    Def { name: "load", len: 2, id: M_ATOMICS | 1, magic: 7 },
+    Def { name: "store", len: 3, id: M_ATOMICS | 2 },
+    Def { name: "isLockFree", len: 1, id: M_ATOMICS | 3 },
+    Def { name: "pause", len: 0, id: M_ATOMICS | 4 },
+    Def { name: "wait", len: 4, id: M_ATOMICS | 5 },
+    Def { name: "waitAsync", len: 4, id: M_ATOMICS | 6 },
+    Def { name: "notify", len: 3, id: M_ATOMICS | 7 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Atomics", flags: PF_CONFIGURABLE },
+]
+const ATOMICS_OP_ADD: i32 = 0
+const ATOMICS_OP_AND: i32 = 1
+const ATOMICS_OP_OR: i32 = 2
+const ATOMICS_OP_SUB: i32 = 3
+const ATOMICS_OP_XOR: i32 = 4
+const ATOMICS_OP_EXCHANGE: i32 = 5
+const ATOMICS_OP_COMPARE_EXCHANGE: i32 = 6
+const ATOMICS_OP_LOAD: i32 = 7
+
+/// A pending `Atomics.waitAsync`.
+@derive(Copy)
+pub struct AsyncWaiter {
+    /// The SharedArrayBuffer object.
+    pub buffer: Val = UNDEFINED
+    /// The memory waited on: index in `cx.ext.buf.bufs` and byte position.
+    pub buf: u32 = 0
+    pub at: u64 = 0
+    /// Resolves the promise.
+    pub resolve: Val = UNDEFINED
+    /// In milliseconds of the monotonic clock; `INT64_MAX`: none.
+    pub timeout_time: i64 = std.i64.MAX
+    pub notified: bool = false
+    /// Its number in the `SharedMemory` of the host, when other threads can use the memory; or 0.
+    pub waiter: u64 = 0
+}
+
+pub fn b_atomics_init(mut cx: Rt) {
+    let o = js_new_object_proto_list(mut cx, cx.class_proto(CL_OBJECT), ATOMICS_FUNCS)
+    let a = cx.atom("Atomics")
+    js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, o, PF_WRITABLE | PF_CONFIGURABLE)
+}
+pub fn b_atomics_call(mut cx: Rt, i: u32, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_atomics_op(mut cx, args)?,
+        2 => js_atomics_store(mut cx, args)?,
+        3 => js_atomics_is_lock_free(mut cx, args)?,
+        4 => js_atomics_pause(mut cx, args)?,
+        5 => js_atomics_wait(mut cx, args)?,
+        6 => js_atomics_wait_async(mut cx, args)?,
+        _ => js_atomics_notify(mut cx, args)?,
+    }
+}
+/// Allows `Atomics.wait` to block. Off by default.
+pub fn js_set_can_block(mut cx: Rt, can_block: bool) { cx.ext.buf.can_block = can_block }
+
+/// The typed array and the element index. `is_waitable`: 1 for notify, 2 for wait, which needs
+/// shared memory.
+fn js_atomics_get_buf(mut cx: Rt, obj: Val, idx_val: Val, is_waitable: u8, is_write: bool) -> (u32, u64) needs { Host } fails { Throw } {
+    let class = cx.class_of(obj)
+    let ok = if is_waitable != 0 { class == CL_INT32_ARRAY || class == CL_BIG_INT64_ARRAY } else { class >= CL_INT8_ARRAY && class <= CL_BIG_UINT64_ARRAY }
+    if !ok { fail cx.type_error("integer TypedArray expected") }
+    let o = obj.obj()
+    let b = view_abuf(cx, o)
+    if is_write && cx.ext.buf.bufs[b].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    if !cx.ext.buf.bufs[b].shared {
+        if is_waitable == 2 { fail cx.type_error("not a SharedArrayBuffer TypedArray") }
+        if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    }
+    let old_len = js_typed_array_count(cx, o).to_u64()
+    let idx = js_to_index(mut cx, idx_val)?
+    if idx >= old_len { fail cx.range_error("out-of-bound access") }
+    if is_waitable != 1 {
+        if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+        if idx >= js_typed_array_count(cx, o).to_u64() { fail cx.range_error("out-of-bound access") }
+    }
+    (o, idx)
+}
+/// Checks again after a conversion of the value.
+fn js_atomics_revalidate(mut cx: Rt, o: u32, idx: u64) fails { Throw } {
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if idx >= js_typed_array_count(cx, o).to_u64() { fail cx.range_error("out-of-bound access") }
+}
+/// The bits of an integer element.
+fn js_atomics_convert(mut cx: Rt, shift: u8, v: Val) -> u64 needs { Host } fails { Throw } {
+    if shift == 3 { js_to_big_int64(mut cx, v)?.to_u64() } else { js_to_uint32(mut cx, v)?.to_u64() }
+}
+
+@overflow(wrap)
+fn atomics_apply(op: i32, a: u64, v: u64) -> u64 {
+    match op {
+        ATOMICS_OP_ADD => a + v,
+        ATOMICS_OP_AND => a & v,
+        ATOMICS_OP_OR => a | v,
+        ATOMICS_OP_SUB => a - v,
+        ATOMICS_OP_XOR => a ^ v,
+        _ => v,
+    }
+}
+fn js_atomics_op(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let op = args.magic
+    let (o, idx) = js_atomics_get_buf(mut cx, cx.arg(args, 0), cx.arg(args, 1), 0, op != ATOMICS_OP_LOAD)?
+    let class = cx.objs[o].class
+    let shift = typed_array_size_log2(class)
+    let v: u64 = 0
+    let rep: u64 = 0
+    if op != ATOMICS_OP_LOAD {
+        v = js_atomics_convert(mut cx, shift, cx.arg(args, 2))?
+        if op == ATOMICS_OP_COMPARE_EXCHANGE { rep = js_atomics_convert(mut cx, shift, cx.arg(args, 3))? }
+        js_atomics_revalidate(mut cx, o, idx)?
+    }
+    let b = view_abuf(cx, o)
+    let at = ta_base(cx, o) + (idx << shift.to_u64())
+    let slot = cx.ext.buf.bufs[b].shm
+    if slot != 0 {
+        let a = Host.shared(.Access { slot, op, shift, at, v, rep })
+        return element_value(mut cx, class, a)
+    }
+    let a = buffer_load_raw(cx, shift, b, at)
+    if op == ATOMICS_OP_COMPARE_EXCHANGE {
+        let mask = if shift == 3 { std.u64.MAX } else { (1u64 << (8u64 << shift.to_u64())) - 1 }
+        if a == v & mask { buffer_store(mut cx, shift, b, at, rep) }
+    } else if op != ATOMICS_OP_LOAD {
+        buffer_store(mut cx, shift, b, at, atomics_apply(op, a, v))
+    }
+    element_value(mut cx, class, a)
+}
+
+fn js_atomics_store(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let (o, idx) = js_atomics_get_buf(mut cx, cx.arg(args, 0), cx.arg(args, 1), 0, true)?
+    let shift = typed_array_size_log2(cx.objs[o].class)
+    let a2 = cx.arg(args, 2)
+    let ret = if shift == 3 { js_to_big_int(mut cx, a2)? } else { js_to_integer(mut cx, a2)? }
+    let v = js_atomics_convert(mut cx, shift, ret)?
+    js_atomics_revalidate(mut cx, o, idx)?
+    let b = view_abuf(cx, o)
+    let at = ta_base(cx, o) + (idx << shift.to_u64())
+    let slot = cx.ext.buf.bufs[b].shm
+    if slot != 0 { let _ = Host.shared(.Access { slot, op: SHARED_OP_STORE, shift, at, v, rep: 0 }) }
+    else { buffer_store(mut cx, shift, b, at, v) }
+    ret
+}
+fn js_atomics_is_lock_free(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    mk_bool(v == 1 || v == 2 || v == 4 || v == 8)
+}
+fn js_atomics_pause(mut cx: Rt, args: Args) -> Val fails { Throw } {
+    let v = cx.arg(args, 0)
+    let ok = v.is_undef() || v.is_int() || (v.is_f64() && std.f64.is_finite(v.as_f64()) && v.as_f64().trunc() == v.as_f64())
+    if !ok { fail cx.type_error("not an integral number") }
+    UNDEFINED
+}
+
+/// The common start of wait and waitAsync: buffer index, byte position, whether the element has the
+/// expected value, timeout in milliseconds.
+fn js_atomics_wait_args(mut cx: Rt, args: Args) -> (u32, u64, u64, i64) needs { Host } fails { Throw } {
+    let (o, idx) = js_atomics_get_buf(mut cx, cx.arg(args, 0), cx.arg(args, 1), 2, false)?
+    let shift = typed_array_size_log2(cx.objs[o].class)
+    // The memory is shared, so it cannot be detached or shrink.
+    let at = ta_base(cx, o) + (idx << shift.to_u64())
+    let v = js_atomics_convert(mut cx, shift, cx.arg(args, 2))?
+    let d = js_to_float64(mut cx, cx.arg(args, 3))?
+    let timeout = if d != d { std.i64.MAX } else if d < 0.0 { 0 } else { d.to_i64() }
+    (view_abuf(cx, o), at, v, timeout)
+}
+fn js_atomics_is_equal(cx: Rt, args: Args, b: u32, at: u64, v: u64) -> bool needs { Host } {
+    buffer_load_raw(cx, typed_array_size_log2(cx.class_of(cx.arg(args, 0))), b, at) == v
+}
+
+/// How long `Atomics.wait` sleeps before it looks at the interrupt flag again.
+const WAIT_SLICE_MS: i64 = 10
+
+fn js_atomics_wait(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let (b, at, v, timeout) = js_atomics_wait_args(mut cx, args)?
+    if !cx.ext.buf.can_block { fail cx.type_error("cannot block in this thread") }
+    if cx.ext.buf.bufs[b].shm != 0 { return js_atomics_wait_shared(mut cx, args, b, at, v, timeout)? }
+    if !js_atomics_is_equal(cx, args, b, at, v) { return cx.atom_str(A_not_equal) }
+    // Nothing else runs in this runtime meanwhile, so nothing can wake it.
+    let left = timeout
+    while left > 0 {
+        let ms = std.num.min(left, WAIT_SLICE_MS)
+        Host.sleep_ns(ms.to_u64() * 1_000_000)
+        if timeout != std.i64.MAX { left -= ms }
+        js_poll_interrupts(mut cx)?
+    }
+    cx.atom_str(A_timed_out)
+}
+
+/// `Atomics.wait` on memory that other threads use.
+fn js_atomics_wait_shared(mut cx: Rt, args: Args, b: u32, at: u64, v: u64, timeout: i64) -> Val needs { Host } fails { Throw } {
+    let slot = cx.ext.buf.bufs[b].shm
+    let shift = typed_array_size_log2(cx.class_of(cx.arg(args, 0)))
+    let start = js_atomics_get_time_ms()
+    let waiter = Host.shared(.Wait { slot, shift, at, v, is_async: false })
+    if waiter == 0 { return cx.atom_str(A_not_equal) }
+    let left = timeout
+    while left > 0 {
+        if Host.shared(.Block { ns: std.num.min(left, WAIT_SLICE_MS).to_u64() * 1_000_000 }) != 0 { break }
+        if timeout != std.i64.MAX { left = timeout - (js_atomics_get_time_ms() - start) }
+        cx.ticks = 1
+        try { js_poll_interrupts(mut cx)? } catch {
+            Throw {} => {
+                let _ = Host.shared(.Leave { waiter })
+                fail Throw {}
+            }
+        }
+    }
+    cx.atom_str(if Host.shared(.Leave { waiter }) != 0 { A_ok } else { A_timed_out })
+}
+
+fn js_atomics_get_time_ms() -> i64 needs { Host } { (Host.now_ns() / 1_000_000).to_i64() }
+
+/// A `{ async, value }` object.
+fn js_atomics_wait_result(mut cx: Rt, is_async: bool, value: Val) -> Val {
+    let o = js_new_object(mut cx)
+    add_property(mut cx, o.obj(), A_async, PF_C_W_E, mk_bool(is_async))
+    add_property(mut cx, o.obj(), A_value, PF_C_W_E, value)
+    o
+}
+fn js_atomics_wait_async(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let (b, at, v, timeout) = js_atomics_wait_args(mut cx, args)?
+    let (promise, resolve, _) = js_new_promise_capability(mut cx, UNDEFINED)?
+    let slot = cx.ext.buf.bufs[b].shm
+    let waiter: u64 = 0
+    let equal = false
+    if slot != 0 && timeout != 0 {
+        waiter = Host.shared(.Wait { slot, shift: typed_array_size_log2(cx.class_of(cx.arg(args, 0))), at, v, is_async: true })
+        equal = waiter != 0
+    } else {
+        equal = js_atomics_is_equal(cx, args, b, at, v)
+    }
+    if !equal || timeout == 0 {
+        let s = cx.atom_str(if equal { A_timed_out } else { A_not_equal })
+        return js_atomics_wait_result(mut cx, false, s)
+    }
+    let now = js_atomics_get_time_ms()
+    let timeout_time = if timeout >= std.i64.MAX - now { std.i64.MAX } else { now + timeout }
+    let buffer = mk_obj(cx.objs[cx.arg(args, 0).obj()].b)
+    cx.ext.buf.waiters.push(AsyncWaiter { buffer, buf: b, at, resolve, timeout_time, waiter })
+    js_atomics_wait_result(mut cx, true, promise)
+}
+
+/// Resolves the promises of waiters that are no longer in the list.
+fn notify_async_waiters(mut cx: Rt, ready: Vec<AsyncWaiter>) needs { Host } {
+    let m = cx.mark()
+    for w in ready { let _ = cx.keep(w.resolve) }
+    for w in ready {
+        let s = cx.atom_str(if w.notified { A_ok } else { A_timed_out })
+        let r = try js_call(mut cx, w.resolve, UNDEFINED, [s])
+        if r is .Err(_) { let _ = cx.take_exc() }
+    }
+    cx.release(m)
+}
+/// Completes `Atomics.waitAsync` calls whose time is up. Returns the milliseconds until the next
+/// call is needed, 0 if promises were resolved, or -1 if nothing is waiting.
+pub fn js_atomics_poll_waiters(mut cx: Rt) -> i64 needs { Host } {
+    if cx.ext.buf.waiters.is_empty() { return -1 }
+    let now = js_atomics_get_time_ms()
+    let delay: i64 = -1
+    let ready: Vec<AsyncWaiter> = []
+    let rest: Vec<AsyncWaiter> = []
+    for x in cx.ext.buf.waiters {
+        let w = x
+        if w.waiter != 0 && Host.shared(.Notified { waiter: w.waiter }) != 0 {
+            w.notified = true
+            ready.push(w)
+            continue
+        }
+        let d = if w.timeout_time == std.i64.MAX { std.i64.MAX } else { w.timeout_time - now }
+        if d <= 0 {
+            if w.waiter != 0 { w.notified = Host.shared(.Leave { waiter: w.waiter }) != 0 }
+            ready.push(w)
+        } else {
+            rest.push(w)
+            if delay < 0 || d < delay { delay = d }
+        }
+    }
+    if ready.is_empty() { return delay }
+    cx.ext.buf.waiters = move rest
+    notify_async_waiters(mut cx, ready)
+    0
+}
+
+fn js_atomics_notify(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let (o, idx) = js_atomics_get_buf(mut cx, cx.arg(args, 0), cx.arg(args, 1), 1, false)?
+    let a2 = cx.arg(args, 2)
+    let count = if a2.is_undef() { INT32_MAX.to_i32() } else { js_to_int32_clamp(mut cx, a2, 0, INT32_MAX.to_i32(), 0)? }
+    let b = view_abuf(cx, o)
+    if !cx.ext.buf.bufs[b].shared || count == 0 { return mk_int(0) }
+    let at = ta_base(cx, o) + (idx << typed_array_size_log2(cx.objs[o].class).to_u64())
+    let slot = cx.ext.buf.bufs[b].shm
+    let woken: u64 = 0
+    if slot != 0 { woken = Host.shared(.Notify { slot, at, count: count.to_u64() }) }
+    let ready: Vec<AsyncWaiter> = []
+    let rest: Vec<AsyncWaiter> = []
+    for w in cx.ext.buf.waiters {
+        let hit = if w.waiter != 0 { woken != 0 && Host.shared(.Notified { waiter: w.waiter }) != 0 } else { w.buf == b && w.at == at && ready.len() < count.to_u64() }
+        if hit {
+            let r = w
+            r.notified = true
+            ready.push(r)
+        } else {
+            rest.push(w)
+        }
+    }
+    cx.ext.buf.waiters = move rest
+    notify_async_waiters(mut cx, ready)
+    mk_int(if slot != 0 { woken.to_i32() } else { ready.len().to_i32() })
+}

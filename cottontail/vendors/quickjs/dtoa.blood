@@ -1,0 +1,569 @@
+namespace quickjs
+
+pub const JS_DTOA_FORMAT_FREE: i32 = 0
+/// `n_digits` significant digits, 1 to 101.
+pub const JS_DTOA_FORMAT_FIXED: i32 = 1
+/// `n_digits` digits after the point, 0 to 101.
+pub const JS_DTOA_FORMAT_FRAC: i32 = 2
+pub const JS_DTOA_FORMAT_MASK: i32 = 3
+pub const JS_DTOA_EXP_AUTO: i32 = 0
+pub const JS_DTOA_EXP_ENABLED: i32 = 4
+pub const JS_DTOA_EXP_DISABLED: i32 = 8
+pub const JS_DTOA_EXP_MASK: i32 = 12
+/// Show the sign of -0.
+pub const JS_DTOA_MINUS_ZERO: i32 = 16
+
+pub const JS_ATOD_INT_ONLY: i32 = 1
+
+/// round(2^24 / log2(radix)), from radix 2.
+const MUL_LOG2_RADIX: [i64; 35] = [
+    0x000000, 0xa1849d, 0x000000, 0x6e40d2, 0x6308c9, 0x5b3065, 0x000000, 0x50c24e, 0x4d104d, 0x4a0027,
+    0x4768ce, 0x452e54, 0x433d00, 0x418677, 0x000000, 0x3ea16b, 0x3d645a, 0x3c43c2, 0x3b3b9a, 0x3a4899,
+    0x39680b, 0x3897b3, 0x37d5af, 0x372069, 0x367686, 0x35d6df, 0x354072, 0x34b261, 0x342bea, 0x33ac62,
+    0x000000, 0x32bfd9, 0x3251dd, 0x31e8d6, 0x318465]
+/// Digits that fit in 32 bits, from radix 2.
+const DIGITS_PER_LIMB: [u32; 35] = [
+    32, 20, 16, 13, 12, 11, 10, 10, 9, 9,
+    8, 8, 8, 8, 8, 7, 7, 7, 7, 7,
+    7, 7, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6]
+/// radix^DIGITS_PER_LIMB modulo 2^32.
+const RADIX_BASE: [u32; 35] = [
+    0x00000000, 0xcfd41b91, 0x00000000, 0x48c27395, 0x81bf1000, 0x75db9c97, 0x40000000, 0xcfd41b91, 0x3b9aca00, 0x8c8b6d2b,
+    0x19a10000, 0x309f1021, 0x57f6c100, 0x98c29b81, 0x00000000, 0x18754571, 0x247dbc80, 0x3547667b, 0x4c4b4000, 0x6b5a6e1d,
+    0x94ace180, 0xcaf18367, 0x0b640000, 0x0e8d4a51, 0x1269ae40, 0x17179149, 0x1cb91000, 0x23744899, 0x2b73a840, 0x34e63b41,
+    0x40000000, 0x4cfa3cc1, 0x5c13d840, 0x6d91b519, 0x81bf1000]
+/// Digits that always identify a double, by radix.
+const DTOA_MAX_DIGITS: [i32; 35] = [
+    54, 35, 28, 24, 22, 20, 19, 18, 17, 17,
+    16, 16, 15, 15, 15, 14, 14, 14, 14, 14,
+    13, 13, 13, 13, 13, 13, 13, 12, 12, 12,
+    12, 12, 12, 12, 12]
+/// Significant digits read; the rest only matters for power of two radixes.
+const ATOD_MAX_DIGITS: [i32; 35] = [
+    64, 80, 32, 55, 49, 45, 21, 40, 38, 37,
+    35, 34, 33, 32, 16, 31, 30, 30, 29, 29,
+    28, 28, 27, 27, 27, 26, 26, 26, 26, 25,
+    12, 25, 25, 24, 24]
+/// Values from radix^MAX_EXPONENT overflow.
+const MAX_EXPONENT: [i64; 35] = [
+    1024, 647, 512, 442, 397, 365, 342, 324, 309, 297,
+    286, 277, 269, 263, 256, 251, 246, 242, 237, 234,
+    230, 227, 224, 221, 218, 216, 214, 211, 209, 207,
+    205, 203, 202, 200, 199]
+/// Values up to radix^MIN_EXPONENT are zero.
+const MIN_EXPONENT: [i64; 35] = [
+    -1075, -679, -538, -463, -416, -383, -359, -340, -324, -311,
+    -300, -291, -283, -276, -269, -263, -258, -254, -249, -245,
+    -242, -238, -235, -232, -229, -227, -224, -222, -220, -217,
+    -215, -214, -212, -210, -208]
+
+/// An unsigned number of `len` >= 1 limbs, least significant first.
+struct Mpb {
+    tab: [u32; 64]
+    len: u64
+}
+@inline(always)
+fn mpb_u64(m: u64) -> Mpb {
+    let r = Mpb { tab: [0; 64], len: if (m >> 32) == 0 { 1 } else { 2 } }
+    r.tab[0] = m.to_u32()
+    r.tab[1] = (m >> 32).to_u32()
+    r
+}
+fn mpb_get_u64(r: Mpb) -> u64 {
+    if r.len == 1 { r.tab[0].to_u64() } else { r.tab[0].to_u64() | (r.tab[1].to_u64() << 32) }
+}
+fn mpb_renorm(mut r: Mpb) { while r.len > 1 && r.tab[r.len - 1] == 0 { r.len -= 1 } }
+/// Position of the highest set bit, -1 for zero.
+fn mpb_floor_log2(a: Mpb) -> i64 {
+    let v = a.tab[a.len - 1]
+    if v == 0 { return -1 }
+    a.len.to_i64() * 32 - 1 - std.u32.leading_zeros(v).to_i64()
+}
+fn mpb_get_bit(r: Mpb, k: u64) -> u32 {
+    let l = k / 32
+    if l >= r.len { 0 } else { (r.tab[l] >> (k % 32).to_u32()) & 1 }
+}
+fn mpb_cmp(a: Mpb, b: Mpb) -> i32 {
+    if a.len != b.len { return if a.len < b.len { -1 } else { 1 } }
+    let i = a.len
+    while i > 0 {
+        i -= 1
+        if a.tab[i] != b.tab[i] { return if a.tab[i] < b.tab[i] { -1 } else { 1 } }
+    }
+    0
+}
+/// r * b + l
+fn mpb_mul1(mut r: Mpb, b: u64, l: u32) {
+    let carry = l.to_u64()
+    for i in 0..r.len {
+        let t = r.tab[i].to_u64() * b + carry
+        r.tab[i] = t.to_u32()
+        carry = t >> 32
+    }
+    if carry != 0 {
+        r.tab[r.len] = carry.to_u32()
+        r.len += 1
+    }
+}
+/// Divides by `b`; the remainder.
+fn mpb_div1(mut r: Mpb, b: u32) -> u32 {
+    let rem: u64 = 0
+    let i = r.len
+    while i > 0 {
+        i -= 1
+        let x = (rem << 32) | r.tab[i].to_u64()
+        r.tab[i] = (x / b.to_u64()).to_u32()
+        rem = x % b.to_u64()
+    }
+    mpb_renorm(mut r)
+    rem.to_u32()
+}
+
+/// To nearest, ties to even.
+const RNDN: u8 = 0
+/// To nearest, ties away from zero.
+const RNDNA: u8 = 1
+/// Toward zero.
+const RNDZ: u8 = 2
+
+/// round(r / 2^shift)
+fn mpb_shr_round(mut r: Mpb, shift1: i64, mode: u8) {
+    if shift1 == 0 { return }
+    if shift1 < 0 {
+        let l = (-shift1).to_u64() / 32
+        let s = (-shift1).to_u64() % 32
+        if s != 0 { mpb_mul1(mut r, 1u64 << s, 0) }
+        if l > 0 && !(r.len == 1 && r.tab[0] == 0) {
+            let i = r.len
+            while i > 0 {
+                i -= 1
+                r.tab[i + l] = r.tab[i]
+            }
+            for i in 0..l { r.tab[i] = 0 }
+            r.len += l
+        }
+        return
+    }
+    let shift = shift1.to_u64()
+    let add_one: u32 = 0
+    if mode != RNDZ && mpb_get_bit(r, shift - 1) != 0 {
+        let more = mode == RNDNA
+        if !more && shift >= 2 {
+            let l = (shift - 1) / 32
+            let k = ((shift - 1) % 32).to_u32()
+            for i in 0..(if l < r.len { l } else { r.len }) { if r.tab[i] != 0 { more = true } }
+            if l < r.len && (r.tab[l] & ((1u32 << k) - 1)) != 0 { more = true }
+        }
+        add_one = if more { 1 } else { mpb_get_bit(r, shift) }
+    }
+    let l = shift / 32
+    let s = (shift % 32).to_u32()
+    if l >= r.len {
+        r.len = 1
+        r.tab[0] = add_one
+        return
+    }
+    let n = r.len - l
+    for i in 0..n {
+        let lo = r.tab[i + l]
+        let hi: u32 = if i + 1 < n { r.tab[i + l + 1] } else { 0 }
+        r.tab[i] = if s == 0 { lo } else { (lo >> s) | (hi << (32 - s)) }
+    }
+    r.len = n
+    mpb_renorm(mut r)
+    if add_one != 0 { mpb_mul1(mut r, 1, 1) }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// a^b modulo 2^64
+@overflow(wrap)
+fn pow_ui(a: u64, b: i64) -> u64 {
+    let r: u64 = 1
+    let x = a
+    let n = b
+    while n > 0 {
+        if (n & 1) != 0 { r = r * x }
+        x = x * x
+        n = n >> 1
+    }
+    r
+}
+/// floor(a / log2(radix)) for -2048 <= a <= 2047
+fn mul_log2_radix(a: i64, radix: u32) -> i64 {
+    if (radix & (radix - 1)) == 0 {
+        let bits = 31 - std.u32.leading_zeros(radix).to_i64()
+        return (if a < 0 { a - (bits - 1) } else { a }) / bits
+    }
+    (a * MUL_LOG2_RADIX[radix - 2]) >> 24
+}
+
+/// Multiplies `a` by (radix1 * 2^radix_shift)^f * 2^r and returns r. With a negative `f` the
+/// result keeps enough bits for rounding, and its lowest bit is set when bits were lost.
+fn mul_pow(mut a: Mpb, radix1: u32, radix_shift: i64, f1: i64, is_int: bool, e: i64) -> i64 {
+    let r = -f1 * radix_shift
+    if radix1 == 1 { return r }
+    let d = DIGITS_PER_LIMB[radix1 - 2].to_i64()
+    let f = f1
+    if f >= 0 {
+        while f != 0 {
+            let n = min_i64(f, d)
+            mpb_mul1(mut a, pow_ui(radix1.to_u64(), n), 0)
+            f -= n
+        }
+        return r
+    }
+    f = -f
+    let l = (f + d - 1) / d
+    r += l * 32
+    let extra = if is_int { max_i64(2 + e - r, 0) } else { max_i64(e - mpb_floor_log2(a), 0) }
+    r += extra
+    mpb_shr_round(mut a, -(l * 32 + extra), RNDZ)
+    let rem: u32 = 0
+    while f != 0 {
+        let n = min_i64(f, d)
+        rem |= mpb_div1(mut a, pow_ui(radix1.to_u64(), n).to_u32())
+        f -= n
+    }
+    if rem != 0 { a.tab[0] |= 1 }
+    r
+}
+/// round(m * 2^e * radix^f)
+fn mul_pow_round(m: u64, e: i64, radix1: u32, radix_shift: i64, f: i64, mode: u8) -> Mpb {
+    let r = mpb_u64(m)
+    let off = mul_pow(mut r, radix1, radix_shift, f, true, e)
+    mpb_shr_round(mut r, off - e, mode)
+    r
+}
+/// (m, e) so that m * 2^(e-53) is `a` * 2^-e_offset rounded to a double. Changes `a`.
+fn round_to_d(mut a: Mpb, e_offset: i64, mode: u8) -> (u64, i64) {
+    if a.len == 1 && a.tab[0] == 0 { return (0, 0) }
+    let e = mpb_floor_log2(a) + 1 - e_offset
+    let prec: i64 = if e < -1021 { 53 - (-1021 - e) } else { 53 }
+    mpb_shr_round(mut a, e + e_offset - prec, mode)
+    let m = mpb_get_u64(a)
+    let up = 53 - prec
+    m = if up >= 64 { 0 } else { m << up.to_u64() }
+    if m >= (1u64 << 53) {
+        m = m >> 1
+        e += 1
+    }
+    (m, e)
+}
+
+/// Appends `n_digits` digits of `a`, with a point after `dot_pos` of them unless that is all.
+fn output_digits(mut out: std.bytes.Bytes, mut a: Mpb, radix: u32, n_digits: i64, dot_pos: i64) {
+    let n = n_digits.to_u64()
+    let few: [u8; 40] = ['0'; 40]
+    if n <= 40 {
+        put_big_digits(mut few, n, mut a, radix)
+        push_with_dot(mut out, few[0..n], dot_pos.to_u64())
+        return
+    }
+    let buf = Vec.filled<u8>(n, '0')
+    put_big_digits(mut buf, n, mut a, radix)
+    push_with_dot(mut out, buf, dot_pos.to_u64())
+}
+/// Writes the last `n` digits of `a` to the zeros in `buf`.
+fn put_big_digits(mut buf: [u8], n: u64, mut a: Mpb, radix: u32) {
+    let per = DIGITS_PER_LIMB[radix - 2]
+    let base = RADIX_BASE[radix - 2]
+    let i = n
+    while i > 0 {
+        let limb: u32 = 0
+        if base == 0 {
+            limb = a.tab[0]
+            mpb_shr_round(mut a, 32, RNDZ)
+        } else {
+            limb = mpb_div1(mut a, base)
+        }
+        let k = per
+        while k > 0 && i > 0 {
+            i -= 1
+            k -= 1
+            buf[i] = BIG_DIGITS[limb % radix]
+            limb = limb / radix
+        }
+        if a.len == 1 && a.tab[0] == 0 { break }
+    }
+}
+fn push_with_dot(mut out: std.bytes.Bytes, buf: [u8], dot: u64) {
+    let n = buf.len()
+    out.push_bytes(buf[0..dot])
+    if dot != n {
+        out.push_byte('.')
+        out.push_bytes(buf[dot..n])
+    }
+}
+/// `n` in base `radix`.
+pub fn u64toa_radix(mut out: std.bytes.Bytes, n: u64, radix: u32) {
+    if radix == 10 {
+        out.push_u64(n)
+        return
+    }
+    let buf: [u8; 64] = [0; 64]
+    let i: u64 = 64
+    let x = n
+    let r = radix.to_u64()
+    while true {
+        i -= 1
+        buf[i] = BIG_DIGITS[x % r]
+        x = x / r
+        if x == 0 { break }
+    }
+    out.push_bytes(buf[i..64])
+}
+
+/// `d` in ASCII. Radixes other than 10 need `JS_DTOA_FORMAT_FREE`.
+pub fn js_dtoa(d: f64, radix1a: i32, n_digits1: i32, flags: i32) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.with_capacity(24)
+    let fmt = flags & JS_DTOA_FORMAT_MASK
+    let exp_mode = flags & JS_DTOA_EXP_MASK
+    let radix = radix1a.to_u32()
+    let n_digits = n_digits1.to_i64()
+    let shift = std.u32.trailing_zeros(radix)
+    let radix_shift = shift.to_i64()
+    let radix1 = radix >> shift
+    let a = std.f64.to_bits(d)
+    let neg = (a >> 63) != 0
+    let e = ((a >> 52) & 0x7ff).to_i64()
+    let m = a & 0xf_ffff_ffff_ffff
+    if e == 0x7ff {
+        if m != 0 {
+            q.push_str("NaN")
+        } else {
+            q.push_str(if neg { "-Infinity" } else { "Infinity" })
+        }
+        return q
+    }
+    let tmp = mpb_u64(0)
+    // The value is tmp * radix^(E - P).
+    let E: i64 = 1
+    let P: i64 = 1
+    if e == 0 && m == 0 {
+        P = if fmt == JS_DTOA_FORMAT_FREE { 1 } else if fmt == JS_DTOA_FORMAT_FRAC { n_digits + 1 } else { n_digits }
+        if neg && (flags & JS_DTOA_MINUS_ZERO) != 0 { q.push_byte('-') }
+    } else {
+        if e == 0 {
+            let l = std.u64.leading_zeros(m) - 11
+            e = 1 - l.to_i64()
+            m = m << l
+        } else {
+            m |= 1u64 << 52
+        }
+        if neg { q.push_byte('-') }
+        e -= 1022
+        // d = m * 2^(e-53)
+        if fmt == JS_DTOA_FORMAT_FREE && e >= 1 && e <= 53 && (m & ((1u64 << (53 - e).to_u64()) - 1)) == 0
+            && exp_mode != JS_DTOA_EXP_ENABLED {
+            u64toa_radix(mut q, m >> (53 - e).to_u64(), radix)
+            return q
+        }
+        E = 1 + mul_log2_radix(e - 1, radix)
+        if fmt == JS_DTOA_FORMAT_FREE {
+            let E0 = E
+            let found = false
+            let P1 = DTOA_MAX_DIGITS[radix - 2].to_i64()
+            let best: u64 = 0
+            // The fewest digits that read back as the same double.
+            while true {
+                let max = pow_ui(radix.to_u64(), P1)
+                let E1 = E0
+                let mant: u64 = 0
+                while true {
+                    mant = mpb_get_u64(mul_pow_round(m, e - 53, radix1, radix_shift, P1 - E1, RNDN))
+                    if mant < max { break }
+                    E1 += 1
+                }
+                while mant % radix.to_u64() == 0 {
+                    mant = mant / radix.to_u64()
+                    P1 -= 1
+                }
+                if found {
+                    let t = mpb_u64(mant)
+                    let off = mul_pow(mut t, radix1, radix_shift, E1 - P1, false, 55)
+                    let (m1, e1) = round_to_d(mut t, off, RNDN)
+                    if m1 != m || e1 != e { break }
+                }
+                found = true
+                P = P1
+                E = E1
+                best = mant
+                if P1 == 1 { break }
+                P1 -= 1
+            }
+            tmp = mpb_u64(best)
+        } else if fmt == JS_DTOA_FORMAT_FRAC {
+            tmp = mul_pow_round(m, e - 53, radix1, radix_shift, n_digits, RNDNA)
+            // One extra digit on the left, removed when it is 0.
+            let dot = max_i64(E + 1, 1)
+            let at = q.len()
+            output_digits(mut q, mut tmp, radix, dot + n_digits, dot)
+            let n = q.len()
+            if n >= at + 2 && q.byte(at) == '0' && q.byte(at + 1) != '.' {
+                q.copy_within(at, at + 1, n - at - 1)
+                q.truncate(n - 1)
+            }
+            return q
+        } else {
+            P = n_digits
+            let max = mpb_u64(1)
+            let s = mul_pow(mut max, radix1, radix_shift, P, false, 0)
+            mpb_shr_round(mut max, s, RNDZ)
+            while true {
+                tmp = mul_pow_round(m, e - 53, radix1, radix_shift, P - E, RNDNA)
+                if mpb_cmp(tmp, max) < 0 { break }
+                E += 1
+            }
+        }
+    }
+    let e_max = if fmt == JS_DTOA_FORMAT_FIXED { n_digits } else { DTOA_MAX_DIGITS[radix - 2].to_i64() + 4 }
+    if exp_mode == JS_DTOA_EXP_ENABLED || (exp_mode == JS_DTOA_EXP_AUTO && (E <= -6 || E > e_max)) {
+        output_digits(mut q, mut tmp, radix, P, 1)
+        E -= 1
+        if radix == 10 {
+            q.push_byte('e')
+        } else if radix1 == 1 && radix_shift <= 4 {
+            E *= radix_shift
+            q.push_byte('p')
+        } else {
+            q.push_byte('@')
+        }
+        q.push_byte(if E < 0 { '-' } else { '+' })
+        q.push_i64(if E < 0 { -E } else { E })
+    } else if E <= 0 {
+        q.push_str("0.")
+        for _ in 0..-E { q.push_byte('0') }
+        output_digits(mut q, mut tmp, radix, P, P)
+    } else {
+        output_digits(mut q, mut tmp, radix, P, min_i64(P, E))
+        for _ in P..E { q.push_byte('0') }
+    }
+    q
+}
+
+const POW10: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+    1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+/// Parses `[+-]digits[.digits][e[+-]digits]` (no fraction or exponent with `JS_ATOD_INT_ONLY`; the
+/// exponent mark is `@` or `p` in other radixes): the value, NaN on a syntax error, and the offset
+/// after it.
+pub fn js_atod(s: [u8], radix0: i32, flags: i32) -> (f64, u64) {
+    let nan: f64 = 0.0 / 0.0
+    let int_only = (flags & JS_ATOD_INT_ONLY) != 0
+    let p: u64 = 0
+    let neg = false
+    if ch_at(s, 0) == '+' || ch_at(s, 0) == '-' {
+        neg = s[0] == '-'
+        p = 1
+    }
+    let start = p
+    let inf: f64 = 1.0 / 0.0
+    if !int_only && starts_at(s, p, "Infinity") { return (if neg { -inf } else { inf }, p + 8) }
+    let radix = radix0.to_u32()
+    let max_digits = ATOD_MAX_DIGITS[radix - 2].to_i64()
+    let per = DIGITS_PER_LIMB[radix - 2]
+    let shift = std.u32.trailing_zeros(radix)
+    let radix1 = radix >> shift
+    let radix_bits: i64 = if radix1 == 1 { shift.to_i64() } else { 0 }
+    let tmp = mpb_u64(0)
+    let cur: u32 = 0
+    let limb_digits: u32 = 0
+    let digits: i64 = 0
+    let extra = false
+    // Digits seen, and how many of them before the point and before the first significant one.
+    let pos: i64 = 0
+    let dot: i64 = -1
+    let sig: i64 = -1
+    while true {
+        if ch_at(s, p) == '.' && !int_only && dot < 0 && (p > start || to_digit(ch_at(s, p + 1)) < radix0) {
+            dot = pos
+            p += 1
+        }
+        let c = to_digit(ch_at(s, p))
+        if c >= radix0 { break }
+        p += 1
+        if sig < 0 {
+            if c == 0 {
+                pos += 1
+                continue
+            }
+            sig = pos
+        }
+        pos += 1
+        if digits < max_digits {
+            cur = cur * radix + c.to_u32()
+            limb_digits += 1
+            digits += 1
+            if limb_digits == per {
+                mpb_mul1(mut tmp, pow_ui(radix.to_u64(), per.to_i64()), cur)
+                cur = 0
+                limb_digits = 0
+            }
+        } else if c != 0 {
+            extra = true
+        }
+    }
+    if limb_digits != 0 { mpb_mul1(mut tmp, pow_ui(radix.to_u64(), limb_digits.to_i64()), cur) }
+    let is_zero = digits == 0
+    let expn_offset: i64 = 0
+    if !is_zero {
+        if dot < 0 { dot = pos }
+        expn_offset = sig + digits - dot
+    }
+    if radix_bits != 0 && extra { tmp.tab[0] |= 1 }
+    let expn: i64 = 0
+    let bin_exp = false
+    let c = ch_at(s, p)
+    if !int_only && p > start && ((radix == 10 && (c == 'e' || c == 'E'))
+        || (radix != 10 && (c == '@' || (radix_bits >= 1 && radix_bits <= 4 && (c == 'p' || c == 'P'))))) {
+        bin_exp = c == 'p' || c == 'P'
+        p += 1
+        let exp_neg = ch_at(s, p) == '-'
+        if exp_neg || ch_at(s, p) == '+' { p += 1 }
+        if to_digit(ch_at(s, p)) >= 10 { return (nan, p) }
+        while to_digit(ch_at(s, p)) < 10 {
+            if expn < 1000000000000 { expn = expn * 10 + to_digit(s[p]).to_i64() }
+            p += 1
+        }
+        if exp_neg { expn = -expn }
+    }
+    if p == start { return (nan, p) }
+    let sign: u64 = if neg { 1u64 << 63 } else { 0 }
+    if is_zero { return (std.f64.from_bits(sign), p) }
+    let m: u64 = 0
+    let e: i64 = 0
+    let overflow = (std.f64.from_bits(sign | (0x7ffu64 << 52)), p)
+    let underflow = (std.f64.from_bits(sign), p)
+    if radix_bits != 0 {
+        if !bin_exp { expn = expn * radix_bits }
+        expn -= expn_offset * radix_bits
+        let expn1 = expn + digits * radix_bits
+        if expn1 >= 1024 + radix_bits { return overflow }
+        if expn1 <= -1075 { return underflow }
+        let (m1, e1) = round_to_d(mut tmp, -expn, RNDN)
+        m = m1
+        e = e1
+    } else {
+        expn -= expn_offset
+        let expn1 = expn + digits
+        if expn1 >= MAX_EXPONENT[radix - 2] + 1 { return overflow }
+        if expn1 <= MIN_EXPONENT[radix - 2] { return underflow }
+        if radix == 10 && digits <= 15 && expn >= -22 && expn <= 22 {
+            // Both operands are exact, so the one operation rounds correctly.
+            let x = mpb_get_u64(tmp).to_f64()
+            x = if expn < 0 { x / POW10[(-expn).to_u64()] } else { x * POW10[expn.to_u64()] }
+            return (if neg { -x } else { x }, p)
+        }
+        let off = mul_pow(mut tmp, radix1, shift.to_i64(), expn, false, 55)
+        let (m1, e1) = round_to_d(mut tmp, off, RNDN)
+        m = m1
+        e = e1
+    }
+    if m == 0 || e < -1073 { return underflow }
+    if e > 1024 { return overflow }
+    let a = if e < -1021 { m >> (-e - 1021).to_u64() } else { ((e + 1022).to_u64() << 52) | (m & 0xf_ffff_ffff_ffff) }
+    (std.f64.from_bits(sign | a), p)
+}

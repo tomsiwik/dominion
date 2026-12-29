@@ -1,0 +1,649 @@
+/// The whole of core on the fake system. After the tests in Electrobun's main.zig (MIT, see NOTICE.md).
+namespace core
+
+priv fn wv_load(phase: str) -> str { "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"$phase\",\"url\":\"https://a.test/\"}" }
+priv fn wv_policy(token: u64, hidden: bool, origin: str, body: str) -> str { "{\"type\":\"webview.policy\",\"id\":1,\"token\":$token,\"origin\":\"$origin\",\"main\":true,\"private\":$hidden,\"body\":$body}" }
+priv fn wv_message(id: u32, bridge: str, text: str) -> str { "{\"type\":\"webview.message\",\"id\":$id,\"bridge\":\"$bridge\",\"text\":${quoted(text)}}" }
+priv fn wv_event(id: u32, name: str) -> str { "{\"id\":\"webviewEvent\",\"type\":\"message\",\"payload\":{\"id\":$id,\"eventName\":\"$name\",\"detail\":\"x\"}}" }
+
+priv fn wv_start(m: view platform_fake.Machine, mut c: State) {
+    assert fake_call(m, mut c, "configureWebviewRuntime", "{\"preload\":\"TRUSTED\",\"preloadSandboxed\":\"SANDBOXED\"}") == "true"
+}
+priv fn wv_new(m: view platform_fake.Machine, mut c: State, more: str) -> str { fake_call(m, mut c, "createWebview", "{\"windowId\":1,\"x\":1,\"y\":2,\"width\":300,\"height\":200$more}") }
+/// Pushes one system event and lets core see everything that is waiting.
+priv fn wv_see(m: view platform_fake.Machine, mut c: State, json: str) -> Vec<str> {
+    if !json.is_empty() { fake_push(m, mut c, json) }
+    let out: Vec<str> = []
+    loop { let e = fake_next(m, mut c); if e == "none" { break }; out.push(e) }
+    out
+}
+priv fn wv_answers(m: view platform_fake.Machine) -> Vec<str> { m.webviews.with { mut s => std.mem.take(mut s.answers) } }
+priv fn wv_ran(m: view platform_fake.Machine, id: u32) -> Vec<str> { m.webviews.with { mut s => { for i in 0..s.views.len() { if s.views[i].id == id { return std.mem.take(mut s.views[i].ran) } }; [] } } }
+
+test "createWebview needs a runtime and a window, and uses permissions up" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert wv_new(m, mut c, "").contains("runtime is not configured")
+    wv_start(m, mut c)
+    assert fake_call(m, mut c, "createWebview", "{\"windowId\":0}").contains("Window 0 not found")
+    assert wv_new(m, mut c, ",\"secretKey\":\"1,2\"").contains("exactly 32 bytes")
+    assert fake_call(m, mut c, "setNextWebviewAllowedProtocols", "{\"views\":false,\"appData\":true}") == "null"
+    // A failed attempt uses them up as well.
+    assert fake_call(m, mut c, "createWebview", "{\"windowId\":0}").contains("invalid_handle")
+    assert wv_new(m, mut c, ",\"url\":\"https://a.test\",\"spellCheck\":true,\"startTransparent\":true,\"startPassthrough\":true,\"partition\":\"persist:x\"") == "1"
+    assert c.webviews.views[0].views && !c.webviews.views[0].app_data
+    let _ = fake_call(m, mut c, "setNextWebviewAllowedProtocols", "{\"views\":false,\"appData\":true}")
+    assert wv_new(m, mut c, ",\"sandbox\":true,\"preload\":\"MINE\"") == "2"
+    assert !c.webviews.views[1].views && c.webviews.views[1].app_data
+    m.webviews.with { s =>
+        assert s.views[0].frame == [1.0, 2.0, 300.0, 200.0]
+        assert s.views[0].history == ["https://a.test"]
+        assert s.views[0].spell && s.views[0].transparent && s.views[0].passthrough
+        assert s.views[0].partition == "persist:x"
+        assert s.views[0].scripts.len() == 1
+        assert s.views[0].scripts[0].contains("TRUSTED") && s.views[0].scripts[0].contains("__electrobunSecretKeyBytes") && s.views[0].scripts[0].contains("__electrobunHostSocketToken")
+        // A sandboxed page gets no key, no token and no way to reach the host.
+        assert s.views[1].scripts[0].contains("SANDBOXED") && s.views[1].scripts[1] == "MINE"
+        for word in ["Secret", "Token", "Socket", "HostBridge", "BunBridge", "TRUSTED"] { assert !s.views[1].scripts[0].contains(word) }
+    }
+    assert fake_call(m, mut c, "getWebviewPointer", "{\"id\":2}") == "2"
+    assert fake_call(m, mut c, "getWebviewPointer", "{\"id\":3}") == "null"
+    m.drop()
+}
+
+test "every control reaches its own view, and a missing view is an error" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ""))
+    for one in [("resizeWebview", ",\"x\":5,\"y\":6,\"width\":0,\"height\":50,\"masks\":\"[{\\\"x\\\":1,\\\"y\\\":2,\\\"width\\\":3,\\\"height\\\":4}]\""), ("loadURLInWebView", ",\"url\":\"https://a.test/1\""), ("loadURLInWebView", ",\"url\":\"https://a.test/2\"")
+        ("webviewGoBack", ""), ("loadHTMLInWebView", ",\"html\":\"<p>\""), ("webviewReload", ""), ("webviewFocus", ""), ("webviewSetTransparent", ",\"transparent\":true"), ("webviewSetPassthrough", ",\"passthrough\":true")
+        ("webviewSetHidden", ",\"hidden\":true"), ("webviewSetPageZoom", ",\"zoomLevel\":1.5"), ("webviewOpenDevTools", ""), ("updatePreloadScriptToWebView", ",\"script\":\"NEW\""), ("evaluateJavaScriptWithNoCompletion", ",\"js\":\"go()\"")] {
+        assert fake_call(m, mut c, one.0, "{\"id\":2${one.1}}") == "null"
+        assert fake_call(m, mut c, one.0, "{\"id\":7${one.1}}").contains("Webview 7 not found")
+    }
+    m.webviews.with { s =>
+        let v = s.views[1]
+        assert v.frame == [5.0, 6.0, 100.0, 50.0]
+        assert v.masks == [1.0, 2.0, 3.0, 4.0, 0.0]
+        assert v.at == 0 && v.history.len() == 2 && v.html == "<p>" && v.reloads == 1
+        assert v.focused && v.transparent && v.passthrough && v.hidden && v.devtools && v.zoom == 1.5
+        assert v.scripts[1] == "NEW" && v.scripts[0].contains("TRUSTED")
+        assert v.ran == ["go()"]
+        assert s.views[0].history.is_empty() && !s.views[0].hidden && s.views[0].zoom == 1.0
+    }
+    assert fake_call(m, mut c, "webviewCanGoBack", "{\"id\":2}") == "false"
+    assert fake_call(m, mut c, "webviewCanGoForward", "{\"id\":2}") == "true"
+    assert fake_call(m, mut c, "webviewGoForward", "{\"id\":2}") == "null"
+    assert fake_call(m, mut c, "webviewCanGoBack", "{\"id\":2}") == "true"
+    assert fake_call(m, mut c, "webviewGetPageZoom", "{\"id\":2}") == "1.5"
+    assert fake_call(m, mut c, "webviewGetPageZoom", "{\"id\":9}") == "1"
+    for bad in ["0", "-1", "1e9"] { assert fake_call(m, mut c, "webviewSetPageZoom", "{\"id\":2,\"zoomLevel\":$bad}").contains("invalid_argument") }
+    // Only the holes change; the size stays.
+    let _ = fake_call(m, mut c, "resizeWebview", "{\"id\":2,\"width\":-1,\"height\":-1,\"masks\":\"[]\"}")
+    assert m.webviews.with { s => s.views[1].masks.is_empty() && s.views[1].frame[0] == 5.0 }
+    let _ = fake_call(m, mut c, "webviewToggleDevTools", "{\"id\":2}")
+    assert !m.webviews.with { s => s.views[1].devtools }
+    let _ = fake_call(m, mut c, "webviewToggleDevTools", "{\"id\":2}")
+    let _ = fake_call(m, mut c, "webviewCloseDevTools", "{\"id\":2}")
+    assert !m.webviews.with { s => s.views[1].devtools }
+    assert fake_call(m, mut c, "webviewSetSpellCheck", "{\"id\":2,\"enabled\":true}") == "true"
+    assert m.webviews.with { s => s.views[1].spell }
+    let _ = wv_ran(m, 2)
+    let _ = fake_call(m, mut c, "webviewFindInPage", "{\"id\":2,\"searchText\":\"a\\\"b\",\"forward\":false,\"matchCase\":true}")
+    let _ = fake_call(m, mut c, "webviewStopFind", "{\"id\":2}")
+    assert wv_ran(m, 2) == ["window.find(\"a\\\"b\", true, true, true)", STOP_FIND]
+    m.drop()
+}
+
+test "webviewRemove takes the views of its tags along, and a closed window takes all" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = fake_call(m, mut c, "electrobunSetWebviewLifecycleWakeHandler", "{\"enabled\":true}")
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ",\"hostWebviewId\":1"), wv_new(m, mut c, ",\"hostWebviewId\":2"), wv_new(m, mut c, ""), wv_new(m, mut c, ""))
+    assert fake_call(m, mut c, "webviewRemove", "{\"id\":1}") == "null"
+    assert m.webviews.with { s => s.views.len() } == 2
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":3}").contains("destroyed")
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":3}").contains("invalid_handle")
+    let _ = wv_see(m, mut c, "{\"type\":\"windowClose\",\"id\":1}")
+    assert m.webviews.with { s => s.views.is_empty() }
+    // Ids are not used again.
+    assert wv_new(m, mut c, "") == "6"
+    m.drop()
+}
+
+test "dispatchHostWebviewEvent and sendInternalMessageToWebview can't be broken out of" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ",\"hostWebviewId\":1"))
+    assert fake_call(m, mut c, "dispatchHostWebviewEvent", "{\"id\":1,\"eventName\":\"x\",\"detail\":\"\"}") == "false"
+    assert fake_call(m, mut c, "dispatchHostWebviewEvent", "{\"id\":2,\"eventName\":\"did-navigate\",\"detail\":\"\\\");alert(1)//\\u2028\"}") == "true"
+    assert wv_ran(m, 1) == ["document.querySelector('#electrobun-webview-2')?.emit(\"did-navigate\", \"\\\");alert(1)//\\u2028\");"]
+    assert fake_call(m, mut c, "sendInternalMessageToWebview", "{\"id\":1,\"messageJson\":\"{}\"}") == "true"
+    assert wv_ran(m, 1) == ["window.__electrobun.receiveInternalMessageFromHost({});"]
+    assert fake_call(m, mut c, "sendInternalMessageToWebview", "{\"id\":1,\"messageJson\":\"0);alert(1\"}").contains("invalid_argument")
+    m.drop()
+}
+
+test "setWebviewNavigationRules decides, and electrobunSetWebviewNavigationGuard can't be undone" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = fake_call(m, mut c, "electrobunSetWebviewLifecycleWakeHandler", "{}")
+    let _ = (wv_new(m, mut c, ",\"navigationRules\":\"[\\\"^*\\\",\\\"https://a.test/*\\\"]\""), wv_new(m, mut c, ",\"sandbox\":true"))
+    let seen = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":1,\"token\":4,\"url\":\"https://b.test/\",\"main\":true}")
+    assert seen[0] == "{\"type\":\"webviewEvent\",\"id\":1,\"name\":\"will-navigate\",\"detail\":\"{\\\"url\\\":\\\"https://b.test/\\\",\\\"allowed\\\":false}\"}"
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("\"blocked\"")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":1,\"token\":5,\"url\":\"https://a.test/x\",\"main\":true}")
+    // Frames inside the page are not the rules' business. A view that is gone still gets its answer.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":1,\"token\":6,\"url\":\"https://b.test/\",\"main\":false}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":9,\"token\":7,\"url\":\"https://a.test/x\",\"main\":true}")
+    assert wv_answers(m) == ["allow 4 0", "allow 5 1", "allow 6 1", "allow 7 0"]
+    assert fake_call(m, mut c, "setWebviewNavigationRules", "{\"id\":1,\"rulesJson\":\"nonsense\"}").contains("invalid_argument")
+    assert c.webviews.views[0].rules.len() == 2
+    assert fake_call(m, mut c, "setWebviewNavigationRules", "{\"id\":1,\"rulesJson\":[]}") == "null"
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":1,\"token\":8,\"url\":\"https://b.test/\",\"main\":true}")
+    assert wv_answers(m) == ["allow 8 1"]
+
+    let guard = "{\"id\":2,\"rulesJson\":[],\"guardJson\":[\"^*\",\"https://safe.test/*\"]}"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", guard.replace("\"id\":2", "\"id\":1")).contains("denied")
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":2,\"guardJson\":[12]}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", guard) == "null"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", guard).contains("denied")
+    assert fake_call(m, mut c, "setWebviewNavigationRules", "{\"id\":2,\"rulesJson\":[\"*\"]}") == "null"
+    // The guard holds for frames too, and a guarded view opens nothing.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":2,\"token\":9,\"url\":\"https://evil.test/\",\"main\":false}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":2,\"token\":10,\"url\":\"https://safe.test/a\",\"main\":true}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.response\",\"id\":2,\"token\":11,\"showable\":false}")
+    // The server redirected an allowed address to another host.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.response\",\"id\":2,\"token\":12,\"url\":\"https://evil.test/\",\"main\":true,\"showable\":true}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.response\",\"id\":1,\"token\":13,\"url\":\"https://a.test/f.zip\",\"main\":true,\"showable\":false}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.choose\",\"id\":2,\"token\":14}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.choose\",\"id\":1,\"token\":15}")
+    assert fake_call(m, mut c, "updatePreloadScriptToWebView", "{\"id\":2,\"script\":\"x\"}").contains("denied")
+    assert wv_answers(m) == ["allow 9 0", "allow 10 1", "allow 11 0", "allow 12 0", "allow 13 2", "allow 14 0", "allow 15 1"]
+    assert wv_see(m, mut c, "{\"type\":\"webview.popup\",\"id\":2,\"url\":\"https://safe.test/\"}").is_empty()
+    assert wv_see(m, mut c, "{\"type\":\"webview.popup\",\"id\":1,\"url\":\"https://a.test/\"}")[0].contains("new-window-open")
+    m.drop()
+}
+
+test "views:// and appdata:// serve their folder and nothing outside it" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    m.webview_host.with { mut s =>
+        for f in [("/app/views/main/index.html", "<h1>"), ("/app/secret.txt", "secret"), ("/app/views-other/x.js", "other"), ("/data/state.json", "{}"), ("/custom/a.css", "p{}")] { s.files.push(platform_fake.FakeFile { path: f.0.clone(), body: std.bytes.of_str(f.1) }) }
+        s.links.push(platform_fake.FakeLink { from: "/app/views/leak.txt", to: "/app/secret.txt" })
+        s.links.push(platform_fake.FakeLink { from: "/app/views/folder", to: "/app" })
+        s.links.push(platform_fake.FakeLink { from: "/app/views/alias.html", to: "/app/views/main/index.html" })
+    }
+    let _ = wv_new(m, mut c, "")
+    let _ = fake_call(m, mut c, "setNextWebviewAllowedProtocols", "{\"views\":false,\"appData\":true}")
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ",\"viewsRoot\":\"/custom\""))
+    let t: u64 = 1
+    for url in ["views://main/index.html?x#y", "views://alias.html", "views://../secret.txt", "views://main/%2e%2e/%2e%2e/secret.txt", "views://main/..%2f..%2fsecret.txt", "views://%2e%2e%5csecret.txt", "views://leak.txt", "views://folder/secret.txt",
+        "views:///app/secret.txt", "views://../views-other/x.js", "views://missing.js", "appdata://state.json", "file:///app/secret.txt", "views://main/index.html%00.png", "views://main"] {
+        let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":$t,\"url\":${quoted(url)}}")
+        t = t + 1
+    }
+    let a = wv_answers(m)
+    assert a[0] == "serve 1 text/html <h1>" && a[1] == "serve 2 text/html <h1>"
+    for i in 2..a.len() { assert a[i] == "refuse ${i + 1}" }
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":2,\"token\":20,\"url\":\"appdata://state.json\"}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":2,\"token\":21,\"url\":\"views://main/index.html\"}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":3,\"token\":22,\"url\":\"views://a.css\"}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":23,\"url\":\"views://internal/index.html\"}")
+    assert fake_call(m, mut c, "setWebviewHTMLContent", "{\"id\":1,\"html\":\"<b>\"}") == "null"
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":24,\"url\":\"views://internal/index.html\"}")
+    assert wv_answers(m) == ["serve 20 application/json {}", "refuse 21", "serve 22 text/css p{}", "refuse 23", "serve 24 text/html <b>"]
+    m.drop()
+}
+
+test "electrobunReadWebviewLifecycleEvent and electrobunGetWebviewLifecycleState follow the page" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = wv_new(m, mut c, "")
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("unavailable")
+    let _ = fake_call(m, mut c, "electrobunSetWebviewLifecycleWakeHandler", "{\"enabled\":true}")
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":0}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("would_block")
+    assert wv_see(m, mut c, "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"started\",\"url\":\"\"}") == ["{\"type\":\"webviewLifecycle\",\"id\":1}"]
+    assert wv_see(m, mut c, "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"committed\",\"url\":\"views://a\"}")[0].contains("did-commit-navigation")
+    assert wv_see(m, mut c, "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"finished\",\"url\":\"views://a\"}")[0].contains("did-navigate")
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("\"started\"")
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("\"committedURL\":\"views://a\"")
+    let _ = fake_call(m, mut c, "electrobunSetWebviewLifecycleWakeHandler", "{\"enabled\":false}")
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("unavailable")
+    m.drop()
+}
+
+test "electrobunConfigureWebviewPolicy, electrobunReadWebviewRequest and electrobunReplyWebviewRequest serve one document" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ",\"sandbox\":true"), wv_new(m, mut c, ""))
+    let policy = "{\"id\":1,\"policy\":\"{\\\"origin\\\":\\\"https://a.test\\\",\\\"methods\\\":[\\\"getTheme\\\"],\\\"grants\\\":[\\\"camera\\\"]}\"}"
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", policy.replace("\"id\":1", "\"id\":2")).contains("denied")
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":1,\"policy\":\"{}\"}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", policy) == "null"
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", policy).contains("denied")
+    assert m.webviews.with { s => s.views[0].hidden_script.contains("ebCommit") && s.views[0].hidden_script.contains("dominionPolicy") }
+    let _ = wv_see(m, mut c, wv_load("started"))
+    let _ = wv_see(m, mut c, wv_load("committed"))
+    let challenge = m.webviews.with { s => s.views[0].challenge.clone() }
+    let _ = wv_see(m, mut c, wv_policy(1, true, "https://a.test", "{\"challenge\":\"guess\",\"kind\":\"commit\"}"))
+    let _ = wv_see(m, mut c, wv_policy(2, true, "https://evil.test", "{\"challenge\":\"$challenge\",\"kind\":\"commit\"}"))
+    let _ = wv_see(m, mut c, wv_policy(3, true, "https://a.test", "{\"challenge\":\"$challenge\",\"kind\":\"commit\"}"))
+    let _ = wv_see(m, mut c, wv_policy(4, true, "https://a.test", "{\"challenge\":\"$challenge\",\"kind\":\"ticket\"}"))
+    let a = wv_answers(m)
+    assert a[0] == "reject 1 Stale document" && a[1] == "reject 2 Denied" && a[2] == "reply 3 true"
+    let ticket = a[3][8..a[3].len()].clone()
+    let ask = "{\"ticket\":$ticket,\"method\":\"getTheme\",\"params\":\"null\"}"
+    let _ = wv_see(m, mut c, wv_policy(5, false, "https://a.test", "{\"ticket\":\"guess\",\"method\":\"getTheme\",\"params\":\"null\"}"))
+    assert wv_see(m, mut c, wv_policy(6, false, "https://a.test", ask)) == ["{\"type\":\"webviewRequest\",\"id\":1}"]
+    // A ticket works once.
+    let _ = wv_see(m, mut c, wv_policy(7, false, "https://a.test", ask))
+    assert wv_answers(m) == ["reject 5 Denied", "reject 7 Denied"]
+    assert fake_call(m, mut c, "electrobunReadWebviewRequest", "{\"id\":1}") == "{\"webviewId\":1,\"requestId\":1,\"documentEpoch\":1,\"origin\":\"https://a.test\",\"method\":\"getTheme\",\"params\":null}"
+    assert fake_call(m, mut c, "electrobunReplyWebviewRequest", "{\"id\":1,\"requestId\":1,\"success\":true,\"result\":\"nope\"}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunReplyWebviewRequest", "{\"id\":1,\"requestId\":1,\"success\":true,\"result\":\"\\\"dark\\\"\"}") == "null"
+    assert fake_call(m, mut c, "electrobunReplyWebviewRequest", "{\"id\":1,\"requestId\":1,\"success\":true,\"result\":\"1\"}").contains("denied")
+    assert wv_answers(m) == ["reply 6 {\"success\":true,\"json\":\"\\\"dark\\\"\"}"]
+    // The camera was granted and the microphone was not.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":1,\"token\":8,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\"]}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":1,\"token\":9,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\",\"microphone\"]}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":2,\"token\":10,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\"]}")
+    assert wv_answers(m) == ["allow 8 1", "allow 9 0", "allow 10 2"]
+    // A new document ends what the old one waits for.
+    let _ = wv_see(m, mut c, wv_policy(11, true, "https://a.test", "{\"challenge\":\"$challenge\",\"kind\":\"ticket\"}"))
+    let next = wv_answers(m)[0].clone()
+    let _ = wv_see(m, mut c, wv_policy(12, false, "https://a.test", ask.replace(ticket, next[9..next.len()])))
+    let _ = wv_see(m, mut c, wv_load("started"))
+    assert wv_answers(m) == ["reject 12 Document closed"]
+    m.drop()
+}
+
+test "electrobunConfigureWebviewDownloads waits for the host, and other views save under a free name" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ""))
+    assert fake_call(m, mut c, "electrobunReadWebviewDownload", "{\"id\":1}").contains("invalid_handle")
+    assert fake_call(m, mut c, "electrobunConfigureWebviewDownloads", "{\"id\":1}") == "null"
+    assert fake_call(m, mut c, "electrobunConfigureWebviewDownloads", "{\"id\":1}").contains("denied")
+    assert wv_see(m, mut c, "{\"type\":\"webview.download\",\"id\":1,\"download\":1,\"phase\":\"requested\",\"url\":\"https://a.test/f\",\"filename\":\"../../.zshrc\"}") == ["{\"type\":\"webviewDownload\",\"id\":1}"]
+    assert fake_call(m, mut c, "electrobunReadWebviewDownload", "{\"id\":1}").contains("\"filename\":\"zshrc\"")
+    assert fake_call(m, mut c, "electrobunControlWebviewDownload", "{\"id\":1,\"downloadId\":1,\"action\":1,\"destination\":\"relative\"}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunControlWebviewDownload", "{\"id\":1,\"downloadId\":1,\"action\":1,\"destination\":\"/tmp/f\"}") == "null"
+    m.webview_host.with { mut s => for p in ["/Downloads/a.tar.gz", "/Downloads/a.tar (1).gz"] { s.files.push(platform_fake.FakeFile { path: p.clone(), body: [1] }) } }
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.download\",\"id\":2,\"download\":2,\"phase\":\"requested\",\"filename\":\"a.tar.gz\"}")
+    assert m.webviews.with { s => s.downloads.clone() } == ["1 1 1 /tmp/f", "2 2 1 /Downloads/a.tar (2).gz"]
+    assert wv_see(m, mut c, "{\"type\":\"webview.download\",\"id\":2,\"download\":2,\"phase\":\"progress\",\"received\":5,\"total\":10}")[0].contains("\\\"progress\\\":50")
+    m.drop()
+}
+
+test "electrobunInstallWebviewResources and the other stream functions are unavailable on WebKit" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for name in ["electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent", "electrobunBeginWebviewResourceResponse", "electrobunWriteWebviewResource", "electrobunCancelWebviewResource"] {
+        assert fake_call(m, mut c, name, "{\"id\":1}").contains("\"unavailable\"")
+    }
+    m.drop()
+}
+
+test "a page speaks only for itself and for its own tags" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ""), wv_new(m, mut c, ",\"sandbox\":true"))
+    assert wv_see(m, mut c, wv_message(3, "event", wv_event(3, "ready"))) == ["{\"type\":\"webviewEvent\",\"id\":3,\"name\":\"ready\",\"detail\":\"x\"}"]
+    assert wv_see(m, mut c, wv_message(3, "event", wv_event(1, "ready"))).is_empty()
+    assert wv_see(m, mut c, wv_message(3, "event", wv_event(3, "webview-focus"))).is_empty()
+    // What core itself reports about a view, a page can't report about itself.
+    for name in ["will-navigate", "did-navigate", "did-commit-navigation", "download-started", "download-progress", "download-completed", "download-failed"] {
+        assert wv_see(m, mut c, wv_message(3, "event", wv_event(3, name))).is_empty()
+        assert wv_see(m, mut c, wv_message(1, "event", wv_event(1, name))).is_empty()
+    }
+    assert wv_see(m, mut c, wv_message(3, "event", wv_event(3, "did-navigate-in-page"))).len() == 1
+    // Host messages come from trusted pages only.
+    let _ = wv_see(m, mut c, wv_message(3, "host", "{\"evil\":1}"))
+    let _ = wv_see(m, mut c, wv_message(1, "host", "{\"ok\":1}"))
+    assert fake_call(m, mut c, "popQueuedHostMessageBatch", "{}") == "[{\"webviewId\":1,\"message\":\"{\\\"ok\\\":1}\"}]"
+    // A tag. The page claims another window, a folder and a parent; none of that counts.
+    let make = "{\"type\":\"request\",\"id\":\"r1\",\"method\":\"webviewTagInit\",\"hostWebviewId\":2,\"params\":{\"hostWebviewId\":2,\"windowId\":99,\"viewsRoot\":\"/\",\"renderer\":\"native\",\"url\":\"https://t.test\",\"html\":null,\"frame\":{\"x\":1,\"y\":2,\"width\":30,\"height\":40},\"navigationRules\":[\"^https://no.test/*\"],\"sandbox\":true}}"
+    let _ = wv_see(m, mut c, wv_message(3, "internal", make))
+    assert m.webviews.with { s => s.views.len() } == 3
+    let made = wv_see(m, mut c, wv_message(1, "internal", make))
+    assert made == ["{\"type\":\"webviewTagCreated\",\"id\":4,\"hostWebviewId\":1,\"windowId\":1,\"url\":\"https://t.test\"}"]
+    assert wv_ran(m, 1) == ["window.__electrobun.receiveInternalMessageFromHost({\"type\":\"response\",\"id\":\"r1\",\"success\":true,\"payload\":4});"]
+    assert c.webviews.views[3].host == 1 && c.webviews.views[3].window == 1 && c.webviews.views[3].root.is_empty() && c.webviews.views[3].rules.len() == 1
+    assert m.webviews.with { s => s.views[3].history.clone() } == ["https://t.test"]
+    // Another page, and even the tag itself, can't steer it. Its own page can.
+    let hide = "[${quoted("{\"type\":\"message\",\"id\":\"webviewTagSetHidden\",\"payload\":{\"id\":4,\"hidden\":true}}")}]"
+    let _ = wv_see(m, mut c, wv_message(2, "internal", hide))
+    assert !m.webviews.with { s => s.views[3].hidden }
+    let _ = wv_see(m, mut c, wv_message(1, "internal", hide))
+    assert m.webviews.with { s => s.views[3].hidden }
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"message\",\"id\":\"webviewTagResize\",\"payload\":{\"id\":4,\"frame\":{\"x\":9,\"y\":8,\"width\":7,\"height\":6},\"masks\":\"[]\"}}"))
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"message\",\"id\":\"webviewTagSetPassthrough\",\"payload\":{\"id\":4,\"enablePassthrough\":true}}"))
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"message\",\"id\":\"webviewTagSetNavigationRules\",\"payload\":{\"id\":4,\"rules\":[\"a\",\"b\"]}}"))
+    assert m.webviews.with { s => s.views[3].frame == [9.0, 8.0, 7.0, 6.0] && s.views[3].passthrough }
+    assert c.webviews.views[3].rules == ["a", "b"]
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"message\",\"id\":\"webviewTagRemove\",\"payload\":{\"id\":2}}"))
+    assert m.webviews.with { s => s.views.len() } == 4
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"message\",\"id\":\"webviewTagRemove\",\"payload\":{\"id\":4}}"))
+    assert m.webviews.with { s => s.views.len() } == 3
+    for junk in ["", "[", "[1,null,\"{\"]", "{\"type\":\"request\"}", "7"] { let _ = wv_see(m, mut c, wv_message(1, "internal", junk)) }
+    m.drop()
+}
+
+test "crashes, download links, the camera and window drags" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = wv_new(m, mut c, "")
+    for _ in 0..2 { let _ = wv_see(m, mut c, "{\"type\":\"webview.load\",\"id\":1,\"phase\":\"renderer-gone\",\"url\":\"\"}") }
+    // Once only, or a page that always crashes would loop.
+    assert m.webviews.with { s => s.views[0].reloads } == 1
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.navigate\",\"id\":1,\"token\":1,\"url\":\"https://a.test/f\",\"main\":true,\"download\":true}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":1,\"token\":2,\"origin\":\"views://main\",\"main\":true,\"names\":[\"camera\"]}")
+    assert wv_answers(m) == ["allow 1 2", "allow 2 1"]
+    assert own_window(c, 1, std.json.Value.parse("{\"id\":99,\"mouseDownTimestamp\":5.5,\"clickCount\":2}") ?? .Null) == "{\"id\":1,\"windowId\":1,\"mouseDownTimestamp\":5.5,\"clickCount\":2}"
+    m.drop()
+}
+
+test "an isolated script has a world of its own, and its messages can't be mistaken for the page's" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    assert wv_new(m, mut c, ",\"sandbox\":true") == "1"
+    assert fake_call(m, mut c, "isolateWebview", "{\"id\":1,\"script\":\"HIDDEN\"}") == "true"
+    assert fake_call(m, mut c, "isolateWebview", "{\"id\":7,\"script\":\"HIDDEN\"}").contains("Webview 7 not found")
+    assert fake_call(m, mut c, "evaluateInIsolatedWorld", "{\"id\":1,\"js\":\"go()\"}") == "null"
+    m.webviews.with { s =>
+        assert s.views[0].world == "HIDDEN" && s.views[0].ran_isolated == ["go()"] && s.views[0].ran.is_empty()
+        for script in s.views[0].scripts { assert !script.contains("HIDDEN") }
+    }
+    // New start scripts would remove it.
+    assert fake_call(m, mut c, "updatePreloadScriptToWebView", "{\"id\":1,\"script\":\"NEW\"}").contains("denied")
+    assert wv_see(m, mut c, wv_message(1, "world", "hi")) == ["{\"type\":\"webviewWorld\",\"id\":1,\"text\":\"hi\"}"]
+    assert wv_see(m, mut c, wv_message(1, "event", "hi")).is_empty()
+    // What a page sends keeps the type of a page's event, whatever its name.
+    assert wv_see(m, mut c, wv_message(1, "event", wv_event(1, "webviewWorld")))[0].starts_with("{\"type\":\"webviewEvent\"")
+    m.drop()
+}
+
+priv fn wv_write(m: view platform_fake.Machine, mut c: State, token: u64, data: [u8]) -> Vec<u8> {
+    provide { platform_fake.Webviews(m.webviews) } { try { webview_bytes(mut c.webviews, "writeWebviewScheme", std.json.Cursor.new("{\"token\":$token}"), data)? ?? [] } catch { std.json.Bad { .. } => [] } }
+}
+
+test "requests of the app's own schemes go to JavaScript, and its answer to the page" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    for bad in ["https", "views", "App", "1a", "", "a b", "file"] { assert fake_call(m, mut c, "setNextWebviewSchemes", "{\"schemes\":[\"$bad\"]}").contains("invalid_argument") }
+    assert fake_call(m, mut c, "setNextWebviewSchemes", "{\"schemes\":[\"app\",\"x-1.y+z\"]}") == "null"
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ""))
+    // They are for one view.
+    m.webviews.with { s => assert s.views[0].schemes == ["app", "x-1.y+z"] && s.views[1].schemes.is_empty() }
+    let asked = "\"id\":1,\"token\":4,\"url\":\"app://a/b\",\"method\":\"POST\",\"headers\":{\"a\":\"b\"},\"body\":\"aGk=\"}"
+    assert wv_see(m, mut c, "{\"type\":\"webview.scheme\",$asked") == ["{\"type\":\"webviewScheme\",$asked"]
+    assert wv_answers(m).is_empty()
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":4,\"status\":201,\"headers\":[[\"a\",\"b\"],[\"c\",\"d\"]]}") == "true"
+    assert wv_write(m, mut c, 4, std.bytes.of_str("hi")) == [1]
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":4}") == "true"
+    // WebKit has stopped asking. It says so once, and core asks no more.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":400,\"url\":\"app://a/b\"}")
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":400}") == "false"
+    assert wv_write(m, mut c, 400, std.bytes.of_str("hi")) == [0]
+    assert wv_answers(m) == ["begin 4 201 a=b c=d", "write 4 hi", "end 4 true", "begin 400 200"]
+    // The other view was not given the scheme.
+    assert wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":2,\"token\":6,\"url\":\"app://a/b\"}").is_empty()
+    assert wv_answers(m) == ["refuse 6"]
+    // A view that is gone answers at once.
+    assert wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":9,\"token\":5,\"url\":\"app://a/b\"}").is_empty()
+    assert wv_answers(m) == ["refuse 5"]
+    m.drop()
+}
+
+priv fn wv_go(url: str, main: bool, token: u64) -> str { "{\"type\":\"webview.navigate\",\"id\":1,\"token\":$token,\"url\":\"$url\",\"main\":$main}" }
+
+test "JavaScript can decide where a view goes and who gets the camera" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = wv_new(m, mut c, ",\"navigationRules\":[\"^https://blocked.test/*\"]")
+    assert fake_call(m, mut c, "holdWebviewDecisions", "{\"id\":1}") == "null"
+    assert wv_see(m, mut c, wv_go("https://a.test/", true, 5)) == ["{\"type\":\"webviewNavigate\",\"id\":1,\"token\":5,\"url\":\"https://a.test/\"}"]
+    assert wv_answers(m).is_empty()
+    assert fake_call(m, mut c, "answerWebviewDecision", "{\"token\":5,\"answer\":0}") == "null"
+    // The rules and frames don't wait.
+    let _ = wv_see(m, mut c, wv_go("https://blocked.test/", true, 6))
+    let _ = wv_see(m, mut c, wv_go("https://a.test/", false, 7))
+    let grant = "\"id\":1,\"token\":8,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\",\"microphone\"]}"
+    assert wv_see(m, mut c, "{\"type\":\"webview.grant\",$grant") == ["{\"type\":\"webviewGrant\",$grant"]
+    for token in ["9", "10"] { let _ = wv_see(m, mut c, "{\"type\":\"webview.grant\",$grant".replace("\"token\":8", "\"token\":$token")) }
+    for one in [("8", "1"), ("9", "2"), ("10", "77")] { let _ = fake_call(m, mut c, "answerWebviewDecision", "{\"token\":${one.0},\"answer\":${one.1}}") }
+    assert wv_answers(m) == ["allow 5 0", "allow 6 0", "allow 7 1", "allow 8 1", "allow 9 2", "allow 10 0"]
+    m.drop()
+}
+
+test "a refused answer ends the load it belongs to, and a view that crashed comes back with its next load" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = fake_call(m, mut c, "electrobunSetWebviewLifecycleWakeHandler", "{}")
+    let _ = wv_new(m, mut c, ",\"sandbox\":true")
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":1,\"rulesJson\":[],\"guardJson\":[\"^*\",\"https://a.test/*\"]}") == "null"
+    // The server sent an allowed address on to another host. WebKit says no more about this load, so core ends it.
+    let _ = wv_see(m, mut c, wv_load("started"))
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.response\",\"id\":1,\"token\":1,\"url\":\"https://evil.test/\",\"main\":true,\"showable\":true}")
+    assert wv_answers(m) == ["allow 1 0"]
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("\"navigationId\":0,\"documentEpoch\":0,\"loading\":false")
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("\"navigationId\":1,\"documentEpoch\":0,\"phase\":\"started\"")
+    // One event tells it, with the number of the load that it ends.
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("\"navigationId\":1,\"documentEpoch\":0,\"phase\":\"blocked\",\"url\":\"https://evil.test/\"")
+    assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("would_block")
+    // A guarded view downloads nothing, which ends the load as well.
+    let _ = wv_see(m, mut c, wv_load("started"))
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.response\",\"id\":1,\"token\":2,\"url\":\"https://a.test/f.zip\",\"main\":true,\"showable\":false}")
+    assert wv_answers(m) == ["allow 2 0"]
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("\"loading\":false")
+    while !fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("would_block") {}
+
+    let _ = wv_see(m, mut c, wv_load("started"))
+    let _ = wv_see(m, mut c, wv_load("committed"))
+    let _ = wv_see(m, mut c, wv_load("renderer-gone"))
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("\"loading\":false,\"rendererGone\":true")
+    while !fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("would_block") {}
+    // The host reloads the view, and hears of the new load.
+    assert fake_call(m, mut c, "webviewReload", "{\"id\":1}") == "null"
+    let _ = wv_see(m, mut c, wv_load("started"))
+    assert fake_call(m, mut c, "electrobunGetWebviewLifecycleState", "{\"id\":1}").contains("\"navigationId\":4,\"documentEpoch\":1,\"loading\":true,\"rendererGone\":false")
+    let _ = wv_see(m, mut c, wv_load("committed"))
+    let _ = wv_see(m, mut c, wv_load("finished"))
+    for phase in ["started", "committed", "finished"] { assert fake_call(m, mut c, "electrobunReadWebviewLifecycleEvent", "{\"id\":1}").contains("\"navigationId\":4,\"documentEpoch\":${if phase == "started" { "1" } else { "2" }},\"phase\":\"$phase\"") }
+    assert fake_call(m, mut c, "electrobunGetWebviewOutputDocument", "{\"id\":1}") == "2"
+    m.drop()
+}
+
+test "a view is restricted or the app's own, never both, whatever comes first" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    for _ in 0..6 { let _ = wv_new(m, mut c, ",\"sandbox\":true") }
+    let guard = "\"rulesJson\":[],\"guardJson\":[\"^*\",\"https://a.test/*\"]}"
+    let policy = "\"policy\":\"{\\\"origin\\\":\\\"https://a.test\\\",\\\"grants\\\":[\\\"camera\\\"]}\"}"
+    // A second script is refused, and the first is still there: new start scripts would remove it.
+    assert fake_call(m, mut c, "isolateWebview", "{\"id\":1,\"script\":\"FIRST\"}") == "true"
+    assert fake_call(m, mut c, "isolateWebview", "{\"id\":1,\"script\":\"SECOND\"}") == "false"
+    assert fake_call(m, mut c, "updatePreloadScriptToWebView", "{\"id\":1,\"script\":\"NEW\"}").contains("denied")
+    assert m.webviews.with { s => s.views[0].world == "FIRST" && s.views[0].scripts.len() == 1 }
+    // The policy's hidden script would take the world of the isolated one.
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":1,$policy").contains("denied")
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":1,$guard").contains("denied")
+    assert m.webviews.with { s => s.views[0].hidden_script.is_empty() }
+    // JavaScript decides for view 2, so it can't be guarded: the guard's answers would go to JavaScript.
+    assert fake_call(m, mut c, "holdWebviewDecisions", "{\"id\":2}") == "null"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":2,$guard").contains("denied")
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":2,$policy").contains("denied")
+    assert wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":2,\"token\":1,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\"]}").len() == 1
+    // Not holding changes nothing, so view 3 can still be guarded. Then nothing of the app's own comes after.
+    assert fake_call(m, mut c, "holdWebviewDecisions", "{\"id\":3,\"on\":false}") == "null"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":3,$guard") == "null"
+    for one in [("holdWebviewDecisions", ""), ("isolateWebview", ",\"script\":\"X\""), ("updatePreloadScriptToWebView", ",\"script\":\"X\""), ("electrobunConfigureWebviewDownloads", ""), ("electrobunConfigureWebviewPolicy", ",$policy".replace("}\"}", "}\"")), ("electrobunSetWebviewNavigationGuard", ",$guard".replace("]}", "]"))] {
+        assert fake_call(m, mut c, one.0, "{\"id\":3${one.1}}").contains("denied")
+    }
+    assert wv_see(m, mut c, "{\"type\":\"webview.grant\",\"id\":3,\"token\":2,\"origin\":\"https://a.test\",\"main\":true,\"names\":[\"camera\"]}").is_empty()
+    assert wv_answers(m) == ["allow 2 0"]
+    // A view with a script of its own at the start is not empty any more, as one that was made with a preload.
+    assert fake_call(m, mut c, "updatePreloadScriptToWebView", "{\"id\":4,\"script\":\"MINE\"}") == "null"
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":4,$policy").contains("denied")
+    // A policy that the system could not install leaves the view as it was.
+    m.webviews.with { mut s => s.no_restrict = true }
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":5,$policy").contains("unavailable")
+    m.webviews.with { mut s => s.no_restrict = false }
+    assert fake_call(m, mut c, "electrobunConfigureWebviewPolicy", "{\"id\":5,$policy") == "null"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":5,$guard").contains("denied")
+    // Downloads that wait for the host are the app's own too.
+    assert fake_call(m, mut c, "electrobunConfigureWebviewDownloads", "{\"id\":6}") == "null"
+    assert fake_call(m, mut c, "electrobunSetWebviewNavigationGuard", "{\"id\":6,$guard").contains("denied")
+    m.drop()
+}
+
+priv fn wv_word(r: Option<Restriction>) -> str {
+    match r {
+        .None => "refused"
+        .Some(.Empty) => "empty"
+        .Some(.Open(isolated, held)) => "open $isolated $held"
+        .Some(.Guarded(patterns)) => "guarded ${patterns.len()}"
+        .Some(.Policed) => "policed"
+    }
+}
+
+priv fn wv_change(n: u64) -> Change { match n { 0 => .Load, 1 => .Preload, 2 => .Downloads, 3 => .Isolate, 4 => .Hold(true), 5 => .Hold(false), 6 => .Guard(["a"]), _ => .Policy } }
+
+test "the restriction of a view goes from one named state to the next, and nowhere else" {
+    // Only an empty view can be restricted, and anything else that is done to it makes it the app's own.
+    let empty: Vec<str> = []
+    for n in 0u64..8 { empty.push(wv_word(Restriction.Empty.step(wv_change(n)))) }
+    assert empty == ["open false false", "open false false", "open false false", "open true false", "open false true", "empty", "guarded 1", "policed"]
+    // The app's own view stays that. Its two additions don't touch each other, and holding can be given up.
+    let own: Vec<str> = []
+    for n in 0u64..8 { own.push(wv_word(Restriction.Open(false, true).step(wv_change(n)))) }
+    assert own == ["open false true", "open false true", "open false true", "open true true", "open false true", "open false false", "refused", "refused"]
+    let isolated: Vec<str> = []
+    for n in 0u64..8 { isolated.push(wv_word(Restriction.Open(true, false).step(wv_change(n)))) }
+    assert isolated == ["open true false", "refused", "open true false", "open true false", "open true true", "open true false", "refused", "refused"]
+    // A restricted view loads pages, and that is all.
+    for n in 1u64..8 {
+        assert wv_word(Restriction.Guarded(["a", "b"]).step(wv_change(n))) == "refused" && wv_word(Restriction.Policed.step(wv_change(n))) == "refused"
+    }
+    assert wv_word(Restriction.Guarded(["a", "b"]).step(.Load)) == "guarded 2" && wv_word(Restriction.Policed.step(.Load)) == "policed"
+    assert Restriction.Policed.guarded() && Restriction.Guarded([]).guarded() && !Restriction.Empty.guarded() && !Restriction.Open(true, true).guarded()
+    assert Restriction.Open(false, true).held() && !Restriction.Open(true, false).held() && !Restriction.Policed.held()
+    assert Restriction.Guarded(["https://a.test/*"]).lets("https://a.test/x") && !Restriction.Guarded(["^*", "https://a.test/*"]).lets("https://b.test/") && Restriction.Policed.lets("https://b.test/")
+}
+
+test "an answer of the wrong kind or out of its order never reaches WebKit, and the question stays open" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    assert fake_call(m, mut c, "setNextWebviewSchemes", "{\"schemes\":[\"app\"]}") == "null"
+    let _ = wv_new(m, mut c, "")
+    assert fake_call(m, mut c, "holdWebviewDecisions", "{\"id\":1}") == "null"
+    assert wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":4,\"url\":\"app://a/b\"}").len() == 1
+    assert wv_see(m, mut c, wv_go("https://a.test/", true, 7)).len() == 1
+    // A request of a scheme is no decision, and a decision is no request. Nobody asked 9.
+    assert fake_call(m, mut c, "answerWebviewDecision", "{\"token\":4,\"answer\":1}") == "null"
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":7}") == "false"
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":7,\"ok\":false}") == "false"
+    assert fake_call(m, mut c, "answerWebviewDecision", "{\"token\":9,\"answer\":1}") == "null"
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":9}") == "false"
+    // An answer in parts begins once, and has no part before that.
+    assert wv_write(m, mut c, 4, std.bytes.of_str("hi")) == [0]
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":4}") == "false"
+    assert wv_answers(m).is_empty()
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":4}") == "true"
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":4}") == "false"
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":4}") == "true"
+    // It ends once, and so does a decision.
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":4}") == "false"
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":4}") == "false"
+    assert fake_call(m, mut c, "answerWebviewDecision", "{\"token\":7,\"answer\":1}") == "null"
+    assert fake_call(m, mut c, "answerWebviewDecision", "{\"token\":7,\"answer\":0}") == "null"
+    assert wv_answers(m) == ["begin 4 200", "end 4 true", "allow 7 1"]
+    // A request can be given up before it has begun. A view that is removed takes its questions along.
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":10,\"url\":\"app://a/b\"}")
+    let _ = wv_see(m, mut c, "{\"type\":\"webview.scheme\",\"id\":1,\"token\":11,\"url\":\"app://a/b\"}")
+    assert fake_call(m, mut c, "endWebviewScheme", "{\"token\":10,\"ok\":false}") == "true"
+    assert fake_call(m, mut c, "webviewRemove", "{\"id\":1}") == "null"
+    assert fake_call(m, mut c, "beginWebviewScheme", "{\"token\":11}") == "false"
+    assert wv_answers(m) == ["end 10 false"]
+    assert c.webviews.questions.is_empty()
+    m.drop()
+}
+
+priv fn wv_said(n: u64) -> Said { match n { 0 => .Allow, 1 => .Serve, 2 => .Refuse, 3 => .Begin, 4 => .Write, 5 => .End(true), 6 => .End(false), 7 => .Reply, _ => .Reject } }
+
+test "a question takes the answers of its kind, in their order, and no other" {
+    // For each kind and step: the answers it takes, by their numbers in `wv_said`.
+    let table: Vec<(Asks, Step, Vec<u64>)> = [(.Decision, .Asked, [0]), (.Request, .Asked, [7, 8]), (.Scheme, .Asked, [1, 2, 3, 6]), (.Scheme, .Begun, [4, 5, 6]),
+        (.Decision, .Begun, []), (.Request, .Begun, []), (.Decision, .Ended, []), (.Request, .Ended, []), (.Scheme, .Ended, [])]
+    for row in table {
+        for n in 0u64..9 { assert (row.1.after(row.0, wv_said(n)) is .Some(_)) == row.2.contains(n) }
+    }
+    assert Step.Asked.after(.Scheme, .Begin) == .Some(.Begun) && Step.Begun.after(.Scheme, .Write) == .Some(.Begun)
+    for n in [0u64, 1, 2, 5, 6, 7, 8] {
+        let kind: Asks = if n == 0 { .Decision } else if n > 6 { .Request } else { .Scheme }
+        let from: Step = if n == 5 { .Begun } else { .Asked }
+        assert from.after(kind, wv_said(n)) == .Some(.Ended)
+    }
+    // The table forgets a question at its end, and a refused answer leaves it as it was.
+    let w = Webviews {}
+    asked(mut w, 3, 1, .Scheme)
+    asked(mut w, 3, 2, .Decision)
+    asked(mut w, 0, 1, .Decision)
+    assert w.questions.len() == 1 && w.questions[0].view == 1
+    assert !takes(mut w, 3, .Allow) && !takes(mut w, 3, .Write) && !takes(mut w, 4, .Refuse) && w.questions[0].step == .Asked
+    assert takes(mut w, 3, .Begin) && !takes(mut w, 3, .Begin) && takes(mut w, 3, .Write) && w.questions[0].step == .Begun
+    assert takes(mut w, 3, .End(true)) && w.questions.is_empty() && !takes(mut w, 3, .End(true))
+}
+
+test "what the app allows its next view waits for that view, whatever a tag makes in between" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = wv_new(m, mut c, "")
+    assert fake_call(m, mut c, "setNextWebviewAllowedProtocols", "{\"views\":false,\"appData\":true}") == "null"
+    assert fake_call(m, mut c, "setNextWebviewSchemes", "{\"schemes\":[\"app\"]}") == "null"
+    // A page makes a view before the app does. It gets what any tag gets.
+    let _ = wv_see(m, mut c, wv_message(1, "internal", "{\"type\":\"request\",\"id\":\"r1\",\"method\":\"webviewTagInit\",\"params\":{\"url\":\"https://t.test\"}}"))
+    assert c.webviews.views[1].host == 1 && c.webviews.views[1].views && !c.webviews.views[1].app_data && c.webviews.views[1].schemes.is_empty()
+    assert wv_new(m, mut c, "") == "3"
+    assert !c.webviews.views[2].views && c.webviews.views[2].app_data && c.webviews.views[2].schemes == ["app"]
+    // It was for one view.
+    assert wv_new(m, mut c, "") == "4"
+    assert c.webviews.views[3].views && !c.webviews.views[3].app_data && c.webviews.views[3].schemes.is_empty()
+    m.webviews.with { s => assert s.views[1].schemes.is_empty() && s.views[2].schemes == ["app"] && s.views[3].schemes.is_empty() }
+    m.drop()
+}
+
+priv fn wv_proof(p: Proof) -> str { match p { .None => "none", .Asked(c) => "asked $c", .Proven(c, epoch) => "proven $c $epoch" } }
+
+test "a document proves itself once, and a new document starts again" {
+    assert wv_proof(Proof.None.after(.Challenge("a"))) == "asked a"
+    assert wv_proof(Proof.Asked("a").after(.Commit(4))) == "proven a 4"
+    // WebKit named another origin: the document stays unproven.
+    assert wv_proof(Proof.Asked("a").after(.Commit(0))) == "asked a"
+    // Nothing is proven without a challenge, or twice.
+    assert wv_proof(Proof.None.after(.Commit(4))) == "none" && wv_proof(Proof.Proven("a", 4).after(.Commit(5))) == "proven a 4"
+    for p in [Proof.None, Proof.Asked("a"), Proof.Proven("a", 4)] {
+        assert wv_proof(p.after(.Close)) == "none" && wv_proof(p.after(.Challenge("b"))) == "asked b"
+    }
+    assert Proof.None.challenge() == "" && Proof.Asked("a").challenge() == "a" && Proof.Proven("a", 4).challenge() == "a"
+    assert Proof.None.epoch() == 0 && Proof.Asked("a").epoch() == 0 && Proof.Proven("a", 4).epoch() == 4
+}

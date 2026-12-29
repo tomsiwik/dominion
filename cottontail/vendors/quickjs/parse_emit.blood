@@ -1,0 +1,155 @@
+namespace quickjs
+
+// Phase 1 bytecode output: opcodes, labels and the constant pool of the function being parsed.
+
+/// Kinds of `OP_special_object`.
+pub const OP_SPECIAL_OBJECT_ARGUMENTS: u8 = 0
+pub const OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS: u8 = 1
+pub const OP_SPECIAL_OBJECT_THIS_FUNC: u8 = 2
+pub const OP_SPECIAL_OBJECT_NEW_TARGET: u8 = 3
+pub const OP_SPECIAL_OBJECT_HOME_OBJECT: u8 = 4
+pub const OP_SPECIAL_OBJECT_VAR_OBJECT: u8 = 5
+pub const OP_SPECIAL_OBJECT_IMPORT_META: u8 = 6
+
+/// Operand of `OP_define_method`.
+pub const OP_DEFINE_METHOD_METHOD: u8 = 0
+pub const OP_DEFINE_METHOD_GETTER: u8 = 1
+pub const OP_DEFINE_METHOD_SETTER: u8 = 2
+pub const OP_DEFINE_METHOD_ENUMERABLE: u8 = 4
+
+/// Operand of `OP_throw_error`.
+pub const JS_THROW_VAR_RO: u8 = 0
+pub const JS_THROW_VAR_REDECL: u8 = 1
+pub const JS_THROW_VAR_UNINITIALIZED: u8 = 2
+pub const JS_THROW_ERROR_DELETE_SUPER: u8 = 3
+pub const JS_THROW_ERROR_ITERATOR_THROW: u8 = 4
+pub const JS_THROW_ERROR_INVALID_LVALUE_CALL: u8 = 5
+
+/// The 32-bit operand at `pos` in the code of `fd`.
+pub fn fd_u32(s: Parser, fd: u64, pos: i32) -> u32 {
+    let p = pos.to_u64()
+    s.fds[fd].code[p].to_u32() | (s.fds[fd].code[p + 1].to_u32() << 8) | (s.fds[fd].code[p + 2].to_u32() << 16) | (s.fds[fd].code[p + 3].to_u32() << 24)
+}
+pub fn fd_u16(s: Parser, fd: u64, pos: i32) -> u32 {
+    let p = pos.to_u64()
+    s.fds[fd].code[p].to_u32() | (s.fds[fd].code[p + 1].to_u32() << 8)
+}
+pub fn fd_put_u32(mut s: Parser, fd: u64, pos: i32, val: u32) {
+    let p = pos.to_u64()
+    s.fds[fd].code[p] = val.to_u8()
+    s.fds[fd].code[p + 1] = (val >> 8).to_u8()
+    s.fds[fd].code[p + 2] = (val >> 16).to_u8()
+    s.fds[fd].code[p + 3] = (val >> 24).to_u8()
+}
+
+/// The last opcode emitted in `fd`, or `OP_invalid` when it is not known.
+pub fn get_prev_opcode(s: Parser, fd: u64) -> u8 {
+    let p = s.fds[fd].last_opcode_pos
+    if p < 0 { OP_invalid } else { s.fds[fd].code[p.to_u64()] }
+}
+
+/// False when the code emitted next cannot be reached by falling through.
+pub fn js_is_live_code(s: Parser) -> bool {
+    match get_prev_opcode(s, s.fd) {
+        OP_tail_call | OP_tail_call_method | OP_return | OP_return_undef | OP_return_async | OP_throw | OP_throw_error | OP_goto | OP_ret => false
+        _ => true
+    }
+}
+
+pub fn emit_u8(mut s: Parser, val: u8) {
+    let fd = s.fd
+    s.fds[fd].code.push(val)
+}
+pub fn emit_u16(mut s: Parser, val: u32) {
+    let fd = s.fd
+    s.fds[fd].code.push(val.to_u8())
+    s.fds[fd].code.push((val >> 8).to_u8())
+}
+pub fn emit_u32(mut s: Parser, val: u32) {
+    let fd = s.fd
+    s.fds[fd].code.push(val.to_u8())
+    s.fds[fd].code.push((val >> 8).to_u8())
+    s.fds[fd].code.push((val >> 16).to_u8())
+    s.fds[fd].code.push((val >> 24).to_u8())
+}
+
+/// Records the source offset of the next opcode, for error positions.
+pub fn emit_source_pos(mut s: Parser, source_ptr: u32) {
+    let fd = s.fd
+    if s.fds[fd].last_opcode_source != source_ptr {
+        emit_u8(mut s, OP_line_num)
+        emit_u32(mut s, source_ptr)
+        s.fds[fd].last_opcode_source = source_ptr
+    }
+}
+
+pub fn emit_op(mut s: Parser, val: u8) {
+    let fd = s.fd
+    s.fds[fd].last_opcode_pos = s.fds[fd].code.len().to_i32()
+    s.fds[fd].code.push(val)
+}
+pub fn emit_atom(mut s: Parser, name: u32) { emit_u32(mut s, name) }
+
+/// Adds `delta` to a label's reference count and returns the new count.
+pub fn update_label(mut s: Parser, fd: u64, label: i32, delta: i32) -> i32 {
+    let i = label.to_u64()
+    s.fds[fd].labels[i].ref_count += delta
+    assert s.fds[fd].labels[i].ref_count >= 0
+    s.fds[fd].labels[i].ref_count
+}
+pub fn new_label_fd(mut s: Parser, fd: u64) -> i32 {
+    s.fds[fd].labels.push(LabelSlot {})
+    s.fds[fd].labels.len().to_i32() - 1
+}
+pub fn new_label(mut s: Parser) -> i32 {
+    let fd = s.fd
+    new_label_fd(mut s, fd)
+}
+
+/// Emits a label without changing the last opcode.
+pub fn emit_label_raw(mut s: Parser, label: i32) {
+    let fd = s.fd
+    emit_u8(mut s, OP_label)
+    emit_u32(mut s, label.to_u32())
+    s.fds[fd].labels[label.to_u64()].pos = s.fds[fd].code.len().to_i32()
+}
+/// Emits a label and returns the position of its number, or -1 for label -1.
+pub fn emit_label(mut s: Parser, label: i32) -> i32 {
+    if label < 0 { return -1 }
+    let fd = s.fd
+    emit_op(mut s, OP_label)
+    emit_u32(mut s, label.to_u32())
+    let size = s.fds[fd].code.len().to_i32()
+    s.fds[fd].labels[label.to_u64()].pos = size
+    size - 4
+}
+/// Emits a jump to `label` (-1: a new one). Returns the label, or -1 in dead code.
+pub fn emit_goto(mut s: Parser, opcode: u8, label: i32) -> i32 {
+    if !js_is_live_code(s) { return -1 }
+    let l = if label < 0 { new_label(mut s) } else { label }
+    emit_op(mut s, opcode)
+    emit_u32(mut s, l.to_u32())
+    let fd = s.fd
+    s.fds[fd].labels[l.to_u64()].ref_count += 1
+    l
+}
+
+/// Adds a constant and returns its index.
+pub fn cpool_add(mut s: Parser, val: Val) -> i32 {
+    let fd = s.fd
+    s.fds[fd].cpool.push(val)
+    s.fds[fd].cpool.len().to_i32() - 1
+}
+pub fn emit_push_const(mut cx: Rt, mut s: Parser, val: Val, as_atom: bool) {
+    if val.is_str() && as_atom {
+        let atom = cx.atom_of(val)
+        if !atom_is_int(atom) {
+            emit_op(mut s, OP_push_atom_value)
+            emit_u32(mut s, atom)
+            return
+        }
+    }
+    let idx = cpool_add(mut s, val)
+    emit_op(mut s, OP_push_const)
+    emit_u32(mut s, idx.to_u32())
+}

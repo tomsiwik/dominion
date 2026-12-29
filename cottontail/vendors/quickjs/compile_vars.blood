@@ -1,0 +1,1086 @@
+namespace quickjs
+
+
+@inline(always)
+fn bc_u16(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) }
+@inline(always)
+fn bc_u32(b: Vec<u8>, at: u64) -> u32 { bc_u16(b, at) | (bc_u16(b, at + 2) << 16) }
+@inline(always)
+fn put_op_u16(mut bc: Vec<u8>, op: u8, x: i32) {
+    bc.push(op)
+    bc.push_u16_le(x.to_u16())
+}
+@inline(always)
+fn put_op_u32(mut bc: Vec<u8>, op: u8, x: u32) {
+    bc.push(op)
+    bc.push_u32_le(x)
+}
+fn put_throw_error(mut bc: Vec<u8>, atom: u32, kind: u8) {
+    put_op_u32(mut bc, OP_throw_error, atom)
+    bc.push(kind)
+}
+
+/// Adds a closure variable to function `fd` and returns its index.
+pub fn add_closure_var(mut cx: Rt, mut s: Parser, fd: u64, closure_type: u8, var_idx: i32, var_name: u32, is_const: bool, is_lexical: bool, var_kind: u8) -> i32 needs { Host } fails { Throw } {
+    // the closure variable indexes are stored on 16 bits
+    if s.fds[fd].closure.len() >= JS_MAX_LOCAL_VARS { fail cx.syntax_error("too many closure variables") }
+    s.fds[fd].closure.push(ClosureVar { ctype: closure_type, is_const, is_lexical, kind: var_kind, idx: var_idx.to_u16(), name: var_name })
+    (s.fds[fd].closure.len() - 1).to_i32()
+}
+
+/// The index of the closure variable `var_name` of function `fd`, or -1.
+pub fn find_closure_var(s: Parser, fd: u64, var_name: u32) -> i32 {
+    for i in 0..s.fds[fd].closure.len() {
+        if s.fds[fd].closure[i].name == var_name { return i.to_i32() }
+    }
+    -1
+}
+
+/// The index of a closure variable of `fd` that refers to a variable of its ancestor `pfd`.
+/// Every function between them gets one too.
+fn get_closure_var(mut cx: Rt, mut s: Parser, fd: u64, pfd: u64, closure_type: u8, var_idx: i32, var_name: u32, is_const: bool, is_lexical: bool, var_kind: u8) -> i32 needs { Host } fails { Throw } {
+    let ctype = closure_type
+    let idx = var_idx
+    let parent = s.fds[fd].parent.to_u64()
+    if parent != pfd {
+        idx = get_closure_var(mut cx, mut s, parent, pfd, closure_type, var_idx, var_name, is_const, is_lexical, var_kind)?
+        if ctype != CV_GLOBAL_REF { ctype = CV_REF }
+    }
+    for i in 0..s.fds[fd].closure.len() {
+        let cv = s.fds[fd].closure[i]
+        if cv.idx.to_i32() == idx && cv.ctype == ctype { return i.to_i32() }
+    }
+    add_closure_var(mut cx, mut s, fd, ctype, idx, var_name, is_const, is_lexical, var_kind)?
+}
+
+fn get_with_scope_opcode(op: u8) -> u8 {
+    if op == OP_scope_get_var_undef { OP_with_get_var } else { OP_with_get_var + (op - OP_scope_get_var) }
+}
+
+/// `pos` is where the label of a `scope_make_ref` points.
+fn can_opt_put_ref_value(bc_buf: Vec<u8>, pos: i32) -> bool {
+    let opcode = bc_buf[pos.to_u64()]
+    bc_buf[(pos + 1).to_u64()] == OP_put_ref_value && (opcode == OP_insert3 || opcode == OP_perm4 || opcode == OP_nop || opcode == OP_rot3l)
+}
+
+/// Replaces the get and put through a reference by plain variable accesses. `label_pos`: see
+/// `can_opt_put_ref_value`. The new `pos_next`.
+fn optimize_scope_make_ref(mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label_pos: i32, pos_next: u64, get_op: u8, var_idx: i32) -> u64 {
+    let next = pos_next
+    if bc_buf[next] == OP_get_ref_value {
+        put_op_u16(mut bc, get_op, var_idx)
+        next += 1
+    }
+    // the OP_label makes room for the replacement; the label has no other reference
+    let at = label_pos.to_u64()
+    let pos = at - 5
+    assert bc_buf[pos] == OP_label
+    let end_pos = at + 2
+    if bc_buf[at] == OP_insert3 {
+        bc_buf[pos] = OP_dup
+        pos += 1
+    }
+    bc_buf[pos] = get_op + 1
+    bc_buf.put_u16_le(pos + 1, var_idx.to_u16())
+    pos += 3
+    while pos < end_pos {
+        bc_buf[pos] = OP_nop
+        pos += 1
+    }
+    next
+}
+
+fn add_var_this(mut cx: Rt, mut s: Parser, fd: u64) -> i32 needs { Host } fails { Throw } {
+    let idx = add_var(mut cx, mut s, fd, A_this)?
+    // triggers the 'uninitialized' checks in a derived class constructor
+    if s.fds[fd].is_derived_class_constructor { s.fds[fd].vars[idx.to_u64()].is_lexical = true }
+    idx
+}
+
+/// The variable of a pseudo variable, added when needed, or -1.
+fn resolve_pseudo_var(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32) -> i32 needs { Host } fails { Throw } {
+    if !s.fds[fd].has_this_binding { return -1 }
+    match var_name {
+        A_home_object => {
+            if s.fds[fd].home_object_var_idx < 0 {
+                let i = add_var(mut cx, mut s, fd, var_name)?
+                s.fds[fd].home_object_var_idx = i
+            }
+            s.fds[fd].home_object_var_idx
+        },
+        A_this_active_func => {
+            if s.fds[fd].this_active_func_var_idx < 0 {
+                let i = add_var(mut cx, mut s, fd, var_name)?
+                s.fds[fd].this_active_func_var_idx = i
+            }
+            s.fds[fd].this_active_func_var_idx
+        },
+        A_new_target => {
+            if s.fds[fd].new_target_var_idx < 0 {
+                let i = add_var(mut cx, mut s, fd, var_name)?
+                s.fds[fd].new_target_var_idx = i
+            }
+            s.fds[fd].new_target_var_idx
+        },
+        A_this => {
+            if s.fds[fd].this_var_idx < 0 {
+                let i = add_var_this(mut cx, mut s, fd)?
+                s.fds[fd].this_var_idx = i
+            }
+            s.fds[fd].this_var_idx
+        },
+        _ => -1,
+    }
+}
+
+/// Tests if `var_name` is in the variable object on the stack. If so, handles it and jumps to
+/// `label_done`, which is created when it is -1.
+fn var_object_test(mut s: Parser, fd: u64, var_name: u32, op: u8, mut bc: Vec<u8>, mut label_done: i32, is_with: bool) {
+    put_op_u32(mut bc, get_with_scope_opcode(op), var_name)
+    if label_done < 0 { label_done = new_label_fd(mut s, fd) }
+    bc.push_u32_le(label_done.to_u32())
+    bc.push(if is_with { 1 } else { 0 })
+    let _ = update_label(mut s, fd, label_done, 1)
+}
+
+/// Captured variables live in a `VarRef` for the whole call: see docs/DESIGN.md.
+@inline(always)
+fn capture_var(mut s: Parser, fd: u64, idx: i32) { s.fds[fd].vars[idx.to_u64()].is_captured = true }
+@inline(always)
+fn capture_arg(mut s: Parser, fd: u64, idx: i32) { s.fds[fd].args[idx.to_u64()].is_captured = true }
+
+/// Emits the access `op` to a variable. `label`: of a `scope_make_ref`, else -1. The position of
+/// the next opcode.
+fn resolve_scope_var(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32, scope: i32, op: u8, mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label: i32, pos_next: u64) -> u64 needs { Host } fails { Throw } {
+    let label_done: i32 = -1
+    let next = resolve_scope_var1(mut cx, mut s, fd, var_name, scope, op, mut bc, mut bc_buf, label, pos_next, mut label_done)?
+    if label_done >= 0 {
+        put_op_u32(mut bc, OP_label, label_done.to_u32())
+        s.fds[fd].labels[label_done.to_u64()].pos2 = bc.len().to_i32()
+    }
+    next
+}
+
+fn resolve_scope_var1(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32, scope: i32, op: u8, mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label: i32, pos_next: u64, mut label_done: i32) -> u64 needs { Host } fails { Throw } {
+    let is_pseudo_var = var_name == A_home_object || var_name == A_this_active_func || var_name == A_new_target || var_name == A_this
+
+    // resolve local scoped variables
+    let var_idx: i32 = -1
+    let idx = s.fds[fd].scopes[scope.to_u64()].first
+    while idx >= 0 {
+        let vd = s.fds[fd].vars[idx.to_u64()]
+        if vd.name == var_name {
+            if (op == OP_scope_put_var || op == OP_scope_make_ref) && vd.is_const {
+                put_throw_error(mut bc, var_name, JS_THROW_VAR_RO)
+                return pos_next
+            }
+            var_idx = idx
+            break
+        } else if vd.name == A__with_ && !is_pseudo_var {
+            put_op_u16(mut bc, OP_get_loc, idx)
+            var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, true)
+        }
+        idx = vd.scope_next
+    }
+    let is_arg_scope = idx == ARG_SCOPE_END
+    if var_idx < 0 {
+        // argument scope: variables are not visible but pseudo variables are
+        if !is_arg_scope { var_idx = find_var(s, fd, var_name) }
+        if var_idx < 0 && is_pseudo_var { var_idx = resolve_pseudo_var(mut cx, mut s, fd, var_name)? }
+        if var_idx < 0 && var_name == A_arguments && s.fds[fd].has_arguments_binding {
+            var_idx = add_arguments_var(mut cx, mut s, fd)?
+        }
+        if var_idx < 0 && s.fds[fd].is_func_expr && var_name == s.fds[fd].func_name {
+            var_idx = add_func_var(mut cx, mut s, fd, var_name)?
+        }
+    }
+    if var_idx >= 0 { return resolve_local(mut cx, mut s, fd, var_name, op, mut bc, mut bc_buf, label, pos_next, label_done, var_idx)? }
+
+    // check eval object
+    if !is_arg_scope && s.fds[fd].var_object_idx >= 0 && !is_pseudo_var {
+        put_op_u16(mut bc, OP_get_loc, s.fds[fd].var_object_idx)
+        var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, false)
+    }
+    // check eval object in argument scope
+    if s.fds[fd].arg_var_object_idx >= 0 && !is_pseudo_var {
+        put_op_u16(mut bc, OP_get_loc, s.fds[fd].arg_var_object_idx)
+        var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, false)
+    }
+
+    // check parent scopes
+    let f = fd
+    while s.fds[f].parent >= 0 {
+        let level = s.fds[f].parent_scope_level
+        f = s.fds[f].parent.to_u64()
+        idx = s.fds[f].scopes[level.to_u64()].first
+        while idx >= 0 {
+            let vd = s.fds[f].vars[idx.to_u64()]
+            if vd.name == var_name {
+                if (op == OP_scope_put_var || op == OP_scope_make_ref) && vd.is_const {
+                    put_throw_error(mut bc, var_name, JS_THROW_VAR_RO)
+                    return pos_next
+                }
+                var_idx = idx
+                break
+            } else if vd.name == A__with_ && !is_pseudo_var {
+                capture_var(mut s, f, idx)
+                let i = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, idx, vd.name, false, false, VK_NORMAL)?
+                put_op_u16(mut bc, OP_get_var_ref, i)
+                var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, true)
+            }
+            idx = vd.scope_next
+        }
+        let arg_scope = idx == ARG_SCOPE_END
+        if var_idx >= 0 { break }
+        if !arg_scope {
+            var_idx = find_var(s, f, var_name)
+            if var_idx >= 0 { break }
+        }
+        if is_pseudo_var {
+            var_idx = resolve_pseudo_var(mut cx, mut s, f, var_name)?
+            if var_idx >= 0 { break }
+        }
+        if var_name == A_arguments && s.fds[f].has_arguments_binding {
+            var_idx = add_arguments_var(mut cx, mut s, f)?
+            break
+        }
+        if s.fds[f].is_func_expr && s.fds[f].func_name == var_name {
+            var_idx = add_func_var(mut cx, mut s, f, var_name)?
+            break
+        }
+        // check eval object
+        if !arg_scope && s.fds[f].var_object_idx >= 0 && !is_pseudo_var {
+            let vo = s.fds[f].var_object_idx
+            capture_var(mut s, f, vo)
+            let i = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, vo, s.fds[f].vars[vo.to_u64()].name, false, false, VK_NORMAL)?
+            put_op_u16(mut bc, OP_get_var_ref, i)
+            var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, false)
+        }
+        // check eval object in argument scope
+        if s.fds[f].arg_var_object_idx >= 0 && !is_pseudo_var {
+            let vo = s.fds[f].arg_var_object_idx
+            capture_var(mut s, f, vo)
+            let i = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, vo, s.fds[f].vars[vo.to_u64()].name, false, false, VK_NORMAL)?
+            put_op_u16(mut bc, OP_get_var_ref, i)
+            var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, false)
+        }
+        if s.fds[f].is_eval { break }
+    }
+
+    if var_idx < 0 && s.fds[f].is_eval {
+        // the direct eval scope is in the closure of the top level function
+        for i in 0..s.fds[f].closure.len() {
+            let cv = s.fds[f].closure[i]
+            let i1 = i.to_i32()
+            if var_name == cv.name {
+                let global = cv.ctype == CV_GLOBAL || cv.ctype == CV_GLOBAL_DECL || cv.ctype == CV_GLOBAL_REF
+                let k = i1
+                if f != fd { k = get_closure_var(mut cx, mut s, fd, f, if global { CV_GLOBAL_REF } else { CV_REF }, i1, cv.name, cv.is_const, cv.is_lexical, cv.kind)? }
+                if global { return resolve_global(mut s, fd, var_name, op, mut bc, mut bc_buf, label, pos_next, label_done, k) }
+                return resolve_closure(mut s, fd, var_name, op, mut bc, mut bc_buf, label, pos_next, label_done, k)
+            } else if (cv.name == A__var_ || cv.name == A__arg_var_ || cv.name == A__with_) && !is_pseudo_var {
+                let k = i1
+                if f != fd { k = get_closure_var(mut cx, mut s, fd, f, CV_REF, i1, cv.name, false, false, VK_NORMAL)? }
+                put_op_u16(mut bc, OP_get_var_ref, k)
+                var_object_test(mut s, fd, var_name, op, mut bc, mut label_done, cv.name == A__with_)
+            }
+        }
+        // not found: add a closure for a global variable access
+        let i1 = add_closure_var(mut cx, mut s, f, CV_GLOBAL, 0, var_name, false, false, VK_NORMAL)?
+        let k = i1
+        if f != fd { k = get_closure_var(mut cx, mut s, fd, f, CV_GLOBAL_REF, i1, var_name, false, false, VK_NORMAL)? }
+        return resolve_global(mut s, fd, var_name, op, mut bc, mut bc_buf, label, pos_next, label_done, k)
+    }
+    // find the corresponding closure variable
+    let k: i32 = 0
+    if (var_idx & ARGUMENT_VAR_OFFSET) != 0 {
+        let a = var_idx - ARGUMENT_VAR_OFFSET
+        capture_arg(mut s, f, a)
+        k = get_closure_var(mut cx, mut s, fd, f, CV_ARG, a, var_name, false, false, VK_NORMAL)?
+    } else {
+        capture_var(mut s, f, var_idx)
+        let vd = s.fds[f].vars[var_idx.to_u64()]
+        k = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, var_idx, var_name, vd.is_const, vd.is_lexical, vd.kind)?
+    }
+    resolve_closure(mut s, fd, var_name, op, mut bc, mut bc_buf, label, pos_next, label_done, k)
+}
+
+/// Access to local variable or argument `idx` of `fd`.
+fn resolve_local(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32, op: u8, mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label: i32, pos_next: u64, label_done: i32, idx: i32) -> u64 needs { Host } fails { Throw } {
+    let is_arg = (idx & ARGUMENT_VAR_OFFSET) != 0
+    let var_idx = if is_arg { idx - ARGUMENT_VAR_OFFSET } else { idx }
+    let vd = if is_arg { s.fds[fd].args[var_idx.to_u64()] } else { s.fds[fd].vars[var_idx.to_u64()] }
+    if (op == OP_scope_put_var || op == OP_scope_make_ref) && !is_arg && vd.is_const {
+        // only happens when assigning a function expression name in strict mode
+        put_throw_error(mut bc, var_name, JS_THROW_VAR_RO)
+        return pos_next
+    }
+    if op == OP_scope_make_ref {
+        if !is_arg && vd.kind == VK_FUNCTION_NAME {
+            // a dummy object reference for the func_var
+            bc.push(OP_object)
+            put_op_u16(mut bc, OP_get_loc, var_idx)
+            put_op_u32(mut bc, OP_define_field, var_name)
+            put_op_u32(mut bc, OP_push_atom_value, var_name)
+            return pos_next
+        }
+        let label_pos = s.fds[fd].labels[label.to_u64()].pos
+        if label_done == -1 && can_opt_put_ref_value(bc_buf, label_pos) {
+            let get_op = if is_arg { OP_get_arg } else if vd.is_lexical { OP_get_loc_check } else { OP_get_loc }
+            return optimize_scope_make_ref(mut bc, mut bc_buf, label_pos, pos_next, get_op, var_idx)
+        }
+        // a dummy object with a named slot that is a reference to the local variable
+        if is_arg {
+            capture_arg(mut s, fd, var_idx)
+            put_op_u32(mut bc, OP_make_arg_ref, var_name)
+        } else {
+            capture_var(mut s, fd, var_idx)
+            put_op_u32(mut bc, OP_make_loc_ref, var_name)
+        }
+        bc.push_u16_le(var_idx.to_u16())
+        return pos_next
+    }
+    if op == OP_scope_delete_var {
+        bc.push(OP_push_false)
+        return pos_next
+    }
+    if op == OP_scope_put_var && !is_arg && vd.kind == VK_FUNCTION_NAME {
+        // in non strict mode, modifying the function name is ignored
+        bc.push(OP_drop)
+        return pos_next
+    }
+    if op == OP_scope_get_ref { bc.push(OP_undefined) }
+    let is_put = op == OP_scope_put_var || op == OP_scope_put_var_init
+    let o = if is_arg {
+        if is_put { OP_put_arg } else { OP_get_arg }
+    } else if is_put {
+        if !vd.is_lexical {
+            OP_put_loc
+        } else if op == OP_scope_put_var_init {
+            // 'this' can only be initialized once
+            if var_name == A_this { OP_put_loc_check_init } else { OP_put_loc }
+        } else {
+            OP_put_loc_check
+        }
+    } else if !vd.is_lexical {
+        OP_get_loc
+    } else if op == OP_scope_get_var_checkthis {
+        // only used for 'this' return in derived class constructors
+        OP_get_loc_checkthis
+    } else {
+        OP_get_loc_check
+    }
+    put_op_u16(mut bc, o, var_idx)
+    pos_next
+}
+
+/// Access to a global variable through closure variable `idx` of `fd`.
+fn resolve_global(mut s: Parser, fd: u64, var_name: u32, op: u8, mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label: i32, pos_next: u64, label_done: i32, idx: i32) -> u64 {
+    if op == OP_scope_make_ref {
+        let label_pos = s.fds[fd].labels[label.to_u64()].pos
+        if label_done == -1 && can_opt_put_ref_value(bc_buf, label_pos) {
+            return optimize_scope_make_ref(mut bc, mut bc_buf, label_pos, pos_next, OP_get_var, idx)
+        }
+        put_op_u32(mut bc, OP_make_var_ref, var_name)
+    } else if op == OP_scope_get_ref {
+        bc.push(OP_undefined)
+        put_op_u16(mut bc, OP_get_var, idx)
+    } else if op == OP_scope_put_var_init {
+        put_op_u16(mut bc, OP_put_var_init, idx)
+    } else if op == OP_scope_delete_var {
+        put_op_u32(mut bc, OP_delete_var, var_name)
+    } else if op == OP_scope_get_var_undef || op == OP_scope_get_var || op == OP_scope_put_var {
+        put_op_u16(mut bc, OP_get_var_undef + (op - OP_scope_get_var_undef), idx)
+    }
+    pos_next
+}
+
+/// Access to closure variable `idx` of `fd`.
+fn resolve_closure(mut s: Parser, fd: u64, var_name: u32, op: u8, mut bc: Vec<u8>, mut bc_buf: Vec<u8>, label: i32, pos_next: u64, label_done: i32, idx: i32) -> u64 {
+    let cv = s.fds[fd].closure[idx.to_u64()]
+    if (op == OP_scope_put_var || op == OP_scope_make_ref) && cv.is_const {
+        put_throw_error(mut bc, var_name, JS_THROW_VAR_RO)
+        return pos_next
+    }
+    if op == OP_scope_make_ref {
+        if cv.kind == VK_FUNCTION_NAME {
+            // a dummy object reference for the func_var
+            bc.push(OP_object)
+            put_op_u16(mut bc, OP_get_var_ref, idx)
+            put_op_u32(mut bc, OP_define_field, var_name)
+            put_op_u32(mut bc, OP_push_atom_value, var_name)
+            return pos_next
+        }
+        let label_pos = s.fds[fd].labels[label.to_u64()].pos
+        if label_done == -1 && can_opt_put_ref_value(bc_buf, label_pos) {
+            return optimize_scope_make_ref(mut bc, mut bc_buf, label_pos, pos_next, if cv.is_lexical { OP_get_var_ref_check } else { OP_get_var_ref }, idx)
+        }
+        // a dummy object with a named slot that is a reference to the closure variable
+        put_op_u32(mut bc, OP_make_var_ref_ref, var_name)
+        bc.push_u16_le(idx.to_u16())
+        return pos_next
+    }
+    if op == OP_scope_delete_var {
+        bc.push(OP_push_false)
+        return pos_next
+    }
+    if op == OP_scope_get_var_checkthis { return pos_next }
+    if op == OP_scope_put_var && cv.kind == VK_FUNCTION_NAME {
+        // in non strict mode, modifying the function name is ignored
+        bc.push(OP_drop)
+        return pos_next
+    }
+    if op == OP_scope_get_ref { bc.push(OP_undefined) }
+    let o = if op == OP_scope_put_var || op == OP_scope_put_var_init {
+        if !cv.is_lexical {
+            OP_put_var_ref
+        } else if op == OP_scope_put_var_init {
+            // 'this' can only be initialized once
+            if var_name == A_this { OP_put_var_ref_check_init } else { OP_put_var_ref }
+        } else {
+            OP_put_var_ref_check
+        }
+    } else if cv.is_lexical {
+        OP_get_var_ref_check
+    } else {
+        OP_get_var_ref
+    }
+    put_op_u16(mut bc, o, idx)
+    pos_next
+}
+
+/// Searches all the scopes from `scope_level` up; -1 when not found.
+fn find_private_class_field_all(s: Parser, fd: u64, name: u32, scope_level: i32) -> i32 {
+    let idx = s.fds[fd].scopes[scope_level.to_u64()].first
+    while idx >= 0 {
+        if s.fds[fd].vars[idx.to_u64()].name == name { return idx }
+        idx = s.fds[fd].vars[idx.to_u64()].scope_next
+    }
+    -1
+}
+
+fn get_loc_or_ref(mut bc: Vec<u8>, is_ref: bool, idx: i32) {
+    // if the field is not initialized, the error is caught when accessing it
+    put_op_u16(mut bc, if is_ref { OP_get_var_ref } else { OP_get_loc }, idx)
+}
+
+/// (index, is a closure variable, `VK_*`)
+fn resolve_scope_private_field1(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32, scope: i32) -> (i32, bool, u8) needs { Host } fails { Throw } {
+    let f = fd
+    let scope_level = scope
+    let is_ref = false
+    while true {
+        let idx = find_private_class_field_all(s, f, var_name, scope_level)
+        if idx >= 0 {
+            let var_kind = s.fds[f].vars[idx.to_u64()].kind
+            if is_ref {
+                capture_var(mut s, f, idx)
+                idx = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, idx, var_name, true, true, VK_NORMAL)?
+            }
+            return (idx, is_ref, var_kind)
+        }
+        scope_level = s.fds[f].parent_scope_level
+        if s.fds[f].parent < 0 { break }
+        f = s.fds[f].parent.to_u64()
+        is_ref = true
+    }
+    if s.fds[f].is_eval {
+        // closure of the eval function (top level)
+        for i in 0..s.fds[f].closure.len() {
+            let cv = s.fds[f].closure[i]
+            if cv.name == var_name {
+                let idx = i.to_i32()
+                if f != fd { idx = get_closure_var(mut cx, mut s, fd, f, CV_REF, idx, cv.name, cv.is_const, cv.is_lexical, cv.kind)? }
+                return (idx, true, cv.kind)
+            }
+        }
+    }
+    let name = cx.atom_text(var_name)
+    fail cx.syntax_error("undefined private field '$name'")
+}
+
+fn resolve_scope_private_field(mut cx: Rt, mut s: Parser, fd: u64, var_name: u32, scope_level: i32, op: u8, mut bc: Vec<u8>) needs { Host } fails { Throw } {
+    let (idx, is_ref, var_kind) = resolve_scope_private_field1(mut cx, mut s, fd, var_name, scope_level)?
+    if op == OP_scope_in_private_field {
+        get_loc_or_ref(mut bc, is_ref, idx)
+        bc.push(OP_private_in)
+        return
+    }
+    if op == OP_scope_put_private_field {
+        match var_kind {
+            VK_PRIVATE_FIELD => {
+                get_loc_or_ref(mut bc, is_ref, idx)
+                bc.push(OP_put_private_field)
+            },
+            VK_PRIVATE_METHOD | VK_PRIVATE_GETTER => { put_throw_error(mut bc, var_name, JS_THROW_VAR_RO) },
+            VK_PRIVATE_SETTER | VK_PRIVATE_GETTER_SETTER => {
+                let setter_name = get_private_setter_name(mut cx, var_name)
+                let r = resolve_scope_private_field1(mut cx, mut s, fd, setter_name, scope_level)?
+                get_loc_or_ref(mut bc, r.1, r.0)
+                bc.push(OP_swap)
+                // obj func value
+                bc.push(OP_rot3r)
+                // value obj func
+                bc.push(OP_check_brand)
+                bc.push(OP_rot3l)
+                // obj func value
+                put_op_u16(mut bc, OP_call_method, 1)
+                bc.push(OP_drop)
+            },
+            _ => { fail cx.internal_error("bad private field kind") },
+        }
+        return
+    }
+    match var_kind {
+        VK_PRIVATE_FIELD => {
+            if op == OP_scope_get_private_field2 { bc.push(OP_dup) }
+            get_loc_or_ref(mut bc, is_ref, idx)
+            bc.push(OP_get_private_field)
+        },
+        VK_PRIVATE_METHOD => {
+            get_loc_or_ref(mut bc, is_ref, idx)
+            bc.push(OP_check_brand)
+            if op != OP_scope_get_private_field2 { bc.push(OP_nip) }
+        },
+        VK_PRIVATE_GETTER | VK_PRIVATE_GETTER_SETTER => {
+            if op == OP_scope_get_private_field2 { bc.push(OP_dup) }
+            get_loc_or_ref(mut bc, is_ref, idx)
+            bc.push(OP_check_brand)
+            put_op_u16(mut bc, OP_call_method, 0)
+        },
+        VK_PRIVATE_SETTER => { put_throw_error(mut bc, var_name, JS_THROW_VAR_RO) },
+        _ => { fail cx.internal_error("bad private field kind") },
+    }
+}
+
+fn mark_eval_captured_variables(mut s: Parser, fd: u64, scope_level: i32) {
+    let idx = s.fds[fd].scopes[scope_level.to_u64()].first
+    while idx >= 0 {
+        capture_var(mut s, fd, idx)
+        idx = s.fds[fd].vars[idx.to_u64()].scope_next
+    }
+}
+
+fn is_var_in_arg_scope(var_name: u32, var_kind: u8) -> bool {
+    var_name == A_home_object || var_name == A_this_active_func || var_name == A_new_target || var_name == A_this || var_name == A__arg_var_ || var_kind == VK_FUNCTION_NAME
+}
+
+/// The pseudo variables that a direct eval in `fd` can use.
+fn add_eval_this_vars(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    let _ = resolve_pseudo_var(mut cx, mut s, fd, A_this)?
+    let _ = resolve_pseudo_var(mut cx, mut s, fd, A_new_target)?
+    if s.fds[fd].is_derived_class_constructor { let _ = resolve_pseudo_var(mut cx, mut s, fd, A_this_active_func)? }
+    if s.fds[fd].has_home_object { let _ = resolve_pseudo_var(mut cx, mut s, fd, A_home_object)? }
+}
+
+/// `fd` contains a direct eval: it can use all the variables of the enclosing functions, so they
+/// are all put in the closure, ordered by scope. No closure variable may exist before.
+fn add_eval_variables(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    // in non strict mode, variables are created in the caller's environment object
+    if !s.fds[fd].is_eval && !s.fds[fd].strict {
+        let i = add_var(mut cx, mut s, fd, A__var_)?
+        s.fds[fd].var_object_idx = i
+        if s.fds[fd].has_parameter_expressions {
+            // an additional variable object is needed for the argument scope
+            let k = add_var(mut cx, mut s, fd, A__arg_var_)?
+            s.fds[fd].arg_var_object_idx = k
+        }
+    }
+
+    // eval can potentially use 'arguments' so we must define it
+    let has_this_binding = s.fds[fd].has_this_binding
+    if has_this_binding { add_eval_this_vars(mut cx, mut s, fd)? }
+    let has_arguments_binding = s.fds[fd].has_arguments_binding
+    if has_arguments_binding {
+        let _ = add_arguments_var(mut cx, mut s, fd)?
+        // also add an arguments binding in the argument scope to raise an error if a direct eval
+        // in the argument scope tries to redefine it
+        if s.fds[fd].has_parameter_expressions && !s.fds[fd].strict { add_arguments_arg(mut cx, mut s, fd)? }
+    }
+    if s.fds[fd].is_func_expr && s.fds[fd].func_name != A_NULL {
+        let _ = add_func_var(mut cx, mut s, fd, s.fds[fd].func_name)?
+    }
+    for i in 0..s.fds[fd].args.len() { capture_arg(mut s, fd, i.to_i32()) }
+    for i in 0..s.fds[fd].vars.len() {
+        let vd = s.fds[fd].vars[i]
+        // do not close top level last result
+        if vd.scope_level == 0 && vd.name != A__ret_ && vd.name != A_NULL { capture_var(mut s, fd, i.to_i32()) }
+    }
+    assert s.fds[fd].is_eval || s.fds[fd].closure.len() == 0
+
+    let f = fd
+    while s.fds[f].parent >= 0 {
+        let scope_level = s.fds[f].parent_scope_level
+        f = s.fds[f].parent.to_u64()
+        // add 'this' if it was not previously added
+        if !has_this_binding && s.fds[f].has_this_binding {
+            add_eval_this_vars(mut cx, mut s, f)?
+            has_this_binding = true
+        }
+        // add 'arguments' if it was not previously added
+        if !has_arguments_binding && s.fds[f].has_arguments_binding {
+            let _ = add_arguments_var(mut cx, mut s, f)?
+            has_arguments_binding = true
+        }
+        // add function name
+        if s.fds[f].is_func_expr && s.fds[f].func_name != A_NULL {
+            let _ = add_func_var(mut cx, mut s, f, s.fds[f].func_name)?
+        }
+        // add lexical variables
+        let scope_idx = s.fds[f].scopes[scope_level.to_u64()].first
+        while scope_idx >= 0 {
+            capture_var(mut s, f, scope_idx)
+            let vd = s.fds[f].vars[scope_idx.to_u64()]
+            let _ = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, scope_idx, vd.name, vd.is_const, vd.is_lexical, vd.kind)?
+            scope_idx = vd.scope_next
+        }
+        if scope_idx != ARG_SCOPE_END {
+            // add unscoped variables
+            for i in 0..s.fds[f].args.len() {
+                let vd = s.fds[f].args[i]
+                if vd.name != A_NULL {
+                    capture_arg(mut s, f, i.to_i32())
+                    let _ = get_closure_var(mut cx, mut s, fd, f, CV_ARG, i.to_i32(), vd.name, false, vd.is_lexical, VK_NORMAL)?
+                }
+            }
+            for i in 0..s.fds[f].vars.len() {
+                let vd = s.fds[f].vars[i]
+                // do not close top level last result
+                if vd.scope_level == 0 && vd.name != A__ret_ && vd.name != A_NULL {
+                    capture_var(mut s, f, i.to_i32())
+                    let _ = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, i.to_i32(), vd.name, false, vd.is_lexical, VK_NORMAL)?
+                }
+            }
+        } else {
+            for i in 0..s.fds[f].vars.len() {
+                let vd = s.fds[f].vars[i]
+                if vd.scope_level == 0 && is_var_in_arg_scope(vd.name, vd.kind) {
+                    capture_var(mut s, f, i.to_i32())
+                    let _ = get_closure_var(mut cx, mut s, fd, f, CV_LOCAL, i.to_i32(), vd.name, false, vd.is_lexical, VK_NORMAL)?
+                }
+            }
+        }
+        if s.fds[f].is_eval {
+            // add direct eval variables (this is the top level). Global variables are left out but
+            // module definitions are kept.
+            for i in 0..s.fds[f].closure.len() {
+                let cv = s.fds[f].closure[i]
+                if cv.ctype != CV_GLOBAL_REF && cv.ctype != CV_GLOBAL_DECL && cv.ctype != CV_GLOBAL {
+                    let _ = get_closure_var(mut cx, mut s, fd, f, CV_REF, i.to_i32(), cv.name, cv.is_const, cv.is_lexical, cv.kind)?
+                }
+            }
+        }
+    }
+}
+
+fn closure_from_var(vd: VarDef, var_idx: u64) -> ClosureVar {
+    ClosureVar { ctype: CV_LOCAL, is_const: vd.is_const, is_lexical: vd.is_lexical, kind: vd.kind, idx: var_idx.to_u16(), name: vd.name }
+}
+
+/// For direct eval: makes the variables of the calling function `b` (index in `Rt.funcs`) that are
+/// visible at `scope_idx` closure variables of `fd`.
+pub fn add_closure_variables(mut cx: Rt, mut s: Parser, fd: u64, b: u32, scope_idx: i32) needs { Host } fails { Throw } {
+    let argc = cx.funcs[b].arg_count.to_u64()
+    let varc = cx.funcs[b].var_count.to_u64()
+    s.fds[fd].closure.clear()
+    // lexical variables in scope at the point of evaluation
+    let i = scope_idx
+    while i >= 0 {
+        let vd = cx.funcs[b].vardefs[argc + i.to_u64()]
+        if vd.has_scope { s.fds[fd].closure.push(closure_from_var(vd, i.to_u64())) }
+        i = vd.scope_next
+    }
+    if i != ARG_SCOPE_END {
+        for k in 0..argc { s.fds[fd].closure.push(ClosureVar { ctype: CV_ARG, idx: k.to_u16(), name: cx.funcs[b].vardefs[k].name }) }
+        // local non lexical variables
+        for k in 0..varc {
+            let vd = cx.funcs[b].vardefs[argc + k]
+            if !vd.has_scope && vd.name != A__ret_ { s.fds[fd].closure.push(closure_from_var(vd, k)) }
+        }
+    } else {
+        // only pseudo variables
+        for k in 0..varc {
+            let vd = cx.funcs[b].vardefs[argc + k]
+            if !vd.has_scope && is_var_in_arg_scope(vd.name, vd.kind) { s.fds[fd].closure.push(closure_from_var(vd, k)) }
+        }
+    }
+    for k in 0..cx.funcs[b].closure.len() {
+        let cv = cx.funcs[b].closure[k]
+        // not necessary to add global variables
+        if cv.ctype == CV_GLOBAL_REF || cv.ctype == CV_GLOBAL_DECL || cv.ctype == CV_GLOBAL { continue }
+        s.fds[fd].closure.push(ClosureVar { ctype: CV_REF, idx: k.to_u16(), ..cv })
+    }
+    if s.fds[fd].closure.len() > JS_MAX_LOCAL_VARS {
+        fail cx.syntax_error("too many closure variables used (only ${JS_MAX_LOCAL_VARS - 1} allowed)")
+    }
+}
+
+/// State of `code_match`: what the matched pattern held.
+@derive(Copy)
+struct CodeContext {
+    /// Position past the matched code.
+    pos: u64 = 0
+    /// Last OP_line_num parameter in the matched code, or -1.
+    line_num: i32 = -1
+    /// Which opcode matched an alternative.
+    op: u8 = 0
+    idx: i32 = 0
+    label: i32 = 0
+    val: i32 = 0
+    atom: u32 = 0
+}
+/// Pattern operand: any index; it is stored in `CodeContext.idx`.
+const ANY: u32 = 0xffff_ffff
+/// Pattern elements: one opcode, or one of several.
+@inline(always)
+fn m1(a: u8) -> u32 { a.to_u32() }
+@inline(always)
+fn m2(a: u8, b: u8) -> u32 { a.to_u32() | (b.to_u32() << 8) }
+@inline(always)
+fn m3(a: u8, b: u8, c: u8) -> u32 { m2(a, b) | (c.to_u32() << 16) }
+@inline(always)
+fn m4(a: u8, b: u8, c: u8, d: u8) -> u32 { m3(a, b, c) | (d.to_u32() << 24) }
+
+/// Matches the code at `from` with a pattern: opcodes, each followed by its operand when that is
+/// a variable index or a count. OP_line_num is skipped. Phase 1 and 2 bytecode.
+fn code_match(mut c: CodeContext, tab: Vec<u8>, from: u64, pat: [u32]) -> bool {
+    let len = tab.len()
+    let pos = from
+    let line_num: i32 = -1
+    let i: u64 = 0
+    while i < pat.len() {
+        let want = pat[i]
+        i += 1
+        let op: u8 = 0
+        let next: u64 = 0
+        while true {
+            if pos >= len { return false }
+            op = tab[pos]
+            next = pos + TOPI_SIZE[op].to_u64()
+            if next > len { return false }
+            if op != OP_line_num { break }
+            line_num = bc_u32(tab, pos + 1).to_i32()
+            pos = next
+        }
+        let o = op.to_u32()
+        if o != want {
+            if want < 256 || op == 0 { return false }
+            if o != (want & 255) && o != ((want >> 8) & 255) && o != ((want >> 16) & 255) && o != (want >> 24) { return false }
+            c.op = op
+        }
+        pos += 1
+        match TOPI_FMT[op] {
+            FMT_loc8 | FMT_u8 | FMT_u16 | FMT_npop | FMT_loc | FMT_arg | FMT_var_ref => {
+                let f = TOPI_FMT[op]
+                let idx = if f == FMT_loc8 || f == FMT_u8 { tab[pos].to_u32() } else { bc_u16(tab, pos) }
+                let arg = pat[i]
+                i += 1
+                if arg == ANY {
+                    c.idx = idx.to_i32()
+                } else if arg != idx {
+                    return false
+                }
+            },
+            FMT_i32 | FMT_u32 | FMT_label | FMT_const => { c.label = bc_u32(tab, pos).to_i32() },
+            FMT_atom => { c.atom = bc_u32(tab, pos) },
+            FMT_atom_u8 => {
+                c.atom = bc_u32(tab, pos)
+                c.val = tab[pos + 4].to_i32()
+            },
+            FMT_atom_u16 => {
+                c.atom = bc_u32(tab, pos)
+                c.val = bc_u16(tab, pos + 4).to_i32()
+            },
+            FMT_atom_label_u8 => {
+                c.atom = bc_u32(tab, pos)
+                c.label = bc_u32(tab, pos + 4).to_i32()
+                c.val = tab[pos + 8].to_i32()
+            },
+            _ => {},
+        }
+        pos = next
+    }
+    c.pos = pos
+    c.line_num = line_num
+    true
+}
+
+fn instantiate_hoisted_definitions(mut cx: Rt, mut s: Parser, fd: u64, mut bc: Vec<u8>) {
+    // the hoisted functions in arguments and local variables
+    for i in 0..s.fds[fd].args.len() {
+        let vd = s.fds[fd].args[i]
+        if vd.func_pool_idx >= 0 {
+            put_op_u32(mut bc, OP_fclosure, vd.func_pool_idx.to_u32())
+            put_op_u16(mut bc, OP_put_arg, i.to_i32())
+        }
+    }
+    for i in 0..s.fds[fd].vars.len() {
+        let vd = s.fds[fd].vars[i]
+        if vd.scope_level == 0 && vd.func_pool_idx >= 0 {
+            put_op_u32(mut bc, OP_fclosure, vd.func_pool_idx.to_u32())
+            put_op_u16(mut bc, OP_put_loc, i.to_i32())
+        }
+    }
+
+    // the module global variables must be initialized before evaluating the module so that the
+    // exported functions are visible if there are cyclic module references
+    let label_next: i32 = -1
+    if s.fds[fd].module != 0 {
+        label_next = new_label_fd(mut s, fd)
+        // if 'this' is true, initialize the global variables and return
+        bc.push(OP_push_this)
+        put_op_u32(mut bc, OP_if_false, label_next.to_u32())
+        let _ = update_label(mut s, fd, label_next, 1)
+    }
+
+    // the global variables (only when is_global_var)
+    for i in 0..s.fds[fd].global_vars.len() {
+        let hf = s.fds[fd].global_vars[i]
+        let has_var_obj = false
+        let force_init = hf.force_init
+        // this is an eval, so the closure contains all the enclosing variables. If the outer
+        // function has a variable environment, create a property for the variable there.
+        let idx: u64 = 0
+        while true {
+            let name = s.fds[fd].closure[idx].name
+            if name == hf.name {
+                force_init = false
+                break
+            }
+            if name == A__var_ || name == A__arg_var_ {
+                put_op_u16(mut bc, OP_get_var_ref, idx.to_i32())
+                has_var_obj = true
+                force_init = true
+                break
+            }
+            idx += 1
+        }
+        if hf.cpool_idx >= 0 || force_init {
+            if hf.cpool_idx >= 0 {
+                put_op_u32(mut bc, OP_fclosure, hf.cpool_idx.to_u32())
+                // default export function name
+                if hf.name == A__default_ { put_op_u32(mut bc, OP_set_name, A_default) }
+            } else {
+                bc.push(OP_undefined)
+            }
+            if !has_var_obj {
+                put_op_u16(mut bc, OP_put_var_ref, idx.to_i32())
+            } else {
+                put_op_u32(mut bc, OP_define_field, hf.name)
+                bc.push(OP_drop)
+            }
+        }
+    }
+
+    if s.fds[fd].module != 0 {
+        bc.push(OP_return_undef)
+        put_op_u32(mut bc, OP_label, label_next.to_u32())
+        s.fds[fd].labels[label_next.to_u64()].pos2 = bc.len().to_i32()
+    }
+    s.fds[fd].global_vars.clear()
+}
+
+/// The position after the unreachable code at `from`. `line` becomes the last OP_line_num there.
+fn skip_dead_code(mut s: Parser, fd: u64, bc_buf: Vec<u8>, from: u64, mut line: i32) -> u64 {
+    let pos = from
+    while pos < bc_buf.len() {
+        let op = bc_buf[pos]
+        if op == OP_line_num {
+            line = bc_u32(bc_buf, pos + 1).to_i32()
+        } else if op == OP_label {
+            let label = bc_u32(bc_buf, pos + 1).to_i32()
+            if update_label(mut s, fd, label, 0) > 0 { break }
+            assert s.fds[fd].labels[label.to_u64()].relocs.len() == 0
+        } else {
+            match TOPI_FMT[op] {
+                FMT_label => { let _ = update_label(mut s, fd, bc_u32(bc_buf, pos + 1).to_i32(), -1) },
+                FMT_atom_label_u8 | FMT_atom_label_u16 => { let _ = update_label(mut s, fd, bc_u32(bc_buf, pos + 5).to_i32(), -1) },
+                _ => {},
+            }
+        }
+        pos += TOPI_SIZE[op].to_u64()
+    }
+    pos
+}
+
+/// The position of the first instruction that a jump to `label0` runs, in phase 1 code.
+fn get_label_pos(s: Parser, fd: u64, bc_buf: Vec<u8>, label0: i32) -> u64 {
+    let label = label0
+    let pos: u64 = 0
+    for _ in 0..20 {
+        pos = s.fds[fd].labels[label.to_u64()].pos.to_u64()
+        while bc_buf[pos] == OP_line_num || bc_buf[pos] == OP_label { pos += 5 }
+        if bc_buf[pos] != OP_goto { return pos }
+        label = bc_u32(bc_buf, pos + 1).to_i32()
+    }
+    pos
+}
+
+@inline(always)
+fn put_line_num(mut bc: Vec<u8>, mut line_num: i32, line: i32) {
+    if line != -1 && line != line_num {
+        line_num = line
+        put_op_u32(mut bc, OP_line_num, line.to_u32())
+    }
+}
+
+/// Converts variable accesses by name and scope to local, argument, closure or global accesses.
+fn resolve_variables(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    let bc_buf = std.mem.take(mut s.fds[fd].code)
+    let bc_len = bc_buf.len()
+    let bc_out = Vec.with_capacity_u8(bc_len)
+    let cc = CodeContext {}
+
+    // runtime checks (must be done before the variables are created)
+    for i in 0..s.fds[fd].global_vars.len() {
+        let name = s.fds[fd].global_vars[i].name
+        for idx in 0..s.fds[fd].closure.len() {
+            let cv = s.fds[fd].closure[idx]
+            // global variables are at the end
+            if cv.ctype >= CV_GLOBAL_REF { break }
+            if cv.name == name {
+                // a lexical variable is redefined as 'var'
+                if s.fds[fd].eval_type == EVAL_TYPE_DIRECT && cv.is_lexical { put_throw_error(mut bc_out, name, JS_THROW_VAR_REDECL) }
+                break
+            }
+            if cv.name == A__var_ || cv.name == A__arg_var_ { break }
+        }
+    }
+
+    let line_num: i32 = 0
+    let pos: u64 = 0
+    while pos < bc_len {
+        js_poll_work(mut cx, 64)?
+        let op = bc_buf[pos]
+        let len = TOPI_SIZE[op].to_u64()
+        let pos_next = pos + len
+        let copy = false
+        match op {
+            OP_line_num => {
+                line_num = bc_u32(bc_buf, pos + 1).to_i32()
+                copy = true
+            },
+            // convert scope index to adjusted variable index
+            OP_eval => {
+                let scope = bc_u16(bc_buf, pos + 3).to_i32()
+                mark_eval_captured_variables(mut s, fd, scope)
+                put_op_u16(mut bc_out, op, bc_u16(bc_buf, pos + 1).to_i32())
+                bc_out.push_u16_le((s.fds[fd].scopes[scope.to_u64()].first - ARG_SCOPE_END).to_u16())
+            },
+            OP_apply_eval => {
+                let scope = bc_u16(bc_buf, pos + 1).to_i32()
+                mark_eval_captured_variables(mut s, fd, scope)
+                put_op_u16(mut bc_out, op, s.fds[fd].scopes[scope.to_u64()].first - ARG_SCOPE_END)
+            },
+            OP_scope_get_var_checkthis | OP_scope_get_var_undef | OP_scope_get_var | OP_scope_put_var | OP_scope_delete_var | OP_scope_get_ref | OP_scope_put_var_init => {
+                let name = bc_u32(bc_buf, pos + 1)
+                let scope = bc_u16(bc_buf, pos + 5).to_i32()
+                pos_next = resolve_scope_var(mut cx, mut s, fd, name, scope, op, mut bc_out, mut bc_buf, -1, pos_next)?
+            },
+            OP_scope_make_ref => {
+                let name = bc_u32(bc_buf, pos + 1)
+                let label = bc_u32(bc_buf, pos + 5).to_i32()
+                let scope = bc_u16(bc_buf, pos + 9).to_i32()
+                // always remove label reference
+                s.fds[fd].labels[label.to_u64()].ref_count -= 1
+                pos_next = resolve_scope_var(mut cx, mut s, fd, name, scope, op, mut bc_out, mut bc_buf, label, pos_next)?
+            },
+            OP_scope_get_private_field | OP_scope_get_private_field2 | OP_scope_put_private_field | OP_scope_in_private_field => {
+                let name = bc_u32(bc_buf, pos + 1)
+                let scope = bc_u16(bc_buf, pos + 5).to_i32()
+                resolve_scope_private_field(mut cx, mut s, fd, name, scope, op, mut bc_out)?
+            },
+            OP_gosub => {
+                // remove calls to empty finalizers
+                let label = bc_u32(bc_buf, pos + 1).to_i32()
+                if code_match(mut cc, bc_buf, s.fds[fd].labels[label.to_u64()].pos.to_u64(), [m1(OP_ret)]) {
+                    s.fds[fd].labels[label.to_u64()].ref_count -= 1
+                } else {
+                    copy = true
+                }
+            },
+            OP_insert3 => {
+                // insert3 put_array_el|put_ref_value drop -> put_array_el|put_ref_value
+                if code_match(mut cc, bc_buf, pos_next, [m2(OP_put_array_el, OP_put_ref_value), m1(OP_drop)]) {
+                    bc_out.push(cc.op)
+                    pos_next = cc.pos
+                    put_line_num(mut bc_out, mut line_num, cc.line_num)
+                } else {
+                    copy = true
+                }
+            },
+            OP_goto | OP_tail_call | OP_tail_call_method | OP_return | OP_return_undef | OP_throw | OP_throw_error | OP_ret => {
+                // remove dead code
+                let line: i32 = -1
+                push_slice(mut bc_out, bc_buf.view_range(pos, pos + len))
+                pos_next = skip_dead_code(mut s, fd, bc_buf, pos + len, mut line)
+                if pos_next < bc_len { put_line_num(mut bc_out, mut line_num, line) }
+            },
+            OP_label => {
+                let label = bc_u32(bc_buf, pos + 1).to_i32()
+                s.fds[fd].labels[label.to_u64()].pos2 = (bc_out.len() + 5).to_i32()
+                copy = true
+            },
+            OP_enter_scope => {
+                let scope = bc_u16(bc_buf, pos + 1).to_i32()
+                if scope == s.fds[fd].body_scope { instantiate_hoisted_definitions(mut cx, mut s, fd, mut bc_out) }
+                let i = s.fds[fd].scopes[scope.to_u64()].first
+                while i >= 0 {
+                    let vd = s.fds[fd].vars[i.to_u64()]
+                    if vd.scope_level != scope { break }
+                    if i != s.fds[fd].arguments_arg_idx {
+                        if vd.kind == VK_FUNCTION_DECL || vd.kind == VK_NEW_FUNCTION_DECL {
+                            // initialize lexical variable upon entering scope
+                            put_op_u32(mut bc_out, OP_fclosure, vd.func_pool_idx.to_u32())
+                            put_op_u16(mut bc_out, OP_put_loc, i)
+                        } else {
+                            put_op_u16(mut bc_out, OP_set_loc_uninitialized, i)
+                        }
+                    }
+                    i = vd.scope_next
+                }
+            },
+            OP_leave_scope => {
+                let scope = bc_u16(bc_buf, pos + 1).to_i32()
+                let i = s.fds[fd].scopes[scope.to_u64()].first
+                while i >= 0 {
+                    let vd = s.fds[fd].vars[i.to_u64()]
+                    if vd.scope_level != scope { break }
+                    if vd.is_captured { put_op_u16(mut bc_out, OP_close_loc, i) }
+                    i = vd.scope_next
+                }
+            },
+            // remove dummy set_name opcodes
+            OP_set_name => { copy = bc_u32(bc_buf, pos + 1) != A_NULL },
+            OP_dup => {
+                // dup if_false(l1) drop, l1: if_false(l2) -> if_false(l2)
+                // dup if_true(l1) drop, l1: if_true(l2) -> if_true(l2)
+                copy = true
+                if code_match(mut cc, bc_buf, pos_next, [m2(OP_if_false, OP_if_true), m1(OP_drop)]) {
+                    let lab0 = cc.label
+                    let op1 = cc.op
+                    let pos1 = cc.pos
+                    let line1 = cc.line_num
+                    let pos2 = get_label_pos(s, fd, bc_buf, lab0)
+                    while code_match(mut cc, bc_buf, pos2, [m1(OP_dup), m1(op1), m1(OP_drop)]) { pos2 = get_label_pos(s, fd, bc_buf, cc.label) }
+                    if code_match(mut cc, bc_buf, pos2, [m1(op1)]) {
+                        let _ = update_label(mut s, fd, lab0, -1)
+                        let _ = update_label(mut s, fd, cc.label, 1)
+                        put_op_u32(mut bc_out, op1, cc.label.to_u32())
+                        pos_next = pos1
+                        put_line_num(mut bc_out, mut line_num, line1)
+                        copy = false
+                    }
+                }
+            },
+            // erased code; set_class_name is only used during parsing
+            OP_nop | OP_set_class_name => {},
+            OP_get_field_opt_chain => { put_op_u32(mut bc_out, OP_get_field, bc_u32(bc_buf, pos + 1)) },
+            OP_get_array_el_opt_chain => { bc_out.push(OP_get_array_el) },
+            _ => { copy = true },
+        }
+        if copy { push_slice(mut bc_out, bc_buf.view_range(pos, pos + len)) }
+        pos = pos_next
+    }
+    s.fds[fd].code = move bc_out
+}

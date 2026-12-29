@@ -1,0 +1,527 @@
+/// platform.Webviews with WebKit, after Electrobun's nativeWrapper.mm, webview_output.h, overlay_mask.h, session_network.h,
+/// partition_data_store.h and cookie_properties.h (MIT). Main thread only.
+namespace platform_mac
+
+pub extern service WebMoreSys {
+    @objc_class("WKWebsiteDataStore") fn store_class() -> Class
+    @objc_class("NSUUID") fn uuid_class() -> Class
+    @objc_class("NSHTTPCookie") fn cookie_class() -> Class
+    @objc_class("NSSet") fn set_class() -> Class
+    @objc_class("NSRunLoop") fn loop_class() -> Class
+    @objc_class("NSBitmapImageRep") fn bitmap_class() -> Class
+    @objc_class("NSPrintInfo") fn print_info_class() -> Class
+    @objc_class("NSPrintPanel") fn print_panel_class() -> Class
+    @objc_class("CAShapeLayer") fn shape_class() -> Class
+    @objc("nonPersistentDataStore") fn memory_store(c: Class) -> Id
+    @objc("dataStoreForIdentifier:") fn disk_store(c: Class, uuid: Id) -> Id
+    @objc("initWithUUIDBytes:") fn init_uuid(u: Id, @ptr b: [u8]) -> Id
+    @objc("httpCookieStore") fn cookie_store(s: Id) -> Id
+    @objc("getAllCookies:") fn all_cookies(s: Id, done: objc.OnceBlock<fn(Option<Id>) -> ()>)
+    @objc("setCookie:completionHandler:") fn put_cookie(s: Id, c: Id, done: objc.OnceBlock<fn() -> ()>)
+    @objc("deleteCookie:completionHandler:") fn drop_cookie(s: Id, c: Id, done: objc.OnceBlock<fn() -> ()>)
+    @objc("removeDataOfTypes:modifiedSince:completionHandler:") fn clear(s: Id, types: Id, since: Id, done: objc.OnceBlock<fn() -> ()>)
+    @objc("allWebsiteDataTypes") fn all_types(c: Class) -> Id
+    @objc("setWithArray:") fn set_of(c: Class, a: Id) -> Id
+    @objc("dateWithTimeIntervalSince1970:") fn date(c: Class, s: f64) -> Id
+    @objc("dateWithTimeIntervalSinceNow:") fn soon(c: Class, s: f64) -> Id
+    @objc("currentRunLoop") fn current_loop(c: Class) -> Id
+    @objc("runMode:beforeDate:") fn run(l: Id, mode: Id, until: Id) -> bool
+    @objc("cookieWithProperties:") fn cookie(c: Class, p: Id) -> Option<Id>
+    @objc("value") fn cookie_value(c: Id) -> Id
+    @objc("domain") fn cookie_domain(c: Id) -> Id
+    @objc("path") fn cookie_path(c: Id) -> Id
+    @objc("isSecure") fn cookie_secure(c: Id) -> bool
+    @objc("isHTTPOnly") fn cookie_http(c: Id) -> bool
+    @objc("expiresDate") fn cookie_expires(c: Id) -> Option<Id>
+    @objc("sameSitePolicy") fn cookie_same_site(c: Id) -> Option<Id>
+    @objc("setProxyConfigurations:") fn set_proxies(s: Id, list: Id)
+    @objc("proxyConfigurations") fn proxies(s: Id) -> Id
+    fn endpoint(host: std.ffi.CStr, port: std.ffi.CStr) -> Option<Id> = "nw_endpoint_create_host"
+    fn connect_proxy(endpoint: Id, tls: Option<Id>) -> Option<Id> = "nw_proxy_config_create_http_connect"
+    fn allow_failover(config: Id, on: bool) = "nw_proxy_config_set_failover_allowed"
+    // Output.
+    @objc("createPDFWithConfiguration:completionHandler:") fn pdf(w: Id, c: Option<Id>, done: objc.OnceBlock<fn(Option<Id>, Option<Id>) -> ()>)
+    @objc("takeSnapshotWithConfiguration:completionHandler:") fn snapshot(w: Id, c: Option<Id>, done: objc.OnceBlock<fn(Option<Id>, Option<Id>) -> ()>)
+    @objc("CGImageForProposedRect:context:hints:") fn pixels(image: Id, rect: Option<Id>, context: Option<Id>, hints: Option<Id>) -> Option<Id>
+    fn width(image: Id) -> u64 = "CGImageGetWidth"
+    fn height(image: Id) -> u64 = "CGImageGetHeight"
+    @objc("initWithCGImage:") fn init_bitmap(b: Id, image: Id) -> Id
+    @objc("representationUsingType:properties:") fn encoded(b: Id, kind: u64, p: Id) -> Option<Id>
+    @objc("sharedPrintInfo") fn print_info(c: Class) -> Id
+    @objc("printPanel") fn print_panel(c: Class) -> Id
+    @objc("setPaperSize:") fn set_paper(i: Id, move s: objc.CgSize)
+    @objc("setTopMargin:") fn set_top(i: Id, v: f64)
+    @objc("setRightMargin:") fn set_right(i: Id, v: f64)
+    @objc("setBottomMargin:") fn set_bottom(i: Id, v: f64)
+    @objc("setLeftMargin:") fn set_left(i: Id, v: f64)
+    @objc("beginSheetUsingPrintInfo:onWindow:completionHandler:") fn print_sheet(p: Id, info: Id, w: Id, done: objc.OnceBlock<fn(i64) -> ()>)
+    @objc("endSheet:returnCode:") fn end_sheet(w: Id, sheet: Id, code: i64)
+    @objc("printOperationWithPrintInfo:") fn print_operation(w: Id, info: Id) -> Option<Id>
+    @objc("setShowsPrintPanel:") fn show_panel(o: Id, on: bool)
+    @objc("runOperationModalForWindow:delegate:didRunSelector:contextInfo:") fn run_print(o: Id, w: Id, d: Id, done: Sel, token: u64)
+    // Holes.
+    @objc("setWantsLayer:") fn want_layer(v: Id, on: bool)
+    @objc("layer") fn layer(v: Id) -> Option<Id>
+    @objc("setOpacity:") fn set_opacity(l: Id, o: f32)
+    @objc("isGeometryFlipped") fn flipped_layer(l: Id) -> bool
+    @objc("setMask:") fn set_mask(l: Id, m: Option<Id>)
+    @objc("layer") fn new_shape(c: Class) -> Id
+    @objc("setFrame:") fn set_layer_frame(l: Id, move r: objc.CgRect)
+    @objc("setFillRule:") fn set_fill_rule(l: Id, rule: Id)
+    @objc("setPath:") fn set_path(l: Id, p: Id)
+    fn new_path() -> Id = "CGPathCreateMutable"
+    fn rounded(p: Id, m: Option<Id>, move r: objc.CgRect, w: f64, h: f64) = "CGPathAddRoundedRect"
+    fn rectangle(p: Id, m: Option<Id>, move r: objc.CgRect) = "CGPathAddRect"
+    fn subtract(p: Id, holes: Id, even_odd: bool) -> Option<Id> = "CGPathCreateCopyBySubtractingPath"
+    fn free_path(p: Id) = "CGPathRelease"
+    @objc_block("once") fn when_done(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    @objc_block("once") fn when_one(f: Option<Id> -> ()) -> objc.OnceBlock<fn(Option<Id>) -> ()>
+    @objc_block("once") fn when_two(f: (Option<Id>, Option<Id>) -> ()) -> objc.OnceBlock<fn(Option<Id>, Option<Id>) -> ()>
+    @objc_block("once") fn when_number(f: i64 -> ()) -> objc.OnceBlock<fn(i64) -> ()>
+}
+
+priv fn yes_number(on: bool) -> Id needs { WindowSys } { WindowSys.number(WindowSys.number_class(), if on { 1.0 } else { 0.0 }) }
+
+/// A view that is in no window yet. It is kept under its id.
+pub fn new_webview(v: platform.Webview, scripts: Vec<str>) -> Id needs { Rt, WindowSys, WebSys, WebMoreSys, DeskSys, DragSys } {
+    add_file_drops(webview_subclass())
+    let c = WindowSys.autorelease(Rt.new_of(WebSys.config_class()))
+    WebSys.set_store(c, session_store(v.partition))
+    let p = WebSys.preferences(c)
+    for key in ["developerExtrasEnabled", "elementFullscreenEnabled", "allowsPictureInPictureMediaPlayback"] { WebSys.set_value(p, yes_number(true), nsstring(key)) }
+    let d = web_delegate()
+    WebSys.handle_scheme(c, d, nsstring("views"))
+    WebSys.handle_scheme(c, d, nsstring("appdata"))
+    // WebKit throws for one that it knows, and for one given twice.
+    let taken: Vec<str> = ["views", "appdata"]
+    for s in v.schemes { if !taken.contains(s) && !WebSys.knows_scheme(WebSys.webview_class(), nsstring(s)) { WebSys.handle_scheme(c, d, nsstring(s)); taken.push(s.clone()) } }
+    let w = WebSys.init_webview(WindowSys.alloc(webview_subclass()), objc.CgRect.new(v.x, v.y, v.width, v.height), c)
+    set_web_id(w, v.id)
+    web_keep("view.${v.id}", .Some(w))
+    set_file_view(v.id, .Some(w))
+    Rt.release(w)
+    // Only a transparent window shows through. Elsewhere a page without colors gets the browser's white, also in dark mode.
+    if v.auto_resize && window_of(v.window) is .Some(o) && !WindowSys.opaque(o) { WebSys.set_value(w, yes_number(false), nsstring("drawsBackground")) }
+    WindowSys.set_autoresizing(w, if v.auto_resize { 18 } else { 0 })
+    if WindowSys.responds(w, Rt.sel(c"setInspectable:")) { WebSys.set_inspectable(w, true) }
+    WebSys.set_navigation(w, .Some(d))
+    WebSys.set_ui(w, .Some(d))
+    let u = WebSys.controller(WebSys.config(w))
+    WebSys.add_handler(u, d, nsstring("eventBridge"))
+    // A sandboxed page has no way to the host at all.
+    if !v.sandbox { for name in ["hostBridge", "bunBridge", "internalBridge"] { WebSys.add_handler(u, d, nsstring(name)) } }
+    put_scripts(w, scripts)
+    if v.transparent { make_transparent(w, true) }
+    if v.passthrough { note_on(w, c"dm_web_through", .Some(yes_number(true))) }
+    w
+}
+
+priv fn put_scripts(w: Id, scripts: Vec<str>) needs { Rt, WindowSys, WebSys } {
+    let u = WebSys.controller(WebSys.config(w))
+    WebSys.remove_scripts(u)
+    for s in scripts { if !s.is_empty() { WebSys.add_script(u, WindowSys.autorelease(WebSys.init_script(WindowSys.alloc(WebSys.script_class()), nsstring(s), 0, true))) } }
+}
+
+priv fn make_transparent(w: Id, on: bool) needs { WebMoreSys } {
+    WebMoreSys.want_layer(w, true)
+    if WebMoreSys.layer(w) is .Some(l) { WebMoreSys.set_opacity(l, if on { 0.0f32 } else { 1.0f32 }) }
+}
+
+/// Cuts the holes out of what is drawn. `on_hit` lets the clicks through.
+priv fn cut_holes(w: Id, rects: Vec<f64>) needs { Rt, WindowSys, WebMoreSys } {
+    WebMoreSys.want_layer(w, true)
+    let .Some(l) = WebMoreSys.layer(w) else { return }
+    if rects.len() < 5 { note_on(w, c"dm_web_holes", .None); WebMoreSys.set_mask(l, .None); return }
+    let list = WindowSys.autorelease(Rt.new_of(Rt.array_class()))
+    for v in rects { Rt.array_add(list, WindowSys.number(WindowSys.number_class(), v)) }
+    note_on(w, c"dm_web_holes", .Some(list))
+    let b = WindowSys.bounds(w)
+    let holes = WebMoreSys.new_path()
+    for n in 0..rects.len() / 5 {
+        let (x, y, width, height, radius) = (rects[n * 5], rects[n * 5 + 1], rects[n * 5 + 2], rects[n * 5 + 3], rects[n * 5 + 4])
+        if width <= 0.0 || height <= 0.0 { continue }
+        let r = objc.CgRect.new(x, if WebMoreSys.flipped_layer(l) { y } else { b.size.height - height - y }, width, height)
+        let round = std.f64.min(radius, std.f64.min(width, height) / 2.0)
+        if round > 0.0 { WebMoreSys.rounded(holes, .None, r, round, round) } else { WebMoreSys.rectangle(holes, .None, r) }
+    }
+    let all = WebMoreSys.new_path()
+    WebMoreSys.rectangle(all, .None, objc.CgRect.new(0.0, 0.0, b.size.width, b.size.height))
+    // Subtracted once, so that two overlapping holes don't show the page again.
+    if WebMoreSys.subtract(all, holes, false) is .Some(path) {
+        let m = WebMoreSys.new_shape(WebMoreSys.shape_class())
+        WebMoreSys.set_layer_frame(m, objc.CgRect.new(0.0, 0.0, b.size.width, b.size.height))
+        WebMoreSys.set_fill_rule(m, nsstring("even-odd"))
+        WebMoreSys.set_path(m, path)
+        WebMoreSys.set_mask(l, .Some(m))
+        WebMoreSys.free_path(path)
+    }
+    WebMoreSys.free_path(all)
+    WebMoreSys.free_path(holes)
+}
+
+// Sessions.
+
+/// One store per name for as long as the process lives, or cookies would vanish between two calls.
+pub fn session_store(partition: str) -> Id needs { Rt, WindowSys, WebMoreSys } {
+    if web_kept("store.$partition") is .Some(s) { return s }
+    let s = if partition.starts_with("persist:") {
+        // The same folder as Electrobun, so an app keeps its data.
+        let hash = std.crypto.sha256(std.bytes.of_str(partition[8..partition.len()]))
+        let raw: Vec<u8> = []
+        for i in 0..16 { raw.push(hash[i]) }
+        WebMoreSys.disk_store(WebMoreSys.store_class(), WindowSys.autorelease(WebMoreSys.init_uuid(WindowSys.alloc(WebMoreSys.uuid_class()), raw)))
+    } else { WebMoreSys.memory_store(WebMoreSys.store_class()) }
+    web_keep("store.$partition", .Some(s))
+    s
+}
+
+/// How far one wait for WebKit is. It is one value, and only `after` says what follows what.
+@derive(Copy, Eq)
+pub enum Wait { Open, Answered, Over }
+
+@derive(Copy, Eq)
+pub enum WaitTurn { Answer, End }
+
+/// Every way from one state to the next. The first answer counts, and one that comes after the wait was given up
+/// changes nothing.
+pub fn Wait.after(w: Wait, t: WaitTurn) -> Wait {
+    match (w, t) {
+        (.Open, .Answer) => .Answered,
+        (.Open, .End) => .Over,
+        (.Answered, .End) => .Over,
+        (same, _) => same,
+    }
+}
+
+/// A wait is a list under its number: empty while it is open, then with the answer, and gone when it is over. A block
+/// can carry the number, not a text.
+pub fn wait_start() -> u64 needs { Rt, WindowSys } {
+    let n = next_number("waits")
+    web_keep("wait.$n", .Some(WindowSys.autorelease(Rt.new_of(Rt.array_class()))))
+    n
+}
+
+pub fn wait_state(n: u64) -> Wait needs { Rt, WindowSys } {
+    match web_kept("wait.$n") { .Some(a) => if Rt.array_count(a) == 0 { .Open } else { .Answered }, .None => .Over }
+}
+
+pub fn wait_answer(n: u64, v: Id) needs { Rt, WindowSys } {
+    let now = wait_state(n)
+    if now.after(.Answer) == now { return }
+    if web_kept("wait.$n") is .Some(a) { Rt.array_add(a, v) }
+}
+
+/// WebKit answers later, on this thread. None when it hasn't within `seconds`. The wait is over either way.
+pub fn wait_end(n: u64, seconds: f64) -> Option<Id> needs { Rt, WindowSys, WebMoreSys } {
+    let left = seconds
+    while wait_state(n) == .Open && left > 0.0 {
+        let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02))
+        left = left - 0.02
+    }
+    let got = match web_kept("wait.$n") { .Some(a) => if Rt.array_count(a) == 0 { Option<Id>.None } else { Option.Some(WindowSys.autorelease(Rt.retain(Rt.array_at(a, 0)))) }, .None => .None }
+    if wait_state(n).after(.End) == .Over { web_keep("wait.$n", .None) }
+    got
+}
+
+priv fn all_cookies(partition: str) -> Option<Id> needs { Rt, WindowSys, WebMoreSys, WebCall, std.Unsafe, objc.BlockRuntime } {
+    let n = wait_start()
+    let b = WebMoreSys.when_one { list => if list is .Some(l) { wait_answer(n, l) } }
+    WebMoreSys.all_cookies(WebMoreSys.cookie_store(session_store(partition)), b)
+    objc.once_block_release(move b)
+    wait_end(n, 5.0)
+}
+
+priv fn cookie_text(c: Id) -> str needs { Rt, WindowSys, WebSys, WebMoreSys } {
+    let when = match WebMoreSys.cookie_expires(c) { .Some(d) => ",\"expirationDate\":${js_number(WindowSys.unix_time(d))}", .None => "" }
+    let same = match WebMoreSys.cookie_same_site(c) { .Some(s) => text_of(s), .None => "no_restriction" }
+    "{\"name\":${js(text_of(WebSys.name(c)))},\"value\":${js(text_of(WebMoreSys.cookie_value(c)))},\"domain\":${js(text_of(WebMoreSys.cookie_domain(c)))},\"path\":${js(text_of(WebMoreSys.cookie_path(c)))},\"secure\":${WebMoreSys.cookie_secure(c)},\"httpOnly\":${WebMoreSys.cookie_http(c)}$when,\"sameSite\":${js(same)}}"
+}
+priv fn js_number(v: f64) -> str { std.json.encode(v) }
+
+/// Built from properties and not from a header, where a `;` in a value would start a new attribute.
+priv fn cookie_of(json: str) -> Option<Id> needs { Rt, WindowSys, WebMoreSys } {
+    try {
+        let c = std.json.Cursor.new(json)
+        let p = WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class()))
+        put(p, "Name", nsstring(c.field("name")?.as_str()?))
+        put(p, "Value", nsstring(c.str_or("value", "")?))
+        put(p, "Domain", nsstring(c.field("domain")?.as_str()?))
+        put(p, "Path", nsstring(c.str_or("path", "/")?))
+        if c.bool_or("secure", false)? { put(p, "Secure", nsstring("TRUE")) }
+        // Foundation has no constant for this key. The spelling matters.
+        if c.bool_or("httpOnly", false)? { put(p, "HttpOnly", nsstring("TRUE")) }
+        if c.opt_f64("expirationDate")? is .Some(t) { put(p, "Expires", WebMoreSys.date(WindowSys.date_class(), t)) }
+        match c.str_or("sameSite", "")? { "lax" => put(p, "SameSite", nsstring("lax")), "strict" => put(p, "SameSite", nsstring("strict")), _ => {} }
+        WebMoreSys.cookie(WebMoreSys.cookie_class(), p)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+// Output.
+
+priv fn output_result(token: u64, data: Option<Id>, most: u64) needs { Rt, WindowSys, WebSys } {
+    let ok = match data { .Some(d) => WebSys.data_len(d) > 0 && WebSys.data_len(d) <= most, .None => false }
+    if ok { web_keep("output.$token", data) }
+    post("{\"type\":\"webview.output\",\"token\":$token,\"status\":\"${if ok { "ok" } else { "failed" }}\"}")
+}
+
+priv fn picture_ok(w: f64, h: f64) -> bool { w > 0.0 && h > 0.0 && w <= 16384.0 && h <= 16384.0 && w * h <= 67108864.0 }
+
+priv fn png_of(image: Option<Id>) -> Option<Id> needs { Rt, WindowSys, WebMoreSys } {
+    let pixels = WebMoreSys.pixels(image ?? return .None, .None, .None, .None) ?? return .None
+    if !picture_ok(WebMoreSys.width(pixels).to_f64(), WebMoreSys.height(pixels).to_f64()) { return .None }
+    let b = WindowSys.autorelease(WebMoreSys.init_bitmap(WindowSys.alloc(WebMoreSys.bitmap_class()), pixels))
+    // 4 is PNG.
+    WebMoreSys.encoded(b, 4, WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class())))
+}
+
+/// The user confirms in a sheet first. Only then does WebKit get to print, and only if the output is still wanted.
+priv fn print(w: Id, window: Id, token: u64, page: Vec<f64>) needs { Rt, WindowSys, WebSys, WebMoreSys, WebCall, std.Unsafe, objc.BlockRuntime } {
+    let info = WindowSys.autorelease(WebSys.copy(WebMoreSys.print_info(WebMoreSys.print_info_class())))
+    if page.len() == 6 {
+        WebMoreSys.set_paper(info, objc.CgSize.new(page[0], page[1]))
+        WebMoreSys.set_top(info, page[2])
+        WebMoreSys.set_right(info, page[3])
+        WebMoreSys.set_bottom(info, page[4])
+        WebMoreSys.set_left(info, page[5])
+    }
+    let d = WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class()))
+    put(d, "view", w)
+    put(d, "info", info)
+    web_keep("print.$token", .Some(d))
+    let b = WebMoreSys.when_number { button => confirmed(token, button) }
+    WebMoreSys.print_sheet(WebMoreSys.print_panel(WebMoreSys.print_panel_class()), info, window, b)
+    objc.once_block_release(move b)
+    if WindowSys.attached_sheet(window) is .Some(sheet) { put(d, "sheet", sheet) }
+}
+
+priv fn confirmed(token: u64, button: i64) needs { Rt, WindowSys, WebSys, WebMoreSys } {
+    // Cancelled meanwhile.
+    let .Some(d) = web_kept("print.$token") else { return }
+    let held = WindowSys.autorelease(Rt.retain(d))
+    web_keep("print.$token", .None)
+    let (.Some(w), .Some(info)) = (get(held, "view"), get(held, "info")) else { return }
+    let .Some(window) = WebSys.window(w) else { post("{\"type\":\"webview.output\",\"token\":$token,\"status\":\"cancelled\"}"); return }
+    if button != 1 { post("{\"type\":\"webview.output\",\"token\":$token,\"status\":\"cancelled\"}"); return }
+    let .Some(o) = WebMoreSys.print_operation(w, info) else { output_result(token, .None, 0); return }
+    WebMoreSys.show_panel(o, false)
+    WebMoreSys.run_print(o, window, web_delegate(), Rt.sel(c"dmPrinted:success:contextInfo:"), token)
+}
+
+pub layer Webviews: platform.Webviews needs { Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, std.Unsafe, objc.BlockRuntime, std.sys.Random } {
+    fn create(v: platform.Webview, scripts: Vec<str>) -> bool {
+        if v.window == 0 || window_of(v.window) is .None { return false }
+        let w = new_webview(v, scripts)
+        add_view(v.window, w, v.x, v.y, v.width, v.height)
+    }
+    fn remove(id: u32) {
+        let .Some(kept) = webview(id) else { return }
+        let w = WindowSys.autorelease(Rt.retain(kept))
+        // From here on nothing about it is reported.
+        WindowSys.attach(w, Rt.sel(c"dm_web_id"), .None, 1)
+        web_keep("view.$id", .None)
+        set_file_view(id, .None)
+        WebSys.stop(w)
+        drop_questions(id)
+        let u = WebSys.controller(WebSys.config(w))
+        WebSys.remove_handlers(u)
+        WebSys.remove_scripts(u)
+        WebSys.set_navigation(w, .None)
+        WebSys.set_ui(w, .None)
+        remove_view(w)
+        // Ends sound and timers even if someone still holds the view.
+        if WebSys.make_url(WebSys.url_class(), nsstring("about:blank")) is .Some(blank) { let _ = WebSys.load(w, HttpSys.request(HttpSys.request_class(), blank)) }
+        let all = WebSys.values(box_of(c"dm_web"))
+        for i in 0..Rt.array_count(all) {
+            let d = Rt.array_at(all, i)
+            if WebSys.is_a(d, WindowSys.dictionary_class()) && get(d, "n") is .Some(_) && get_number(d, "view").to_u32() == id { end_download(d, "cancelled", "") }
+        }
+    }
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64) { if webview(id) is .Some(w) { set_view_frame(w, x, y, width, height) } }
+    fn set_masks(id: u32, rects: Vec<f64>) { if webview(id) is .Some(w) { cut_holes(w, rects) } }
+    fn set_hidden(id: u32, on: bool) { if webview(id) is .Some(w) { WindowSys.set_hidden(w, on) } }
+    fn set_transparent(id: u32, on: bool) { if webview(id) is .Some(w) { make_transparent(w, on) } }
+    fn set_passthrough(id: u32, on: bool) { if webview(id) is .Some(w) { note_on(w, c"dm_web_through", if on { Option.Some(yes_number(true)) } else { Option.None }) } }
+    fn focus(id: u32) { if webview(id) is .Some(w) { if WebSys.window(w) is .Some(window) { let _ = WindowSys.set_responder(window, .Some(w)) } } }
+    fn load(id: u32, url: str) {
+        let .Some(w) = webview(id) else { return }
+        let .Some(u) = WebSys.make_url(WebSys.url_class(), nsstring(url)) else { return }
+        // A page from a file may read its own folder.
+        if WebSys.is_file(u) { let _ = WebSys.load_file(w, u, WebSys.parent_url(u) ?? u) } else { let _ = WebSys.load(w, HttpSys.request(HttpSys.request_class(), u)) }
+    }
+    fn load_html(id: u32, html: str) { if webview(id) is .Some(w) { let _ = WebSys.load_html(w, nsstring(html), .None) } }
+    fn can_go(id: u32, back: bool) -> bool { match webview(id) { .Some(w) => if back { WebSys.can_back(w) } else { WebSys.can_forward(w) }, .None => false } }
+    fn go(id: u32, back: bool) { if webview(id) is .Some(w) { let _ = if back { WebSys.back(w) } else { WebSys.forward(w) } } }
+    fn reload(id: u32) { if webview(id) is .Some(w) { let _ = WebSys.reload(w) } }
+    fn evaluate(id: u32, js: str) { if webview(id) is .Some(w) { WebSys.evaluate(w, nsstring(js), .None) } }
+    fn set_scripts(id: u32, scripts: Vec<str>) { if webview(id) is .Some(w) { put_scripts(w, scripts) } }
+    fn set_zoom(id: u32, level: f64) { if webview(id) is .Some(w) { WebSys.set_zoom(w, level) } }
+    fn zoom(id: u32) -> f64 { match webview(id) { .Some(w) => WebSys.zoom(w), .None => 1.0 } }
+    fn set_spell_check(id: u32, on: bool) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        if !WindowSys.responds(w, Rt.sel(c"_setContinuousSpellCheckingEnabledForTesting:")) { return false }
+        note_on(w, c"dm_web_spelling", .Some(yes_number(on)))
+        if noted(w, c"dm_web_ready") is .Some(_) { apply_spelling(w, on) } else { true }
+    }
+    fn devtools(id: u32, open: bool) {
+        let .Some(w) = webview(id) else { return }
+        if !WindowSys.responds(w, Rt.sel(c"_inspector")) { return }
+        if WebSys.inspector(w) is .Some(i) { if open { WebSys.inspector_show(i) } else { WebSys.inspector_close(i) } }
+    }
+    fn devtools_open(id: u32) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        if !WindowSys.responds(w, Rt.sel(c"_inspector")) { return false }
+        match WebSys.inspector(w) { .Some(i) => WebSys.inspector_visible(i), .None => false }
+    }
+    fn allow(token: u64, answer: u32) { web_allow(token, answer) }
+    fn serve(token: u64, mime: str, body: [u8]) { web_serve(token, mime, body) }
+    fn refuse(token: u64) { web_refuse(token) }
+    fn begin_scheme(token: u64, status: u32, headers: Vec<(str, str)>) -> bool { web_begin(token, status, headers) }
+    fn write_scheme(token: u64, body: [u8]) -> bool { web_write(token, body) }
+    fn end_scheme(token: u64, ok: bool) -> bool { web_end(token, ok) }
+    fn reply(token: u64, json: str) { web_reply(token, json) }
+    fn reject(token: u64, why: str) { web_reject(token, why) }
+    fn restrict(id: u32, hidden: str, page: str) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        // The view has one hidden world, as in `isolate`.
+        if noted(w, c"dm_web_world") is .Some(_) { return false }
+        // Nobody can guess the name of this world.
+        let world = WebSys.named_world(WebSys.world_class(), nsstring(random_id()))
+        let own = WebSys.page_world(WebSys.world_class())
+        note_on(w, c"dm_web_world", .Some(world))
+        let u = WebSys.controller(WebSys.config(w))
+        WebSys.add_asking(u, web_delegate(), world, nsstring("ebDocument"))
+        WebSys.add_asking(u, web_delegate(), own, nsstring("ebRequest"))
+        WebSys.add_script(u, WindowSys.autorelease(WebSys.init_script_in(WindowSys.alloc(WebSys.script_class()), nsstring(hidden), 0, true, world)))
+        WebSys.add_script(u, WindowSys.autorelease(WebSys.init_script_in(WindowSys.alloc(WebSys.script_class()), nsstring(page), 0, true, own)))
+        true
+    }
+    fn isolate(id: u32, script: str) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        if noted(w, c"dm_web_world") is .Some(_) { return false }
+        let world = WebSys.named_world(WebSys.world_class(), nsstring(random_id()))
+        note_on(w, c"dm_web_world", .Some(world))
+        let u = WebSys.controller(WebSys.config(w))
+        WebSys.add_handler_in(u, web_delegate(), world, nsstring("dominionWorld"))
+        WebSys.add_script(u, WindowSys.autorelease(WebSys.init_script_in(WindowSys.alloc(WebSys.script_class()), nsstring(script), 0, true, world)))
+        true
+    }
+    fn evaluate_isolated(id: u32, js: str) {
+        let .Some(w) = webview(id) else { return }
+        if noted(w, c"dm_web_world") is .Some(world) { WebSys.evaluate_in(w, nsstring(js), .None, world, .None) }
+    }
+    fn bootstrap(id: u32, challenge: str) {
+        let .Some(w) = webview(id) else { return }
+        let .Some(world) = noted(w, c"dm_web_world") else { return }
+        let args = WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class()))
+        put(args, "challenge", nsstring(challenge))
+        WebSys.call_js(w, nsstring("return globalThis.ebCommit(challenge)"), args, .None, world, .None)
+    }
+    fn output(id: u32, token: u64, kind: u32, page: Vec<f64>) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        match kind {
+            1 => {
+                let .Some(window) = WebSys.window(w) else { return false }
+                if WindowSys.attached_sheet(window) is .Some(_) { return false }
+                print(w, window, token, page)
+            }
+            2 => {
+                let b = WebMoreSys.when_two { data, error => output_result(token, if error is .Some(_) { Option<Id>.None } else { data }, 67108864) }
+                WebMoreSys.pdf(w, .None, b)
+                objc.once_block_release(move b)
+            }
+            4 => {
+                let size = WindowSys.bounds(w).size
+                if !picture_ok(size.width, size.height) { return false }
+                let b = WebMoreSys.when_two { image, error => output_result(token, if error is .Some(_) { Option<Id>.None } else { png_of(image) }, 33554432) }
+                WebMoreSys.snapshot(w, .None, b)
+                objc.once_block_release(move b)
+            }
+            _ => return false
+        }
+        true
+    }
+    fn output_data(token: u64) -> Vec<u8> {
+        let .Some(d) = web_kept("output.$token") else { return [] }
+        let out = data_bytes(d)
+        web_keep("output.$token", .None)
+        out
+    }
+    fn cancel_output(token: u64) {
+        web_keep("output.$token", .None)
+        let .Some(d) = web_kept("print.$token") else { return }
+        let held = WindowSys.autorelease(Rt.retain(d))
+        web_keep("print.$token", .None)
+        if get(held, "sheet") is .Some(sheet) { if WindowSys.sheet_parent(sheet) is .Some(p) { WebMoreSys.end_sheet(p, sheet, 0) } }
+    }
+    fn download(id: u32, download: u32, action: u32, path: str) -> bool {
+        let .Some(d) = download_of(download) else { return false }
+        if get_number(d, "view").to_u32() != id { return false }
+        if action == 2 { end_download(d, "cancelled", ""); return true }
+        action == 1 && start_download(d, path)
+    }
+    fn cookies(partition: str) -> Option<str> {
+        let list = all_cookies(partition) ?? return .None
+        let out = "["
+        for i in 0..Rt.array_count(list) { if i > 0 { out.push(",") }; out.push(cookie_text(Rt.array_at(list, i))) }
+        out.push("]")
+        .Some(out)
+    }
+    fn set_cookie(partition: str, cookie: str) -> bool {
+        let made = cookie_of(cookie) ?? return false
+        let n = wait_start()
+        let b = WebMoreSys.when_done { => wait_answer(n, nsstring("done")) }
+        WebMoreSys.put_cookie(WebMoreSys.cookie_store(session_store(partition)), made, b)
+        objc.once_block_release(move b)
+        wait_end(n, 5.0) is .Some(_)
+    }
+    fn remove_cookie(partition: str, name: str, domain: str, path: str) -> bool {
+        let list = all_cookies(partition) ?? return false
+        for i in 0..Rt.array_count(list) {
+            let c = Rt.array_at(list, i)
+            if text_of(WebSys.name(c)) != name || text_of(WebMoreSys.cookie_domain(c)) != domain || text_of(WebMoreSys.cookie_path(c)) != path { continue }
+            let n = wait_start()
+            let b = WebMoreSys.when_done { => wait_answer(n, nsstring("done")) }
+            WebMoreSys.drop_cookie(WebMoreSys.cookie_store(session_store(partition)), c, b)
+            objc.once_block_release(move b)
+            return wait_end(n, 5.0) is .Some(_)
+        }
+        false
+    }
+    fn clear_storage(partition: str, kinds: Vec<str>) {
+        let names = WindowSys.autorelease(Rt.new_of(Rt.array_class()))
+        for k in kinds {
+            match k {
+                "cookies" => Rt.array_add(names, nsstring("WKWebsiteDataTypeCookies"))
+                "localStorage" => Rt.array_add(names, nsstring("WKWebsiteDataTypeLocalStorage"))
+                "sessionStorage" => Rt.array_add(names, nsstring("WKWebsiteDataTypeSessionStorage"))
+                "indexedDB" => Rt.array_add(names, nsstring("WKWebsiteDataTypeIndexedDBDatabases"))
+                "serviceWorkers" => Rt.array_add(names, nsstring("WKWebsiteDataTypeServiceWorkerRegistrations"))
+                "cache" => { Rt.array_add(names, nsstring("WKWebsiteDataTypeDiskCache")); Rt.array_add(names, nsstring("WKWebsiteDataTypeMemoryCache")) }
+                _ => {}
+            }
+        }
+        let types = if kinds.contains("all") { WebMoreSys.all_types(WebMoreSys.store_class()) } else { WebMoreSys.set_of(WebMoreSys.set_class(), names) }
+        let n = wait_start()
+        let b = WebMoreSys.when_done { => wait_answer(n, nsstring("done")) }
+        WebMoreSys.clear(session_store(partition), types, WebMoreSys.date(WindowSys.date_class(), 0.0), b)
+        objc.once_block_release(move b)
+        let _ = wait_end(n, 10.0)
+    }
+    fn set_proxy(partition: str, host: str, port: u32) -> bool {
+        // A store in use has made connections already.
+        if web_kept("store.$partition") is .Some(_) { return false }
+        let config = provide { std.mem.Arena } {
+            match WebMoreSys.endpoint(std.ffi.CStr.from_str(host) ?? c"", std.ffi.CStr.from_str("$port") ?? c"") { .Some(e) => { let made = WebMoreSys.connect_proxy(e, .None); Rt.release(e); made }, .None => Option<Id>.None }
+        } ?? return false
+        // Never around the proxy when it is down.
+        WebMoreSys.allow_failover(config, false)
+        let list = WindowSys.autorelease(Rt.new_of(Rt.array_class()))
+        Rt.array_add(list, config)
+        Rt.release(config)
+        let s = session_store(partition)
+        WebMoreSys.set_proxies(s, list)
+        if Rt.array_count(WebMoreSys.proxies(s)) == 1 { return true }
+        web_keep("store.$partition", .None)
+        false
+    }
+}

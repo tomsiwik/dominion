@@ -1,0 +1,101 @@
+/// CoreGraphics. Contexts, paths, colors, gradients and images are CF objects: whoever makes one releases it with Ct.release.
+namespace ui_mac
+
+pub extern service Cg {
+    fn space_named(name: platform_mac.Id) -> platform_mac.Id = "CGColorSpaceCreateWithName"
+    fn color(space: platform_mac.Id, @ptr parts: [f64]) -> platform_mac.Id = "CGColorCreate"
+    fn gradient(space: platform_mac.Id, @ptr parts: [f64], @ptr at: [f64], n: u64) -> platform_mac.Id = "CGGradientCreateWithColorComponents"
+    fn bitmap(data: u64, w: u64, h: u64, bits: u64, row: u64, space: platform_mac.Id, info: u32) -> Option<platform_mac.Id> = "CGBitmapContextCreate"
+    fn image_of(c: platform_mac.Id) -> Option<platform_mac.Id> = "CGBitmapContextCreateImage"
+    fn width(img: platform_mac.Id) -> u64 = "CGImageGetWidth"
+    fn height(img: platform_mac.Id) -> u64 = "CGImageGetHeight"
+    fn row_bytes(img: platform_mac.Id) -> u64 = "CGImageGetBytesPerRow"
+
+    fn save(c: platform_mac.Id) = "CGContextSaveGState"
+    fn restore(c: platform_mac.Id) = "CGContextRestoreGState"
+    fn matrix(c: platform_mac.Id) -> Affine = "CGContextGetCTM"
+    fn concat(c: platform_mac.Id, move m: Affine) = "CGContextConcatCTM"
+    fn translate(c: platform_mac.Id, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(c: platform_mac.Id, x: f64, y: f64) = "CGContextScaleCTM"
+    fn text_matrix(c: platform_mac.Id, move m: Affine) = "CGContextSetTextMatrix"
+    fn text_at(c: platform_mac.Id, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn draw_line(line: platform_mac.Id, c: platform_mac.Id) = "CTLineDraw"
+    fn smooth(c: platform_mac.Id, on: bool) = "CGContextSetShouldSmoothFonts"
+    fn fill_with(c: platform_mac.Id, color: platform_mac.Id) = "CGContextSetFillColorWithColor"
+    fn stroke_with(c: platform_mac.Id, color: platform_mac.Id) = "CGContextSetStrokeColorWithColor"
+    fn begin(c: platform_mac.Id) = "CGContextBeginPath"
+    fn move_to(c: platform_mac.Id, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line_to(c: platform_mac.Id, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn close(c: platform_mac.Id) = "CGContextClosePath"
+    fn add_path(c: platform_mac.Id, p: platform_mac.Id) = "CGContextAddPath"
+    fn copy_path(c: platform_mac.Id) -> Option<platform_mac.Id> = "CGContextCopyPath"
+    fn fill(c: platform_mac.Id) = "CGContextFillPath"
+    fn eo_fill(c: platform_mac.Id) = "CGContextEOFillPath"
+    fn clip(c: platform_mac.Id) = "CGContextClip"
+    fn eo_clip(c: platform_mac.Id) = "CGContextEOClip"
+    fn stroke(c: platform_mac.Id) = "CGContextStrokePath"
+    fn to_stroke(c: platform_mac.Id) = "CGContextReplacePathWithStrokedPath"
+    fn line_width(c: platform_mac.Id, w: f64) = "CGContextSetLineWidth"
+    fn cap(c: platform_mac.Id, cap: i32) = "CGContextSetLineCap"
+    fn join(c: platform_mac.Id, join: i32) = "CGContextSetLineJoin"
+    fn miter(c: platform_mac.Id, limit: f64) = "CGContextSetMiterLimit"
+    fn dash(c: platform_mac.Id, phase: f64, @ptr lengths: [f64], n: u64) = "CGContextSetLineDash"
+    fn shadow(c: platform_mac.Id, move offset: objc.CgSize, blur: f64, color: platform_mac.Id) = "CGContextSetShadowWithColor"
+    fn alpha(c: platform_mac.Id, a: f64) = "CGContextSetAlpha"
+    fn blend(c: platform_mac.Id, mode: i32) = "CGContextSetBlendMode"
+    fn group(c: platform_mac.Id, info: u64) = "CGContextBeginTransparencyLayer"
+    fn end_group(c: platform_mac.Id) = "CGContextEndTransparencyLayer"
+    fn linear(c: platform_mac.Id, g: platform_mac.Id, move a: objc.CgPoint, move b: objc.CgPoint, options: u32) = "CGContextDrawLinearGradient"
+    fn radial(c: platform_mac.Id, g: platform_mac.Id, move a: objc.CgPoint, r0: f64, move b: objc.CgPoint, r1: f64, options: u32) = "CGContextDrawRadialGradient"
+    fn conic(c: platform_mac.Id, g: platform_mac.Id, move at: objc.CgPoint, angle: f64) = "CGContextDrawConicGradient"
+    fn clip_box(c: platform_mac.Id) -> objc.CgRect = "CGContextGetClipBoundingBox"
+    fn device_size(c: platform_mac.Id, move s: objc.CgSize) -> objc.CgSize = "CGContextConvertSizeToDeviceSpace"
+    fn draw_image(c: platform_mac.Id, move r: objc.CgRect, img: platform_mac.Id) = "CGContextDrawImage"
+    fn tile_image(c: platform_mac.Id, move r: objc.CgRect, img: platform_mac.Id) = "CGContextDrawTiledImage"
+    fn interpolation(c: platform_mac.Id, quality: i32) = "CGContextSetInterpolationQuality"
+
+    fn path() -> platform_mac.Id = "CGPathCreateMutable"
+    fn p_move(p: platform_mac.Id, m: u64, x: f64, y: f64) = "CGPathMoveToPoint"
+    fn p_line(p: platform_mac.Id, m: u64, x: f64, y: f64) = "CGPathAddLineToPoint"
+    fn p_curve(p: platform_mac.Id, m: u64, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) = "CGPathAddCurveToPoint"
+    fn p_quad(p: platform_mac.Id, m: u64, ax: f64, ay: f64, x: f64, y: f64) = "CGPathAddQuadCurveToPoint"
+    fn p_arc(p: platform_mac.Id, m: Affine, x: f64, y: f64, r: f64, from: f64, delta: f64) = "CGPathAddRelativeArc"
+    fn p_rect(p: platform_mac.Id, m: u64, move r: objc.CgRect) = "CGPathAddRect"
+    fn p_close(p: platform_mac.Id) = "CGPathCloseSubpath"
+    fn p_box(p: platform_mac.Id) -> objc.CgRect = "CGPathGetPathBoundingBox"
+    fn p_has(p: platform_mac.Id, m: u64, move at: objc.CgPoint, even_odd: bool) -> bool = "CGPathContainsPoint"
+    fn p_stroked(p: platform_mac.Id, m: u64, w: f64, cap: i32, join: i32, miter: f64) -> platform_mac.Id = "CGPathCreateCopyByStrokingPath"
+    fn p_round(move r: objc.CgRect, rx: f64, ry: f64, m: u64) -> platform_mac.Id = "CGPathCreateWithRoundedRect"
+
+    fn inverse(move m: Affine) -> Affine = "CGAffineTransformInvert"
+    fn product(move a: Affine, move b: Affine) -> Affine = "CGAffineTransformConcat"
+    fn apply(move p: objc.CgPoint, move m: Affine) -> objc.CgPoint = "CGPointApplyAffineTransform"
+    fn apply_rect(move r: objc.CgRect, move m: Affine) -> objc.CgRect = "CGRectApplyAffineTransform"
+    fn union(move a: objc.CgRect, move b: objc.CgRect) -> objc.CgRect = "CGRectUnion"
+    fn strtod(s: std.ffi.CStr, end: u64) -> f64 = "strtod"
+}
+
+/// kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little, which is also the host's order.
+const BGRA: u32 = 8194
+
+fn srgb() -> platform_mac.Id needs { Ns, Cg, std.Unsafe } { Cg.space_named(constant(c"kCGColorSpaceSRGB")) }
+
+fn parts(rgba: u32) -> [f64; 4] {
+    [(rgba >> 24).to_f64() / 255.0, (rgba >> 16 & 255u32).to_f64() / 255.0, (rgba >> 8 & 255u32).to_f64() / 255.0, (rgba & 255u32).to_f64() / 255.0]
+}
+/// A CGColor to release.
+fn cg_color(rgba: u32) -> platform_mac.Id needs { Ns, Ct, Cg, std.Unsafe } {
+    let s = srgb()
+    let c = Cg.color(s, parts(rgba))
+    Ct.release(s)
+    c
+}
+/// A bitmap with the y axis down, w by h pixels, to release. None when it has no area.
+fn cg_bitmap(w: u64, h: u64) -> Option<platform_mac.Id> needs { Ns, Ct, Cg, std.Unsafe } {
+    if w == 0 || h == 0 { return .None }
+    let s = srgb()
+    let c = Cg.bitmap(0, w, h, 8, 0, s, BGRA)
+    Ct.release(s)
+    if c is .Some(b) { Cg.translate(b, 0.0, h.to_f64()) }
+    c
+}

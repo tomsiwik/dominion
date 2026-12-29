@@ -1,0 +1,349 @@
+/// Pixels an app keeps by id. A tray holds on to its image after the app has released it.
+/// Ported from Electrobun (core/native_image.zig). Copyright Blackboard Technologies Inc., MIT license; see NOTICE.md.
+namespace core
+
+const MAX_IMAGE_EDGE: u64 = 8192
+pub const MAX_ENCODED: u64 = 33554432
+const MAX_IMAGE_BYTES: u64 = 268435456
+const MAX_IMAGE_SCALE: u64 = 16000
+const MAX_IMAGES: u64 = 256
+const IMAGE_PNG: u32 = 2
+const IMAGE_JPEG: u32 = 3
+
+pub struct Image {
+    pub id: u64
+    /// False once the app has released it.
+    pub listed: bool = true
+    pub refs: u32 = 1
+    pub rgba: Vec<u8>
+    pub width: u32
+    pub height: u32
+    /// Pixels per 1000 points.
+    pub scale: u32
+}
+
+pub struct Images { pub list: Vec<Image> = [], pub last_id: u64 = 0, pub live: u64 = 0 }
+
+pub fn find_image(st: Images, id: u64) -> Option<u64> {
+    for i in 0..st.list.len() { if st.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn listed_image(st: Images, id: u64) -> Option<u64> {
+    let .Some(i) = find_image(st, id) else { return .None }
+    if st.list[i].listed { .Some(i) } else { .None }
+}
+
+/// A copy of an image the app can still see.
+pub fn image_pixels(st: Images, id: u64, template: bool) -> Option<platform.Pixels> {
+    let .Some(i) = listed_image(st, id) else { return .None }
+    .Some(platform.Pixels { rgba: st.list[i].rgba.clone(), width: st.list[i].width, height: st.list[i].height, scale: st.list[i].scale, template })
+}
+
+/// Takes one more reference to an image the app can still see.
+pub fn keep_image(mut st: Images, id: u64) -> bool {
+    let .Some(i) = listed_image(st, id) else { return false }
+    st.list[i].refs = st.list[i].refs + 1
+    true
+}
+
+/// Gives a reference back. 0 is no image.
+pub fn release_image(mut st: Images, id: u64) {
+    let .Some(i) = find_image(st, id) else { return }
+    st.list[i].refs = st.list[i].refs - 1
+    if st.list[i].refs == 0 {
+        if st.list.try_remove(i) is .Some(gone) { st.live = st.live - gone.rgba.len() }
+    }
+}
+
+priv fn image_byte_count(w: u64, h: u64) -> Option<u64> {
+    if w == 0 || h == 0 || w > MAX_IMAGE_EDGE || h > MAX_IMAGE_EDGE || w * h > 16777216 { .None } else { .Some(w * h * 4) }
+}
+
+priv fn valid_image_scale(s: u64) -> bool { s >= 1 && s <= MAX_IMAGE_SCALE }
+
+/// None when there are too many images, or too many bytes of them.
+priv fn add_image(mut st: Images, move rgba: Vec<u8>, width: u64, height: u64, scale: u64) -> Option<u64> {
+    let size = rgba.len()
+    if size > MAX_IMAGE_BYTES - st.live || st.list.count({ i => i.listed }) >= MAX_IMAGES { return .None }
+    st.live = st.live + size
+    st.last_id = st.last_id + 1
+    st.list.push(Image { id: st.last_id, rgba, width: width.to_u32(), height: height.to_u32(), scale: scale.to_u32() })
+    .Some(st.last_id)
+}
+
+pub fn images(mut st: Images, name: str, args: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match name {
+        "electrobunImageInfo" => {
+            let .Some(i) = listed_image(st, args.field("id")?.as_u64()?) else { return .Some(no_image()) }
+            let m = st.list[i]
+            .Some("{\"width\":${m.width},\"height\":${m.height},\"scale\":${m.scale}}")
+        }
+        "electrobunImageRelease" => {
+            let id = args.field("id")?.as_u64()?
+            let .Some(i) = listed_image(st, id) else { return .Some(no_image()) }
+            st.list[i].listed = false
+            release_image(mut st, id)
+            .Some("null")
+        }
+        "electrobunImageTransform" => .Some(transform_image(mut st, args)?)
+        _ => .None
+    }
+}
+
+priv fn no_image() -> str { failure(.InvalidHandle, "Image not found") }
+
+/// Ops: 1 resize to w and h, 2 crop, 3 change the scale to w and the pixels with it.
+priv fn transform_image(mut st: Images, args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(i) = listed_image(st, args.field("id")?.as_u64()?) else { return no_image() }
+    let op = args.field("op")?.as_u64()?
+    let x = args.u64_or("x", 0)?
+    let y = args.u64_or("y", 0)?
+    let w = args.field("width")?.as_u64()?
+    let h = args.u64_or("height", 0)?
+    let sw = st.list[i].width.to_u64()
+    let sh = st.list[i].height.to_u64()
+    let old = st.list[i].scale.to_u64()
+    let width = w
+    let height = h
+    let scale = old
+    let fine = match op {
+        1 => x == 0 && y == 0
+        2 => x < sw && y < sh && w <= sw - x && h <= sh - y
+        3 => {
+            let ok = x == 0 && y == 0 && h == 0 && valid_image_scale(w)
+            if ok {
+                scale = w
+                width = std.num.max(1, (sw * w + old / 2) / old)
+                height = std.num.max(1, (sh * w + old / 2) / old)
+            }
+            ok
+        }
+        _ => false
+    }
+    if !fine { return failure(.InvalidArgument, "Invalid image transform") }
+    let .Some(size) = image_byte_count(width, height) else { return failure(.InvalidArgument, "Invalid image size") }
+    if size > MAX_IMAGE_BYTES - st.live { return failure(.Failed, "Too many image bytes") }
+    let out = if op == 2 || width == sw && height == sh { crop_pixels(st.list[i].rgba, sw, x, y, width, height) }
+        else { resize_pixels(st.list[i].rgba, sw, sh, width, height) }
+    match add_image(mut st, move out, width, height, scale) {
+        .Some(id) => "$id"
+        .None => failure(.Failed, "Too many images")
+    }
+}
+
+priv fn crop_pixels(src: [u8], stride: u64, x: u64, y: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for row in y..y + h {
+        let from = (row * stride + x) * 4
+        out.push_bytes(src[from..from + w * 4])
+    }
+    out
+}
+
+/// The two source pixels for one target pixel, and the weight of the second out of 256.
+@derive(Copy) priv struct Sample { lo: u64, hi: u64, part: u64 }
+
+priv fn sample_at(pos: u64, source: u64, target: u64) -> Sample {
+    let wide = (2 * pos + 1) * source
+    let center = if wide > target { wide - target } else { 0 }
+    let divisor = 2 * target
+    let lo = center / divisor
+    Sample { lo, hi: std.num.min(lo + 1, source - 1), part: (center % divisor * 256 + target) / divisor }
+}
+
+/// Bilinear, weighted by alpha, so transparent pixels don't leak their color.
+priv fn resize_pixels(src: [u8], sw: u64, sh: u64, w: u64, h: u64) -> Vec<u8> {
+    let columns: Vec<Sample> = Vec.with_capacity(w)
+    for x in 0..w { columns.push(sample_at(x, sw, w)) }
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for row in 0..h {
+        let y = sample_at(row, sh, h)
+        for c in columns {
+            let at = [(y.lo * sw + c.lo) * 4, (y.lo * sw + c.hi) * 4, (y.hi * sw + c.lo) * 4, (y.hi * sw + c.hi) * 4]
+            let weight = [(256 - c.part) * (256 - y.part), c.part * (256 - y.part), (256 - c.part) * y.part, c.part * y.part]
+            let alpha: u64 = 0
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            for k in 0..4 {
+                let cover = weight[k] * src[at[k] + 3].to_u64()
+                alpha = alpha + cover
+                r = r + cover * src[at[k]].to_u64()
+                g = g + cover * src[at[k] + 1].to_u64()
+                b = b + cover * src[at[k] + 2].to_u64()
+            }
+            let a = (alpha + 32768) / 65536
+            if a == 0 { out.push_bytes(b"\0\0\0\0") } else {
+                out.push(((r + alpha / 2) / alpha).to_u8())
+                out.push(((g + alpha / 2) / alpha).to_u8())
+                out.push(((b + alpha / 2) / alpha).to_u8())
+                out.push(a.to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// Create and Decode answer the new id as text. Copy and CopyTo answer the pixels or the file.
+pub fn image_bytes(mut st: Images, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Images } fails { std.json.Bad } {
+    match name {
+        "electrobunImageCreate" => {
+            let w = args.field("width")?.as_u64()?
+            let h = args.field("height")?.as_u64()?
+            let scale = args.u64_or("scale", 1000)?
+            let .Some(size) = image_byte_count(w, h) else { return .Some([5]) }
+            if size != data.len || !valid_image_scale(scale) { return .Some([5]) }
+            if size > MAX_IMAGE_BYTES - st.live { return .Some([4]) }
+            .Some(created_image(add_image(mut st, data.to_vec(), w, h, scale)))
+        }
+        "electrobunImageDecode" => {
+            let edge = args.u64_or("maxEdge", 0)?
+            let scale = args.u64_or("scale", 1000)?
+            if data.len == 0 || edge > MAX_IMAGE_EDGE || !valid_image_scale(scale) { return .Some([5]) }
+            if !valid_encoded(IMAGE_JPEG, data) && !valid_encoded(IMAGE_PNG, data) { return .Some([5]) }
+            let d = platform.Images.decode(data, edge.to_u32())
+            if d.status != 0 { return .Some([status_byte(d.status)]) }
+            let most = if edge == 0 { MAX_IMAGE_EDGE } else { edge }
+            let w = d.width.to_u64()
+            let h = d.height.to_u64()
+            let .Some(size) = image_byte_count(w, h) else { return .Some([4]) }
+            if size != d.rgba.len() || w > most || h > most { return .Some([4]) }
+            .Some(created_image(add_image(mut st, d.rgba.clone(), w, h, scale)))
+        }
+        "electrobunImageCopy" | "electrobunImageCopyTo" => {
+            let id = args.field("id")?.as_u64()?
+            let format = args.field("format")?.as_u64()?
+            let quality = args.u64_or("quality", 0)?
+            if format > 3 || quality > 100 { return .Some([5]) }
+            let e = encode_image(st, id, format.to_u32(), quality.to_u32())
+            .Some(with_status(e.status, e.data))
+        }
+        _ => .None
+    }
+}
+
+priv fn created_image(id: Option<u64>) -> Vec<u8> { match id { .Some(n) => with_status(0, "$n"), .None => [4] } }
+
+/// A status no caller knows is a plain failure.
+pub fn status_byte(code: u32) -> u8 { if code > 11 { 4 } else { code.to_u8() } }
+
+/// Format 1 is the pixels themselves.
+pub fn encode_image(st: Images, id: u64, format: u32, quality: u32) -> platform.Encoded needs { platform.Images } {
+    let .Some(i) = listed_image(st, id) else { return platform.Encoded { status: 6 } }
+    if format == 1 { return if quality == 0 { platform.Encoded { data: st.list[i].rgba.clone() } } else { platform.Encoded { status: 5 } } }
+    if (format != IMAGE_PNG || quality != 0) && (format != IMAGE_JPEG || quality == 0 || quality > 100) { return platform.Encoded { status: 5 } }
+    let w = st.list[i].width
+    let h = st.list[i].height
+    let e = if format == IMAGE_JPEG {
+        if st.list[i].rgba.len() > MAX_IMAGE_BYTES - st.live { return platform.Encoded { status: 4 } }
+        platform.Images.encode(on_white(st.list[i].rgba), w, h, format, quality)
+    } else { platform.Images.encode(st.list[i].rgba, w, h, format, 0) }
+    if e.status != 0 { return platform.Encoded { status: status_byte(e.status).to_u32() } }
+    if !valid_encoded(format, e.data) { return platform.Encoded { status: 4 } }
+    e
+}
+
+/// JPEG has no alpha.
+priv fn on_white(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len)
+    for i in 0..src.len / 4 {
+        let a = src[i * 4 + 3].to_u32()
+        for c in 0..3 { out.push(((src[i * 4 + c].to_u32() * a + 255 * (255 - a) + 127) / 255).to_u8()) }
+        out.push(255)
+    }
+    out
+}
+
+priv fn png_be16(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+priv fn png_be32(b: [u8], at: u64) -> u64 { png_be16(b, at) * 65536 + png_be16(b, at + 2) }
+
+pub fn valid_encoded(format: u32, b: [u8]) -> bool {
+    if b.len > MAX_ENCODED { return false }
+    if format == IMAGE_JPEG { return valid_jpeg(b) }
+    valid_png(b) && image_byte_count(png_be32(b, 16), png_be32(b, 20)) is .Some(_)
+}
+
+/// Walks the markers up to the first scan. The system decoders accept truncated files.
+pub fn valid_jpeg(b: [u8]) -> bool {
+    if b.len < 4 || b[0] != 255 || b[1] != 0xd8 || b[b.len - 2] != 255 || b[b.len - 1] != 0xd9 { return false }
+    let end = b.len - 2
+    let at: u64 = 2
+    let framed = false
+    let markers: u64 = 0
+    while end - at >= 4 && markers < 65536 {
+        markers = markers + 1
+        if b[at] != 255 { return false }
+        while at < end && b[at] == 255 { at = at + 1 }
+        if end - at < 3 { return false }
+        let tag = b[at]
+        at = at + 1
+        let size = png_be16(b, at)
+        if size < 2 || size > end - at { return false }
+        if tag == 0 || tag >= 0xd0 && tag <= 0xd9 { return false }
+        if tag == 0xda { return framed && size >= 8 && size == 6 + 2 * b[at + 2].to_u64() && size < end - at }
+        if tag >= 0xc0 && tag <= 0xcf && tag != 0xc4 && tag != 0xc8 && tag != 0xcc {
+            if framed || size < 11 || b[at + 7] == 0 || size != 8 + 3 * b[at + 7].to_u64() { return false }
+            if image_byte_count(png_be16(b, at + 5), png_be16(b, at + 3)) is .None { return false }
+            framed = true
+        }
+        at = at + size
+    }
+    false
+}
+
+/// Checks the chunks, their sums and the size, without unpacking the pixels.
+pub fn valid_png(b: [u8]) -> bool {
+    if b.len > MAX_ENCODED || b.len < 8 || b[0..8] != b"\x89PNG\r\n\x1a\n"[..] { return false }
+    let at: u64 = 8
+    let color: Option<u8> = .None
+    let palette = false
+    let data = false
+    let ended = false
+    let filled = false
+    let count: u64 = 0
+    while b.len - at >= 12 {
+        count = count + 1
+        if count > 65536 { return false }
+        let len = png_be32(b, at)
+        if len > b.len - at - 12 { return false }
+        let tag = b[at + 4..at + 8]
+        for c in tag { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') { return false } }
+        let body = at + 8
+        if std.hash.crc32(b[at + 4..body + len]).to_u64() != png_be32(b, body + len) { return false }
+        at = body + len + 4
+        let .Some(kind) = color else {
+            if tag != b"IHDR"[..] || !valid_png_header(b[body..body + len]) { return false }
+            color = .Some(b[body + 9])
+            continue
+        }
+        if tag == b"PLTE"[..] {
+            if palette || data || kind == 0 || kind == 4 || len == 0 || len > 768 || len % 3 != 0 { return false }
+            palette = true
+        } else if tag == b"IDAT"[..] {
+            if ended || kind == 3 && !palette { return false }
+            data = true
+            filled = filled || len != 0
+        } else if tag == b"IEND"[..] {
+            return filled && len == 0 && at == b.len
+        } else {
+            if tag[0] < 'a' { return false }
+            if data { ended = true }
+        }
+    }
+    false
+}
+
+priv fn valid_png_header(b: [u8]) -> bool {
+    if b.len != 13 || b[10] != 0 || b[11] != 0 || b[12] > 1 { return false }
+    let w = png_be32(b, 0)
+    let h = png_be32(b, 4)
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w * h > 67108864 { return false }
+    let depth = b[8]
+    match b[9] {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8
+        2 | 4 | 6 => depth == 8 || depth == 16
+        _ => false
+    }
+}

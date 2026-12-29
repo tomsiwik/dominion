@@ -1,0 +1,24 @@
+/// The launcher provides `Canvases(door)` with `door` from `std.sync.Mutex.new(ui_gfx.no_door())`, inside of `ui_gfx.Live`, `ui_gfx.Kept`,
+/// `ui_gfx.DoorSys` and `ui_wgpu.HookSys`. Nothing is made, and no GPU is asked for, before the first call.
+namespace ui_wgpu
+
+pub extern service HookSys {
+    @c_symbol("dm_wgpu_done") fn done() -> std.ffi.CFn<fn(ui_gfx.Js, ui_gfx.Val, Option<ui_gfx.Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> ui_gfx.Val>
+}
+
+@c_fn("dm_wgpu_done")
+pub fn on_done(js: ui_gfx.Js, f: ui_gfx.Val, this: Option<ui_gfx.Val>, n: u64, args: Option<std.ffi.Ptr<u64>>, exc: Option<std.ffi.MutPtr<u64>>) -> ui_gfx.Val {
+    provide { std.Unsafe } { provide { ui_gfx.Jsc, ui_gfx.Cf, ui_gfx.Heap, platform_mac.Rt } {
+        if n == 1 { if args is .Some(a) { platform_mac.post(ui_gfx.first_text(js, a)) } }
+        ui_gfx.Jsc.undefined(js)
+    } }
+}
+
+pub layer Canvases(door: view std.sync.Mutex<ui_gfx.Door>): platform.Canvases needs { ui_gfx.All, ui_gfx.Kept, ui_gfx.DoorSys, HookSys } {
+    fn run(name: str, args: str, data: [u8]) -> Vec<u8> {
+        let d = door.with { mut d => { if d.js == 0 { d = ui_gfx.door_open(HookSys.done()) }; d } }
+        ui_gfx.door_run(d, name, args, data)
+    }
+    fn attach(canvas: u32, layer: u64) { ui_gfx.show_canvas(canvas, layer) }
+    fn stop() { door.with { mut d => ui_gfx.door_close(mut d) } }
+}

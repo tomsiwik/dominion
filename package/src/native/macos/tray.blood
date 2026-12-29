@@ -1,0 +1,243 @@
+/// Items in the menu bar, after Electrobun's native/macos/tray.h and nativeWrapper.mm. Copyright Blackboard Technologies
+/// Inc., MIT license; see NOTICE.md. Which click does what is decided in core. Main thread only.
+namespace platform_mac
+
+pub extern service TraySys {
+    @c_symbol("dm_tray_pressed") fn pressed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_tray_opened") fn opened_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_tray_closed") fn closed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_tray_popup") fn popup_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc_class("NSStatusBar") fn bar_class() -> Class
+    @objc("systemStatusBar") fn bar(c: Class) -> Id
+    @objc("statusItemWithLength:") fn new_item(bar: Id, length: f64) -> Option<Id>
+    @objc("removeStatusItem:") fn remove(bar: Id, item: Id)
+    @objc("button") fn button(item: Id) -> Option<Id>
+    @objc("isVisible") fn visible(o: Id) -> bool
+    @objc("setMenu:") fn set_menu(item: Id, m: Option<Id>)
+    @objc("setTitle:") fn set_title(b: Id, s: Id)
+    @objc("setImage:") fn set_image(b: Id, i: Id)
+    @objc("image") fn image(b: Id) -> Option<Id>
+    @objc("setAlternateImage:") fn set_pressed(b: Id, i: Option<Id>)
+    @objc("alternateImage") fn pressed(b: Id) -> Option<Id>
+    @objc("setToolTip:") fn set_tooltip(b: Id, s: Option<Id>)
+    @objc("setTarget:") fn set_target(b: Id, t: Id)
+    @objc("setAction:") fn set_action(b: Id, s: Sel)
+    @objc("sendActionOn:") fn send_on(b: Id, mask: u64) -> i64
+    @objc("setDelegate:") fn set_delegate(m: Id, d: Id)
+    @objc("cancelTracking") fn cancel(m: Id)
+    @objc("numberOfItems") fn count(m: Id) -> i64
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn popup(m: Id, item: Option<Id>, move at: objc.CgPoint, view: Option<Id>) -> bool
+    @objc("initWithContentsOfFile:") fn image_file(i: Id, path: Id) -> Option<Id>
+    @objc("initWithCGImage:size:") fn image_pixels(i: Id, pixels: Id, move size: objc.CgSize) -> Option<Id>
+    @objc("setTemplate:") fn set_template(i: Id, on: bool)
+    @objc("isTemplate") fn template(i: Id) -> bool
+    @objc("setSize:") fn set_size(i: Id, move s: objc.CgSize)
+    @objc("size") fn size(i: Id) -> objc.CgSize
+    @objc("type") fn event_type(e: Id) -> u64
+    @objc("buttonNumber") fn event_button(e: Id) -> i64
+    @objc("modifierFlags") fn event_modifiers(e: Id) -> u64
+    @objc("window") fn window(v: Id) -> Option<Id>
+    @objc("screen") fn screen(w: Id) -> Option<Id>
+    @objc("screens") fn screens(c: Class) -> Id
+    @objc("frame") fn frame(o: Id) -> objc.CgRect
+    @objc("bounds") fn bounds(v: Id) -> objc.CgRect
+    @objc("isHiddenOrHasHiddenAncestor") fn hidden(v: Id) -> bool
+    @objc("convertRect:toView:") fn to_window(v: Id, move r: objc.CgRect, view: Option<Id>) -> objc.CgRect
+    @objc("convertRectToScreen:") fn to_screen(w: Id, move r: objc.CgRect) -> objc.CgRect
+    @objc("mouseLocation") fn mouse(c: Class) -> objc.CgPoint
+}
+
+/// Shift 1, control 2, option 4, command 8.
+fn tray_modifiers(flags: u64) -> u32 {
+    // The four flags are neighbors, in this order.
+    (flags >> 17 & 15).to_u32()
+}
+/// 1 left, 2 right, 3 middle, 0 anything else, from the type of an event with the button released.
+fn tray_button(kind: u64, number: i64) -> u32 { match kind { 2 => 1, 4 => 2, 26 => if number == 2 { 3 } else { 0 }, _ => 0 } }
+
+priv fn tray_id(target: Id) -> u64 needs { Rt, DeskSys } { match DeskSys.attached(target, Rt.sel(c"dm_tray_id")) { .Some(n) => DeskSys.as_whole(n), .None => 0 } }
+
+@c_fn("dm_tray_pressed")
+pub fn on_tray_pressed(this: Id, _cmd: Sel, _sender: Option<Id>) {
+    provide { Rt, DeskSys, TraySys } {
+        let Option.Some(e) = DeskSys.current_event(DeskSys.shared(DeskSys.app_class())) else { return }
+        let kind = TraySys.event_type(e)
+        let button = tray_button(kind, if kind == 26 { TraySys.event_button(e) } else { 0 })
+        post("{\"type\":\"tray-press\",\"id\":${tray_id(this)},\"button\":$button,\"modifiers\":${tray_modifiers(TraySys.event_modifiers(e))}}")
+    }
+}
+priv fn tray_menu_event(target: Id, open: bool) needs { Rt, DeskSys } { post("{\"type\":\"tray-menu\",\"id\":${tray_id(target)},\"open\":$open}") }
+@c_fn("dm_tray_opened") pub fn on_tray_opened(this: Id, _cmd: Sel, menu: Option<Id>) { provide { Rt, DeskSys } { menu_state(menu, true); tray_menu_event(this, true) } }
+@c_fn("dm_tray_closed") pub fn on_tray_closed(this: Id, _cmd: Sel, menu: Option<Id>) { provide { Rt, DeskSys } { menu_state(menu, false); tray_menu_event(this, false) } }
+
+/// `at` is an array of the two coordinates.
+@c_fn("dm_tray_popup")
+pub fn on_tray_popup(this: Id, _cmd: Sel, at: Option<Id>) {
+    provide { Rt, DeskSys, TraySys } {
+        let id = tray_id(this)
+        // Another popup may have started, or the item may be gone. Its menu goes with it.
+        let menu = numbered("tray_menu", id)
+        if at is .Some(p) && menu is .Some(m) && TraySys.count(m) > 0 {
+            let _ = TraySys.popup(m, .None, objc.CgPoint.new(DeskSys.as_double(Rt.array_at(p, 0)), DeskSys.as_double(Rt.array_at(p, 1))), .None)
+        }
+        // Core waits for this even when there was nothing to open.
+        tray_menu_event(this, false)
+    }
+}
+
+/// The target of one item's button, and the delegate of its menus.
+fn new_tray_target(id: u32) -> Id needs { Rt, DeskSys, TraySys } {
+    let cls = match Rt.class_named(c"DominionTrayTarget") {
+        .Some(c) => c
+        .None => {
+            let c = Rt.allocate(Rt.object_class(), c"DominionTrayTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+            let _ = Rt.add_method(c, Rt.sel(c"dmPressed:"), TraySys.pressed_ptr(), c"v@:@")
+            let _ = Rt.add_method(c, Rt.sel(c"menuWillOpen:"), TraySys.opened_ptr(), c"v@:@")
+            let _ = Rt.add_method(c, Rt.sel(c"menuDidClose:"), TraySys.closed_ptr(), c"v@:@")
+            let _ = Rt.add_method(c, Rt.sel(c"dmPopup:"), TraySys.popup_ptr(), c"v@:@")
+            Rt.register(c)
+            c
+        }
+    }
+    let t = DeskSys.autorelease(Rt.new_of(cls))
+    DeskSys.attach(t, Rt.sel(c"dm_tray_id"), .Some(DeskSys.whole(DeskSys.number_class(), id.to_u64())), 1)
+    t
+}
+
+/// An image file at a size in points. None when it can't be read.
+fn tray_file(path: str) -> Option<Id> needs { Rt, DeskSys, TraySys } {
+    let .Some(i) = TraySys.image_file(DeskSys.alloc(DeskSys.image_class()), nsstring(path)) else { return .None }
+    .Some(DeskSys.autorelease(i))
+}
+
+priv fn tray_item_button(id: u32) -> Option<Id> needs { Rt, TraySys } {
+    match numbered("tray", id.to_u64()) { .Some(i) => TraySys.button(i), .None => .None }
+}
+
+priv fn tray_frame(id: u32) -> objc.CgRect needs { Rt, TraySys } {
+    let .Some(b) = tray_item_button(id) else { return objc.CgRect.zero() }
+    let .Some(w) = TraySys.window(b) else { return objc.CgRect.zero() }
+    TraySys.to_screen(w, TraySys.frame(b))
+}
+
+pub layer Tray: platform.Tray needs { Rt, DeskSys, MenuSys, TraySys, ImageSys, std.Unsafe } {
+    fn create(id: u32, look: platform.TrayLook) -> bool {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        // -1 is as wide as its content.
+        let .Some(item) = TraySys.new_item(TraySys.bar(TraySys.bar_class()), -1.0) else { return false }
+        set_numbered("tray", id.to_u64(), .Some(item))
+        set_numbered("tray_target", id.to_u64(), .Some(new_tray_target(id)))
+        DeskSys.attach(item, Rt.sel(c"dm_tray_width"), .Some(DeskSys.double(DeskSys.number_class(), look.width.to_f64())), 1)
+        DeskSys.attach(item, Rt.sel(c"dm_tray_height"), .Some(DeskSys.double(DeskSys.number_class(), look.height.to_f64())), 1)
+        let .Some(b) = TraySys.button(item) else { return true }
+        if look.image != "" {
+            if tray_file(look.image) is .Some(i) {
+                TraySys.set_template(i, look.template)
+                // Before the item sees it, because the item takes its width from it.
+                TraySys.set_size(i, objc.CgSize.new(look.width.to_f64(), look.height.to_f64()))
+                TraySys.set_image(b, i)
+            }
+        }
+        if look.title != "" { TraySys.set_title(b, nsstring(look.title)) }
+        true
+    }
+    fn remove(id: u32) {
+        let n = id.to_u64()
+        let .Some(item) = numbered("tray", n) else { return }
+        if numbered("tray_menu", n) is .Some(m) { TraySys.cancel(m) }
+        TraySys.remove(TraySys.bar(TraySys.bar_class()), item)
+        for kind in ["tray", "tray_menu", "tray_target"] { set_numbered(kind, n, .None) }
+    }
+    fn set_title(id: u32, title: str) { if tray_item_button(id) is .Some(b) { TraySys.set_title(b, nsstring(title)) } }
+    fn set_image(id: u32, path: str) {
+        let .Some(b) = tray_item_button(id) else { return }
+        let .Some(i) = tray_file(path) else { return }
+        if TraySys.image(b) is .Some(old) { TraySys.set_size(i, TraySys.size(old)); TraySys.set_template(i, TraySys.template(old)) }
+        TraySys.set_image(b, i)
+    }
+    fn set_pixels(id: u32, rgba: [u8], width: u32, height: u32, scale: u32, template: bool) -> u32 {
+        let .Some(item) = numbered("tray", id.to_u64()) else { return 6 }
+        let .Some(b) = TraySys.button(item) else { return 6 }
+        let .Some(pixels) = pixels_image(rgba, width, height) else { return 4 }
+        let w = match DeskSys.attached(item, Rt.sel(c"dm_tray_width")) { .Some(n) => DeskSys.as_double(n), .None => 0.0 }
+        let h = match DeskSys.attached(item, Rt.sel(c"dm_tray_height")) { .Some(n) => DeskSys.as_double(n), .None => 0.0 }
+        let old = match TraySys.image(b) { .Some(i) => TraySys.size(i), .None => objc.CgSize.zero() }
+        let size = if w > 0.0 && h > 0.0 { objc.CgSize.new(w, h) } else if old.width > 0.0 && old.height > 0.0 { old } else {
+            objc.CgSize.new(width.to_f64() * 1000.0 / scale.to_f64(), height.to_f64() * 1000.0 / scale.to_f64())
+        }
+        let made = TraySys.image_pixels(DeskSys.alloc(DeskSys.image_class()), pixels, size)
+        ImageSys.cf_release(pixels)
+        let .Some(i) = made else { return 4 }
+        let _ = DeskSys.autorelease(i)
+        TraySys.set_template(i, template)
+        TraySys.set_image(b, i)
+        0
+    }
+    fn set_pressed(id: u32, image: Option<platform.Pixels>) -> u32 {
+        let .Some(b) = tray_item_button(id) else { return 6 }
+        let .Some(p) = image else { TraySys.set_pressed(b, .None); return 0 }
+        let .Some(i) = image_of(p) else { return 4 }
+        TraySys.set_pressed(b, .Some(i))
+        0
+    }
+    fn set_menu(id: u32, items: Vec<platform.MenuItem>, menu: u64) -> u32 {
+        let .Some(t) = numbered("tray_target", id.to_u64()) else { return 6 }
+        let m = menu_of(items)
+        number_menu(m, menu)
+        TraySys.set_delegate(m, t)
+        set_numbered("tray_menu", id.to_u64(), .Some(m))
+        0
+    }
+    fn configure(id: u32, attached: bool, middle: bool) -> u32 {
+        let n = id.to_u64()
+        let .Some(item) = numbered("tray", n) else { return 6 }
+        if attached { TraySys.set_menu(item, numbered("tray_menu", n)); return 0 }
+        // An attached menu takes every click.
+        TraySys.set_menu(item, .None)
+        let .Some(b) = TraySys.button(item) else { return 6 }
+        let .Some(t) = numbered("tray_target", n) else { return 6 }
+        TraySys.set_target(b, t)
+        TraySys.set_action(b, Rt.sel(c"dmPressed:"))
+        // Left, right and other button released.
+        let _ = TraySys.send_on(b, 4 | 16 | if middle { 67108864u64 } else { 0 })
+        0
+    }
+    fn set_tooltip(id: u32, text: str) -> u32 {
+        let .Some(b) = tray_item_button(id) else { return 6 }
+        TraySys.set_tooltip(b, if text == "" { .None } else { .Some(nsstring(text)) })
+        0
+    }
+    fn popup(id: u32, position: u32, x: f64, y: f64) {
+        let .Some(t) = numbered("tray_target", id.to_u64()) else { return }
+        let screens = TraySys.screens(DeskSys.screen_class())
+        let height = if Rt.array_count(screens) == 0 { 0.0 } else { TraySys.frame(Rt.array_at(screens, 0)).size.height }
+        let at = match position {
+            0 => tray_frame(id).origin
+            1 => TraySys.mouse(DeskSys.event_class())
+            _ => objc.CgPoint.new(x, height - y)
+        }
+        let pair = DeskSys.array(Rt.array_class())
+        Rt.array_add(pair, DeskSys.double(DeskSys.number_class(), at.x))
+        Rt.array_add(pair, DeskSys.double(DeskSys.number_class(), at.y))
+        DeskSys.later(t, Rt.sel(c"dmPopup:"), .Some(pair), 0.0)
+    }
+    fn bounds(id: u32) -> Option<platform.Rect> {
+        let .Some(item) = numbered("tray", id.to_u64()) else { return .None }
+        let .Some(b) = TraySys.button(item) else { return .None }
+        let .Some(w) = TraySys.window(b) else { return .None }
+        let screens = TraySys.screens(DeskSys.screen_class())
+        if !TraySys.visible(item) || !TraySys.visible(w) || TraySys.hidden(b) || Rt.array_count(screens) == 0 { return .None }
+        let .Some(s) = TraySys.screen(w) else { return .None }
+        let r = TraySys.to_screen(w, TraySys.to_window(b, TraySys.bounds(b), .None))
+        let on = TraySys.frame(s)
+        let meets = r.size.width > 0.0 && r.size.height > 0.0 && r.origin.x < on.origin.x + on.size.width && on.origin.x < r.origin.x + r.size.width
+            && r.origin.y < on.origin.y + on.size.height && on.origin.y < r.origin.y + r.size.height
+        if !meets { return .None }
+        let height = TraySys.frame(Rt.array_at(screens, 0)).size.height
+        .Some(platform.Rect { x: r.origin.x, y: height - r.origin.y - r.size.height, width: r.size.width, height: r.size.height })
+    }
+    fn screen_frame(id: u32) -> platform.Rect {
+        let r = tray_frame(id)
+        platform.Rect { x: r.origin.x, y: r.origin.y, width: r.size.width, height: r.size.height }
+    }
+}

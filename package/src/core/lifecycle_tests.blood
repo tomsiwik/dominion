@@ -1,0 +1,74 @@
+namespace core
+
+test "quitting, relaunching and the loop" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    fake_push(m, mut c, "{\"type\":\"reopen\"}")
+    assert fake_next(m, mut c) == "none"
+    assert exit_code(c) is .None
+    assert fake_call(m, mut c, "setQuitRequestedHandler", "{\"enabled\":true}") == "null"
+    assert fake_call(m, mut c, "setAppReopenHandler", "{\"enabled\":true}") == "null"
+    fake_push(m, mut c, "{\"type\":\"quitRequested\"}")
+    fake_push(m, mut c, "{\"type\":\"reopen\"}")
+    assert fake_next(m, mut c) == "{\"type\":\"quitRequested\"}"
+    assert fake_next(m, mut c) == "{\"type\":\"reopen\"}"
+    assert fake_call(m, mut c, "runNativeEventLoopTick", "{\"timeoutMs\":500}") == "null"
+    assert fake_call(m, mut c, "runNativeEventLoopTick", "{\"timeoutMs\":-3}") == "null"
+    assert m.app.with { s => s.ticks == [50, 0] }
+
+    // The last window closing reaches JavaScript as a request to quit.
+    assert fake_call(m, mut c, "createWindow", "{\"hidden\":true}") == "1"
+    assert fake_call(m, mut c, "closeWindow", "{\"id\":1}") == "null"
+    assert fake_next(m, mut c) == "{\"type\":\"windowClose\",\"id\":1}"
+    assert fake_next(m, mut c) == "{\"type\":\"quitRequested\"}"
+
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[\"a\\u0000\"]}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[\"${"x".repeat(65536)}\"]}").contains("invalid_argument")
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[1]}").contains("invalid_argument")
+    m.app.with { mut s => s.can_relaunch = false }
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[]}").contains("unavailable")
+    assert exit_code(c) is .None
+    m.app.with { mut s => s.can_relaunch = true }
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[\"--again\"]}") == "null"
+    assert m.app.with { s => s.relaunched == .Some(["--again"]) && s.stopped }
+    assert fake_call(m, mut c, "electrobunRelaunchApproved", "{\"args\":[]}").contains("would_block")
+    assert exit_code(c) == .Some(0)
+    assert fake_call(m, mut c, "electrobunClaimInstance", "{\"identifier\":\"a\",\"channel\":\"b\",\"argv\":[]}").contains("closed")
+
+    // Nobody listens: a request to quit ends the program.
+    let c = State.new()
+    fake_push(m, mut c, "{\"type\":\"quitRequested\"}")
+    assert fake_next(m, mut c) == "none"
+    assert exit_code(c) == .Some(0)
+
+    let c = State.new()
+    assert fake_call(m, mut c, "stopEventLoop", "{}") == "null"
+    assert exit_code(c) == .Some(0)
+    assert fake_call(m, mut c, "waitForShutdownComplete", "{\"timeoutMs\":10}") == "null"
+    let c = State.new()
+    assert fake_call(m, mut c, "quitGracefully", "{\"code\":217,\"timeoutMs\":0}") == "null"
+    assert exit_code(c) == .Some(217)
+    assert fake_call(m, mut c, "electrobunReadLaunchEvent", "{}").contains("closed")
+    assert m.app.with { s => s.exited is .None }
+    let c = State.new()
+    assert fake_call(m, mut c, "forceExit", "{\"code\":3}") == "null"
+    assert m.app.with { s => s.exited } == .Some(3)
+    assert fake_bytes(m, mut c, "captureScreenRegion", "{\"width\":0}") == "0 bytes"
+    assert fake_call(m, mut c, "electrobun_core_last_error", "{}") == "\"Invalid screen region\""
+    m.drop()
+}
+
+test "the program goes from running to its end, and never back" {
+    let run: Ending = .Running
+    assert run.after(.Quit(.None)) == .Stopping(.None, false) && run.after(.Quit(.Some(3))) == .Stopping(.Some(3), false)
+    assert run.after(.Relaunch) == .Stopping(.None, true) && run.after(.FeaturesEnded) == .Stopped(.None, false)
+    // A later code replaces an earlier one, and a quit without a code keeps it. A restart keeps the code too.
+    assert Ending.Stopping(.Some(3), false).after(.Quit(.Some(4))) == .Stopping(.Some(4), false) && Ending.Stopping(.Some(3), true).after(.Quit(.None)) == .Stopping(.Some(3), true)
+    assert Ending.Stopping(.Some(3), false).after(.Relaunch) == .Stopping(.Some(3), true) && Ending.Stopping(.Some(3), true).after(.FeaturesEnded) == .Stopped(.Some(3), true)
+    assert Ending.Stopped(.None, false).after(.Quit(.Some(9))) == .Stopped(.Some(9), false) && Ending.Stopped(.None, false).after(.Relaunch) == .Stopped(.None, true)
+    // The features are ended once.
+    assert Ending.Stopped(.Some(3), true).after(.FeaturesEnded) == .Stopped(.Some(3), true) && Ending.Stopped(.Some(3), true).after(.Quit(.None)) == .Stopped(.Some(3), true)
+    assert run.code() is .None && !run.stopping() && !run.stopped() && !run.relaunching()
+    assert Ending.Stopping(.None, false).code() == .Some(0) && Ending.Stopped(.Some(217), false).code() == .Some(217)
+    assert Ending.Stopping(.None, true).stopping() && !Ending.Stopping(.None, true).stopped() && Ending.Stopping(.None, true).relaunching() && Ending.Stopped(.None, false).stopped()
+}

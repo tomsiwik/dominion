@@ -1,0 +1,97 @@
+/// AppKit, Security and the kernel, as far as platform_mac doesn't have them.
+namespace ui_program
+
+@derive(Copy) @repr(C) pub struct Clock { seconds: i64, micros: i64 }
+
+pub extern service Sys {
+    @objc_class("NSScreen") fn screen_class() -> platform_mac.Class
+    @objc_class("NSLocale") fn locale_class() -> platform_mac.Class
+    @objc_class("NSColor") fn color_class() -> platform_mac.Class
+    @objc_class("NSRunLoop") fn run_loop_class() -> platform_mac.Class
+    @objc("mainScreen") fn main_screen(c: platform_mac.Class) -> Option<platform_mac.Id>
+    @objc("backingScaleFactor") fn scale(o: platform_mac.Id) -> f64
+    @objc("preferredLanguages") fn languages(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setIdentifier:") fn set_identifier(w: platform_mac.Id, s: platform_mac.Id)
+    @objc("center") fn center(w: platform_mac.Id)
+    @objc("isFlipped") fn flipped(v: platform_mac.Id) -> bool
+    @objc("setWantsLayer:") fn wants_layer(v: platform_mac.Id, on: bool)
+    @objc("layer") fn layer(v: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setBackgroundColor:") fn set_background(l: platform_mac.Id, c: platform_mac.Id)
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: platform_mac.Class, r: f64, g: f64, b: f64, a: f64) -> platform_mac.Id
+    @objc("CGColor") fn cg(c: platform_mac.Id) -> platform_mac.Id
+    @objc("activationPolicy") fn policy(app: platform_mac.Id) -> i64
+    @objc("setActivationPolicy:") fn set_policy(app: platform_mac.Id, p: i64) -> bool
+    @objc("window") fn window(alert: platform_mac.Id) -> platform_mac.Id
+    @objc("setKeyEquivalent:") fn set_key(button: platform_mac.Id, s: platform_mac.Id)
+    @objc("addButtonWithTitle:") fn add_button(alert: platform_mac.Id, s: platform_mac.Id) -> platform_mac.Id
+    @objc("setTag:") fn set_tag(i: platform_mac.Id, n: i64)
+    @objc("tag") fn tag(i: platform_mac.Id) -> i64
+    @objc("displayLinkWithTarget:selector:") fn link(v: platform_mac.Id, who: platform_mac.Id, what: platform_mac.Sel) -> platform_mac.Id
+    @objc("mainRunLoop") fn main_loop(c: platform_mac.Class) -> platform_mac.Id
+    @objc("addToRunLoop:forMode:") fn run_in(link: platform_mac.Id, l: platform_mac.Id, mode: platform_mac.Id)
+    @objc("targetTimestamp") fn due(link: platform_mac.Id) -> f64
+    @objc("invalidate") fn invalidate(link: platform_mac.Id)
+    fn media_time() -> f64 = "CACurrentMediaTime"
+    @c_symbol("dm_ui_activated") fn activated_ptr() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_ui_scaled") fn scaled_ptr() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_ui_picked") fn picked_ptr() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_ui_shown") fn shown_ptr() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    fn pid() -> i32 = "getpid"
+    fn pid_path(pid: i32, @ptr mut out: [u8], cap: u32) -> i32 = "proc_pidpath"
+    fn sysctl(@ptr name: [i32], n: u32, @ptr mut out: [Clock], mut size: u64, value: u64, value_size: u64) -> i32 = "sysctl"
+    fn time_of_day(mut now: Clock, zone: u64) -> i32 = "gettimeofday"
+    fn code_self(flags: u32, mut out: u64) -> i32 = "SecCodeCopySelf"
+    fn code_info(code: u64, flags: u32, mut out: u64) -> i32 = "SecCodeCopySigningInformation"
+    fn code_file(code: u64, flags: u32, mut out: u64) -> i32 = "SecCodeCopyStaticCode"
+    fn code_valid(file: u64, flags: u32, requirement: u64) -> i32 = "SecStaticCodeCheckValidity"
+    fn dict_value(d: u64, key: platform_mac.Id) -> u64 = "CFDictionaryGetValue"
+    fn number_value(n: u64, kind: i64, mut out: i64) -> bool = "CFNumberGetValue"
+    fn cf_release(o: u64) = "CFRelease"
+}
+
+/// Microseconds since the kernel started this process, 0 when it doesn't say.
+pub fn age_us() -> u64 needs { Sys } {
+    // struct kinfo_proc, 648 bytes, starts with the time the process did.
+    let info: Vec<Clock> = Vec.filled(41, Clock { seconds: 0, micros: 0 })
+    let size: u64 = 656
+    let name: Vec<i32> = [1, 14, 1, Sys.pid()] // CTL_KERN, KERN_PROC, KERN_PROC_PID
+    if Sys.sysctl(name.view_of(), 4, mut info.view_of_mut(), mut size, 0, 0) != 0 || size < 16 { return 0 }
+    let now = Clock { seconds: 0, micros: 0 }
+    let _ = Sys.time_of_day(mut now, 0)
+    // The second member is an int with four unused bytes after it.
+    let us = (now.seconds - info[0].seconds) * 1000000 + (now.micros & 0xffffffff) - (info[0].micros & 0xffffffff)
+    std.num.max(us, 0).to_u64()
+}
+
+/// How this process was signed.
+@derive(Eq)
+pub enum Release {
+    /// Development: without the hardened runtime.
+    No
+    /// macOS runs it with the hardened runtime, or can't tell.
+    Yes
+    /// It does, and the bundle isn't the one that was signed.
+    Changed
+}
+
+/// Whether this is a release, and the executable's own path, without symlinks. Reads the running process, since the file may have been replaced.
+pub fn release() -> (Release, str) needs { Sys, platform_mac.Rt } {
+    let path: Vec<u8> = Vec.filled(4096, 0)
+    let n = Sys.pid_path(Sys.pid(), mut path.view_of_mut(), 4096)
+    path.truncate(std.num.max(n, 0).to_u64())
+    let me: u64 = 0
+    let file: u64 = 0
+    let info: u64 = 0
+    let kind = Release.Yes
+    if Sys.code_self(0, mut me) == 0 && Sys.code_info(me, 8, mut info) == 0 { // kSecCSDynamicInformation
+        let status = Sys.dict_value(info, platform_mac.nsstring("status")) // kSecCodeInfoStatus
+        let bits: i64 = 0
+        // kSecCodeSignatureRuntime; 4 is kCFNumberSInt64Type
+        if status != 0 && Sys.number_value(status, 4, mut bits) && bits & 0x10000 == 0 { kind = .No }
+    }
+    // The kernel checks the executable's pages. Nobody checks its resources, or that it is still in its own bundle.
+    // 2 is kSecCSDoNotValidateExecutable.
+    if kind == .Yes && (me == 0 || Sys.code_file(me, 0, mut file) != 0 || Sys.code_valid(file, 2, 0) != 0) { kind = .Changed }
+    for o in [info, file, me] { if o != 0 { Sys.cf_release(o) } }
+    (kind, std.text.from_utf8_lossy(path.view_of()))
+}

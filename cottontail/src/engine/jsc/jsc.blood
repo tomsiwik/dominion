@@ -1,0 +1,291 @@
+namespace engine
+
+// JavaScriptCore, the engine that macOS brings, behind the same interface as `quickjs.blood`.
+
+const ASK_LOAD: u32 = 0x10000
+const ASK_RESOLVE: u32 = 0x10001
+const ASK_BUILTIN: u32 = 0x10002
+
+pub linear struct Engine {
+    /// The address of the `Cell` that both threads use.
+    cell: u64
+    thread: u64
+    /// `Reply.Stop` was given: JavaScript's thread waits for good, and the engine does nothing any more.
+    stopped: bool = false
+    /// The loader knows modules by URL, the runtime by name.
+    names: Map<str, str> = Map.new()
+    /// The text of modules that are not files.
+    texts: Map<str, str> = Map.new()
+    /// The modules that use `import()` or `import.meta`, by number.
+    users: Vec<str> = []
+    main: str = ""
+}
+@derive(Copy)
+pub struct Running { id: u32 }
+
+pub fn Engine.new(move natives: Vec<Native>) -> Engine needs { Sys } {
+    {
+        let cell = Sys.malloc(std.mem.size_of<Cell>())
+        cell_put(cell, Cell { to_js: Sys.signal_new(0), to_runtime: Sys.signal_new(0) })
+        let attr: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        let _ = Sys.attr_init(mut attr)
+        let _ = Sys.attr_stack(mut attr, 8 << 20)
+        let thread: u64 = 0
+        let failed = Sys.thread_new(mut thread, attr, Sys.thread_entry(), cell)
+        assert failed == 0
+        let _ = Sys.wait(cell_get(cell).to_runtime, FOREVER)
+        let e = Engine { cell, thread }
+        let list: Vec<Value> = []
+        for n in natives { list.push(.List([Value.Text(n.name.clone()), number(n.id.to_u64())])) }
+        // No question comes back from this one.
+        let _ = e.exchange(TO_COMMAND, command_bytes("init", [Value.List(move list)]))
+        e
+    }
+}
+pub fn Engine.close(move e: Engine) needs { Sys } {
+    {
+        if !e.stopped {
+            let c = cell_get(e.cell)
+            cell_send(e.cell, TO_CLOSE, std.bytes.Bytes.new())
+            let _ = Sys.signal(c.to_js)
+            let _ = Sys.thread_join(e.thread, 0)
+            Sys.dispatch_release(c.to_js)
+            Sys.dispatch_release(c.to_runtime)
+            Sys.free(e.cell)
+        }
+    }
+    let Engine { .. } = move e
+}
+pub fn Engine.version() -> str { "javascriptcore" }
+
+fn command_bytes(name: str, args: Vec<Value>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, name)
+    put(mut out, W_LIST, args.len())
+    for a in args { put_value(mut out, a) }
+    out
+}
+/// Hands the turn to JavaScript until it asks or is done.
+fn Engine.exchange(e: Engine, kind: u64, bytes: std.bytes.Bytes) -> (u64, Reader) needs { Sys } {
+    cell_send(e.cell, kind, bytes)
+    let c = cell_get(e.cell)
+    let _ = Sys.signal(c.to_js)
+    let _ = Sys.wait(c.to_runtime, FOREVER)
+    cell_take(e.cell)
+}
+
+/// Runs a command of boot.js and answers what it asks.
+fn Engine.command(mut e: Engine, name: str, args: Vec<Value>) -> Value needs { Host, Sys } fails { Thrown } {
+    if e.stopped { fail Thrown { text: "Error: JavaScript has stopped", is_error: true } }
+    let (kind, r) = e.exchange(TO_COMMAND, command_bytes(name, args))
+    while kind == FROM_ASK {
+        let op = r.word().to_u32()
+        let list = match take_value(mut r) { .List(l) => move l, _ => [] }
+        let out = std.bytes.Bytes.new()
+        let answer = try e.answer(op, move list, mut out)
+        match answer {
+            .Ok(go_on) => { if !go_on { e.stopped = true; fail Thrown { text: "Error: JavaScript has stopped", is_error: true } } }
+            .Err(x) => { out.clear(); put_special(mut out, "error", [Value.Text(x.name.clone()), Value.Text(x.message.clone()), Value.Text(x.code.clone())]) }
+        }
+        let next = e.exchange(TO_ANSWER, out)
+        kind = next.0
+        r = move next.1
+    }
+    let list = match take_value(mut r) { .List(l) => move l, _ => [] }
+    if arg(list, 0).truthy() { return take_arg(mut list, 1) }
+    fail Thrown { text: arg(list, 1).to_text(), is_error: arg(list, 2).truthy() }
+}
+fn put_special(mut out: std.bytes.Bytes, what: str, args: Vec<Value>) {
+    out.push_byte(1)
+    put(mut out, W_LIST, args.len() + 1)
+    put_text(mut out, what)
+    for a in args { put_value(mut out, a) }
+}
+/// Writes the answer to a native call. False: stop.
+fn Engine.answer(mut e: Engine, op: u32, move args: Vec<Value>, mut out: std.bytes.Bytes) -> bool needs { Host, Sys } fails { JsError } {
+    match op {
+        ASK_LOAD => { out.push_byte(0); let v = e.load(arg(args, 0).to_text())?; put_value(mut out, v) }
+        ASK_RESOLVE => {
+            let name = Host.resolve(arg(args, 0).to_text(), arg(args, 1).to_text())?
+            out.push_byte(0)
+            put_text(mut out, e.url_for(name))
+        }
+        ASK_BUILTIN => { let text = Host.load(arg(args, 0).to_text())?; out.push_byte(0); put_text(mut out, as_function(text)) }
+        _ => match Host.native(op, move args)? {
+            .Value(v) => { out.push_byte(0); put_value(mut out, v) }
+            .Filled(b) => { put_special(mut out, "filled", [Value.Bytes(move b)]) }
+            .Module { name, source } => {
+                let url = e.url_for(name)
+                e.texts.insert(name.clone(), move source)
+                put_special(mut out, "module", [Value.Text(move url)])
+            }
+            .Require(name) => { put_special(mut out, "require", [Value.Text(move name)]) }
+            .Collect => { put_special(mut out, "collect", []) }
+            .Stop => { return false }
+        }
+    }
+    true
+}
+
+// Modules.
+
+/// The URL under which the loader knows the module. A name that is a URL stays one, so that stacks show it.
+fn Engine.url_for(mut e: Engine, name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    if name.starts_with("/") {
+        out.push_str("file://")
+    } else {
+        let colon = name.find(":") ?? 0
+        let scheme = colon > 1
+        for i in 0..colon { let c = name.byte(i); if !((c >= 'a' && c <= 'z') || (i > 0 && (c == '-' || (c >= '0' && c <= '9')))) { scheme = false } }
+        // The loader rewrites URLs of these.
+        for known in ["http", "https", "ws", "wss", "ftp", "file", "data", "blob", "javascript", "cottontail-env"] { if name[0..colon] == known { scheme = false } }
+        if scheme { at = colon + 1; out.push_str(name[0..at]) } else { out.push_str("cottontail-module:") }
+    }
+    let digits = "0123456789abcdef"
+    for i in at..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || c == ':' || (c == '/' && i > at) || (c == '/' && at == 0)
+        if plain { out.push_byte(c) } else { out.push_byte('%'); out.push_byte(digits.byte((c >> 4).to_u64())); out.push_byte(digits.byte((c & 15).to_u64())) }
+    }
+    let url = out.to_str() ?? ""
+    if !e.names.contains(url) { e.names.insert(url.clone(), name.clone()) }
+    url
+}
+
+/// What boot.js makes the module of this URL from: its kind and text.
+fn Engine.load(mut e: Engine, url: str) -> Value needs { Host, Sys } fails { JsError } {
+    if url.starts_with("cottontail-env:") {
+        let i = std.num.parse_u64(url["cottontail-env:".len()..url.len()]) ?? 0
+        let name = e.users[i].clone()
+        let m = Host.meta(name)
+        let meta: Vec<Field> = [field("url", .Text(m.url.clone())), field("main", .Bool(name == e.main)), field("filename", .Text(m.filename.clone())), field("dirname", .Text(m.dirname.clone()))]
+        return .List([Value.Text("env"), Value.Text(move name), Value.Object(move meta)])
+    }
+    let name = e.names.lookup(url) ?? url.clone()
+    let kept = e.texts.lookup(name)
+    if kept.is_none() && !name.starts_with("/") { return .List([Value.Text("builtin"), Value.Text(name)]) }
+    let text = match move kept { .Some(t) => move t, .None => Host.load(name)? }
+    if name.ends_with(".json") { return .List([Value.Text("json"), Value.Text(move text)]) }
+    .List([Value.Text("module"), Value.Text(e.link(name, text)?)])
+}
+
+/// The module's text with URLs for names. Lines stay where they are.
+fn Engine.link(mut e: Engine, name: str, s: str) -> str needs { Host, Sys } fails { JsError } {
+    let list = find_syntax(s)
+    if list.is_empty() { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    let start: u64 = 0
+    if s.starts_with("#!") { start = s.find("\n") ?? s.len() }
+    out.push(s[0..start])
+    let uses = false
+    for f in list { if f.form == .Dynamic || f.form == .Meta { uses = true } }
+    if uses {
+        if start > 0 { out.push("\n") }
+        out.push("import {$$imprt,$$importmeta} from \"cottontail-env:${e.users.len()}\";")
+        e.users.push(name.clone())
+        if start > 0 && start < s.len() { start += 1 }
+    }
+    at = start
+    for f in list {
+        match f.form {
+            .Dynamic => { out.push(s[at..f.from]); out.push("$$imprt"); at = f.to }
+            .Meta => { out.push(s[at..f.from]); out.push("$$importmeta"); at = f.to }
+            .Import | .Reexport => {
+                let quoted = s[f.name..f.name_end].clone()
+                let wanted = unquote(quoted)
+                let target = Host.resolve(name, wanted)?
+                out.push(s[at..f.name])
+                out.push("\"${e.url_for(target)}\"")
+                at = f.name_end
+                if f.with_to > 0 {
+                    // The kind follows from the name.
+                    out.push(s[at..f.with_from])
+                    at = f.with_to
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+// The interface.
+
+/// Runs the module `name`, whose text `Host.load` gives.
+pub fn Engine.run(mut e: Engine, name: str, is_main: bool) -> Running needs { Host, Sys } fails { Thrown } {
+    if !name.starts_with("/") && e.texts.lookup(name).is_none() {
+        return Running { id: e.command("builtin", [Value.Text(name.clone())])?.to_int(0).to_u32() }
+    }
+    if is_main { e.main = name.clone() }
+    let url = e.url_for(name)
+    e.start(url)?
+}
+/// Runs `source` as the main module called `name`.
+pub fn Engine.run_text(mut e: Engine, name: str, source: str) -> Running needs { Host, Sys } fails { Thrown } {
+    e.texts.insert(name.clone(), source.clone())
+    e.run(name, true)?
+}
+fn Engine.start(mut e: Engine, url: str) -> Running needs { Host, Sys } fails { Thrown } {
+    let id = e.command("start", [Value.Text(url.clone())])?.to_int(0).to_u32()
+    if e.flags() & 2 != 0 {
+        let r = e.command("refused", [number(id.to_u64())])?
+        if r is .List(_) { fail thrown(r) }
+    }
+    Running { id }
+}
+fn thrown(v: Value) -> Thrown {
+    match v { .List(l) => Thrown { text: arg(l, 0).to_text(), is_error: arg(l, 1).truthy() }, _ => Thrown { text: "Error", is_error: true } }
+}
+fn Engine.flags(e: Engine) -> u64 needs { Sys } { cell_get(e.cell).flags }
+fn Engine.lower(e: Engine, bit: u64) needs { Sys } { let c = cell_get(e.cell); c.flags &= ~bit; cell_put(e.cell, c) }
+
+pub fn Engine.progress(mut e: Engine, r: Running) -> Progress needs { Host, Sys } {
+    match try e.command("progress", [number(r.id.to_u64())]) {
+        .Err(t) => .Failed(move t)
+        .Ok(v) => match v {
+            .Text(s) => if s == "done" { .Done } else { .Pending }
+            _ => .Failed(thrown(v))
+        }
+    }
+}
+/// JavaScriptCore runs the pending jobs itself, before a command ends. What is left are the errors they threw.
+pub fn Engine.run_job(mut e: Engine) -> bool needs { Host, Sys } fails { Thrown } {
+    if e.stopped || e.flags() & 1 == 0 { return false }
+    let v = e.command("uncaught", [])?
+    if v is .List(_) { fail thrown(v) }
+    e.lower(1)
+    false
+}
+/// The first promise that was rejected and has no handler. Ask when no job is left.
+pub fn Engine.rejection(mut e: Engine) -> Option<Thrown> needs { Host, Sys } {
+    if e.stopped || e.flags() & 2 == 0 { return .None }
+    e.lower(2)
+    match try e.command("rejection", []) {
+        .Err(t) => .Some(move t)
+        .Ok(v) => if v is .List(_) { .Some(thrown(v)) } else { .None }
+    }
+}
+pub fn Engine.call(mut e: Engine, f: Callback, args: Vec<Value>) needs { Host, Sys } fails { Thrown } {
+    let _ = e.command("call", [number(f.a.to_u64()), Value.List(args.clone())])?
+}
+pub fn Engine.release(mut e: Engine, f: Callback) needs { Sys } {
+    if e.stopped { return }
+    let _ = e.exchange(TO_COMMAND, command_bytes("release", [number(f.a.to_u64())]))
+}
+/// Settles the promise of `Value.Later(id)`. Its reactions have run afterwards.
+pub fn Engine.settle(mut e: Engine, id: u32, r: Result<Value, JsError>) needs { Host, Sys } {
+    let args: Vec<Value> = [number(id.to_u64()), Value.Bool(r.is_ok())]
+    match r {
+        .Ok(v) => { args.push(v.clone()) }
+        .Err(x) => { args.push(.List([Value.Text(x.name.clone()), Value.Text(x.message.clone()), Value.Text(x.code.clone())])) }
+    }
+    let _ = try e.command("settle", args)
+}
+pub fn Engine.collect(mut e: Engine) needs { Sys } {
+    if e.stopped { return }
+    let _ = e.exchange(TO_COMMAND, command_bytes("collect", []))
+}

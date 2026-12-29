@@ -1,0 +1,220 @@
+/// Ported from Electrobun (native/macos/menu_builder.h, native/shared/accelerator_parser.h, validTrayItems in
+/// core/main.zig). Copyright Blackboard Technologies Inc., MIT license; see NOTICE.md.
+namespace core
+
+const KEY_COMMAND: u64 = 0x100000
+const KEY_SHIFT: u64 = 0x20000
+const KEY_CONTROL: u64 = 0x40000
+const KEY_OPTION: u64 = 0x80000
+
+/// Reads the `menuConfig` argument, a string with a JSON array. None when an item has a field of the wrong type, or the
+/// `iconImage` of an image that is gone. Electrobun has no `iconImage`, `iconTemplate`, `icon`, `sublabel` and `menu`.
+/// `head` starts the event of each item: `{head,"action":"..."}`.
+pub fn menu_items(images: Images, args: std.json.Cursor, head: str) -> Option<Vec<platform.MenuItem>> fails { std.json.Bad } {
+    let text = args.field("menuConfig")?.as_str()?
+    if text.len() > 1048576 { return .None }
+    try { items_of(images, std.json.Cursor.new(text), head, 0)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// The head of a menu event.
+pub fn menu_head(kind: str, id: u32) -> str { "\"type\":\"$kind\",\"id\":$id" }
+
+priv fn items_of(images: Images, list: std.json.Cursor, head: str, depth: u64) -> Option<Vec<platform.MenuItem>> fails { std.json.Bad } {
+    if depth > 32 || list.kind()? != .Array { return .None }
+    let out: Vec<platform.MenuItem> = []
+    let rest = list
+    while rest.next_elem()? is .Some(e) {
+        if e.kind()? != .Object { return .None }
+        let kind = e.str_or("type", "")?
+        let label = e.str_or("label", "")?
+        let action = e.opt_str("action")?
+        let role = e.opt_str("role")?
+        let accelerator = e.opt_str("accelerator")?
+        let mask = e.opt_u64("modifierMask")?
+        let item = platform.MenuItem {
+            label: label.clone(), tooltip: e.str_or("tooltip", "")?,
+            enabled: e.bool_or("enabled", false)?, checked: e.bool_or("checked", false)?, hidden: e.bool_or("hidden", false)?,
+            sublabel: e.str_or("sublabel", "")?, icon: e.str_or("icon", "")?, menu: e.u64_or("menu", 0)?,
+        }
+        let image = e.u64_or("iconImage", 0)?
+        if image != 0 {
+            let .Some(p) = image_pixels(images, image, e.bool_or("iconTemplate", false)?) else { return .None }
+            item.pixels = .Some(p)
+        }
+        if e.opt_field("submenu")? is .Some(sub) {
+            let .Some(inner) = items_of(images, sub, head, depth + 1)? else { return .None }
+            item.submenu = .Some(inner)
+        }
+        if kind == "divider" { out.push(platform.MenuItem { divider: true }); continue }
+        if item.submenu is .None {
+            match role {
+                .Some(r) => {
+                    item.selector = role_selector(r)
+                    if accelerator is .None { let (k, m) = role_key(r); item.key = k; item.modifiers = m }
+                }
+                .None => { if action is .Some(a) { item.event = "{$head,\"action\":${quoted(a)}}" } }
+            }
+            if accelerator is .Some(a) {
+                if mask is .Some(m) { item.key = std.text.lower(a); item.modifiers = m }
+                else { let (k, m) = menu_key(a); item.key = k; item.modifiers = m }
+            }
+        }
+        out.push(item)
+    }
+    .Some(out)
+}
+
+pub struct Accelerator {
+    pub key: str = ""
+    pub command_or_control: bool = false
+    pub command: bool = false
+    pub control: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub super: bool = false
+    /// No modifier was given.
+    pub bare: bool = false
+}
+
+/// Electron's format, such as `CommandOrControl+Shift+T`. Unknown modifiers are ignored.
+pub fn parse_accelerator(text: str) -> Accelerator {
+    let parts = std.text.ascii_lower_str(text).split("+")
+    let a = Accelerator { bare: parts.len() == 1, key: parts[parts.len() - 1].clone() }
+    for i in 0..parts.len() - 1 {
+        match parts[i] {
+            "commandorcontrol" | "cmdorctrl" => a.command_or_control = true
+            "command" | "cmd" => a.command = true
+            "control" | "ctrl" => a.control = true
+            "alt" | "option" => a.alt = true
+            "shift" => a.shift = true
+            "super" | "meta" | "win" => a.super = true
+            _ => {}
+        }
+    }
+    a
+}
+
+/// The key equivalent and modifiers of a menu item. A bare key gets Command.
+pub fn menu_key(text: str) -> (str, u64) {
+    let a = parse_accelerator(text)
+    let flags: u64 = 0
+    if a.command_or_control || a.command || a.bare { flags = flags | KEY_COMMAND }
+    if a.control { flags = flags | KEY_CONTROL }
+    if a.alt { flags = flags | KEY_OPTION }
+    if a.shift { flags = flags | KEY_SHIFT }
+    (key_equivalent(a.key), flags)
+}
+
+/// AppKit names keys without a character by private code points.
+priv fn key_equivalent(key: str) -> str {
+    match key {
+        "return" | "enter" => "\r"
+        "tab" => "\t"
+        "escape" | "esc" => "\u{1b}"
+        "space" => " "
+        "backspace" => "\u{8}"
+        "delete" => "\u{7f}"
+        "up" => "\u{f700}"
+        "down" => "\u{f701}"
+        "left" => "\u{f702}"
+        "right" => "\u{f703}"
+        "home" => "\u{f729}"
+        "end" => "\u{f72b}"
+        "pageup" => "\u{f72c}"
+        "pagedown" => "\u{f72d}"
+        "f1" => "\u{f704}"
+        "f2" => "\u{f705}"
+        "f3" => "\u{f706}"
+        "f4" => "\u{f707}"
+        "f5" => "\u{f708}"
+        "f6" => "\u{f709}"
+        "f7" => "\u{f70a}"
+        "f8" => "\u{f70b}"
+        "f9" => "\u{f70c}"
+        "f10" => "\u{f70d}"
+        "f11" => "\u{f70e}"
+        "f12" => "\u{f70f}"
+        "f13" => "\u{f710}"
+        "f14" => "\u{f711}"
+        "f15" => "\u{f712}"
+        "f16" => "\u{f713}"
+        "f17" => "\u{f714}"
+        "f18" => "\u{f715}"
+        "f19" => "\u{f716}"
+        "f20" => "\u{f717}"
+        "plus" => "+"
+        "minus" => "-"
+        _ => key.clone()
+    }
+}
+
+priv fn role_key(role: str) -> (str, u64) {
+    match role {
+        "undo" => ("z", KEY_COMMAND)
+        "redo" => ("Z", KEY_COMMAND | KEY_SHIFT)
+        "cut" => ("x", KEY_COMMAND)
+        "copy" => ("c", KEY_COMMAND)
+        "paste" => ("v", KEY_COMMAND)
+        "pasteAndMatchStyle" => ("V", KEY_COMMAND | KEY_OPTION)
+        "delete" => ("\u{7f}", 0)
+        "selectAll" => ("a", KEY_COMMAND)
+        _ => ("", 0)
+    }
+}
+
+/// Empty for a role Electrobun doesn't have. The item then does nothing.
+pub fn role_selector(role: str) -> str {
+    match role {
+        "about" => "orderFrontStandardAboutPanel:"
+        "quit" => "terminate:"
+        "hideOthers" => "hideOtherApplications:"
+        "showAll" => "unhideAllApplications:"
+        "minimize" => "performMiniaturize:"
+        "zoom" => "performZoom:"
+        "close" => "performClose:"
+        "bringAllToFront" => "arrangeInFront:"
+        "cycleThroughWindows" => "selectNextKeyView:"
+        "pasteAndMatchStyle" => "pasteAsPlainText:"
+        _ => if same_named(role) { "$role:" } else { "" }
+    }
+}
+
+/// Roles whose selector is their own name.
+priv fn same_named(role: str) -> bool {
+    match role {
+        "hide" | "enterFullScreen" | "exitFullScreen"
+        | "toggleFullScreen" | "undo" | "redo"
+        | "cut" | "copy" | "paste"
+        | "delete" | "selectAll" | "startSpeaking"
+        | "stopSpeaking" | "showHelp" | "moveForward"
+        | "moveBackward" | "moveLeft" | "moveRight"
+        | "moveUp" | "moveDown" | "moveWordForward"
+        | "moveWordBackward" | "moveWordLeft" | "moveWordRight"
+        | "moveToBeginningOfLine" | "moveToEndOfLine" | "moveToLeftEndOfLine"
+        | "moveToRightEndOfLine" | "moveToBeginningOfParagraph" | "moveToEndOfParagraph"
+        | "moveParagraphForward" | "moveParagraphBackward" | "moveToBeginningOfDocument"
+        | "moveToEndOfDocument" | "moveForwardAndModifySelection" | "moveBackwardAndModifySelection"
+        | "moveLeftAndModifySelection" | "moveRightAndModifySelection" | "moveUpAndModifySelection"
+        | "moveDownAndModifySelection" | "moveWordForwardAndModifySelection" | "moveWordBackwardAndModifySelection"
+        | "moveWordLeftAndModifySelection" | "moveWordRightAndModifySelection" | "moveToBeginningOfLineAndModifySelection"
+        | "moveToEndOfLineAndModifySelection" | "moveToLeftEndOfLineAndModifySelection" | "moveToRightEndOfLineAndModifySelection"
+        | "moveToBeginningOfParagraphAndModifySelection" | "moveToEndOfParagraphAndModifySelection" | "moveParagraphForwardAndModifySelection"
+        | "moveParagraphBackwardAndModifySelection" | "moveToBeginningOfDocumentAndModifySelection" | "moveToEndOfDocumentAndModifySelection"
+        | "pageUp" | "pageDown" | "pageUpAndModifySelection"
+        | "pageDownAndModifySelection" | "scrollLineUp" | "scrollLineDown"
+        | "scrollPageUp" | "scrollPageDown" | "scrollToBeginningOfDocument"
+        | "scrollToEndOfDocument" | "centerSelectionInVisibleArea" | "deleteBackward"
+        | "deleteForward" | "deleteBackwardByDecomposingPreviousCharacter" | "deleteWordBackward"
+        | "deleteWordForward" | "deleteToBeginningOfLine" | "deleteToEndOfLine"
+        | "deleteToBeginningOfParagraph" | "deleteToEndOfParagraph" | "selectWord"
+        | "selectLine" | "selectParagraph" | "selectToMark"
+        | "setMark" | "swapWithMark" | "deleteToMark"
+        | "capitalizeWord" | "uppercaseWord" | "lowercaseWord"
+        | "transpose" | "transposeWords" | "insertNewline"
+        | "insertLineBreak" | "insertParagraphSeparator" | "insertTab"
+        | "insertBacktab" | "insertTabIgnoringFieldEditor" | "insertNewlineIgnoringFieldEditor"
+        | "yank" | "yankAndSelect" | "complete"
+        | "cancelOperation" | "indent" => true
+        _ => false
+    }
+}

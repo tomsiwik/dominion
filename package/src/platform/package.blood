@@ -1,0 +1,2 @@
+/// What core asks of the operating system: one service per feature. No implementation lives here.
+Package { name: "platform", caps: [] }

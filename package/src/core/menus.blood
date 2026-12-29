@@ -1,0 +1,35 @@
+/// The application menu and context menus. Clicks arrive as `application-menu-clicked` and `context-menu-clicked`.
+namespace core
+
+pub fn menus(images: Images, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Menus } fails { std.json.Bad } {
+    match name {
+        "setApplicationMenu" => {
+            let .Some(items) = menu_items(images, args, menu_head("application-menu-clicked", 0))? else { return .Some(bad_menu(name)) }
+            platform.Menus.set_application(items)
+            .Some("null")
+        }
+        "showContextMenu" => {
+            let .Some(items) = menu_items(images, args, menu_head("context-menu-clicked", 0))? else { return .Some(bad_menu(name)) }
+            // Not in Electrobun: a number for the menu's events, and a point in a window, with the item to put there.
+            let place = platform.MenuPlace { item: args.opt_u64("positioningItem")? }
+            if args.opt_field("x")? is .Some(x) {
+                let at = platform.Point { x: x.as_f64()?, y: args.field("y")?.as_f64()? }
+                let .Some(window) = narrow_id(args, "window")? else { return .Some(reply(6, name)) }
+                if window == 0 { return .Some(reply(6, name)) }
+                if !std.f64.is_finite(at.x) || !std.f64.is_finite(at.y) { return .Some(reply(5, name)) }
+                place.window = window
+                place.at = .Some(at)
+            }
+            platform.Menus.show_context(items, args.u64_or("menu", 0)?, place)
+            .Some("null")
+        }
+        _ => .None
+    }
+}
+
+/// What the app hears about menus that it gave a number.
+pub fn menu_event(kind: str, e: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let menu = e.field("menu")?.as_u64()?
+    let name = if kind == "menu-done" { "context-menu-closed" } else if e.field("open")?.as_bool()? { "menu-will-show" } else { "menu-will-close" }
+    .Deliver("{\"type\":\"$name\",\"menu\":$menu}")
+}

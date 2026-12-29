@@ -1,0 +1,18 @@
+/// Cottontail: the runtime around the engine, as a library. `Runtime` runs a program and its event loop.
+Package {
+    name: "cottontail"
+    deps: [Dep { name: "engine" }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "open", "close", "read", "write", "fcntl", "stat", "lstat", "fstat", "mkdir", "rmdir", "unlink", "rename", "chmod", "realpath", "getcwd", "getpid", "_exit",
+            "isatty", "__getdirentries64", "kqueue", "kevent", "getentropy", "_NSGetExecutablePath", "_NSGetEnviron", "strlen",
+            "pipe", "waitpid", "kill", "signal", "posix_spawnp", "strdup", "free", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy",
+            "posix_spawn_file_actions_addopen", "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_addchdir_np",
+            "posix_spawnattr_init", "posix_spawnattr_destroy", "posix_spawnattr_setflags", "posix_spawnattr_setsigdefault",
+            "CCKeyDerivationPBKDF", "CFDataCreate", "CFDataGetLength", "CFDataGetBytePtr", "CFDictionaryCreateMutable", "CFDictionarySetValue", "CFRelease",
+            "SecKeyCreateWithData", "SecKeyCreateDecryptedData", "dlsym", "memcpy", "dispatch_queue_create", "dispatch_data_create", "dispatch_data_create_map", "dispatch_retain", "dispatch_release",
+            "nw_*", "_Block_copy", "_Block_release",
+        ]
+        macos: Link { frameworks: ["Network", "Security", "CoreFoundation"] }
+    }
+}

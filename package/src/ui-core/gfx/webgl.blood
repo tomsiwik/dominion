@@ -1,0 +1,1266 @@
+/// WebGL 1 and 2 on the system's OpenGL 4.1 core profile. Calls that return nothing arrive in batches of 32-bit numbers; the opcodes are in
+/// packages/canvas/src/glops.ts. JavaScript picks the ids of objects, so creating one doesn't wait for an answer.
+/// Shaders arrive already translated to desktop GLSL. The canvas itself is framebuffer 0 to JavaScript and a framebuffer object here.
+///
+/// GL reads and writes past the end of what it was given when a call is wrong, so each call is checked here first, against our own records of
+/// buffers, textures, vertex arrays and transform feedbacks. One that is wrong is dropped, and getError tells why.
+/// Ported from Dominion's earlier Objective-C version, webgl.m.
+namespace ui_gfx
+
+// Objects, in the order of Kind in glops.ts
+priv const BUFFER: u64 = 0
+priv const TEXTURE: u64 = 1
+priv const FRAMEBUFFER: u64 = 2
+priv const RENDERBUFFER: u64 = 3
+priv const PROGRAM: u64 = 4
+priv const SHADER: u64 = 5
+priv const ARRAYS: u64 = 6
+priv const QUERY: u64 = 7
+priv const SAMPLER: u64 = 8
+priv const FEEDBACK: u64 = 9
+priv const SYNC: u64 = 10
+// Flags of glStart
+priv const HAS_ALPHA: i64 = 1
+priv const HAS_DEPTH: i64 = 2
+priv const HAS_STENCIL: i64 = 4
+priv const ANTIALIAS: i64 = 8
+priv const PREMULTIPLIED: i64 = 16
+priv const PRESERVE: i64 = 32
+// Errors
+priv const BAD_ENUM: i64 = 0x500
+priv const BAD_VALUE: i64 = 0x501
+priv const BAD_OPERATION: i64 = 0x502
+priv const NO_MEMORY: i64 = 0x505
+
+priv const READ_FB: i64 = 0x8CA8
+priv const DRAW_FB: i64 = 0x8CA9
+priv const RB: i64 = 0x8D41
+priv const COLOR0: i64 = 0x8CE0
+priv const SCISSOR_TEST: i64 = 0x0C11
+priv const TEX_2D: i64 = 0x0DE1
+priv const TEX_3D: i64 = 0x806F
+priv const TEX_CUBE: i64 = 0x8513
+priv const TEX_LAYERS: i64 = 0x8C1A
+priv const TEX_RECT: i64 = 0x84F5
+priv const FACE0: i64 = 0x8515
+priv const SHORTEST: i64 = 0x1403 // UNSIGNED_SHORT
+priv const SCRATCH: u64 = 4096
+priv const MOST_TEXELS: i64 = 268435456
+
+/// A buffer. `uses`: its id, and each vertex array and feedback that has it, since a deleted one lives on in those.
+@derive(Copy) @repr(C) priv struct GlBuffer { name: i64, size: i64, uses: i64, highest: Table } // highest index of a range that was drawn, and 2, until the buffer changes
+@derive(Copy) @repr(C) priv struct GlTexture { name: i64, target: i64, fixed: bool, levels: Table } // face * 64 + level to GlLevel
+@derive(Copy) @repr(C) priv struct GlLevel { w: i64, h: i64, d: i64, format: i64 }
+@derive(Copy) @repr(C) priv struct GlAttribute { buffer: u64, offset: i64, stride: i64, bytes: i64, divisor: i64, on: bool }
+@derive(Copy) @repr(C) priv struct GlArrays { name: i64, elements: u64, at: [GlAttribute; 16] }
+/// A buffer of an indexed binding. `size` 0: all of it.
+@derive(Copy) @repr(C) priv struct GlPart { buffer: u64, offset: i64, size: i64 }
+@derive(Copy) @repr(C) priv struct GlFeedback { name: i64, active: bool, paused: bool, at: [GlPart; 4] }
+@derive(Copy) @repr(C) priv struct GlTarget { fb: i64, texture: i64 }
+
+@derive(Copy) @repr(C) priv struct GlState {
+    canvas: u64, cgl: i64, version: i64, flags: i64, scratch: u64,
+    names: [Table; 11], // for each kind id to GL's name, or to the record that starts with it
+    main_fb: i64, main_color: i64, main_depth: i64, flat_fb: i64, flat_color: i64, base_vao: i64, // flat: what a multisampled main resolves to
+    samples: i64, draw_fb: i64, read_fb: i64, rb: i64, program: i64, unit: i64,
+    flip: bool, premultiply: bool, shown: bool, error: i64, // of a call refused here, for getError
+    bound: [u64; 7],                      // see slot_for
+    base: u64, vao: u64, feedback_base: u64, feedback: u64,
+    uniforms: Table, textures: Table,     // binding to GlPart, and unit * 8 + target_index to GlTexture
+    used: Table, targets: Table,          // program to the attributes it reads, and surface to GlTarget
+    store: [i64; 10], queries: [i64; 2],  // see store_at
+    most_units: i64, most_2d: i64, most_3d: i64, most_cube: i64, most_layers: i64, most_rb: i64, most_uniforms: i64, most_samples: i64, most_colors: i64, align: i64,
+}
+
+priv fn gl(f: G, a: [i64]) needs { Gl } { let _ = Gl.run(f, a) }
+priv fn no(mut c: GlState, error: i64, what: str) needs { Cf } {
+    if c.error == 0 { c.error = error }
+    log("webgl: refused $what")
+}
+priv fn among(x: i64, all: [i64]) -> bool { for y in all { if x == y { return true } }; false }
+priv fn between(x: i64, least: i64, most: i64) -> bool { x >= least && x <= most }
+/// A flag as GL takes it.
+priv fn one(x: i64) -> i64 { if x != 0 { 1 } else { 0 } }
+priv fn holds(at: i64, size: i64, all: i64) -> bool { at >= 0 && size >= 0 && within(at.to_u64(), size.to_u64(), all.to_u64()) }
+
+/// The first 32-bit number that a glGet function writes, 0 when it writes none. `a` ends where the address goes.
+priv fn ask(c: GlState, f: G, a: i64, b: i64) -> i64 needs { Gl, Heap, std.Unsafe } {
+    let _ = Heap.fill(c.scratch, 0, 512)
+    gl(f, [a, b, c.scratch.to_i64()])
+    get<i32>(c.scratch).to_i64()
+}
+priv fn ask_one(c: GlState, name: i64) -> i64 needs { Gl, Heap, std.Unsafe } {
+    let _ = Heap.fill(c.scratch, 0, 512)
+    gl(.GetInteger64v, [name, c.scratch.to_i64()])
+    get<i64>(c.scratch)
+}
+
+// Objects
+priv fn keyed(id: i64) -> u64 { id.to_u32().to_u64() }
+/// The record or name of an id, 0 when there is none.
+priv fn entry(c: GlState, kind: u64, id: i64) -> u64 needs { std.Unsafe } { if kind > SYNC || !between(id, 1, 2147483647) { 0 } else { table_get(c.names[kind], keyed(id)) } }
+priv fn recorded(kind: u64) -> bool { kind == BUFFER || kind == TEXTURE || kind == ARRAYS || kind == FEEDBACK }
+priv fn gl_name(c: GlState, kind: u64, id: i64) -> i64 needs { std.Unsafe } {
+    let e = entry(c, kind, id)
+    if e != 0 && recorded(kind) { get<i64>(e) } else { e.to_i64() }
+}
+/// Whether an id names an object, or is 0 for none.
+priv fn there(c: GlState, kind: u64, id: i64) -> bool needs { std.Unsafe } { id == 0 || entry(c, kind, id) != 0 }
+
+priv fn keep(b: u64) -> u64 needs { std.Unsafe } { if b != 0 { let r = get<GlBuffer>(b); r.uses += 1; put(b, r) }; b }
+priv fn drop_buffer(b: u64) needs { Heap, std.Unsafe } {
+    if b == 0 { return }
+    let r = get<GlBuffer>(b)
+    r.uses -= 1
+    put(b, r)
+    if r.uses == 0 { table_free(mut r.highest); Heap.free(b) }
+}
+/// Forgets the highest indexes of a buffer whose contents change.
+priv fn changed(b: u64) needs { Heap, std.Unsafe } {
+    if b == 0 { return }
+    let r = get<GlBuffer>(b)
+    table_free(mut r.highest)
+    put(b, r)
+}
+priv fn new_arrays(name: i64) -> u64 needs { Heap, std.Unsafe } {
+    let a = room<GlArrays>()
+    put(a, GlArrays { name, elements: 0, at: [GlAttribute { buffer: 0, offset: 0, stride: 0, bytes: 0, divisor: 0, on: false }; 16] })
+    a
+}
+priv fn free_arrays(at: u64) needs { Heap, std.Unsafe } {
+    let a = get<GlArrays>(at)
+    drop_buffer(a.elements)
+    for x in a.at { drop_buffer(x.buffer) }
+    Heap.free(at)
+}
+priv fn new_feedback(name: i64) -> u64 needs { Heap, std.Unsafe } {
+    let f = room<GlFeedback>()
+    put(f, GlFeedback { name, active: false, paused: false, at: [GlPart { buffer: 0, offset: 0, size: 0 }; 4] })
+    f
+}
+priv fn free_feedback(at: u64) needs { Heap, std.Unsafe } {
+    for p in get<GlFeedback>(at).at { drop_buffer(p.buffer) }
+    Heap.free(at)
+}
+priv fn forget_levels(mut t: GlTexture) needs { Heap, std.Unsafe } {
+    for l in table_all(t.levels) { Heap.free(l.1) }
+    table_free(mut t.levels)
+}
+
+/// Where a buffer target is kept: 7 for the indexes, which belong to the vertex array, and 9 for one that WebGL doesn't have.
+priv fn slot_for(version: i64, target: i64) -> u64 {
+    if target == 0x8892 { return 0 }
+    if target == 0x8893 { return 7 }
+    if version != 2 { return 9 }
+    match target { 0x88EB => 1, 0x88EC => 2, 0x8A11 => 3, 0x8C8E => 4, 0x8F36 => 5, 0x8F37 => 6, _ => 9 }
+}
+priv fn bound(c: GlState, target: i64) -> u64 needs { std.Unsafe } {
+    let s = slot_for(c.version, target)
+    if s == 7 { get<GlArrays>(c.vao).elements } else if s == 9 { 0 } else { c.bound[s] }
+}
+/// Whether the feedback that is running writes to a buffer.
+priv fn written(c: GlState, b: u64) -> bool needs { std.Unsafe } {
+    let f = get<GlFeedback>(c.feedback)
+    if !f.active || b == 0 { return false }
+    for p in f.at { if p.buffer == b { return true } }
+    false
+}
+priv fn running(c: GlState) -> bool needs { std.Unsafe } { let f = get<GlFeedback>(c.feedback); f.active && !f.paused }
+
+priv fn target_index(target: i64) -> u64 { match target { 0x0DE1 => 0, 0x8513 => 1, 0x806F => 2, 0x8C1A => 3, _ => 9 } }
+priv fn is_face(target: i64) -> bool { between(target, FACE0, FACE0 + 5) }
+priv fn whole_of(target: i64) -> i64 { if is_face(target) { TEX_CUBE } else { target } }
+priv fn face_of(target: i64) -> u64 { if is_face(target) { (target - FACE0).to_u64() } else { 0 } }
+/// The texture bound to a target, or to that of a cube's face. 0 when there is none.
+priv fn texture_at(c: GlState, target: i64) -> u64 needs { std.Unsafe } {
+    let i = target_index(whole_of(target))
+    if i == 9 || (c.version != 2 && i > 1) { 0 } else { table_get(c.textures, c.unit.to_u64() * 8 + i) }
+}
+priv fn level_of(t: GlTexture, target: i64, level: i64) -> Option<GlLevel> needs { std.Unsafe } {
+    if !between(level, 0, 31) { return .None }
+    let l = table_get(t.levels, face_of(target) * 64 + level.to_u64())
+    if l == 0 { .None } else { .Some(get<GlLevel>(l)) }
+}
+priv fn set_level(at: u64, target: i64, level: i64, l: GlLevel) needs { Heap, std.Unsafe } {
+    let t = get<GlTexture>(at)
+    let key = face_of(target) * 64 + level.to_u64()
+    let r = table_get(t.levels, key)
+    if r == 0 { r = room<GlLevel>(); table_set(mut t.levels, key, r); put(at, t) }
+    put(r, l)
+}
+/// Whether a level can have this size.
+priv fn level_fits(c: GlState, target: i64, level: i64, w: i64, h: i64, d: i64) -> bool {
+    let across = if target == TEX_3D { c.most_3d } else if is_face(target) || target == TEX_CUBE { c.most_cube } else { c.most_2d }
+    if !between(level, 0, 14) { return false }
+    let most = across >> level
+    between(w, 0, most) && between(h, 0, most) && between(d, 0, if target == TEX_3D { most } else if target == TEX_LAYERS { c.most_layers } else { 1 }) && (w == h || whole_of(target) != TEX_CUBE)
+}
+priv fn log2(n: i64) -> i64 { let k: i64 = 0; let x = n; while x > 1 { x = x >> 1; k += 1 }; k }
+
+// Formats
+priv const SIZED: [i64; 57] = [0x8229, 0x822B, 0x822D, 0x822E, 0x822F, 0x8230, 0x8231, 0x8232, 0x8233, 0x8234, 0x8235, 0x8236, 0x8237, 0x8238, 0x8239, 0x823A, 0x823B, 0x823C,
+    0x8051, 0x8056, 0x8057, 0x8058, 0x8059, 0x906F, 0x8814, 0x8815, 0x881A, 0x881B, 0x8C3A, 0x8C3D, 0x8C41, 0x8C43, 0x8D62, 0x8F94, 0x8F95, 0x8F96, 0x8F97,
+    0x8D70, 0x8D71, 0x8D76, 0x8D77, 0x8D7C, 0x8D7D, 0x8D82, 0x8D83, 0x8D88, 0x8D89, 0x8D8E, 0x8D8F, 0x81A5, 0x81A6, 0x8CAC, 0x88F0, 0x8CAD, 0x8D48, 0x8DB9, 0x8DBA]
+priv fn is_sized(f: i64) -> bool { among(f, SIZED) && f < 0x8DB9 && f != 0x8D48 }
+priv fn is_unsized(f: i64) -> bool { between(f, 0x1902, 0x1903) || between(f, 0x1906, 0x190A) || among(f, [0x8227, 0x84F9, 0x8C40, 0x8C42]) }
+priv fn whole_numbers(f: i64) -> bool { between(f, 0x8231, 0x823C) || f == 0x906F || between(f, 0x8D70, 0x8D8F) }
+priv fn deep(f: i64) -> bool { among(f, [0x1902, 0x84F9, 0x81A5, 0x81A6, 0x8CAC, 0x88F0, 0x8CAD]) }
+/// Bytes of a compressed 4x4 block, 0 for other formats: S3TC only.
+priv fn block_bytes(f: i64) -> i64 { match f { 0x83F0 | 0x83F1 => 8, 0x83F2 | 0x83F3 => 16, _ => 0 } }
+priv fn can_draw(f: i64) -> bool { (is_sized(f) && !among(f, [0x8815, 0x881B, 0x8C3D, 0x8C41, 0x8F94, 0x8F95, 0x8F96, 0x8F97, 0x8D71, 0x8D77, 0x8D7D, 0x8D83, 0x8D89, 0x8D8F])) || f == 0x84F9 || f == 0x8D48 || f == 0x881B }
+
+/// ES takes unsized formats and formats that core GL dropped: what the texture gets, what to upload with, and what sampling needs (see swizzle).
+@derive(Copy) pub struct Stored { internal: i64, format: i64, kind: i64, swizzle: u64 }
+pub fn stored(internal: i64, format: i64, kind0: i64) -> Stored {
+    let kind = if kind0 == 0x8D61 { 0x140B } else { kind0 } // HALF_FLOAT_OES
+    let half = kind == 0x140B
+    let full = kind == 0x1406
+    let s = Stored { internal, format, kind, swizzle: 0 }
+    match internal {
+        0x1906 | 0x1909 => { // ALPHA, LUMINANCE
+            s.swizzle = if internal == 0x1906 { 1 } else { 2 }
+            s.format = 0x1903
+            s.internal = if half { 0x822D } else if full { 0x822E } else { 0x8229 }
+        }
+        0x190A => { s.swizzle = 3; s.format = 0x8227; s.internal = if half { 0x822F } else if full { 0x8230 } else { 0x822B } } // LUMINANCE_ALPHA
+        0x1908 => { s.internal = if half { 0x881A } else if full { 0x8814 } else if kind == 0x8033 { 0x8056 } else if kind == 0x8034 { 0x8057 } else { 0x8058 } } // RGBA
+        0x1907 => { s.internal = if half { 0x881B } else if full { 0x8815 } else { 0x8051 } } // RGB
+        0x1903 => { s.internal = if half { 0x822D } else if full { 0x822E } else { 0x8229 } } // RED
+        0x8227 => { s.internal = if half { 0x822F } else if full { 0x8230 } else { 0x822B } } // RG
+        0x8C40 => { s.format = 0x1907; s.internal = 0x8C41 } // SRGB_EXT
+        0x8C42 => { s.format = 0x1908; s.internal = 0x8C43 } // SRGB_ALPHA_EXT
+        0x1902 => { s.internal = if kind == SHORTEST { 0x81A5 } else { 0x81A6 } } // DEPTH_COMPONENT
+        0x84F9 => { s.internal = 0x88F0 } // DEPTH_STENCIL
+        0x8D62 => { s.internal = 0x8051 } // RGB565 isn't in 4.1 core
+        _ => {}
+    }
+    s
+}
+priv fn set_swizzle(c: GlState, target: i64, swizzle: u64) needs { Gl, std.Unsafe } {
+    let all: [[i32; 4]; 4] = [[0x1903, 0x1904, 0x1905, 0x1906], [0, 0, 0, 0x1903], [0x1903, 0x1903, 0x1903, 1], [0x1903, 0x1903, 0x1903, 0x1904]]
+    for i in 0..4 { put(c.scratch + i * 4, all[swizzle][i]) }
+    gl(.TexParameteriv, [whole_of(target), 0x8E46, c.scratch.to_i64()])
+}
+
+/// Bytes of a texel, 0 for a format and type that WebGL doesn't have together.
+pub fn gl_texel(format: i64, kind: i64) -> i64 {
+    match kind {
+        0x8363 => return if format == 0x1907 { 2 } else { 0 }                                  // 5_6_5
+        0x8033 | 0x8034 => return if format == 0x1908 { 2 } else { 0 }                         // 4_4_4_4, 5_5_5_1
+        0x8368 => return if format == 0x1908 || format == 0x8D99 { 4 } else { 0 }              // 2_10_10_10
+        0x8C3B | 0x8C3E => return if format == 0x1907 { 4 } else { 0 }                         // 10F_11F_11F, 5_9_9_9
+        0x84FA => return if format == 0x84F9 { 4 } else { 0 }                                  // 24_8
+        0x8DAD => return if format == 0x84F9 { 8 } else { 0 }                                  // 32F and 24_8
+        _ => {}
+    }
+    let parts = match format {
+        0x1908 | 0x8D99 | 0x8C42 => 4
+        0x1907 | 0x8D98 | 0x8C40 => 3
+        0x8227 | 0x8228 | 0x190A => 2
+        0x1903 | 0x8D94 | 0x1906 | 0x1909 | 0x1902 => 1
+        _ => 0
+    }
+    match kind { 0x1400 | 0x1401 => parts, 0x1402 | 0x1403 | 0x140B | 0x8D61 => parts * 2, 0x1404 | 0x1405 | 0x1406 => parts * 4, _ => 0 }
+}
+
+/// How pixels lie in memory, by what pixelStorei set. `need` is 0 when there are none or the formats aren't known, and -1 when it is too much.
+@derive(Copy) pub struct Rows { px: i64, line: i64, step: i64, rows: i64, start: i64, need: i64 }
+/// `store`: alignment, row length, skipped rows, skipped pixels, skipped images, image height.
+pub fn rows_of(store: [i64; 6], w: i64, h: i64, d: i64, px: i64) -> Rows {
+    let r = Rows { px, line: 0, step: 0, rows: 0, start: 0, need: 0 }
+    if px == 0 || !between(w, 1, 32767) || !between(h, 1, 32767) || !between(d, 1, 32767) { return r }
+    r.line = w * px
+    r.step = ((if store[1] != 0 { store[1] } else { w }) * px + store[0] - 1) / store[0] * store[0]
+    r.rows = if store[5] != 0 { store[5] } else { h }
+    // Each setting is below 2^31, and three of them multiplied don't fit
+    let about = r.step.to_f64() * (r.rows.to_f64() * (store[4] + d).to_f64() + (store[2] + h).to_f64()) + store[3].to_f64() * px.to_f64()
+    if about > 1000000000000000000.0 { r.need = -1; return r }
+    r.start = r.step * (r.rows * store[4] + store[2]) + store[3] * px
+    r.need = r.start + r.step * (r.rows * (d - 1) + h - 1) + r.line
+    r
+}
+priv fn unpacking(c: GlState, dims: i64) -> [i64; 6] { let s = c.store; if dims == 3 { [s[0], s[1], s[2], s[3], s[4], s[5]] } else { [s[0], s[1], s[2], s[3], 0, 0] } }
+priv fn packing(c: GlState) -> [i64; 6] { let s = c.store; [s[6], s[7], s[8], s[9], 0, 0] }
+priv const STORES: [i64; 10] = [0x0CF5, 0x0CF2, 0x0CF3, 0x0CF4, 0x806D, 0x806E, 0x0D05, 0x0D02, 0x0D03, 0x0D04]
+/// Rows without anything between them from here on, until loose().
+priv fn tight(c: GlState, align: i64) needs { Gl } { for i in 0..6 { gl(.PixelStorei, [STORES[i], if i == 0 { align } else { 0 }]) } }
+priv fn loose(c: GlState) needs { Gl } { for i in 0..6 { gl(.PixelStorei, [STORES[i], c.store[i]]) } }
+
+/// Rows one after the other, turned over and premultiplied as pixelStorei asked, or 0 when the data can be used as it is. The caller frees it.
+priv fn arranged(c: GlState, from: u64, r: Rows, w: i64, h: i64, d: i64, format: i64, kind: i64) -> u64 needs { Heap, std.Unsafe } {
+    let multiply = c.premultiply && (format == 0x1908 || format == 0x190A) && (kind == 0x1401 || kind == 0x1406)
+    if !c.flip && !multiply { return 0 }
+    let parts: u64 = if format == 0x1908 { 4 } else { 2 }
+    let out = Heap.calloc((h * d).to_u64(), r.line.to_u64())
+    if out == 0 { return 0 }
+    for z in 0..d { for y in 0..h {
+        let o = out + ((z * h + (if c.flip { h - 1 - y } else { y })) * r.line).to_u64()
+        let _ = Heap.copy(o, from + (r.start + (z * r.rows + y) * r.step).to_u64(), r.line.to_u64())
+        if !multiply { continue }
+        for x in 0..w.to_u64() {
+            let p = o + x * r.px.to_u64()
+            for k in 0..parts - 1 {
+                if kind == 0x1406 { put(p + k * 4, get<f32>(p + k * 4) * get<f32>(p + (parts - 1) * 4)) }
+                else { put(p + k, ((get<u8>(p + k).to_u32() * get<u8>(p + parts - 1).to_u32() + 127) / 255).to_u8()) }
+            }
+        }
+    } }
+    out
+}
+
+// The canvas
+priv fn bind_draw(c: GlState) needs { Gl } { gl(.BindFramebuffer, [DRAW_FB, if c.draw_fb != 0 { c.draw_fb } else { c.main_fb }]) }
+priv fn bind_read(c: GlState) needs { Gl } { gl(.BindFramebuffer, [READ_FB, if c.read_fb != 0 { c.read_fb } else { c.main_fb }]) }
+priv fn switch(cap: i64, on: bool) needs { Gl } { gl(if on { .Enable } else { .Disable }, [cap]) }
+priv fn is_on(cap: i64) -> bool needs { Gl } { Gl.run(.IsEnabled, [cap]) != 0 }
+
+/// Resolves the canvas into flat_fb, when it is multisampled, and leaves the result bound for reading.
+priv fn read_canvas(c: GlState) needs { Gl, std.Unsafe } {
+    if c.samples != 0 {
+        let scissor = is_on(SCISSOR_TEST)
+        switch(SCISSOR_TEST, false)
+        gl(.BindFramebuffer, [READ_FB, c.main_fb])
+        gl(.ReadBuffer, [COLOR0])
+        gl(.BindFramebuffer, [DRAW_FB, c.flat_fb])
+        let k = get<Canvas>(c.canvas)
+        let w = k.w.to_i64()
+        let h = k.h.to_i64()
+        gl(.BlitFramebuffer, [0, 0, w, h, 0, 0, w, h, 0x4000, 0x2600])
+        if scissor { switch(SCISSOR_TEST, true) }
+        bind_draw(c)
+    }
+    gl(.BindFramebuffer, [READ_FB, if c.samples != 0 { c.flat_fb } else { c.main_fb }])
+}
+
+priv fn clear_canvas(c: GlState) needs { Gl, Heap, std.Unsafe } {
+    let scissor = is_on(SCISSOR_TEST)
+    let discard = is_on(0x8C89)
+    let m = c.scratch
+    let at = m.to_i64()
+    gl(.GetFloatv, [0x0C22, at])       // clear color
+    gl(.GetFloatv, [0x0B73, at + 16])  // depth
+    gl(.GetBooleanv, [0x0C23, at + 32]) // masks
+    gl(.GetBooleanv, [0x0B72, at + 36])
+    let color: [i64; 4] = [0; 4]
+    let mask: [i64; 4] = [0; 4]
+    for i in 0..4 { color[i] = get<i32>(m + i * 4).to_i64(); mask[i] = get<u8>(m + 32 + i).to_i64() }
+    let depth = get<i32>(m + 16).to_i64()
+    let dmask = get<u8>(m + 36).to_i64()
+    let stencil = ask_one(c, 0x0B91)
+    let front = ask_one(c, 0x0B98)
+    let back = ask_one(c, 0x8CA5)
+    switch(SCISSOR_TEST, false)
+    switch(0x8C89, false)
+    gl(.ColorMask, [1, 1, 1, 1])
+    gl(.DepthMask, [1])
+    gl(.StencilMaskSeparate, [0x0408, 0xffffffff])
+    gl(.ClearColor, [0, 0, 0, 0])
+    gl(.ClearDepthf, [0x3f800000]) // 1.0
+    gl(.ClearStencil, [0])
+    gl(.BindFramebuffer, [DRAW_FB, c.main_fb])
+    gl(.Clear, [0x4500])
+    bind_draw(c)
+    gl(.ClearColor, color)
+    gl(.ClearDepthf, [depth])
+    gl(.ClearStencil, [stencil])
+    gl(.ColorMask, mask)
+    gl(.DepthMask, [dmask])
+    gl(.StencilMaskSeparate, [0x0404, front])
+    gl(.StencilMaskSeparate, [0x0405, back])
+    if scissor { switch(SCISSOR_TEST, true) }
+    if discard { switch(0x8C89, true) }
+}
+
+/// Makes the context current. A canvas that was shown starts empty, unless it preserves its drawing buffer.
+priv fn enter(mut c: GlState) needs { Gl, Heap, std.Unsafe } {
+    gl(.UseContext, [c.cgl])
+    if !c.shown { return }
+    c.shown = false
+    if (c.flags & PRESERVE) == 0 { clear_canvas(c) }
+}
+
+priv fn forget_targets(mut c: GlState) needs { Gl, Heap, std.Unsafe } {
+    for t in table_all(c.targets) {
+        let r = get<GlTarget>(t.1)
+        gl(.DeleteFramebuffers, [r.fb])
+        gl(.DeleteTextures, [r.texture])
+        Heap.free(t.1)
+    }
+    table_free(mut c.targets)
+}
+
+priv fn make_main(mut c: GlState) needs { Gl, Heap, std.Unsafe } {
+    gl(.UseContext, [c.cgl])
+    forget_targets(mut c)
+    let k = get<Canvas>(c.canvas)
+    let w = std.num.max(k.w, 1).to_i64()
+    let h = std.num.max(k.h, 1).to_i64()
+    if c.main_fb != 0 {
+        for f in [c.main_fb, c.flat_fb] { if f != 0 { gl(.DeleteFramebuffers, [f]) } }
+        for r in [c.main_color, c.main_depth, c.flat_color] { if r != 0 { gl(.DeleteRenderbuffers, [r]) } }
+        c.main_depth = 0; c.flat_fb = 0; c.flat_color = 0
+    }
+    let color = if (c.flags & HAS_ALPHA) != 0 { 0x8058 } else { 0x8051 }
+    c.main_fb = Gl.run(.GenFramebuffers, [])
+    gl(.BindFramebuffer, [0x8D40, c.main_fb])
+    c.main_color = Gl.run(.GenRenderbuffers, [])
+    gl(.BindRenderbuffer, [RB, c.main_color])
+    gl(.RenderbufferStorageMultisample, [RB, c.samples, color, w, h])
+    gl(.FramebufferRenderbuffer, [0x8D40, COLOR0, RB, c.main_color])
+    if (c.flags & (HAS_DEPTH | HAS_STENCIL)) != 0 {
+        c.main_depth = Gl.run(.GenRenderbuffers, [])
+        gl(.BindRenderbuffer, [RB, c.main_depth])
+        gl(.RenderbufferStorageMultisample, [RB, c.samples, 0x88F0, w, h])
+        if (c.flags & HAS_DEPTH) != 0 { gl(.FramebufferRenderbuffer, [0x8D40, 0x8D00, RB, c.main_depth]) }
+        if (c.flags & HAS_STENCIL) != 0 { gl(.FramebufferRenderbuffer, [0x8D40, 0x8D20, RB, c.main_depth]) }
+    }
+    if c.samples != 0 {
+        c.flat_fb = Gl.run(.GenFramebuffers, [])
+        gl(.BindFramebuffer, [0x8D40, c.flat_fb])
+        c.flat_color = Gl.run(.GenRenderbuffers, [])
+        gl(.BindRenderbuffer, [RB, c.flat_color])
+        gl(.RenderbufferStorageMultisample, [RB, 0, color, w, h])
+        gl(.FramebufferRenderbuffer, [0x8D40, COLOR0, RB, c.flat_color])
+    }
+    gl(.BindRenderbuffer, [RB, c.rb])
+    clear_canvas(c)
+    bind_draw(c)
+    bind_read(c)
+    c.shown = false
+}
+pub fn gl_resized(root: u64, at: u64) needs { All } {
+    let s = get<Canvas>(at).source
+    let c = get<GlState>(s)
+    make_main(mut c)
+    put(s, c)
+}
+
+/// Copies the canvas upside down, since GL's first row is the bottom one.
+priv fn blit_to(mut c: GlState, surface: u64) needs { Gl, Cf, Heap, std.Unsafe } {
+    let k = get<Canvas>(c.canvas)
+    let w = k.w.to_i64()
+    let h = k.h.to_i64()
+    let known = table_get(c.targets, surface)
+    if known == 0 {
+        let kept = ask_one(c, 0x84F6) // the rectangle texture that is bound
+        let texture = Gl.run(.GenTextures, [])
+        gl(.BindTexture, [TEX_RECT, texture])
+        gl(.SurfaceTexture, [c.cgl, w, h, surface.to_i64()])
+        let fb = Gl.run(.GenFramebuffers, [])
+        gl(.BindFramebuffer, [DRAW_FB, fb])
+        gl(.FramebufferTexture2D, [DRAW_FB, COLOR0, TEX_RECT, texture, 0])
+        gl(.BindTexture, [TEX_RECT, kept])
+        known = room<GlTarget>()
+        put(known, GlTarget { fb, texture })
+        table_set(mut c.targets, surface, known)
+    }
+    let scissor = is_on(SCISSOR_TEST)
+    read_canvas(c)
+    switch(SCISSOR_TEST, false)
+    gl(.BindFramebuffer, [DRAW_FB, get<GlTarget>(known).fb])
+    gl(.BlitFramebuffer, [0, 0, w, h, 0, h, w, 0, 0x4000, 0x2600])
+    if scissor { switch(SCISSOR_TEST, true) }
+    bind_draw(c)
+    bind_read(c)
+    gl(.Flush, [])
+    if (c.flags & HAS_ALPHA) != 0 && (c.flags & PREMULTIPLIED) == 0 {
+        let s = Obj { raw: surface }
+        let _ = Cf.surface_lock(s, 0, 0)
+        let base = Cf.surface_bytes(s)
+        let row = Cf.surface_row(s)
+        for y in 0..k.h { for x in 0..k.w { put(base + y * row + x * 4, multiplied(get<u32>(base + y * row + x * 4))) } }
+        let _ = Cf.surface_unlock(s, 0, 0)
+    }
+}
+/// A pixel with alpha in the highest byte, with the others multiplied by it.
+pub fn multiplied(v: u32) -> u32 {
+    let a = v >> 24
+    let out = a << 24
+    for k in 0..3 { let s = k.to_u32() * 8; out = out | ((((v >> s) & 255) * a + 127) / 255) << s }
+    out
+}
+pub fn gl_copy_to(root: u64, at: u64, surface: u64) needs { All } {
+    let k = get<Canvas>(at)
+    let c = get<GlState>(k.source)
+    gl(.UseContext, [c.cgl])
+    blit_to(mut c, surface)
+    if k.pool[0] == surface || k.pool[1] == surface || k.pool[2] == surface { c.shown = true } // on its way to the screen
+    else { // a surface of the caller's, which may be freed and its address used again
+        let t = table_get(c.targets, surface)
+        let r = get<GlTarget>(t)
+        gl(.DeleteFramebuffers, [r.fb])
+        gl(.DeleteTextures, [r.texture])
+        table_set(mut c.targets, surface, 0)
+        Heap.free(t)
+    }
+    put(k.source, c)
+}
+
+/// glStart(canvas, version, flags): whether it worked
+pub fn gl_start(root: u64, js: Js, a: Args) -> bool needs { All } {
+    let canvas = if a.n < 3 { 0 } else { canvas_in(root, js, a.num(0)) }
+    if canvas == 0 { return false }
+    let k = get<Canvas>(canvas)
+    let version = a.int(1)
+    let flags = a.int(2)
+    if k.kind != 0 || !between(version, 1, 2) || !between(flags, 0, 63) { return false }
+    let cgl = Gl.run(.NewContext, [])
+    if cgl == 0 { return false }
+    let none = Table { slots: 0, size: 0, used: 0 }
+    let arrays = new_arrays(0)
+    let feedback = new_feedback(0)
+    let c = GlState { canvas, cgl, version, flags, scratch: Heap.calloc(1, SCRATCH), names: [none; 11], main_fb: 0, main_color: 0, main_depth: 0, flat_fb: 0, flat_color: 0, base_vao: 0,
+        samples: 0, draw_fb: 0, read_fb: 0, rb: 0, program: 0, unit: 0, flip: false, premultiply: false, shown: false, error: 0, bound: [0; 7], base: arrays, vao: arrays, feedback_base: feedback, feedback,
+        uniforms: none, textures: none, used: none, targets: none, store: [4, 0, 0, 0, 0, 0, 4, 0, 0, 0], queries: [0; 2],
+        most_units: 0, most_2d: 0, most_3d: 0, most_cube: 0, most_layers: 0, most_rb: 0, most_uniforms: 0, most_samples: 0, most_colors: 0, align: 0 }
+    gl(.UseContext, [cgl])
+    c.most_units = ask_one(c, 0x8B4D)
+    c.most_2d = std.num.min(ask_one(c, 0x0D33), 16384)
+    c.most_3d = std.num.min(ask_one(c, 0x8073), 2048)
+    c.most_cube = std.num.min(ask_one(c, 0x851C), 16384)
+    c.most_layers = std.num.min(ask_one(c, 0x88FF), 2048)
+    c.most_rb = std.num.min(ask_one(c, 0x84E8), 16384)
+    c.most_uniforms = ask_one(c, 0x8A2F)
+    c.most_samples = ask_one(c, 0x8D57)
+    c.most_colors = std.num.min(ask_one(c, 0x8CDF), 8)
+    c.align = std.num.max(ask_one(c, 0x8A34), 1)
+    switch(0x8642, true)  // PROGRAM_POINT_SIZE
+    switch(0x884F, true)  // TEXTURE_CUBE_MAP_SEAMLESS
+    switch(0x809D, (flags & ANTIALIAS) != 0)
+    if (flags & ANTIALIAS) != 0 { c.samples = std.num.min(c.most_samples, 4) }
+    c.base_vao = Gl.run(.GenVertexArrays, [])
+    gl(.BindVertexArray, [c.base_vao])
+    make_main(mut c)
+    gl(.Viewport, [0, 0, k.w.to_i64(), k.h.to_i64()])
+    gl(.Scissor, [0, 0, k.w.to_i64(), k.h.to_i64()])
+    k.kind = 2
+    k.source = room<GlState>()
+    k.opaque = (flags & HAS_ALPHA) == 0
+    put(k.source, c)
+    put(canvas, k)
+    touched(root, canvas)
+    true
+}
+
+/// The context takes GL's objects with it, so only the records are freed one by one.
+pub fn free_gl(at: u64) needs { All } {
+    let c = get<GlState>(at)
+    gl(.FreeContext, [c.cgl])
+    for a in table_all(c.names[ARRAYS]) { free_arrays(a.1) }
+    for f in table_all(c.names[FEEDBACK]) { free_feedback(f.1) }
+    free_arrays(c.base)
+    free_feedback(c.feedback_base)
+    for b in table_all(c.names[BUFFER]) { drop_buffer(b.1) }
+    for t in table_all(c.names[TEXTURE]) { let r = get<GlTexture>(t.1); forget_levels(mut r); Heap.free(t.1) }
+    for u in table_all(c.uniforms) { Heap.free(u.1) }
+    for t in table_all(c.targets) { Heap.free(t.1) }
+    for i in 0..11 { table_free(mut c.names[i]) }
+    table_free(mut c.uniforms); table_free(mut c.textures); table_free(mut c.used); table_free(mut c.targets)
+    Heap.free(c.scratch)
+    Heap.free(at)
+}
+
+// What a draw needs
+
+/// A bit for each attribute that a linked program reads.
+priv fn used_by(mut c: GlState) -> u64 needs { Gl, Heap, std.Unsafe } {
+    let known = table_get(c.used, c.program.to_u64())
+    if known != 0 { return known - 1 }
+    let mask: u64 = 0
+    if ask(c, .GetProgramiv, c.program, 0x8B82) == 0 { mask = 65535 } // after a failed link GL goes on with what it had
+    else {
+        for i in 0..ask(c, .GetProgramiv, c.program, 0x8B89) {
+            let _ = Heap.fill(c.scratch, 0, SCRATCH)
+            let m = c.scratch.to_i64()
+            gl(.GetActiveAttrib, [c.program, i, 1024, 0, m, m + 4, m + 8])
+            let size = get<i32>(c.scratch).to_i64()
+            let columns = match get<i32>(c.scratch + 4).to_i64() { 0x8B5A | 0x8B65 | 0x8B66 => 2, 0x8B5B | 0x8B67 | 0x8B68 => 3, 0x8B5C | 0x8B69 | 0x8B6A => 4, _ => 1 }
+            let first = Gl.run(.GetAttribLocation, [c.program, m + 8])
+            if first >= 0 { for k in 0..columns * size { if first + k < 16 { mask = mask | (1 << (first + k).to_u64()) } } }
+        }
+    }
+    table_set(mut c.used, c.program.to_u64(), mask + 1)
+    mask
+}
+
+/// What is wrong with a draw up to vertex `highest`, "" when the attributes and uniform blocks have enough behind them.
+priv fn lacking(mut c: GlState, highest: i64, instances: i64) -> str needs { Gl, Heap, std.Unsafe } {
+    let mask = used_by(mut c)
+    let a = get<GlArrays>(c.vao)
+    for i in 0..16 {
+        let x = a.at[i]
+        if !x.on { continue }
+        if x.buffer == 0 { return "a draw with an attribute that has no buffer" } // the offset would be an address, whether the program reads it or not
+        if written(c, x.buffer) { return "a draw that reads the vertices it writes" }
+        let last = if x.divisor != 0 { (instances - 1) / x.divisor } else { highest }
+        // Each is below 2^32, the stride below 2^8
+        if ((mask >> i) & 1) == 1 && last >= 0 && x.offset + last * x.stride + x.bytes > get<GlBuffer>(x.buffer).size { return "a draw with too short a vertex buffer" }
+    }
+    if c.version != 2 { return "" }
+    for i in 0..ask(c, .GetProgramiv, c.program, 0x8A36) {
+        let need = block_param(c, c.program, i, 0x8A40)
+        let part = table_get(c.uniforms, block_param(c, c.program, i, 0x8A3F).to_u64())
+        if part == 0 { return "a draw with a uniform block that has no buffer" }
+        let p = get<GlPart>(part)
+        if written(c, p.buffer) { return "a draw that reads the uniforms it writes" }
+        if get<GlBuffer>(p.buffer).size - p.offset < need || (p.size != 0 && p.size < need) { return "a draw with too short a uniform buffer" }
+    }
+    ""
+}
+priv fn block_param(c: GlState, program: i64, i: i64, name: i64) -> i64 needs { Gl, Heap, std.Unsafe } {
+    put(c.scratch, 0i32)
+    gl(.GetActiveUniformBlockiv, [program, i, name, c.scratch.to_i64()])
+    get<i32>(c.scratch).to_i64()
+}
+
+/// The highest of the indexes a draw uses, -1 when there are none, -2 when the draw must not happen.
+priv fn highest_index(c: GlState, count: i64, kind: i64, at: i64) -> i64 needs { Gl, Heap, std.Unsafe } {
+    let unit: i64 = match kind { 0x1405 => 4, 0x1403 => 2, 0x1401 => 1, _ => 0 }
+    let b = get<GlArrays>(c.vao).elements
+    if b == 0 || unit == 0 || count < 0 || at < 0 || at % unit != 0 || written(c, b) { return -2 }
+    let r = get<GlBuffer>(b)
+    if at + count * unit > r.size { return -2 }
+    if count == 0 { return -1 }
+    let key = (at.to_u64() << 33) | (count.to_u64() << 2) | (unit / 2).to_u64()
+    let known = table_get(r.highest, key)
+    if known != 0 { return known.to_i64() - 2 }
+    let p = Gl.run(.MapBufferRange, [0x8893, at, count * unit, 1]).to_u64()
+    if p == 0 { return -2 }
+    let most: i64 = -1
+    let restart: i64 = if c.version != 2 { -1 } else if unit == 4 { 0xffffffff } else if unit == 2 { 0xffff } else { 0xff }
+    for i in 0..count.to_u64() {
+        let x = if unit == 4 { get<u32>(p + i * 4).to_i64() } else if unit == 2 { get<u16>(p + i * 2).to_i64() } else { get<u8>(p + i).to_i64() }
+        if x > most && x != restart { most = x }
+    }
+    gl(.UnmapBuffer, [0x8893])
+    if r.highest.used > 4096 { table_free(mut r.highest) }
+    table_set(mut r.highest, key, (most + 2).to_u64())
+    put(b, r)
+    most
+}
+/// Draws under transform feedback write to buffers, which may hold indexes.
+priv fn wrote(c: GlState) needs { Heap, std.Unsafe } {
+    let f = get<GlFeedback>(c.feedback)
+    if f.active { for p in f.at { changed(p.buffer) } }
+}
+
+/// index, size, type, normalized, stride, offset
+priv fn set_pointer(mut c: GlState, v: [i64; 12], integers: bool) needs { Gl, Cf, Heap, std.Unsafe } {
+    let kind = if v[2] == 0x8D61 { 0x140B } else { v[2] }
+    let stride = v[4]
+    let offset = v[5]
+    let packed = kind == 0x8D9F || kind == 0x8368
+    let unit: i64 = match kind { 0x1400 | 0x1401 => 1, 0x1402 | 0x1403 => 2, 0x1404 | 0x1405 => 4, 0x140B => if integers { 0 } else { 2 }, 0x1406 => if integers { 0 } else { 4 }, _ => if packed && !integers { 1 } else { 0 } }
+    let b = c.bound[0]
+    if unit == 0 { no(mut c, BAD_ENUM, "a vertex type"); return }
+    if !between(v[0], 0, 15) || !between(v[1], 1, 4) || !between(stride, 0, 255) || offset < 0 { no(mut c, BAD_VALUE, "a vertex attribute"); return }
+    if (b == 0 && offset != 0) || (packed && v[1] != 4) || (!packed && (offset % unit != 0 || stride % unit != 0)) { no(mut c, BAD_OPERATION, "a vertex attribute"); return }
+    if integers { gl(.VertexAttribIPointer, [v[0], v[1], kind, stride, offset]) }
+    else { gl(.VertexAttribPointer, [v[0], v[1], kind, one(v[3]), stride, offset]) }
+    let a = get<GlArrays>(c.vao)
+    let x = a.at[v[0].to_u64()]
+    let old = x.buffer
+    x.buffer = keep(b)
+    x.offset = offset
+    x.bytes = v[1] * unit // of a packed one: 4 parts of what is a byte on average
+    x.stride = if stride != 0 { stride } else { v[1] * unit }
+    a.at[v[0].to_u64()] = x
+    put(c.vao, a)
+    drop_buffer(old)
+}
+
+// The stream
+
+/// How many numbers follow an opcode, in the order of Op in glops.ts.
+priv const OPERANDS: [i64; 85] = [3, 2, 1, 2, 2, 2, 3, 5, 2, 1, 2, 1, 2, 4, 2, 4, 1, 4, 1, 1, 4, 1, 7, 8, 9, 5, 1, 1, 1, 2, 2, 4, 5, 2, 3, 5, 5, 1, 1, 1, 2, 2, 4, 2, 4, 4, 2, 4, 3, 3, 3, 3,
+    3, 3, 3, 5, 1, 5, 5, 5, 6, 5, 2, 4, 10, 1, 1, 6, 6, 6, 4, 5, 6, 3, 2, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1]
+/// All of them with the numbers of a list. -1 when the opcode isn't known or the stream ends before.
+pub fn gl_operands(op: i64, v: [i64; 12], left: i64) -> i64 {
+    if !between(op, 0, 84) || OPERANDS[op.to_u64()] > left { return -1 }
+    let n = OPERANDS[op.to_u64()]
+    let more = match op { 52 | 53 | 54 => if between(v[0], 1, 4) { v[2] } else { -1 }, 55 => if between(v[0], 2, 4) && between(v[1], 2, 4) { v[4] } else { -1 }, 66 => v[0], _ => 0 }
+    if between(more, 0, left - n) { n + more } else { -1 }
+}
+
+/// glRun(canvas, Int32Array, count)
+pub fn gl_run(root: u64, js: Js, a: Args) needs { All } {
+    let canvas = if a.n < 3 { 0 } else { canvas_in(root, js, a.num(0)) }
+    if canvas == 0 { return }
+    let k = get<Canvas>(canvas)
+    let m = a.memory(1)
+    if k.kind != 2 || m.at == 0 { return }
+    let c = get<GlState>(k.source)
+    enter(mut c)
+    let drew = false
+    let p = m.at
+    let left = std.num.max(0, std.num.min(a.int(2), (m.size / 4).to_i64()))
+    while left > 0 {
+        let op = get<i32>(p).to_i64()
+        let v: [i64; 12] = [0; 12]
+        for i in 0..std.num.min(left - 1, 12) { v[i.to_u64()] = get<i32>(p + 4 + i.to_u64() * 4).to_i64() }
+        let n = gl_operands(op, v, left - 1)
+        if n < 0 { log("webgl: refused the rest of a stream"); break }
+        if command(mut c, op, v, p + 4) && c.draw_fb == 0 { drew = true }
+        p += (n.to_u64() + 1) * 4
+        left -= n + 1
+    }
+    put(k.source, c)
+    if drew { touched(root, canvas) }
+}
+
+priv fn is_compare(x: i64) -> bool { between(x, 0x200, 0x207) }
+priv fn is_factor(x: i64) -> bool { between(x, 0, 1) || between(x, 0x300, 0x308) || between(x, 0x8001, 0x8004) }
+priv fn is_blend(x: i64) -> bool { among(x, [0x8006, 0x8007, 0x8008, 0x800A, 0x800B]) }
+priv fn is_side(x: i64) -> bool { among(x, [0x404, 0x405, 0x408]) }
+priv fn is_stencil_op(x: i64) -> bool { among(x, [0, 0x150A, 0x1E00, 0x1E01, 0x1E02, 0x1E03, 0x8507, 0x8508]) }
+priv fn attachment_known(c: GlState, x: i64) -> bool { between(x, COLOR0, COLOR0 + c.most_colors - 1) || among(x, [0x8D00, 0x8D20, 0x821A]) }
+/// What is wrong with a parameter of a texture or sampler: 0 nothing.
+priv fn bad_parameter(name: i64, value: i64, real: bool, sampler: bool) -> i64 {
+    let f = std.f32.from_bits(value.to_u32())
+    let x = if real && finite(f.to_f64()) { f.to_i64() } else { value }
+    let fine = match name {
+        0x2800 => between(x, 0x2600, 0x2601)
+        0x2801 => between(x, 0x2600, 0x2601) || between(x, 0x2700, 0x2703)
+        0x2802 | 0x2803 | 0x8072 => among(x, [0x2901, 0x812F, 0x8370])
+        0x884C => among(x, [0, 0x884E])
+        0x884D => is_compare(x)
+        0x813A | 0x813B => return if real && !finite(f.to_f64()) { BAD_VALUE } else { 0 }
+        0x813C | 0x813D => return if sampler { BAD_ENUM } else if between(x, 0, 1000) { 0 } else { BAD_VALUE }
+        0x84FE => return if if real { f >= 1.0 } else { x >= 1 } { 0 } else { BAD_VALUE }
+        _ => false
+    }
+    if fine { 0 } else { BAD_ENUM }
+}
+
+/// Runs one command. Whether it drew something.
+priv fn command(mut c: GlState, op: i64, v: [i64; 12], at: u64) -> bool needs { Gl, Cf, Heap, std.Unsafe } {
+    match op {
+        0 => gen(mut c, v[0], v[1], v[2])
+        1 => delete(mut c, v[0], v[1])
+        2 => { // active texture
+            if !between(v[0], 0x84C0, 0x84C0 + c.most_units - 1) { no(mut c, BAD_ENUM, "a texture unit"); return false }
+            c.unit = v[0] - 0x84C0
+            gl(.ActiveTexture, [v[0]])
+        }
+        3 | 4 => { // attach, detach
+            let p = gl_name(c, PROGRAM, v[0])
+            let s = gl_name(c, SHADER, v[1])
+            if p == 0 || s == 0 { no(mut c, BAD_VALUE, "a program or shader that isn't there"); return false }
+            gl(if op == 3 { .AttachShader } else { .DetachShader }, [p, s])
+        }
+        5 => bind_buffer(mut c, v[0], v[1])
+        6 => bind_part(mut c, v[0], v[1], v[2], 0, 0, false)
+        7 => bind_part(mut c, v[0], v[1], v[2], v[3], v[4], true)
+        8 => { // framebuffer
+            if v[0] != 0x8D40 && (c.version != 2 || (v[0] != READ_FB && v[0] != DRAW_FB)) { no(mut c, BAD_ENUM, "a framebuffer target"); return false }
+            if !there(c, FRAMEBUFFER, v[1]) { no(mut c, BAD_OPERATION, "a framebuffer that isn't there"); return false }
+            let f = gl_name(c, FRAMEBUFFER, v[1])
+            if v[0] != READ_FB { c.draw_fb = f; bind_draw(c) }
+            if v[0] != DRAW_FB { c.read_fb = f; bind_read(c) }
+        }
+        9 => {
+            if !there(c, RENDERBUFFER, v[0]) { no(mut c, BAD_OPERATION, "a renderbuffer that isn't there"); return false }
+            c.rb = gl_name(c, RENDERBUFFER, v[0])
+            gl(.BindRenderbuffer, [RB, c.rb])
+        }
+        10 => { // texture
+            let i = target_index(v[0])
+            if i == 9 || (c.version != 2 && i > 1) { no(mut c, BAD_ENUM, "a texture target"); return false }
+            let t = entry(c, TEXTURE, v[1])
+            if v[1] != 0 {
+                if t == 0 || !among(get<GlTexture>(t).target, [0, v[0]]) { no(mut c, BAD_OPERATION, "a texture that isn't there, or of another target"); return false }
+                let r = get<GlTexture>(t)
+                r.target = v[0]
+                put(t, r)
+            }
+            table_set(mut c.textures, c.unit.to_u64() * 8 + i, t)
+            gl(.BindTexture, [v[0], gl_name(c, TEXTURE, v[1])])
+        }
+        11 => { // vertex array
+            if !there(c, ARRAYS, v[0]) { no(mut c, BAD_OPERATION, "a vertex array that isn't there"); return false }
+            let a = entry(c, ARRAYS, v[0])
+            c.vao = if a != 0 { a } else { c.base }
+            gl(.BindVertexArray, [if a != 0 { get<i64>(a) } else { c.base_vao }])
+        }
+        12 => {
+            if !between(v[0], 0, c.most_units - 1) || !there(c, SAMPLER, v[1]) { no(mut c, BAD_VALUE, "a sampler or unit that isn't there"); return false }
+            gl(.BindSampler, [v[0], gl_name(c, SAMPLER, v[1])])
+        }
+        13 => gl(.BlendColor, [v[0], v[1], v[2], v[3]])
+        14 => if is_blend(v[0]) && is_blend(v[1]) { gl(.BlendEquationSeparate, [v[0], v[1]]) } else { no(mut c, BAD_ENUM, "a blend equation") }
+        15 => if is_factor(v[0]) && is_factor(v[1]) && is_factor(v[2]) && is_factor(v[3]) { gl(.BlendFuncSeparate, [v[0], v[1], v[2], v[3]]) } else { no(mut c, BAD_ENUM, "a blend function") }
+        16 => { // clear
+            if (v[0] & (-1 ^ 0x4500)) != 0 { no(mut c, BAD_VALUE, "a clear of unknown buffers"); return false }
+            gl(.Clear, [v[0]])
+            return true
+        }
+        17 => gl(.ClearColor, [v[0], v[1], v[2], v[3]])
+        18 => gl(.ClearDepthf, [v[0]])
+        19 => gl(.ClearStencil, [v[0]])
+        20 => gl(.ColorMask, [one(v[0]), one(v[1]), one(v[2]), one(v[3])])
+        21 => { let s = gl_name(c, SHADER, v[0]); if s == 0 { no(mut c, BAD_VALUE, "a shader that isn't there") } else { gl(.CompileShader, [s]) } }
+        22 => { // copy to a new level: target, level, format, x, y, w, h
+            let t = texture_at(c, v[0])
+            if (v[0] != TEX_2D && !is_face(v[0])) || (!is_sized(v[2]) && !is_unsized(v[2])) || deep(v[2]) { no(mut c, BAD_ENUM, "a copy to a texture"); return false }
+            if !level_fits(c, v[0], v[1], v[5], v[6], 1) || v[3] + v[5] > 2147483647 || v[4] + v[6] > 2147483647 { no(mut c, BAD_VALUE, "a copy to a texture"); return false }
+            if t == 0 || get<GlTexture>(t).fixed { no(mut c, BAD_OPERATION, "a copy to a texture that isn't there, or whose size is fixed"); return false }
+            if c.read_fb == 0 { read_canvas(c) }
+            let s = stored(v[2], 0, 0x1401)
+            gl(.CopyTexImage2D, [v[0], v[1], s.internal, v[3], v[4], v[5], v[6], 0])
+            if v[1] == 0 { set_swizzle(c, v[0], s.swizzle) }
+            set_level(t, v[0], v[1], GlLevel { w: v[5], h: v[6], d: 1, format: v[2] })
+            bind_read(c)
+        }
+        23 | 24 => { // copy into a level: target, level, x, y, [z,] x, y, w, h
+            let deep_one = op == 24
+            let i: u64 = if deep_one { 5 } else { 4 }
+            let flat = v[0] == TEX_2D || is_face(v[0])
+            if deep_one == flat || (deep_one && v[0] != TEX_3D && v[0] != TEX_LAYERS) { no(mut c, BAD_ENUM, "a copy into a texture"); return false }
+            if !into_level(c, v[0], v[1], v[2], v[3], if deep_one { v[4] } else { 0 }, v[i + 2], v[i + 3], 1, false) || v[i] + v[i + 2] > 2147483647 || v[i + 1] + v[i + 3] > 2147483647 {
+                no(mut c, BAD_VALUE, "a copy outside of its texture")
+                return false
+            }
+            if c.read_fb == 0 { read_canvas(c) }
+            if deep_one { gl(.CopyTexSubImage3D, [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]]) }
+            else { gl(.CopyTexSubImage2D, [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]) }
+            bind_read(c)
+        }
+        25 => { // copy between buffers: from, to, offset, offset, size
+            if slot_for(c.version, v[0]) == 9 || slot_for(c.version, v[1]) == 9 { no(mut c, BAD_ENUM, "a buffer target"); return false }
+            let from = bound(c, v[0])
+            let to = bound(c, v[1])
+            if from == 0 || to == 0 || written(c, from) || written(c, to) { no(mut c, BAD_OPERATION, "a copy without a buffer"); return false }
+            if !holds(v[2], v[4], get<GlBuffer>(from).size) || !holds(v[3], v[4], get<GlBuffer>(to).size) || (from == to && v[2] < v[3] + v[4] && v[3] < v[2] + v[4]) { no(mut c, BAD_VALUE, "a copy outside of its buffers, or onto itself"); return false }
+            changed(to)
+            gl(.CopyBufferSubData, [v[0], v[1], v[2], v[3], v[4]])
+        }
+        26 => if is_side(v[0]) { gl(.CullFace, [v[0]]) } else { no(mut c, BAD_ENUM, "a face") }
+        27 => if is_compare(v[0]) { gl(.DepthFunc, [v[0]]) } else { no(mut c, BAD_ENUM, "a comparison") }
+        28 => gl(.DepthMask, [one(v[0])])
+        29 => gl(.DepthRangef, [v[0], v[1]])
+        30 => {
+            if !among(v[0], [0x0B44, 0x0BE2, 0x0BD0, 0x0B90, 0x0B71, SCISSOR_TEST, 0x8037, 0x809E, 0x80A0]) && (c.version != 2 || v[0] != 0x8C89) { no(mut c, BAD_ENUM, "something to enable"); return false }
+            switch(v[0], v[1] != 0)
+        }
+        31 => return draw_arrays(mut c, v)
+        32 => return draw_elements(mut c, v)
+        33 => { // attribute array on or off
+            if !between(v[0], 0, 15) { no(mut c, BAD_VALUE, "a vertex attribute"); return false }
+            let a = get<GlArrays>(c.vao)
+            a.at[v[0].to_u64()].on = v[1] != 0
+            put(c.vao, a)
+            gl(if v[1] != 0 { .EnableVertexAttribArray } else { .DisableVertexAttribArray }, [v[0]])
+        }
+        34 | 35 | 36 => attach_part(mut c, op, v)
+        37 => if between(v[0], 0x900, 0x901) { gl(.FrontFace, [v[0]]) } else { no(mut c, BAD_ENUM, "a direction") }
+        38 => mipmap(mut c, v[0])
+        39 => { // link
+            let p = gl_name(c, PROGRAM, v[0])
+            if p == 0 { no(mut c, BAD_VALUE, "a program that isn't there"); return false }
+            if get<GlFeedback>(c.feedback).active { no(mut c, BAD_OPERATION, "a link during transform feedback"); return false }
+            table_set(mut c.used, p.to_u64(), 0)
+            gl(.LinkProgram, [p])
+        }
+        40 => { // pixelStorei. There is no color space conversion
+            if v[0] == 0x9240 { c.flip = v[1] != 0; return false }
+            if v[0] == 0x9241 { c.premultiply = v[1] != 0; return false }
+            if v[0] == 0x9243 { return false }
+            for i in 0..10 {
+                if STORES[i] != v[0] { continue }
+                if if i == 0 || i == 6 { !among(v[1], [1, 2, 4, 8]) } else { v[1] < 0 || c.version != 2 } { break }
+                c.store[i] = v[1]
+                gl(.PixelStorei, [v[0], v[1]])
+                return false
+            }
+            no(mut c, BAD_VALUE, "a way to store pixels")
+        }
+        41 => gl(.PolygonOffset, [v[0], v[1]])
+        42 => { // renderbuffer: samples, format, w, h
+            if !can_draw(v[1]) { no(mut c, BAD_ENUM, "a renderbuffer format"); return false }
+            if !between(v[0], 0, c.most_samples) || !between(v[2], 0, c.most_rb) || !between(v[3], 0, c.most_rb) || v[2] * v[3] > MOST_TEXELS { no(mut c, BAD_VALUE, "a renderbuffer size"); return false }
+            if c.rb == 0 { no(mut c, BAD_OPERATION, "a size without a renderbuffer"); return false }
+            gl(.RenderbufferStorageMultisample, [RB, v[0], rb_format(v[1]), v[2], v[3]])
+        }
+        43 => gl(.SampleCoverage, [v[0], one(v[1])])
+        44 | 63 => if v[2] < 0 || v[3] < 0 { no(mut c, BAD_VALUE, "a negative size") } else { gl(if op == 44 { .Scissor } else { .Viewport }, [v[0], v[1], v[2], v[3]]) }
+        45 => if is_side(v[0]) && is_compare(v[1]) { gl(.StencilFuncSeparate, [v[0], v[1], v[2], v[3]]) } else { no(mut c, BAD_ENUM, "a stencil function") }
+        46 => if is_side(v[0]) { gl(.StencilMaskSeparate, [v[0], v[1]]) } else { no(mut c, BAD_ENUM, "a face") }
+        47 => if is_side(v[0]) && is_stencil_op(v[1]) && is_stencil_op(v[2]) && is_stencil_op(v[3]) { gl(.StencilOpSeparate, [v[0], v[1], v[2], v[3]]) } else { no(mut c, BAD_ENUM, "a stencil operation") }
+        48 | 49 => { // texture parameter
+            if texture_at(c, v[0]) == 0 || is_face(v[0]) { no(mut c, BAD_OPERATION, "a parameter without a texture"); return false }
+            let bad = bad_parameter(v[1], v[2], op == 49, false)
+            if bad != 0 { no(mut c, bad, "a texture parameter"); return false }
+            gl(if op == 48 { .TexParameteri } else { .TexParameterf }, [v[0], v[1], v[2]])
+        }
+        50 | 51 => { // sampler parameter
+            let s = gl_name(c, SAMPLER, v[0])
+            let bad = if s == 0 { BAD_OPERATION } else { bad_parameter(v[1], v[2], op == 51, true) }
+            if bad != 0 { no(mut c, bad, "a sampler parameter"); return false }
+            gl(if op == 50 { .SamplerParameteri } else { .SamplerParameterf }, [s, v[1], v[2]])
+        }
+        52 | 53 | 54 => { // uniforms: components, location, count of numbers, numbers
+            if c.program == 0 || v[1] < -1 { no(mut c, BAD_OPERATION, "a uniform without a program"); return false }
+            if v[2] == 0 || v[2] % v[0] != 0 { no(mut c, BAD_VALUE, "a uniform of another size"); return false }
+            let f: [G; 12] = [.Uniform1fv, .Uniform2fv, .Uniform3fv, .Uniform4fv, .Uniform1iv, .Uniform2iv, .Uniform3iv, .Uniform4iv, .Uniform1uiv, .Uniform2uiv, .Uniform3uiv, .Uniform4uiv]
+            gl(f[((op - 52) * 4 + v[0] - 1).to_u64()], [v[1], v[2] / v[0], (at + 12).to_i64()])
+        }
+        55 => { // matrices: columns, rows, location, transpose, count of numbers, numbers
+            if c.program == 0 || v[2] < -1 { no(mut c, BAD_OPERATION, "a uniform without a program"); return false }
+            if v[4] == 0 || v[4] % (v[0] * v[1]) != 0 { no(mut c, BAD_VALUE, "a uniform of another size"); return false }
+            let f: [G; 9] = [.UniformMatrix2fv, .UniformMatrix2x3fv, .UniformMatrix2x4fv, .UniformMatrix3x2fv, .UniformMatrix3fv, .UniformMatrix3x4fv, .UniformMatrix4x2fv, .UniformMatrix4x3fv, .UniformMatrix4fv]
+            gl(f[((v[0] - 2) * 3 + v[1] - 2).to_u64()], [v[2], v[4] / (v[0] * v[1]), one(v[3]), (at + 20).to_i64()])
+        }
+        56 => { // use program
+            let p = gl_name(c, PROGRAM, v[0])
+            if !there(c, PROGRAM, v[0]) || running(c) || (p != 0 && ask(c, .GetProgramiv, p, 0x8B82) == 0) { no(mut c, BAD_OPERATION, "a program that isn't there, isn't linked, or during transform feedback"); return false }
+            c.program = p
+            gl(.UseProgram, [p])
+        }
+        57 | 58 | 59 => { // the value of an attribute
+            if !between(v[0], 0, 15) { no(mut c, BAD_VALUE, "a vertex attribute"); return false }
+            gl(if op == 57 { .VertexAttrib4f } else if op == 58 { .VertexAttribI4i } else { .VertexAttribI4ui }, [v[0], v[1], v[2], v[3], v[4]])
+        }
+        60 => set_pointer(mut c, v, false)
+        61 => set_pointer(mut c, [v[0], v[1], v[2], 0, v[3], v[4], 0, 0, 0, 0, 0, 0], true)
+        62 => { // divisor
+            if !between(v[0], 0, 15) || v[1] < 0 { no(mut c, BAD_VALUE, "a vertex attribute"); return false }
+            let a = get<GlArrays>(c.vao)
+            a.at[v[0].to_u64()].divisor = v[1]
+            put(c.vao, a)
+            gl(.VertexAttribDivisor, [v[0], v[1]])
+        }
+        64 => { // blit
+            for i in 0..8 { if !between(v[i], -1073741824, 1073741823) { no(mut c, BAD_VALUE, "a blit of a size that overflows"); return false } }
+            if (v[8] & (-1 ^ 0x4500)) != 0 { no(mut c, BAD_VALUE, "a blit of unknown buffers"); return false }
+            if !between(v[9], 0x2600, 0x2601) { no(mut c, BAD_ENUM, "a filter"); return false }
+            if ((v[8] & 0x500) != 0 && v[9] != 0x2600) || c.read_fb == c.draw_fb { no(mut c, BAD_OPERATION, "a blit onto itself, or of depth with a filter"); return false }
+            if c.read_fb == 0 && c.samples != 0 && (v[8] & 0x4000) != 0 { read_canvas(c) }
+            gl(.BlitFramebuffer, [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]])
+            bind_read(c)
+            return true
+        }
+        65 => {
+            let b = output(c, c.read_fb, v[0])
+            if b < 0 { no(mut c, BAD_OPERATION, "a buffer to read"); return false }
+            gl(.ReadBuffer, [b])
+        }
+        66 => { // draw buffers
+            if !between(v[0], 0, if c.draw_fb == 0 { 1 } else { c.most_colors }) || (c.draw_fb == 0 && v[0] != 1) { no(mut c, BAD_VALUE, "buffers to draw to"); return false }
+            for i in 0..v[0].to_u64() {
+                let b = output(c, c.draw_fb, v[i + 1])
+                if b < 0 || (b != 0 && b != COLOR0 + i.to_i64()) { no(mut c, BAD_OPERATION, "a buffer to draw to"); return false }
+                put(c.scratch + i * 4, b.to_i32())
+            }
+            gl(.DrawBuffers, [v[0], c.scratch.to_i64()])
+        }
+        67 | 68 | 69 => { // clear one: buffer, index, 4 numbers
+            let fine = (v[0] == 0x1800 && between(v[1], 0, 7)) || (v[1] == 0 && ((op == 67 && v[0] == 0x1801) || (op == 68 && v[0] == 0x1802)))
+            if !fine { no(mut c, BAD_VALUE, "a buffer to clear"); return false }
+            gl(if op == 67 { .ClearBufferfv } else if op == 68 { .ClearBufferiv } else { .ClearBufferuiv }, [v[0], v[1], (at + 8).to_i64()])
+            return true
+        }
+        70 => {
+            if v[0] != 0x84F9 || v[1] != 0 { no(mut c, BAD_VALUE, "a buffer to clear"); return false }
+            gl(.ClearBufferfi, [v[0], v[1], v[2], v[3]])
+            return true
+        }
+        71 => storage(mut c, 2, v[0], v[1], v[2], v[3], v[4], 1)
+        72 => storage(mut c, 3, v[0], v[1], v[2], v[3], v[4], v[5])
+        73 => { // block binding
+            let p = gl_name(c, PROGRAM, v[0])
+            if p == 0 || !between(v[2], 0, c.most_uniforms - 1) || !between(v[1], 0, ask(c, .GetProgramiv, p, 0x8A36) - 1) { no(mut c, BAD_VALUE, "a uniform block"); return false }
+            gl(.UniformBlockBinding, [p, v[1], v[2]])
+        }
+        74 | 75 => { // begin and end of a query. CONSERVATIVE isn't in 4.1
+            let i: u64 = if v[0] == 0x8C2F || v[0] == 0x8D6A { 0 } else { 1 }
+            let target = if i == 0 { 0x8C2F } else { 0x8C88 }
+            if i == 1 && v[0] != 0x8C88 { no(mut c, BAD_ENUM, "a query target"); return false }
+            let q = gl_name(c, QUERY, v[1])
+            if op == 75 {
+                if c.queries[i] == 0 { no(mut c, BAD_OPERATION, "the end of a query that wasn't started"); return false }
+                c.queries[i] = 0
+                gl(.EndQuery, [target])
+                return false
+            }
+            if q == 0 || c.queries[i] != 0 || c.queries[1 - i] == q { no(mut c, BAD_OPERATION, "a query that isn't there, or that runs"); return false }
+            c.queries[i] = q
+            gl(.BeginQuery, [target, q])
+        }
+        76 | 77 | 78 | 79 => feed(mut c, op, v[0])
+        80 => { // transform feedback
+            if !there(c, FEEDBACK, v[0]) || running(c) { no(mut c, BAD_OPERATION, "a transform feedback that isn't there, or while one runs"); return false }
+            let f = entry(c, FEEDBACK, v[0])
+            c.feedback = if f != 0 { f } else { c.feedback_base }
+            gl(.BindTransformFeedback, [0x8E22, if f != 0 { get<i64>(f) } else { 0 }])
+        }
+        81 => { // fence
+            if !between(v[0], 1, 2147483647) || entry(c, SYNC, v[0]) != 0 { no(mut c, BAD_VALUE, "the id of a fence"); return false }
+            table_set(mut c.names[SYNC], keyed(v[0]), Gl.run(.FenceSync, [0x9117, 0]).to_u64())
+        }
+        82 => gl(.Flush, [])
+        83 => gl(.Finish, [])
+        _ => { let p = gl_name(c, PROGRAM, v[0]); if p == 0 { no(mut c, BAD_VALUE, "a program that isn't there") } else { gl(.ValidateProgram, [p]) } }
+    }
+    false
+}
+
+priv fn rb_format(f: i64) -> i64 { if f == 0x84F9 { 0x88F0 } else if f == 0x8D62 { 0x8051 } else { f } }
+/// A buffer to draw to or read from. The canvas's has another name than ours. -1 for one that isn't there.
+priv fn output(c: GlState, fb: i64, b: i64) -> i64 {
+    if b == 0 { 0 } else if fb == 0 { if b == 0x405 { COLOR0 } else { -1 } } else if between(b, COLOR0, COLOR0 + c.most_colors - 1) { b } else { -1 }
+}
+
+priv fn gen(mut c: GlState, kind0: i64, id: i64, extra: i64) needs { Gl, Cf, Heap, std.Unsafe } {
+    if !between(kind0, 0, 9) || !between(id, 1, 2147483647) || (kind0 == 5 && !between(extra, 0x8B30, 0x8B31)) { no(mut c, BAD_VALUE, "an object of an unknown kind"); return }
+    let kind = kind0.to_u64()
+    if entry(c, kind, id) != 0 { no(mut c, BAD_VALUE, "an id that is taken"); return }
+    let f: [G; 10] = [.GenBuffers, .GenTextures, .GenFramebuffers, .GenRenderbuffers, .CreateProgram, .CreateShader, .GenVertexArrays, .GenQueries, .GenSamplers, .GenTransformFeedbacks]
+    let name = if kind == SHADER { Gl.run(.CreateShader, [extra]) } else { Gl.run(f[kind], []) }
+    if name == 0 { return }
+    let none = Table { slots: 0, size: 0, used: 0 }
+    let e = name.to_u64()
+    if kind == BUFFER { e = room<GlBuffer>(); put(e, GlBuffer { name, size: 0, uses: 1, highest: none }) }
+    if kind == TEXTURE { e = room<GlTexture>(); put(e, GlTexture { name, target: 0, fixed: false, levels: none }) }
+    if kind == ARRAYS { e = new_arrays(name) }
+    if kind == FEEDBACK { e = new_feedback(name) }
+    table_set(mut c.names[kind], keyed(id), e)
+}
+
+/// Deletes an object, and takes it out of everything that is bound, as GL does.
+priv fn delete(mut c: GlState, kind0: i64, id: i64) needs { Gl, Cf, Heap, std.Unsafe } {
+    let kind = kind0.to_u64()
+    let e = if between(kind0, 0, 10) { entry(c, kind, id) } else { 0 }
+    if e == 0 { no(mut c, BAD_VALUE, "an object that isn't there"); return }
+    let name = gl_name(c, kind, id)
+    if (kind == BUFFER && written(c, e)) || (kind == FEEDBACK && get<GlFeedback>(e).active) { no(mut c, BAD_OPERATION, "to delete what transform feedback uses"); return }
+    table_set(mut c.names[kind], keyed(id), 0)
+    match kind {
+        0 => {
+            for i in 0..7 { if c.bound[i] == e { c.bound[i] = 0 } }
+            for u in table_all(c.uniforms) { if get<GlPart>(u.1).buffer == e { Heap.free(u.1); table_set(mut c.uniforms, u.0, 0) } }
+            let a = get<GlArrays>(c.vao)
+            if a.elements == e { a.elements = 0; drop_buffer(e) }
+            for i in 0..16 { if a.at[i].buffer == e { a.at[i].buffer = 0; drop_buffer(e) } }
+            put(c.vao, a)
+            let f = get<GlFeedback>(c.feedback)
+            for i in 0..4 { if f.at[i].buffer == e { f.at[i].buffer = 0; drop_buffer(e) } }
+            put(c.feedback, f)
+            drop_buffer(e)
+            gl(.DeleteBuffers, [name])
+        }
+        1 => {
+            for t in table_all(c.textures) { if t.1 == e { table_set(mut c.textures, t.0, 0) } }
+            let t = get<GlTexture>(e)
+            forget_levels(mut t)
+            Heap.free(e)
+            gl(.DeleteTextures, [name])
+        }
+        2 => {
+            gl(.DeleteFramebuffers, [name])
+            if c.draw_fb == name { c.draw_fb = 0; bind_draw(c) }
+            if c.read_fb == name { c.read_fb = 0; bind_read(c) }
+        }
+        3 => { if c.rb == name { c.rb = 0 }; gl(.DeleteRenderbuffers, [name]) }
+        4 => gl(.DeleteProgram, [name])
+        5 => gl(.DeleteShader, [name])
+        6 => {
+            if c.vao == e { c.vao = c.base; gl(.BindVertexArray, [c.base_vao]) }
+            free_arrays(e)
+            gl(.DeleteVertexArrays, [name])
+        }
+        7 => {
+            for i in 0..2 { if c.queries[i] == name { c.queries[i] = 0; gl(.EndQuery, [if i == 0 { 0x8C2F } else { 0x8C88 }]) } }
+            gl(.DeleteQueries, [name])
+        }
+        8 => gl(.DeleteSamplers, [name])
+        9 => {
+            if c.feedback == e { c.feedback = c.feedback_base; gl(.BindTransformFeedback, [0x8E22, 0]) }
+            free_feedback(e)
+            gl(.DeleteTransformFeedbacks, [name])
+        }
+        _ => gl(.DeleteSync, [name])
+    }
+}
+
+priv fn bind_buffer(mut c: GlState, target: i64, id: i64) needs { Gl, Cf, Heap, std.Unsafe } {
+    let s = slot_for(c.version, target)
+    if s == 9 { no(mut c, BAD_ENUM, "a buffer target"); return }
+    if !there(c, BUFFER, id) || (s == 4 && running(c)) { no(mut c, BAD_OPERATION, "a buffer that isn't there"); return }
+    let b = entry(c, BUFFER, id)
+    if s == 7 {
+        let a = get<GlArrays>(c.vao)
+        let old = a.elements
+        a.elements = keep(b)
+        put(c.vao, a)
+        drop_buffer(old)
+    } else { c.bound[s] = b }
+    gl(.BindBuffer, [target, gl_name(c, BUFFER, id)])
+}
+/// bindBufferBase and bindBufferRange
+priv fn bind_part(mut c: GlState, target: i64, i: i64, id: i64, offset: i64, size: i64, ranged: bool) needs { Gl, Cf, Heap, std.Unsafe } {
+    let uniform = target == 0x8A11
+    if c.version != 2 || (!uniform && target != 0x8C8E) { no(mut c, BAD_ENUM, "a buffer target"); return }
+    let b = entry(c, BUFFER, id)
+    if !between(i, 0, if uniform { c.most_uniforms - 1 } else { 3 }) || (ranged && b != 0 && (offset < 0 || size <= 0 || offset % (if uniform { c.align } else { 4 }) != 0 || (!uniform && size % 4 != 0))) {
+        no(mut c, BAD_VALUE, "a part of a buffer")
+        return
+    }
+    if (b == 0 && id != 0) || (!uniform && get<GlFeedback>(c.feedback).active) { no(mut c, BAD_OPERATION, "a buffer that isn't there, or during transform feedback"); return }
+    let part = if ranged { GlPart { buffer: b, offset, size } } else { GlPart { buffer: b, offset: 0, size: 0 } }
+    let slot: u64 = if uniform { 3 } else { 4 }
+    c.bound[slot] = b
+    if uniform {
+        let at = table_get(c.uniforms, i.to_u64())
+        if b == 0 { Heap.free(at); table_set(mut c.uniforms, i.to_u64(), 0) }
+        else { if at == 0 { at = room<GlPart>(); table_set(mut c.uniforms, i.to_u64(), at) }; put(at, part) }
+    } else {
+        let f = get<GlFeedback>(c.feedback)
+        let old = f.at[i.to_u64()].buffer
+        let _ = keep(b)
+        f.at[i.to_u64()] = part
+        put(c.feedback, f)
+        drop_buffer(old)
+    }
+    let name = gl_name(c, BUFFER, id)
+    if ranged && b != 0 { gl(.BindBufferRange, [target, i, name, offset, size]) } else { gl(.BindBufferBase, [target, i, name]) }
+}
+
+/// Begin, end, pause and resume
+priv fn feed(mut c: GlState, op: i64, mode: i64) needs { Gl, Cf, std.Unsafe } {
+    let f = get<GlFeedback>(c.feedback)
+    if op == 76 {
+        if !among(mode, [0, 1, 4]) { no(mut c, BAD_ENUM, "what transform feedback writes"); return }
+        let fine = c.program != 0 && !f.active && f.at[0].buffer != 0
+        for p in f.at { if p.buffer != 0 && !holds(p.offset, p.size, get<GlBuffer>(p.buffer).size) { fine = false } }
+        if !fine { no(mut c, BAD_OPERATION, "transform feedback without a program, or enough buffer"); return }
+        f.active = true
+        f.paused = false
+        put(c.feedback, f)
+        gl(.BeginTransformFeedback, [mode])
+        return
+    }
+    if !f.active || (op == 78 && f.paused) || (op == 79 && !f.paused) { no(mut c, BAD_OPERATION, "a change to transform feedback that doesn't run"); return }
+    if op == 77 { f.active = false; f.paused = false } else { f.paused = op == 78 }
+    put(c.feedback, f)
+    gl(if op == 77 { .EndTransformFeedback } else if op == 78 { .PauseTransformFeedback } else { .ResumeTransformFeedback }, [])
+}
+
+/// What is wrong with any draw
+priv fn undrawable(mut c: GlState, mode: i64, first: i64, count: i64, instances: i64) -> bool needs { Cf } {
+    if !between(mode, 0, 6) { no(mut c, BAD_ENUM, "a kind of draw"); return true }
+    if first < 0 || count < 0 || instances < -1 { no(mut c, BAD_VALUE, "a draw"); return true }
+    if c.program == 0 { no(mut c, BAD_OPERATION, "a draw without a program"); return true }
+    false
+}
+/// mode, first, count, instances or -1
+priv fn draw_arrays(mut c: GlState, v: [i64; 12]) -> bool needs { Gl, Cf, Heap, std.Unsafe } {
+    if undrawable(mut c, v[0], v[1], v[2], v[3]) || v[2] == 0 || v[3] == 0 { return false }
+    if v[1] + v[2] > 2147483647 { no(mut c, BAD_VALUE, "a draw of too many vertices"); return false }
+    let bad = lacking(mut c, v[1] + v[2] - 1, if v[3] < 0 { 1 } else { v[3] })
+    if bad != "" { no(mut c, BAD_OPERATION, bad); return false }
+    if v[3] < 0 { gl(.DrawArrays, [v[0], v[1], v[2]]) } else { gl(.DrawArraysInstanced, [v[0], v[1], v[2], v[3]]) }
+    wrote(c)
+    true
+}
+/// mode, count, type, offset, instances or -1
+priv fn draw_elements(mut c: GlState, v: [i64; 12]) -> bool needs { Gl, Cf, Heap, std.Unsafe } {
+    if undrawable(mut c, v[0], v[3], v[1], v[4]) { return false }
+    let highest = highest_index(c, v[1], v[2], v[3])
+    if highest == -2 { no(mut c, BAD_OPERATION, "a draw with too short an index buffer"); return false }
+    if v[1] == 0 || v[4] == 0 { return false }
+    let bad = lacking(mut c, highest, if v[4] < 0 { 1 } else { v[4] })
+    if bad != "" { no(mut c, BAD_OPERATION, bad); return false }
+    if c.version == 2 { // always on in ES 3, with the highest index
+        switch(0x8F9D, true)
+        gl(.PrimitiveRestartIndex, [if v[2] == 0x1401 { 0xff } else if v[2] == 0x1403 { 0xffff } else { 0xffffffff }])
+    }
+    if v[4] < 0 { gl(.DrawElements, [v[0], v[1], v[2], v[3]]) } else { gl(.DrawElementsInstanced, [v[0], v[1], v[2], v[3], v[4]]) }
+    if c.version == 2 { switch(0x8F9D, false) }
+    wrote(c)
+    true
+}
+
+/// Puts a renderbuffer, a texture or a layer of one into a framebuffer. The canvas's own framebuffer can't be changed.
+priv fn attach_part(mut c: GlState, op: i64, v: [i64; 12]) needs { Gl, Cf, std.Unsafe } {
+    if (v[0] != 0x8D40 && (c.version != 2 || (v[0] != READ_FB && v[0] != DRAW_FB))) || !attachment_known(c, v[1]) { no(mut c, BAD_ENUM, "an attachment"); return }
+    if (if v[0] == READ_FB { c.read_fb } else { c.draw_fb }) == 0 { no(mut c, BAD_OPERATION, "an attachment to the canvas"); return }
+    if op == 34 {
+        if !there(c, RENDERBUFFER, v[2]) { no(mut c, BAD_OPERATION, "a renderbuffer that isn't there"); return }
+        gl(.FramebufferRenderbuffer, [v[0], v[1], RB, gl_name(c, RENDERBUFFER, v[2])])
+        return
+    }
+    let id = if op == 35 { v[3] } else { v[2] }
+    let level = if op == 35 { v[4] } else { v[3] }
+    let t = entry(c, TEXTURE, id)
+    let target = if t == 0 { 0 } else { get<GlTexture>(t).target }
+    if op == 35 && v[2] != TEX_2D && !is_face(v[2]) { no(mut c, BAD_ENUM, "a texture target"); return }
+    if (id != 0 && t == 0) || (t != 0 && if op == 35 { target != whole_of(v[2]) } else { target != TEX_3D && target != TEX_LAYERS }) { no(mut c, BAD_OPERATION, "a texture that isn't there, or of another target"); return }
+    if !between(level, 0, 14) || (op == 36 && !between(v[4], 0, (if target == TEX_3D { c.most_3d } else { c.most_layers }) - 1)) { no(mut c, BAD_VALUE, "a level or layer"); return }
+    if op == 35 { gl(.FramebufferTexture2D, [v[0], v[1], v[2], gl_name(c, TEXTURE, id), level]) }
+    else { gl(.FramebufferTextureLayer, [v[0], v[1], gl_name(c, TEXTURE, id), level, v[4]]) }
+}
+
+priv fn mipmap(mut c: GlState, target: i64) needs { Gl, Cf, Heap, std.Unsafe } {
+    let at = if is_face(target) { 0 } else { texture_at(c, target) }
+    if at == 0 { no(mut c, BAD_OPERATION, "levels without a texture"); return }
+    let t = get<GlTexture>(at)
+    let faces: i64 = if target == TEX_CUBE { 6 } else { 1 }
+    let first = if target == TEX_CUBE { FACE0 } else { target }
+    let .Some(l) = level_of(t, first, 0) else { no(mut c, BAD_OPERATION, "levels of an empty texture"); return }
+    let fine = l.w > 0 && l.h > 0 && l.d > 0 && block_bytes(l.format) == 0 && !deep(l.format) && !whole_numbers(l.format)
+    for i in 1..faces { match level_of(t, FACE0 + i, 0) { .Some(o) => if o.w != l.w || o.format != l.format { fine = false }, .None => { fine = false } } }
+    if !fine { no(mut c, BAD_OPERATION, "levels of a texture that can't have them"); return }
+    gl(.GenerateMipmap, [target])
+    if t.fixed { return }
+    let volume = target == TEX_3D
+    for k in 1..log2(std.num.max(std.num.max(l.w, l.h), if volume { l.d } else { 1 })) + 1 {
+        let s = k
+        let n = GlLevel { w: std.num.max(l.w >> s, 1), h: std.num.max(l.h >> s, 1), d: if volume { std.num.max(l.d >> s, 1) } else { l.d }, format: l.format }
+        for i in 0..faces { set_level(at, first + i, k, n) }
+    }
+}
+
+priv fn storage(mut c: GlState, dims: i64, target: i64, levels: i64, format: i64, w: i64, h: i64, d: i64) needs { Gl, Cf, Heap, std.Unsafe } {
+    if c.version != 2 || (if dims == 2 { target != TEX_2D && target != TEX_CUBE } else { target != TEX_3D && target != TEX_LAYERS }) || !is_sized(format) { no(mut c, BAD_ENUM, "storage for a texture"); return }
+    let volume = target == TEX_3D
+    let longest = std.num.max(std.num.max(w, h), if volume { d } else { 1 })
+    if w < 1 || h < 1 || d < 1 || !level_fits(c, target, 0, w, h, d) || !between(levels, 1, log2(longest) + 1) { no(mut c, BAD_VALUE, "the size of a texture"); return }
+    let at = texture_at(c, target)
+    if at == 0 || get<GlTexture>(at).fixed || (volume && deep(format)) { no(mut c, BAD_OPERATION, "storage for a texture that isn't there, or has it"); return }
+    if w * h * d > MOST_TEXELS { no(mut c, NO_MEMORY, "a texture"); return }
+    let inside = if format == 0x8D62 { 0x8051 } else { format }
+    if dims == 2 { gl(.TexStorage2D, [target, levels, inside, w, h]) } else { gl(.TexStorage3D, [target, levels, inside, w, h, d]) }
+    let t = get<GlTexture>(at)
+    forget_levels(mut t)
+    t.fixed = true
+    put(at, t)
+    for k in 0..levels {
+        let s = k
+        let n = GlLevel { w: std.num.max(w >> s, 1), h: std.num.max(h >> s, 1), d: if volume { std.num.max(d >> s, 1) } else { d }, format }
+        if target == TEX_CUBE { for i in 0..6 { set_level(at, FACE0 + i.to_i64(), k, n) } } else { set_level(at, target, k, n) }
+    }
+}
+
+/// Whether a part lies in a level that the bound texture has. Parts of a compressed one are whole blocks, or end where it does.
+priv fn into_level(c: GlState, target: i64, level: i64, x: i64, y: i64, z: i64, w: i64, h: i64, d: i64, blocks: bool) -> bool needs { std.Unsafe } {
+    let at = texture_at(c, target)
+    if at == 0 { return false }
+    let .Some(l) = level_of(get<GlTexture>(at), target, level) else { return false }
+    if (block_bytes(l.format) != 0) != blocks || !holds(x, w, l.w) || !holds(y, h, l.h) || !holds(z, d, l.d) { return false }
+    !blocks || (x % 4 == 0 && y % 4 == 0 && (w % 4 == 0 || x + w == l.w) && (h % 4 == 0 || y + h == l.h))
+}
+/// Whether an image can be put into the bound texture, or a part of it. Says why not.
+priv fn image_fits(mut c: GlState, dims: i64, sub: bool, target: i64, level: i64, internal: i64, x: i64, y: i64, z: i64, w: i64, h: i64, d: i64) -> bool needs { Cf, std.Unsafe } {
+    let flat = target == TEX_2D || is_face(target)
+    if dims != 2 && dims != 3 || (dims == 2) != flat || (dims == 3 && (c.version != 2 || (target != TEX_3D && target != TEX_LAYERS))) { no(mut c, BAD_ENUM, "a texture target"); return false }
+    if sub {
+        if !into_level(c, target, level, x, y, z, w, h, d, false) { no(mut c, BAD_VALUE, "an image outside of its texture"); return false }
+        return true
+    }
+    if !is_sized(internal) && !is_unsized(internal) { no(mut c, BAD_ENUM, "a texture format"); return false }
+    if !level_fits(c, target, level, w, h, d) { no(mut c, BAD_VALUE, "the size of a texture"); return false }
+    let at = texture_at(c, target)
+    if at == 0 || get<GlTexture>(at).fixed || (target == TEX_3D && deep(internal)) { no(mut c, BAD_OPERATION, "an image without a texture, or for one whose size is fixed"); return false }
+    if w * h * d > MOST_TEXELS { no(mut c, NO_MEMORY, "a texture"); return false }
+    true
+}

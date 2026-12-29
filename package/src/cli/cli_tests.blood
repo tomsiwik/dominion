@@ -1,0 +1,265 @@
+namespace cli
+
+priv fn drop_dir(move t: std.r#test.TempDir) needs { std.sys.Fs } { try { t.close()? } catch { std.sys.IoError { .. } => {} } }
+
+const SMALL: str = "{\"app\":{\"name\":\"My App\",\"identifier\":\"dev.example.my-app\",\"version\":\"1.2.3-beta.1\"}}"
+
+priv fn refused(text: str) -> str { try { let _ = parse_config(text)?; "" } catch { Trouble { text } => text } }
+
+priv fn with_app(more: str) -> str { "{\"app\":{\"name\":\"A\",\"identifier\":\"dev.example.a\",\"version\":\"1.0.0\"}$more}" }
+
+test "the config fills in defaults and refuses mistakes" {
+    let c = parse_config(SMALL)?
+    assert c.build.main == "src/main/index.ts"
+    assert (c.build.views.lookup("main") ?? View { root: "" }).root == "src/view"
+    assert c.build.engine == "quickjs"
+    assert c.insights is .None
+    assert refused("{\"app\":{\"name\":\"A\",\"identifier\":\"dev.example.a\"}}").contains("version")
+    assert refused(SMALL.replace("My App", "../x")).contains("app.name")
+    assert refused(SMALL.replace("dev.example.my-app", "nodots")).contains("identifier")
+    assert refused(SMALL.replace("1.2.3-beta.1", "one")).contains("semantic")
+    assert refused(with_app(",\"bulid\":{}")) != ""
+    assert refused(with_app(",\"build\":{\"main\":\"../../x.ts\"}")).contains("build.main")
+    assert refused(with_app(",\"build\":{\"copy\":{\"a\":\"../b\"}}")).contains("build.copy")
+    assert refused(with_app(",\"build\":{\"engine\":\"v8\"}")).contains("engine")
+    assert refused(with_app(",\"build\":{\"sidecars\":{\"a/b\":{\"source\":\"x\"}}}")).contains("sidecars")
+    assert refused(with_app(",\"release\":{\"baseUrl\":\"http://example.com\"}")).contains("https")
+    assert refused(with_app(",\"release\":{\"baseUrl\":\"https://example.com\"}")).contains("publicKey")
+    assert refused(with_app(",\"insights\":{\"appId\":\"a\"}")).contains("apiUrl")
+    for s in ["https", "x", "my app", "a/b", "views"] { assert refused(SMALL.replace("\"version\"", "\"urlSchemes\":[\"$s\"],\"version\"")).contains("scheme") }
+}
+
+test "Info.plist has the app's id, icon, schemes and file types, escaped" {
+    let c = parse_config("{\"app\":{\"name\":\"My App\",\"identifier\":\"dev.example.my-app\",\"version\":\"1.2.3+b-1\",\"description\":\"a <b> & c\",\"urlSchemes\":[\"my-app\"],\"fileAssociations\":[{\"name\":\"Note\",\"ext\":[\"note\"],\"role\":\"Editor\"}]},\"build\":{\"mac\":{\"icon\":\"icon.icns\",\"infoPlist\":{\"NSMicrophoneUsageDescription\":\"To record\",\"CFBundleExecutable\":\"other\",\"LSEnvironment\":{\"A&B\":\"c\",\"D\":{},\"E\":[1,1.5]}}}}}")?
+    let p = info_plist(c, "stable")
+    assert p.contains("<key>LSEnvironment</key>\n\t<dict><key>A&amp;B</key><string>c</string><key>D</key><dict></dict><key>E</key><array><integer>1</integer><real>1.5</real></array></dict>")
+    for part in ["<key>CFBundleShortVersionString</key>\n\t<string>1.2.3</string>", "<string>dev.example.my-app</string>", "a &lt;b&gt; &amp; c", "<string>my-app</string>", "<string>note</string>", "AppIcon", "To record"] { assert p.contains(part) }
+    assert !p.contains("other")
+    assert info_plist(c, "dev").contains("My App-dev")
+}
+
+test "only the JavaScriptCore engine gets allow-jit" {
+    let c = parse_config(with_app(",\"build\":{\"mac\":{\"entitlements\":{\"com.apple.security.cs.allow-jit\":true,\"com.apple.security.network.client\":true}}}"))?
+    assert !entitlements(c).contains("allow-jit")
+    assert entitlements(c).contains("network.client")
+    assert entitlements(parse_config(with_app(",\"build\":{\"engine\":\"javascriptcore\"}"))?).contains("<key>com.apple.security.cs.allow-jit</key>\n\t<true/>")
+}
+
+test "signing always asks for the hardened runtime, and notarizing takes a stored password" {
+    assert codesign_args("/a.app", Identity {}, "/r") == ["--force", "--options", "runtime", "--sign", "-", "--timestamp=none", "--entitlements", "/r", "/a.app"]
+    assert codesign_args("/a.app", Identity { name: "Developer ID Application: X", keychain: "/k" }, "") == ["--force", "--options", "runtime", "--sign", "Developer ID Application: X", "--timestamp", "--keychain", "/k", "/a.app"]
+    let steps = notary_steps("/a.app", "/a.zip", "profile")
+    assert steps[1].1 == ["notarytool", "submit", "/a.zip", "--keychain-profile", "profile", "--wait"]
+}
+
+/// A built project whose launcher is a copy of a small system program.
+priv fn sample(d: str, version: str, page: str, key: str) -> (Place, Config) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let p = Place { project: d.clone(), channel: "stable", sdk: "", templates: "", launcher: "/usr/bin/true", installer: "/usr/bin/true" }
+    make_folder("${p.output()}/app/main")?
+    make_folder("${p.output()}/app/views/main")?
+    write_file("${p.output()}/app/main/index.js", "export {}")?
+    write_file("${p.output()}/app/views/main/index.html", page)?
+    make_folder("$d/tools")?
+    copy_tree("/bin/cat", "$d/tools/reader")?
+    let c = parse_config("{\"app\":{\"name\":\"Sample\",\"identifier\":\"dev.example.sample\",\"version\":\"$version\"},\"build\":{\"sidecars\":{\"reader\":{\"source\":\"tools/reader\",\"allowArgs\":true,\"env\":[\"MODE\"]}}},\"release\":{\"baseUrl\":\"https://example.com\",\"publicKey\":\"$key\"}}")?
+    (p, c)
+}
+
+priv const SEED: str = "1111111111111111111111111111111111111111111111111111111111111111"
+
+test "bundle, release with a patch, and install, all in a temporary folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-cli")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        let key = extractor.public_key(SEED)?
+        let page = "<p>one</p>".repeat(2000)
+        let (p, c) = sample(d, "1.0.0", page, key)?
+        let app = bundle_app(p, c, Identity {})?
+        verify_code(app)?
+        let hash = build_hash(app)?
+        assert exists("$app/Contents/Resources/sidecars/reader/reader")
+        assert read_file("$app/Contents/Resources/sidecars/sidecars.json")?.contains("\"env\":[\"MODE\"]")
+        let shown = run_tool("/usr/bin/codesign", ["-d", "--verbose=2", app.clone()], "", "")?
+        assert shown.contains("runtime") && shown.contains("adhoc")
+        // The same input gives the same build.
+        assert build_hash(bundle_app(p, c, Identity {})?)? == hash
+        let out = "$d/release"
+        assert release_app(app, c, "stable", out, SEED)?.len() == 3
+        let old = std.compress.zstd.decompress(load("$out/stable-macos-arm64-$hash.tar.zst")?.view_of(), 1000000000)?
+        // The next version, with one page changed.
+        let (_, c2) = sample(d, "1.1.0", "$page<p>two</p>", key)?
+        let app2 = bundle_app(p, c2, Identity {})?
+        let hash2 = build_hash(app2)?
+        assert hash2 != hash
+        let files = release_app(app2, c2, "stable", out, SEED)?
+        assert files.len() == 4
+        let document = load("$out/stable-macos-arm64-update.json")?
+        let me = extractor.Current { identifier: "dev.example.sample", channel: "stable", version: "1.0.0", hash: hash.clone(), public_key: key.clone() }
+        let found = extractor.accept(document.view_of(), read_file("$out/stable-macos-arm64-update.json.sig")?, me)?
+        assert found is .Some(_)
+        if found is .Some(m) {
+            assert m.version == "1.1.0" && m.patches.len() == 1 && m.patches[0].from == hash
+            let patch = load("$out/${m.patches[0].file}")?
+            assert sha(patch.view_of()) == m.patches[0].sha256
+            // An installed 1.0.0 becomes exactly the released 1.1.0.
+            assert sha(extractor.patch(old, patch.view_of(), m.tar_size)?) == m.tar_sha256
+            assert patch.len() * 4 < old.len()
+        }
+        // The config moved on, the bundle didn't: the document would name a version that the app in it is not.
+        let (_, ahead) = sample(d, "9.0.0", "$page<p>two</p>", key)?
+        assert (try { let _ = release_app(app2, ahead, "stable", out, SEED)?; "" } catch { Trouble { text } => text }).contains("bundle --channel=stable")
+        assert (try { let _ = release_app(app2, c2, "beta", out, SEED)?; "" } catch { Trouble { text } => text }).contains("for stable")
+        // Each channel counts its own versions, and a list that can't be read is not an empty one.
+        assert exists("$out/stable-macos-arm64-releases.json") && !exists("$out/releases.json")
+        let ledger = read_file("$out/stable-macos-arm64-releases.json")?
+        write_file("$out/stable-macos-arm64-releases.json", "[{\"hash\":")?
+        assert (try { let _ = release_app(app2, c2, "stable", out, SEED)?; "" } catch { Trouble { text } => text }).contains("damaged")
+        write_file("$out/stable-macos-arm64-releases.json", ledger)?
+        // The same version again would never reach anybody.
+        let (_, c3) = sample(d, "1.1.0", "three", key)?
+        let app3 = bundle_app(p, c3, Identity {})?
+        assert (try { let _ = release_app(app3, c3, "stable", out, SEED)?; "" } catch { Trouble { text } => text }).contains("not later")
+        assert (try { let _ = release_app(app3, c3, "stable", out, SEED.replace("1", "2"))?; "" } catch { Trouble { text } => text }).contains("other half")
+        assert (try { let _ = release_app(app3, c3, "dev", out, SEED)?; "" } catch { Trouble { text } => text }).contains("dev build")
+
+        let made = installer_app(app3, c3, p, "/usr/bin/true", Identity {})?
+        verify_code(made)?
+        make_folder("$d/Applications")?
+        make_folder("$d/home")?
+        let res = "$made/Contents/Resources"
+        let put = install(res, "$d/Applications", "$d/home")?
+        verify_code(put)?
+        assert build_hash(put)? == build_hash(app3)?
+        assert read_file("$d/home/Library/Application Support/dev.example.sample/stable/.electrobun-uninstall.json")?.contains(put)
+        assert (try { install(res, "$d/Applications", "$d/home")? } catch { Trouble { text } => text }).contains("there already")
+        clear(put)?
+        write_file("$res/payload.json", read_file("$res/payload.json")?.replace("Sample.app", "../Sample.app"))?
+        assert (try { install(res, "$d/Applications", "$d/home")? } catch { Trouble { text } => text }).contains("damaged")
+        write_file("$res/payload.json", read_file("$res/payload.json")?.replace("../Sample.app", "Sample.app"))?
+        save("$res/payload.tar.zst", std.compress.zstd.compress(b"not the app"))?
+        assert (try { install(res, "$d/Applications", "$d/home")? } catch { Trouble { text } => text }).contains("damaged")
+        assert std.sys.Fs.list("$d/Applications")?.len() == 0
+        // A changed app fails its signature.
+        write_file("$app3/Contents/Resources/app/main/index.js", "changed")?
+        assert (try { verify_code(app3)?; "" } catch { Trouble { text } => text }) != ""
+    }
+}
+
+test "keygen makes a private file once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-key")?
+        let d = t.path().clone()
+        defer drop_dir(move t)
+        let public = new_key("$d/key")?
+        assert extractor.public_key(read_file("$d/key")?)? == public
+        assert std.sys.Fs.stat("$d/key")?.mode.to_u64() & 511 == 384
+        assert (try { new_key("$d/key")? } catch { Trouble { text } => text }).contains("never replaced")
+    }
+}
+
+test "init copies a template and refuses other names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-init")?
+        let d = t.path().clone()
+        defer drop_dir(move t)
+        make_folder("$d/templates/small")?
+        write_file("$d/templates/small/dominion.config.ts", "name: \"dominion-template\"")?
+        write_file("$d/templates/small/package.json", "{\"name\":\"dominion-template\"}")?
+        let p = Place { project: d.clone(), channel: "dev", sdk: "", templates: "$d/templates", launcher: "", installer: "" }
+        let to = init_project(p, "my-app", "small")?
+        assert read_file("$to/package.json")? == "{\"name\":\"my-app\"}"
+        for (name, template) in [("my-app", "small"), ("other", "big"), ("../out", "small"), ("", "small")] {
+            assert (try { init_project(p, name, template)? } catch { Trouble { text } => "refused: $text" }).starts_with("refused")
+        }
+        // A try that fails halfway leaves nothing, so the next one is not told that the project exists.
+        make_folder("$d/templates/half")?
+        write_file("$d/templates/half/dominion.config.ts", "name: \"dominion-template\"")?
+        assert (try { init_project(p, "later", "half")? } catch { Trouble { text } => "refused: $text" }).starts_with("refused")
+        assert !exists("$d/later") && !exists("$d/.later.making")
+        write_file("$d/templates/half/package.json", "{}")?
+        assert init_project(p, "later", "half")? == "$d/later"
+    }
+}
+
+test "tools see VITE_ names and a few basics, and nothing else of the shell" {
+    provide { std.sys.Host } {
+        let own = tool_variables("dev")
+        assert own.contains("DOMINION_CHANNEL=dev")
+        for v in own { assert one_of(v.split("=")[0], ["DOMINION_CHANNEL", "PATH", "HOME", "TMPDIR", "LANG", "USER", "TERM"]) || v.starts_with("VITE_") }
+    }
+}
+
+priv fn doing(s: Dev) -> str { match s { .Building => "building", .Running(app) => "running $app", .Waiting => "waiting", .Done => "done" } }
+
+priv fn dev_saw(n: u64) -> DevSaw { match n { 0 => .Built("/b.app"), 1 => .NotBuilt, 2 => .Changed, 3 => .Quit, _ => .Crashed } }
+
+test "dev goes from one named state to the next, and nowhere else" {
+    assert doing(Dev.Building.after(.Built("/a.app"))) == "running /a.app" && doing(Dev.Building.after(.NotBuilt)) == "waiting"
+    assert doing(Dev.Running("/a.app").after(.Changed)) == "building" && doing(Dev.Running("/a.app").after(.Quit)) == "done"
+    // An app that ends with an error was not quit: the next change tries again.
+    assert doing(Dev.Running("/a.app").after(.Crashed)) == "waiting" && doing(Dev.Waiting.after(.Changed)) == "building"
+    // What doesn't belong to a state changes nothing.
+    for n in 0u64..5 { assert doing(Dev.Done.after(dev_saw(n))) == "done" }
+    for n in [2u64, 3, 4] { assert doing(Dev.Building.after(dev_saw(n))) == "building" }
+    for n in [0u64, 1] { assert doing(Dev.Running("/a.app").after(dev_saw(n))) == "running /a.app" }
+    for n in [0u64, 1, 3, 4] { assert doing(Dev.Waiting.after(dev_saw(n))) == "waiting" }
+}
+
+/// An "app" whose launcher is `program`, or a script when it starts with `#!`.
+priv fn stand_in(app: str, program: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    make_folder("$app/Contents/MacOS")?
+    if program.starts_with("#!") { write_file("$app/Contents/MacOS/launcher", program)? } else { copy_tree(program, "$app/Contents/MacOS/launcher")? }
+    let _ = run_tool("/bin/chmod", ["755", "$app/Contents/MacOS/launcher"], "", "")?
+}
+
+priv fn dev_word(s: DevSaw) -> str { match s { .Built(_) => "built", .NotBuilt => "not built", .Changed => "changed", .Quit => "quit", .Crashed => "crashed" } }
+
+test "dev tells an app that was quit from one that ended with an error, and from a changed file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-dev")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        make_folder("$d/project/src")?
+        write_file("$d/project/src/a.ts", "1")?
+        let before = ""
+        fingerprint("$d/project", mut before)
+        stand_in("$d/quit.app", "/usr/bin/true")?
+        stand_in("$d/crash.app", "/usr/bin/false")?
+        stand_in("$d/killed.app", "#!/bin/sh\nkill -9 $$\n")?
+        stand_in("$d/stays.app", "#!/bin/sh\nexec /bin/sleep 30\n")?
+        assert dev_word(run_app("$d/quit.app", "$d/project", before)?) == "quit"
+        assert dev_word(run_app("$d/crash.app", "$d/project", before)?) == "crashed"
+        assert dev_word(run_app("$d/killed.app", "$d/project", before)?) == "crashed"
+        // A file changed while the app runs: the app is ended, and that is neither.
+        write_file("$d/project/src/a.ts", "12")?
+        assert dev_word(run_app("$d/stays.app", "$d/project", before)?) == "changed"
+        assert (try { dev_word(run_app("$d/none.app", "$d/project", before)?) } catch { Trouble { text } => text }).contains("Could not run")
+    }
+}
+
+test "a bundle that fails leaves no app where a whole one belongs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-half")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        let (p, c) = sample(d, "1.0.0", "<p>one</p>", extractor.public_key(SEED)?)?
+        let app = bundle_app(p, c, Identity {})?
+        verify_code(app)?
+        // The sidecar is gone, so the next bundle stops halfway: after the launcher, before the signature.
+        clear("$d/tools")?
+        assert (try { bundle_app(p, c, Identity {})? } catch { Trouble { text } => "refused: $text" }).starts_with("refused")
+        assert !exists(app)
+        let left: Vec<str> = []
+        for e in std.sys.Fs.list(p.output())? { left.push(e.name.clone()) }
+        left.sort()
+        assert left == ["app"] || left == ["app", "entitlements.plist"]
+        // And the one after it is whole again.
+        let (_, again) = sample(d, "1.0.0", "<p>one</p>", extractor.public_key(SEED)?)?
+        assert bundle_app(p, again, Identity {})? == app
+        verify_code(app)?
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "include": ["src", "electron", "vite.config.ts"],
+  "compilerOptions": {
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "node", "@dominion/electron"],
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true
+  }
+}

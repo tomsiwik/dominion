@@ -1,0 +1,37 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "proxy 1" {
+    same_as_c("var p = spy({ a: 1, b: 2 }, \"p\"); p.c = 3; delete p.a; log(\"b\" in p, p.b, J(Object.keys(p)), J(p), Object.getPrototypeOf(p) === Object.prototype); Object.defineProperty(p, \"d\", { get() { return 4 }, configurable: true }); log(p.d, J(Object.getOwnPropertyDescriptor(p, \"d\"))); for (var k in p) { log(\"in\", k) } log(J({ ...p }), Object.isFrozen(p)); Object.freeze(p); log(Object.isFrozen(p));",
+        "p set c\np getOwnPropertyDescriptor c\np defineProperty c\np deleteProperty a\np has b\np get b\np ownKeys undefined\np getOwnPropertyDescriptor b\np getOwnPropertyDescriptor c\np get toJSON\np ownKeys undefined\np getOwnPropertyDescriptor b\np getOwnPropertyDescriptor c\np get b\np get c\np getPrototypeOf undefined\ntrue 2 [\"b\",\"c\"] {\"b\":2,\"c\":3} true\np defineProperty d\np get d\np getOwnPropertyDescriptor d\n4 {\"enumerable\":false,\"configurable\":true}\np ownKeys undefined\np getOwnPropertyDescriptor b\np getOwnPropertyDescriptor c\np getOwnPropertyDescriptor d\np getOwnPropertyDescriptor b\nin b\np getOwnPropertyDescriptor c\nin c\np getPrototypeOf undefined\np ownKeys undefined\np getOwnPropertyDescriptor b\np get b\np getOwnPropertyDescriptor c\np get c\np getOwnPropertyDescriptor d\np isExtensible undefined\n{\"b\":2,\"c\":3} false\np preventExtensions undefined\np ownKeys undefined\np getOwnPropertyDescriptor b\np defineProperty b\np getOwnPropertyDescriptor c\np defineProperty c\np getOwnPropertyDescriptor d\np defineProperty d\np isExtensible undefined\np ownKeys undefined\np getOwnPropertyDescriptor b\np getOwnPropertyDescriptor c\np getOwnPropertyDescriptor d\ntrue")
+}
+test "proxy 2" {
+    same_as_c("var t = {}; Object.defineProperty(t, \"f\", { value: 1 }); Object.defineProperty(t, \"s\", { set(v) {} }); Object.defineProperty(t, \"g\", { get() { return 1 } }); var q = new Proxy(t, { get() { return 2 }, set() { return true }, has() { return false }, deleteProperty() { return true }, ownKeys() { return [] }, getOwnPropertyDescriptor() { }, defineProperty() { return true }, isExtensible() { return false }, preventExtensions() { return true }, getPrototypeOf() { return Array.prototype }, setPrototypeOf() { return true } });\nlog(tr(() => q.f), tr(() => q.s), tr(() => q.zz)); log(tr(() => { q.f = 5 }), tr(() => { q.g = 5 }), tr(() => { q.x = 5 })); log(tr(() => \"f\" in q), tr(() => \"x\" in q)); log(tr(() => delete q.f)); log(tr(() => Object.keys(q))); log(tr(() => Object.getOwnPropertyDescriptor(q, \"f\"))); log(tr(() => Object.defineProperty(q, \"n\", { value: 1, configurable: false }))); log(tr(() => Object.isExtensible(q)), tr(() => Object.preventExtensions(q)), tr(() => Object.getPrototypeOf(q) === Array.prototype)); Object.preventExtensions(t); log(tr(() => Object.getPrototypeOf(q)), tr(() => Object.setPrototypeOf(q, null)));",
+        "TypeError: proxy: inconsistent get TypeError: proxy: inconsistent get 2\nTypeError: proxy: inconsistent set TypeError: proxy: inconsistent set undefined\nTypeError: proxy: inconsistent has false\nTypeError: proxy: inconsistent deleteProperty\nTypeError: proxy: target property must be present in proxy ownKeys\nTypeError: proxy: inconsistent getOwnPropertyDescriptor\nTypeError: proxy: inconsistent defineProperty\nTypeError: proxy: inconsistent isExtensible TypeError: proxy: inconsistent preventExtensions true\nTypeError: proxy: inconsistent prototype TypeError: proxy: inconsistent prototype")
+}
+test "proxy 3" {
+    same_as_c("var ok = v => new Proxy({ a: 1 }, { ownKeys() { return v } }); log(tr(() => Reflect.ownKeys(ok([\"a\", \"b\"]))), tr(() => Reflect.ownKeys(ok([\"a\", \"a\"]))), tr(() => Reflect.ownKeys(ok([1]))), tr(() => Reflect.ownKeys(ok(5))), tr(() => J(Object.keys(ok([\"b\", \"a\"]))))); var t = Object.preventExtensions({ x: 1 }); log(tr(() => Reflect.ownKeys(new Proxy(t, { ownKeys() { return [\"x\", \"y\"] } }))), tr(() => Reflect.ownKeys(new Proxy(t, { ownKeys() { return [] } }))));",
+        "a,b TypeError: proxy: duplicate property TypeError: proxy: properties must be strings or symbols TypeError: proxy: ownKeys must return an object [\"a\"]\nTypeError: proxy: property not present in target were returned by non extensible proxy TypeError: proxy: target property must be present in proxy ownKeys")
+}
+test "proxy 4" {
+    same_as_c("var r = Proxy.revocable(function() { return 1 }, {}); log(typeof r.proxy, r.proxy()); r.revoke(); r.revoke(); log(typeof r.proxy, tr(() => r.proxy()), tr(() => r.proxy.x), tr(() => new r.proxy()), tr(() => Array.isArray(r.proxy)), tr(() => Object.keys(r.proxy)), tr(() => r.proxy instanceof Object), tr(() => Object.prototype.toString.call(r.proxy)));",
+        "function 1\nfunction TypeError: revoked proxy TypeError: revoked proxy TypeError: revoked proxy TypeError: revoked proxy TypeError: revoked proxy TypeError: revoked proxy TypeError: revoked proxy")
+}
+test "proxy 5" {
+    same_as_c("var f = new Proxy(function(a) { return [this, a] }, { apply(t, th, args) { log(\"apply\", th, J(args)); return \"r\" }, construct(t, args, nt) { log(\"construct\", J(args), nt === f); return args[0] } }); log(f(1, 2), f.call(\"t\", 3), tr(() => new f(1)), J(new f({ z: 1 }))); log(tr(() => new Proxy({}, {})()), tr(() => new (new Proxy(() => 1, {}))()), tr(() => Proxy({}, {})), tr(() => new Proxy(1, {})), tr(() => new Proxy({}, { get: 5 }).x));",
+        "apply undefined [1,2]\napply t [3]\nconstruct [1] true\nconstruct [{\"z\":1}] true\nr r TypeError: not an object {\"z\":1}\nTypeError: not a function TypeError: not a constructor TypeError: must be called with new TypeError: not an object TypeError: not a function")
+}
+test "proxy 6" {
+    // Too many objects to collect at every step.
+    let r = run_collections_program("var p = {}; for (var i = 0; i < 100000; i++) { p = new Proxy(p, {}) } log(tr(() => p.x), tr(() => Array.isArray(p)), tr(() => { p.x = 1 }), tr(() => \"x\" in p), tr(() => Object.keys(p)));", false)
+    assert r == "InternalError: stack overflow InternalError: stack overflow InternalError: stack overflow InternalError: stack overflow InternalError: stack overflow"
+}
+test "proxy 7" {
+    same_as_c("class C { #x = 1; static has(o) { return #x in o } } log(C.has(new Proxy(new C(), {}))); var a = new Proxy([1, 2, 3], {}); log(Array.isArray(a), J(a), J(a.map(x => x + 1)), J([0].concat(a)), a.length); a.length = 1; log(J(a)); a[5] = 1; log(a.length); \"use strict\"; log(tr(function() { \"use strict\"; new Proxy({}, { set() { return false } }).x = 1 }), tr(function() { \"use strict\"; delete new Proxy({}, { deleteProperty() { return false } }).x }), tr(() => { Object.defineProperty(new Proxy({}, { defineProperty() { return false } }), \"x\", {}) }));",
+        "false\ntrue [1,2,3] [2,3,4] [0,1,2,3] 3\n[1]\n6\nTypeError: proxy: cannot set property TypeError: could not delete property TypeError: proxy: defineProperty exception")
+}
+test "proxy 8" {
+    same_as_c("var o = Object.create(spy({ base: 1 }, \"b\")); o.x = 1; log(o.base, o.none, \"q\" in o, Object.keys(o)); with (new Proxy({ y: 5 }, { has(t, k) { log(\"has\", String(k)); return k in t } })) { log(y) }",
+        "b set x\nb get base\nb get none\nb has q\n1 undefined false x\nhas log\nhas y\nhas y\n5")
+}

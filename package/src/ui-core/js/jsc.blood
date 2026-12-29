@@ -1,0 +1,183 @@
+/// The C API of JavaScriptCore, and what every part here does with values.
+namespace ui_js
+
+/// JSContextRef or JSGlobalContextRef
+@derive(Copy) @repr(transparent) pub struct Ctx { priv raw: u64 }
+/// JSValueRef or JSObjectRef. Only for the thread of its context.
+@derive(Copy) @repr(transparent) pub struct Val { priv raw: u64 }
+/// JSStringRef: UTF-16 characters outside of any context, for any thread. Release it.
+@derive(Copy) @repr(transparent) pub struct Str { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Kind { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Group { priv raw: u64 }
+/// JSObjectCallAsFunctionCallback: context, function, this, the number of arguments, the arguments, where an exception goes.
+@derive(Copy) @repr(transparent) pub struct Call { priv raw: u64 }
+
+/// JSClassDefinition
+@repr(C) @derive(Copy) pub struct KindDef {
+    version: i32, attributes: u32, name: u64, parent: u64, values: u64, functions: u64, initialize: u64, finalize: u64
+    has: u64, get: u64, set: u64, delete: u64, names: u64, call: u64, construct: u64, instance: u64, convert: u64
+}
+
+/// `e` gets an exception, or keeps 0. JSC wants an address in every call, so there is no variant without one.
+pub extern service Jsc {
+    fn group() -> Group = "JSContextGroupCreate"
+    fn group_release(g: Group) = "JSContextGroupRelease"
+    fn create(g: Group, kind: u64) -> Ctx = "JSGlobalContextCreateInGroup"
+    fn retain(c: Ctx) -> Ctx = "JSGlobalContextRetain"
+    fn release(c: Ctx) = "JSGlobalContextRelease"
+    fn global_context(c: Ctx) -> Ctx = "JSContextGetGlobalContext"
+    fn global(c: Ctx) -> Val = "JSContextGetGlobalObject"
+    fn run(c: Ctx, code: Str, this: u64, url: Str, line: i32, mut e: u64) -> Option<Val> = "JSEvaluateScript"
+    /// The bytes end with a NUL. None when they aren't UTF-8.
+    fn text(utf8: u64) -> Option<Str> = "JSStringCreateWithUTF8CString"
+    /// For what is UTF-8.
+    fn text_sure(@ptr utf8: [u8]) -> Str = "JSStringCreateWithUTF8CString"
+    fn text_keep(s: Str) -> Str = "JSStringRetain"
+    fn text_free(s: Str) = "JSStringRelease"
+    fn units(s: Str) -> u64 = "JSStringGetLength"
+    fn utf16(s: Str) -> std.ffi.Ptr<u16> = "JSStringGetCharactersPtr"
+    fn utf8_most(s: Str) -> u64 = "JSStringGetMaximumUTF8CStringSize"
+    fn utf8(s: Str, @ptr mut out: [u8], cap: u64) -> u64 = "JSStringGetUTF8CString"
+    fn undefined(c: Ctx) -> Val = "JSValueMakeUndefined"
+    fn null(c: Ctx) -> Val = "JSValueMakeNull"
+    fn number(c: Ctx, x: f64) -> Val = "JSValueMakeNumber"
+    fn string(c: Ctx, s: Str) -> Val = "JSValueMakeString"
+    fn parse(c: Ctx, s: Str) -> Option<Val> = "JSValueMakeFromJSONString"
+    fn json(c: Ctx, v: Val, indent: u32, mut e: u64) -> Option<Str> = "JSValueCreateJSONString"
+    fn to_text(c: Ctx, v: Val, mut e: u64) -> Option<Str> = "JSValueToStringCopy"
+    fn to_number(c: Ctx, v: Val, mut e: u64) -> f64 = "JSValueToNumber"
+    fn to_bool(c: Ctx, v: Val) -> bool = "JSValueToBoolean"
+    fn is_undefined(c: Ctx, v: Val) -> bool = "JSValueIsUndefined"
+    fn is_bool(c: Ctx, v: Val) -> bool = "JSValueIsBoolean"
+    fn is_number(c: Ctx, v: Val) -> bool = "JSValueIsNumber"
+    fn is_string(c: Ctx, v: Val) -> bool = "JSValueIsString"
+    fn is_object(c: Ctx, v: Val) -> bool = "JSValueIsObject"
+    fn is_array(c: Ctx, v: Val) -> bool = "JSValueIsArray"
+    fn is_function(c: Ctx, v: Val) -> bool = "JSObjectIsFunction"
+    fn protect(c: Ctx, v: Val) = "JSValueProtect"
+    fn unprotect(c: Ctx, v: Val) = "JSValueUnprotect"
+    fn error(c: Ctx, n: u64, @ptr args: [Val], mut e: u64) -> Val = "JSObjectMakeError"
+    fn object(c: Ctx, kind: u64, data: u64) -> Val = "JSObjectMake"
+    fn function(c: Ctx, name: Str, f: Call) -> Val = "JSObjectMakeFunctionWithCallback"
+    fn nameless(c: Ctx, name: u64, f: u64) -> Val = "JSObjectMakeFunctionWithCallback"
+    fn proto(c: Ctx, o: Val) -> Val = "JSObjectGetPrototype"
+    fn set_proto(c: Ctx, o: Val, p: Val) = "JSObjectSetPrototype"
+    fn get(c: Ctx, o: Val, key: Str, mut e: u64) -> Option<Val> = "JSObjectGetProperty"
+    fn nth(c: Ctx, o: Val, i: u32, mut e: u64) -> Option<Val> = "JSObjectGetPropertyAtIndex"
+    fn set(c: Ctx, o: Val, key: Str, v: Val, attributes: u32, mut e: u64) = "JSObjectSetProperty"
+    fn call(c: Ctx, f: Val, this: Option<Val>, n: u64, @ptr args: [Val], mut e: u64) -> Option<Val> = "JSObjectCallAsFunction"
+    fn data(o: Val) -> u64 = "JSObjectGetPrivate"
+    fn kind(d: KindDef) -> Kind = "JSClassCreate"
+    /// The buffer takes over `bytes`, which come from malloc.
+    fn buffer(c: Ctx, bytes: u64, n: u64, free: std.ffi.CFn<fn(u64, u64) -> ()>, arg: u64, mut e: u64) -> Option<Val> = "JSObjectMakeArrayBufferWithBytesNoCopy"
+    fn typed(c: Ctx, v: Val, mut e: u64) -> u32 = "JSValueGetTypedArrayType"
+    fn buffer_at(c: Ctx, o: Val, mut e: u64) -> u64 = "JSObjectGetArrayBufferBytesPtr"
+    fn buffer_len(c: Ctx, o: Val, mut e: u64) -> u64 = "JSObjectGetArrayBufferByteLength"
+    fn typed_at(c: Ctx, o: Val, mut e: u64) -> u64 = "JSObjectGetTypedArrayBytesPtr"
+    fn typed_from(c: Ctx, o: Val, mut e: u64) -> u64 = "JSObjectGetTypedArrayByteOffset"
+    fn typed_len(c: Ctx, o: Val, mut e: u64) -> u64 = "JSObjectGetTypedArrayByteLength"
+    /// Not in the public headers, so look it up. Without it a rejected promise fails silently.
+    @indirect fn on_reject(f: u64, c: Ctx, callback: Val, e: u64)
+    @c_symbol("dm_js_free") fn freeing() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+@c_fn("dm_js_free") pub fn dm_js_free(bytes: u64, _arg: u64) { provide { Sys } { Sys.free(bytes) } }
+
+/// Text of our own. It ends at a NUL.
+fn js_str(s: str) -> Str needs { Jsc, Sys } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    Jsc.text_sure(b.view_of())
+}
+fn js_text(c: Ctx, s: str) -> Val needs { Jsc, Sys } {
+    let t = js_str(s)
+    let v = Jsc.string(c, t)
+    Jsc.text_free(t)
+    v
+}
+/// The characters in UTF-8.
+fn str_bytes(s: Str) -> std.bytes.Bytes needs { Jsc } {
+    // ASCII fits the first time. Otherwise a unit takes at most three bytes.
+    let cap = Jsc.units(s) + 8
+    let b: Vec<u8> = Vec.filled(cap, 0)
+    let n = Jsc.utf8(s, mut b.view_of_mut(), cap)
+    if n + 4 > cap {
+        cap = Jsc.utf8_most(s)
+        b = Vec.filled(cap, 0)
+        n = Jsc.utf8(s, mut b.view_of_mut(), cap)
+    }
+    b.truncate(if n == 0 { 0 } else { n - 1 })
+    std.bytes.Bytes.from_vec(move b)
+}
+/// What String(v) gives. None when that throws; then `e` has the exception.
+fn text_or(c: Ctx, v: Val, mut e: u64) -> Option<str> needs { Jsc } {
+    let .Some(s) = Jsc.to_text(c, v, mut e) else { return .None }
+    let b = str_bytes(s)
+    Jsc.text_free(s)
+    .Some(b.into_str_lossy())
+}
+fn text_of(c: Ctx, v: Val) -> Option<str> needs { Jsc } { let e: u64 = 0; text_or(c, v, mut e) }
+fn number_of(c: Ctx, v: Val) -> f64 needs { Jsc } { let e: u64 = 0; Jsc.to_number(c, v, mut e) }
+
+fn get(c: Ctx, o: Val, key: str) -> Option<Val> needs { Jsc, Sys } {
+    let k = js_str(key)
+    let e: u64 = 0
+    let v = Jsc.get(c, o, k, mut e)
+    Jsc.text_free(k)
+    v
+}
+fn set(c: Ctx, o: Val, key: str, v: Val) needs { Jsc, Sys } {
+    let k = js_str(key)
+    let e: u64 = 0
+    Jsc.set(c, o, k, v, 0, mut e)
+    Jsc.text_free(k)
+}
+fn method(c: Ctx, o: Val, name: str, f: Call) needs { Jsc, Sys } {
+    let k = js_str(name)
+    set(c, o, name, Jsc.function(c, k, f))
+    Jsc.text_free(k)
+}
+/// `v` if it can be called.
+fn callable(c: Ctx, v: Option<Val>) -> Option<Val> needs { Jsc } {
+    let .Some(f) = v else { return .None }
+    if Jsc.is_object(c, f) && Jsc.is_function(c, f) { .Some(f) } else { .None }
+}
+
+/// What a callback got: its arguments, and where its exception goes.
+@derive(Copy) pub struct Args { js: Ctx, n: u64, at: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>> }
+fn Args.get(a: Args, i: u64) -> Option<Val> needs { std.Unsafe } {
+    if i >= a.n { return .None }
+    let .Some(p) = a.at else { return .None }
+    .Some(p.read_at(i))
+}
+/// Argument `i` as text, if it is a string.
+fn Args.string(a: Args, i: u64) -> Option<str> needs { Jsc, std.Unsafe } {
+    let .Some(v) = a.get(i) else { return .None }
+    if Jsc.is_string(a.js, v) { text_of(a.js, v) } else { .None }
+}
+fn Args.function(a: Args, i: u64) -> Option<Val> needs { Jsc, std.Unsafe } { callable(a.js, a.get(i)) }
+fn Args.fail_with(a: Args, e: u64) needs { std.Unsafe } { if a.e is .Some(p) { if e != 0 { p.write(e) } } }
+/// Makes the callback throw an Error. Returns what the callback returns then.
+fn Args.refuse(a: Args, why: str) -> Val needs { Jsc, Sys, std.Unsafe } {
+    let e: u64 = 0
+    let x = Jsc.error(a.js, 1, [js_text(a.js, why)], mut e)
+    a.fail_with(x.raw)
+    Jsc.undefined(a.js)
+}
+
+/// An exception's message, place and stack.
+fn describe(c: Ctx, e: Val) -> str needs { Jsc, Sys } {
+    let out = text_of(c, e) ?? "?"
+    if !Jsc.is_object(c, e) { return out }
+    if get(c, e, "sourceURL") is .Some(u) { if Jsc.is_string(c, u) {
+        let line = match get(c, e, "line") { .Some(l) => if Jsc.is_number(c, l) { number_of(c, l) } else { 0.0 }, .None => 0.0 }
+        out.push("\n    at ${text_of(c, u) ?? ""}:${whole(line)}")
+    } }
+    if get(c, e, "stack") is .Some(s) { if Jsc.is_string(c, s) {
+        let stack = text_of(c, s) ?? ""
+        if stack.len() > 0 { out.push("\n"); out.push(stack) }
+    } }
+    out
+}
+/// A number without a fraction.
+fn whole(x: f64) -> i64 { if std.f64.is_finite(x) && std.f64.abs(x) < 9000000000000000000.0 { std.f64.round(x).to_i64() } else { 0 } }

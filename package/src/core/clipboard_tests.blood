@@ -1,0 +1,98 @@
+namespace core
+
+test "clipboardWriteText, clipboardReadText, clipboardAvailableFormats and clipboardClear" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "clipboardReadText", "{}") == "null"
+    assert fake_call(m, mut c, "clipboardWriteText", "{\"text\":\"a\\\"東\"}") == "null"
+    assert fake_call(m, mut c, "clipboardReadText", "{}") == "\"a\\\"東\""
+    assert fake_call(m, mut c, "clipboardAvailableFormats", "{}") == "[\"text\"]"
+    assert fake_call(m, mut c, "clipboardClear", "{}") == "null"
+    assert fake_call(m, mut c, "clipboardAvailableFormats", "{}") == "[]"
+    m.drop()
+}
+
+test "clipboardWriteImage, clipboardReadImage and clipboardCopyPNG" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert desktop_ask(m, mut c, "clipboardReadImage", "{}", b"") == b"\x01"
+    assert desktop_ask(m, mut c, "clipboardCopyPNG", "{}", b"") == b"\x01"
+    assert desktop_ask(m, mut c, "clipboardWriteImage", "{}", b"") == b"\x05"
+    assert desktop_ask(m, mut c, "clipboardWriteImage", "{}", tiny_png()) == b"\x00"
+    let png = with_status(0, tiny_png())
+    assert desktop_ask(m, mut c, "clipboardReadImage", "{}", b"") == png
+    assert desktop_ask(m, mut c, "clipboardCopyPNG", "{}", b"") == png
+    m.desktop.clipboard.with { mut s => s.content.png = b"no image" }
+    assert desktop_ask(m, mut c, "clipboardCopyPNG", "{}", b"") == b"\x04"
+    m.drop()
+}
+
+test "electrobunWriteClipboard publishes every format at once, and nothing when one is invalid" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let all = "{\"text\":\"東京\",\"html\":\"<em>東京</em>\",\"files\":[\"/a 🌿.txt\",\"/b\"]}"
+    assert desktop_ask(m, mut c, "electrobunWriteClipboard", all, tiny_png()) == b"\x00"
+    assert m.desktop.clipboard.with { s => s.writes == 1 && s.content.files.len() == 2 && s.content.png == tiny_png() && s.content.html == .Some("<em>東京</em>") }
+    for bad in ["{}", "{\"html\":\"x\"}", "{\"text\":\"a\\u0000\"}", "{\"text\":\"a\",\"files\":[\"/a\",\"relative\"]}", "{\"files\":[]}", "{\"text\":1}"] {
+        assert desktop_ask(m, mut c, "electrobunWriteClipboard", bad, b"") == b"\x05"
+    }
+    assert desktop_ask(m, mut c, "electrobunWriteClipboard", "{\"text\":\"a\"}", b"png") == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunWriteClipboard", "{\"text\":\"\"}", b"") == b"\x00"
+    assert m.desktop.clipboard.with { s => s.writes } == 2
+    m.desktop.clipboard.with { mut s => s.status = 9 }
+    assert desktop_ask(m, mut c, "electrobunWriteClipboard", "{\"text\":\"\"}", b"") == b"\x09"
+    m.drop()
+}
+
+test "electrobunReadClipboard answers one format, and refuses what other apps got wrong" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":3}", b"") == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":1}", b"") == b"\x01"
+    let _ = desktop_ask(m, mut c, "electrobunWriteClipboard", "{\"text\":\"t\",\"html\":\"<b>\",\"files\":[\"/a\",\"/b\"]}", tiny_png())
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":1}", b"") == b"\x00t"
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":2}", b"") == b"\x00<b>"
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":4}", b"") == with_status(0, tiny_png())
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":8}", b"") == b"\x00[\"/a\",\"/b\"]"
+    let _ = desktop_ask(m, mut c, "electrobunWriteClipboard", "{\"text\":\"\"}", b"")
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":1}", b"") == b"\x00"
+    m.desktop.clipboard.with { mut s => s.raw = .Some([b"a\x00b"]) }
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":1}", b"") == b"\x04"
+    m.desktop.clipboard.with { mut s => s.raw = .Some([b"\xff"]) }
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":2}", b"") == b"\x04"
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":4}", b"") == b"\x04"
+    m.desktop.clipboard.with { mut s => s.raw = .Some([b"/ok", b"file://bad"]) }
+    assert desktop_ask(m, mut c, "electrobunReadClipboard", "{\"format\":8}", b"") == b"\x04"
+    m.drop()
+}
+
+test "electrobunWriteClipboardImage writes an image by id" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [255, 0, 0, 128])
+    assert why(fake_call(m, mut c, "electrobunWriteClipboardImage", "{\"id\":2}")) == "invalid_handle"
+    assert why(fake_call(m, mut c, "electrobunWriteClipboardImage", "{\"id\":1}")) == "unavailable"
+    m.desktop.images.with { mut s => s.encoded = platform.Encoded { data: tiny_png() } }
+    assert fake_call(m, mut c, "electrobunWriteClipboardImage", "{\"id\":1}") == "null"
+    assert m.desktop.clipboard.with { s => s.content.png == tiny_png() && s.content.text is .None }
+    m.drop()
+}
+
+test "a list of paths has 1 to 64 absolute ones and a megabyte at most" {
+    assert valid_paths(["/a"])
+    assert !valid_paths([])
+    assert !valid_paths(["/a", "b"])
+    let many: Vec<str> = []
+    for _ in 0..64 { many.push("/x") }
+    assert valid_paths(many)
+    many.push("/x")
+    assert !valid_paths(many)
+    let long = "/aaaaaaa"
+    for _ in 0..14 { long = "$long$long" }
+    assert long.len() == 131072 && valid_path(long) && !valid_path("${long}a")
+    let heavy: Vec<str> = []
+    for _ in 0..8 { heavy.push(long.clone()) }
+    assert valid_paths(heavy)
+    heavy.push("/x")
+    assert !valid_paths(heavy)
+}

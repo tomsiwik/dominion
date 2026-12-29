@@ -1,0 +1,236 @@
+/// Objective-C's type encodings ("@" an object, "q" a 64-bit integer, "{CGRect=...}") and what libffi makes of them. Two additions: "+@" is a
+/// returned object that the caller owns, and "." starts variadic arguments. Ported from Dominion's earlier Objective-C version, native.m.
+namespace ui_bridge
+
+pub const MOST: u64 = 24 // arguments
+priv const ABI: u32 = 1  // FFI_SYSV, libffi's default for arm64
+
+priv const STRUCT: u64 = 123 // '{'
+
+/// `code`: the encoding's letter, '{' for structs and arrays. `ffi`: an ffi_type. `fields`: their Types' addresses. `name`: of a struct, "?"
+/// for a block, "*" for text that isn't const.
+@derive(Copy) @repr(C) pub struct Type { code: u64, ffi: u64, fields: u64, count: u64, name: u64 }
+@derive(Copy) @repr(C) priv struct FfiType { size: u64, align: u16, kind: u16, elements: u64 }
+/// A prepared signature. `cif`: libffi's, first, so that its address is this one's. `owns`: the result is retained already. `raw`: it isn't
+/// ready to be read, such as what NSMutableString's alloc returns, so it stays an object.
+@derive(Copy) @repr(C) pub struct Sig { cif: [u64; 6], ret: u64, args: [u64; 24], ffi: [u64; 24], n: u64, owns: bool, raw: bool }
+priv const FFI_AT: u64 = 248 // of `ffi` in a Sig
+
+pub fn code_of(t: u64) -> u8 needs { std.Unsafe } { get<Type>(t).code.to_u8() }
+pub fn bytes_of_type(t: u64) -> u64 needs { std.Unsafe } { get<FfiType>(get<Type>(t).ffi).size }
+pub fn field(t: Type, i: u64) -> u64 needs { std.Unsafe } { get<u64>(t.fields + i * 8) }
+
+priv fn scalar(code: u8) -> str {
+    match code {
+        'v' => "ffi_type_void", 'B' | 'C' => "ffi_type_uint8", 'c' => "ffi_type_sint8", 's' => "ffi_type_sint16", 'S' => "ffi_type_uint16"
+        'i' | 'l' => "ffi_type_sint32", 'I' | 'L' => "ffi_type_uint32", 'q' => "ffi_type_sint64", 'Q' => "ffi_type_uint64", 'f' => "ffi_type_float", 'd' => "ffi_type_double"
+        '@' | '#' | ':' | '*' | '^' | '?' => "ffi_type_pointer"
+        _ => ""
+    }
+}
+priv fn one_of(b: u8, all: str) -> bool { for i in 0..all.len() { if all.byte(i) == b { return true } }; false }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The end of the type at p.
+pub fn skip(at: u64) -> u64 needs { std.Unsafe } {
+    let p = at
+    while one_of(get<u8>(p), "rnNoORVAj+") { p += 1 }
+    if get<u8>(p) == '^' { return skip(p + 1) }
+    if get<u8>(p) == '@' {
+        p += 1
+        if get<u8>(p) == '?' { p += 1; if get<u8>(p) != '<' { return p } }
+        else if get<u8>(p) == '"' {
+            p += 1
+            while get<u8>(p) != 0 && get<u8>(p) != '"' { p += 1 }
+            return if get<u8>(p) == 0 { p } else { p + 1 }
+        }
+        else { return p }
+    }
+    if one_of(get<u8>(p), "{([<") {
+        let level: i64 = 0
+        while get<u8>(p) != 0 {
+            if one_of(get<u8>(p), "{([<") { level += 1 }
+            if one_of(get<u8>(p), "})]>") { level -= 1; if level == 0 { return p + 1 } }
+            p += 1
+        }
+        return p
+    }
+    if get<u8>(p) != 0 { p + 1 } else { p }
+}
+/// Core Foundation objects are Objective-C objects too.
+priv fn is_cf(p: u64) -> bool needs { std.Unsafe } {
+    if get<u8>(p) != '{' { return false }
+    let q = p + 1
+    while !one_of(get<u8>(q), "=}") && get<u8>(q) != 0 { q += 1 }
+    let name = text_between(p + 1, q)
+    if name.starts_with("__CF") || name.starts_with("__Sec") { return true }
+    for n in ["CGColor", "CGImage", "CGPath", "CGColorSpace", "CGContext", "CGDataProvider", "__CGEvent"] { if n == name { return true } }
+    false
+}
+pub fn free_type(at: u64) needs { Heap, std.Unsafe } {
+    if at == 0 { return }
+    let t = get<Type>(at)
+    for i in 0..t.count { free_type(field(t, i)) }
+    if t.code == STRUCT && t.ffi != 0 { Heap.free(get<FfiType>(t.ffi).elements); Heap.free(t.ffi) }
+    Heap.free(t.fields)
+    Heap.free(t.name)
+    Heap.free(at)
+}
+/// Parses the type at `at`: it, or 0 when it can't be passed by value, and where the next one starts.
+pub fn parse(at: u64) -> (u64, u64) needs { Rt, Heap, std.Unsafe } { parse_in(at, 0) }
+priv fn parse_in(at: u64, deep: u64) -> (u64, u64) needs { Rt, Heap, std.Unsafe } {
+    let s = at
+    let constant = false
+    while one_of(get<u8>(s), "rnNoORVAj+") { if get<u8>(s) == 'r' { constant = true }; s += 1 }
+    let end = skip(s)
+    let first = get<u8>(s)
+    let t = Type { code: first.to_u64(), ffi: 0, fields: 0, count: 0, name: 0 }
+    if first != '{' && first != '[' {
+        if first == '^' && is_cf(s + 1) { t.code = 64 }
+        if first == '@' && get<u8>(s + 1) == '?' { t.name = c_text("?") }
+        // const char * is text. Without const it is memory to work with, such as an image's pixels
+        if first == '*' && !constant { t.code = 94; t.name = c_text("*") }
+        let name = scalar(t.code.to_u8())
+        if name != "" { t.ffi = exported(name) }
+        if t.ffi == 0 { Heap.free(t.name); return (0, end) }
+        let out = room<Type>()
+        put(out, t)
+        return (out, end)
+    }
+    // libffi has no arrays. As a member of a struct, one is the same as a struct of its elements
+    let repeat: u64 = 1
+    s += 1
+    if first == '[' {
+        repeat = 0
+        while is_digit(get<u8>(s)) { repeat = std.num.min(repeat * 10 + (get<u8>(s) - '0').to_u64(), 65); s += 1 }
+    } else {
+        let from = s
+        while !one_of(get<u8>(s), "=}") && get<u8>(s) != 0 { s += 1 }
+        t.name = c_text(text_between(from, s))
+        if get<u8>(s) == '=' { s += 1 }
+    }
+    t.code = STRUCT
+    t.fields = Heap.calloc(65, 8)
+    let start = s
+    let bad = deep > 16
+    for _ in 0..repeat {
+        if bad { break }
+        s = start
+        while !bad && !one_of(get<u8>(s), "}]") && get<u8>(s) != 0 {
+            if get<u8>(s) == '"' {
+                s += 1
+                while get<u8>(s) != 0 && get<u8>(s) != '"' { s += 1 }
+                if get<u8>(s) != 0 { s += 1 }
+                continue
+            }
+            let f = parse_in(s, deep + 1)
+            if f.0 == 0 || t.count >= 64 || code_of(f.0) == 'v' || f.1 == s { free_type(f.0); bad = true; break }
+            put(t.fields + t.count * 8, f.0)
+            t.count += 1
+            s = f.1
+        }
+    }
+    let out = room<Type>()
+    put(out, t)
+    if bad || t.count == 0 { free_type(out); return (0, end) }
+    let elements = Heap.calloc(t.count + 1, 8)
+    for i in 0..t.count { put(elements + i * 8, get<Type>(field(t, i)).ffi) }
+    t.ffi = room<FfiType>()
+    put(t.ffi, FfiType { size: 0, align: 0, kind: 13, elements })
+    put(out, t)
+    let sizes = Heap.calloc(1, 64)
+    let _ = Rt.prepare(sizes, ABI, 0, t.ffi, 0) // fills in size and alignment
+    Heap.free(sizes)
+    (out, end)
+}
+pub fn free_sig(at: u64) needs { Heap, std.Unsafe } {
+    if at == 0 { return }
+    let s = get<Sig>(at)
+    free_type(s.ret)
+    for i in 0..s.n { free_type(s.args[i]) }
+    Heap.free(at)
+}
+/// The signature for a C string of types, 0 when something in it isn't supported.
+pub fn signature(types: u64) -> u64 needs { Rt, Heap, std.Unsafe } {
+    let r = parse(types)
+    if r.0 == 0 { return 0 }
+    let s = Sig { cif: [0; 6], ret: r.0, args: [0; 24], ffi: [0; 24], n: 0, owns: get<u8>(types) == '+', raw: false }
+    let at = room<Sig>()
+    let p = r.1
+    let fixed: i64 = -1
+    let fine = true
+    while fine && get<u8>(p) != 0 {
+        if is_digit(get<u8>(p)) { p += 1; continue } // offsets on the stack
+        if get<u8>(p) == '.' { fixed = s.n.to_i64(); p += 1; continue }
+        let a = parse(p)
+        if a.0 == 0 || s.n == MOST || code_of(a.0) == 'v' { free_type(a.0); fine = false; break }
+        s.args[s.n] = a.0
+        s.ffi[s.n] = get<Type>(a.0).ffi
+        s.n += 1
+        p = a.1
+    }
+    put(at, s)
+    if fine {
+        let ret = get<Type>(s.ret).ffi
+        fine = (if fixed < 0 { Rt.prepare(at, ABI, s.n.to_u32(), ret, at + FFI_AT) } else { Rt.prepare_variadic(at, ABI, fixed.to_u32(), s.n.to_u32(), ret, at + FFI_AT) }) == 0
+    }
+    if !fine { free_sig(at); return 0 }
+    at
+}
+pub fn offsets_of(t: Type) -> [u64; 64] needs { Rt, Heap, std.Unsafe } {
+    let out: [u64; 64] = [0; 64]
+    let m = Heap.calloc(65, 8)
+    let _ = Rt.offsets(ABI, t.ffi, m)
+    for i in 0..t.count { out[i] = get<u64>(m + i * 8) }
+    Heap.free(m)
+    out
+}
+/// Compares two encodings without offsets, qualifiers and the names in quotes.
+pub fn same_types(x: u64, y: u64) -> bool needs { std.Unsafe } {
+    let a = x
+    let b = y
+    loop {
+        while one_of(get<u8>(a), "0123456789rnNoORVAj") { a += 1 }
+        while one_of(get<u8>(b), "0123456789rnNoORVAj") { b += 1 }
+        if get<u8>(a) == 0 || get<u8>(b) == 0 { return get<u8>(a) == get<u8>(b) }
+        let p = skip(a)
+        let q = skip(b)
+        if get<u8>(a) != get<u8>(b) || (get<u8>(a) == '{' && text_between(a, p) != text_between(b, q)) { return false }
+        a = p
+        b = q
+    }
+}
+
+/// Structs with names that JavaScript uses for their members. Others are arrays of their numbers.
+pub fn members(name: str) -> Vec<str> {
+    match name {
+        "CGRect" => ["x", "y", "width", "height"]
+        "CGPoint" => ["x", "y"]
+        "CGSize" => ["width", "height"]
+        "_NSRange" => ["location", "length"]
+        "NSEdgeInsets" => ["top", "left", "bottom", "right"]
+        _ => []
+    }
+}
+/// Whether a method in this family returns an object that the caller owns, by the rules of ARC.
+pub fn in_family(sel: str, family: str) -> bool {
+    let i: u64 = 0
+    while i < sel.len() && sel.byte(i) == '_' { i += 1 }
+    if sel.len() < i + family.len() { return false }
+    for k in 0..family.len() { if sel.byte(i + k) != family.byte(k) { return false } }
+    let next = i + family.len()
+    next == sel.len() || !(sel.byte(next) >= 'a' && sel.byte(next) <= 'z')
+}
+/// addObserver_selector_name_object(a, b, c, d) is addObserver:selector:name:object:
+pub fn selector_for(name: str, exact: bool, arguments: u64) -> str {
+    if exact || arguments == 0 { return name.clone() }
+    let out: Vec<u8> = []
+    let started = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '_' { started = true }
+        out.push(if b == '_' && started { ':' } else { b })
+    }
+    out.push(':')
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,22 @@
+namespace platform
+
+/// The field names are Electrobun's, so this is also its JSON.
+@derive(Copy, Eq, std.Json)
+pub struct Display {
+    pub id: u64 = 0
+    pub bounds: Rect = Rect {}
+    pub workArea: Rect = Rect {}
+    pub scaleFactor: f64 = 0.0
+    pub isPrimary: bool = false
+}
+
+/// Posts `displayChange` when the system says the arrangement changed, while `watch(true)`.
+pub service Displays {
+    fn all() -> Vec<Display>
+    fn watch(on: bool)
+    fn cursor() -> Point
+    /// Bit 0 is the left button, bit 1 the right.
+    fn mouse_buttons() -> u64
+    /// Rows from the top, RGBA, one pixel a point. None without the user's permission to record the screen.
+    fn capture(r: Rect) -> Option<Vec<u8>>
+}

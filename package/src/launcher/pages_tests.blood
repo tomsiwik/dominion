@@ -1,0 +1,84 @@
+namespace launcher.pages
+
+test "the renderer beside a page waits while the oldest input is the page's, and JavaScript hears of it once" {
+    let q = std.sync.Mutex.new(FakePages {})
+    let gpu = std.sync.Mutex.new(platform_fake.GpuState {})
+    provide { FakePlace(q, gpu), FakeInput(q) } {
+        let p = Pages {}
+        let win: u64 = 0
+        let size: u64 = 0
+        let n: Vec<f64> = Vec.filled(8, 0.0)
+        put(q, FakeEvent { page: FIRST, kind: 8, n: [1.0] })
+        put(q, FakeEvent { page: 3, kind: 7, n: [] })
+        assert ui_view.Input.event(mut win, mut n.view_of_mut(), mut size) == 0
+        assert event(mut p) == .Some("{\"type\":\"uiInput\"}")
+        assert event(mut p) is .None
+        Place.ask(true)
+        assert ui_view.Input.event(mut win, mut n.view_of_mut(), mut size) == 8 && win == FIRST
+        Place.ask(false)
+        assert !waits()
+        assert ui_view.Input.event(mut win, mut n.view_of_mut(), mut size) == 7 && win == 3
+    }
+    let _ = q.into_inner()
+    let _ = gpu.into_inner()
+}
+
+test "a page needs a GPU view, one page each, and says what it can't do" {
+    let q = std.sync.Mutex.new(FakePages {})
+    let gpu = std.sync.Mutex.new(platform_fake.GpuState { views: [platform_fake.FakeGpuView { id: 4, window: 1, frame: [0.0, 0.0, 200.0, 100.0], auto_resize: true }] })
+    provide { std.Unsafe } { provide { FakePlace(q, gpu), FakeScreen(q), FakeInput(q), FakeField(q), FakeProbe(q), ui_view.FakeText, ui_view.FakeShapes, ui_view.FakeImages, ui_view.FakeBoard } {
+        let p = Pages {}
+        assert call(mut p, "setDockBadge", "{}") is .None
+        assert (call(mut p, "uiPageOpen", "{\"view\":5}") ?? "").contains("invalid_handle")
+        assert call(mut p, "uiPageOpen", "{\"view\":4}") == .Some("{\"page\":$FIRST,\"width\":200.0,\"height\":100.0,\"scale\":2.0}")
+        assert (call(mut p, "uiPageOpen", "{\"view\":4}") ?? "").contains("already shows")
+        assert (call(mut p, "uiPageApply", "{\"page\":$FIRST,\"ops\":[[\"c\"]]}") ?? "").contains("invalid_argument")
+        assert (call(mut p, "uiPageNothing", "{\"page\":$FIRST}") ?? "").contains("unavailable")
+        assert call(mut p, "uiPageApply", "{\"page\":$FIRST,\"ops\":[[\"c\",1,\"view\",{}],[\"r\",1]]}") == .Some("[]")
+        assert call(mut p, "uiPageRefresh", "{\"page\":$FIRST}") == .Some("null")
+        assert (call(mut p, "uiPageNext", "{}") ?? "").contains("raf")
+        assert call(mut p, "uiPageNext", "{}") == .Some("null")
+        assert call(mut p, "uiPageClose", "{\"page\":$FIRST}") == .Some("null")
+        assert (call(mut p, "uiPageFrame", "{\"page\":$FIRST}") ?? "").contains("closed")
+        stop(mut p)
+    } }
+    let _ = q.into_inner()
+    let _ = gpu.into_inner()
+}
+
+test "JavaScript is told again of input that it stopped taking, and only after it took some" {
+    let q = std.sync.Mutex.new(FakePages {})
+    let gpu = std.sync.Mutex.new(platform_fake.GpuState { views: [platform_fake.FakeGpuView { id: 4, window: 1, frame: [0.0, 0.0, 200.0, 100.0], auto_resize: true }] })
+    provide { std.Unsafe } { provide { FakePlace(q, gpu), FakeScreen(q), FakeInput(q), FakeField(q), FakeProbe(q), ui_view.FakeText, ui_view.FakeShapes, ui_view.FakeImages, ui_view.FakeBoard } {
+        let p = Pages {}
+        let told: Option<str> = .Some("{\"type\":\"uiInput\"}")
+        assert call(mut p, "uiPageOpen", "{\"view\":4}") == .Some("{\"page\":$FIRST,\"width\":200.0,\"height\":100.0,\"scale\":2.0}")
+        assert call(mut p, "uiPageApply", "{\"page\":$FIRST,\"ops\":[[\"c\",1,\"view\",{}],[\"r\",1]]}") == .Some("[]")
+        while call(mut p, "uiPageNext", "{}") != .Some("null") {}
+        assert event(mut p) is .None
+        for _ in 0u64..2 { put(q, FakeEvent { page: FIRST, kind: 8, n: [0.0] }) }
+        assert event(mut p) == told
+        // It has not asked yet, so there is nothing new to say.
+        assert event(mut p) is .None
+        // It took one and went away, as when a listener of the page threw. The rest still waits, and it hears of it again.
+        assert (call(mut p, "uiPageNext", "{}") ?? "").contains("raf")
+        assert event(mut p) == told
+        assert event(mut p) is .None
+        assert (call(mut p, "uiPageNext", "{}") ?? "").contains("raf")
+        assert call(mut p, "uiPageNext", "{}") == .Some("null")
+        assert event(mut p) is .None
+        // What comes later is new.
+        put(q, FakeEvent { page: FIRST, kind: 8, n: [0.0] })
+        assert event(mut p) == told
+        stop(mut p)
+    } }
+    let _ = q.into_inner()
+    let _ = gpu.into_inner()
+}
+
+test "what JavaScript knows of waiting input goes from one named state to the next, and nowhere else" {
+    assert Heard.Nothing.after(.Waits) == .Told && Heard.Told.after(.Taken) == .Taking && Heard.Taking.after(.Waits) == .Told
+    for h in [Heard.Nothing, Heard.Told, Heard.Taking] { assert h.after(.Empty) == .Nothing }
+    // It is not told twice of the same, and taking more is still taking. What it takes without being told changes nothing.
+    assert Heard.Told.after(.Waits) == .Told && Heard.Taking.after(.Taken) == .Taking && Heard.Nothing.after(.Taken) == .Nothing
+}

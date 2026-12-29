@@ -1,0 +1,128 @@
+/// The Dock tile, after Electrobun's native/macos/dock.h. Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md. Main thread only.
+namespace platform_mac
+
+pub extern service DockSys {
+    @objc_class("NSBox") fn box_class() -> Class
+    @objc_class("NSImageView") fn image_view_class() -> Class
+    @objc_class("NSColor") fn color_class() -> Class
+    @objc("dockTile") fn tile(app: Id) -> Id
+    @objc("setBadgeLabel:") fn badge(tile: Id, s: Id)
+    @objc("display") fn display(tile: Id)
+    @objc("activationPolicy") fn policy(app: Id) -> i64
+    @objc("setActivationPolicy:") fn set_policy(app: Id, p: i64) -> bool
+    @objc("activateIgnoringOtherApps:") fn activate(app: Id, on: bool)
+    @objc("size") fn size(tile: Id) -> objc.CgSize
+    @objc("contentView") fn content(tile: Id) -> Option<Id>
+    @objc("setContentView:") fn set_content(tile: Id, v: Option<Id>)
+    @objc("applicationIconImage") fn icon(app: Id) -> Option<Id>
+    @objc("initWithFrame:") fn init_view(v: Id, move r: objc.CgRect) -> Id
+    @objc("setFrame:") fn set_frame(v: Id, move r: objc.CgRect)
+    @objc("frame") fn frame(v: Id) -> objc.CgRect
+    @objc("setAutoresizingMask:") fn set_autoresizing(v: Id, mask: u64)
+    @objc("autoresizingMask") fn autoresizing(v: Id) -> u64
+    @objc("addSubview:") fn add_subview(v: Id, child: Id)
+    @objc("removeFromSuperview") fn remove_view(v: Id)
+    @objc("superview") fn parent_view(v: Id) -> Option<Id>
+    @objc("setImage:") fn set_image(v: Id, i: Option<Id>)
+    @objc("setImageScaling:") fn set_scaling(v: Id, s: u64)
+    @objc("setBoxType:") fn set_box_type(b: Id, t: u64)
+    @objc("setTitlePosition:") fn set_title_position(b: Id, p: u64)
+    @objc("setBorderWidth:") fn set_border(b: Id, w: f64)
+    @objc("setCornerRadius:") fn set_radius(b: Id, r: f64)
+    @objc("setFillColor:") fn set_fill(b: Id, c: Id)
+    @objc("colorWithWhite:alpha:") fn gray(c: Class, white: f64, alpha: f64) -> Id
+    @objc("setAccessibilityLabel:") fn set_label(v: Id, s: Id)
+}
+
+/// The app delegate answers applicationDockMenu: with this.
+pub fn dock_menu() -> Option<Id> needs { Rt } { kept_object(c"dm_dock_menu") }
+
+/// A filled bar with round ends.
+priv fn bar(x: f64, y: f64, width: f64, height: f64, white: f64, alpha: f64) -> Id needs { DeskSys, DockSys } {
+    let b = DeskSys.autorelease(DockSys.init_view(DeskSys.alloc(DockSys.box_class()), objc.CgRect.new(x, y, width, height)))
+    // Custom, without a title.
+    DockSys.set_box_type(b, 4)
+    DockSys.set_title_position(b, 0)
+    DockSys.set_border(b, 0.0)
+    DockSys.set_radius(b, height / 2.0)
+    DockSys.set_fill(b, DockSys.gray(DockSys.color_class(), white, alpha))
+    b
+}
+
+/// `content` with a progress bar over its lower edge. The bar is the container's second and third child.
+pub fn progress_view(content: Id, width: f64, height: f64, value: f64) -> Id needs { Rt, DeskSys, DockSys } {
+    let all = objc.CgRect.new(0.0, 0.0, width, height)
+    let container = DeskSys.autorelease(DockSys.init_view(DeskSys.alloc(DeskSys.view_class()), all))
+    // The tile's own view has to resize with it, or the tile stays empty.
+    DockSys.set_autoresizing(container, 18)
+    DockSys.set_frame(content, all)
+    DockSys.set_autoresizing(content, 18)
+    DockSys.add_subview(container, content)
+    let inset = width * 0.12
+    let tall = std.f64.max(6.0, height * 0.10)
+    let wide = std.f64.max(0.0, width - 2.0 * inset)
+    let y = height * 0.08
+    DockSys.add_subview(container, bar(inset, y, wide, tall, 0.0, 0.75))
+    let done = std.f64.max(0.0, wide - 4.0) * value
+    if done > 0.0 { DockSys.add_subview(container, bar(inset + 2.0, y + 2.0, done, tall - 4.0, 1.0, 1.0)) }
+    DockSys.set_label(container, nsstring("Progress ${(value * 100.0).round().to_u64()} percent"))
+    container
+}
+
+/// Takes the bar away and puts back what the tile showed, unless other code has replaced it since.
+priv fn clear_progress(tile: Id) needs { Rt, DeskSys, DockSys } {
+    let Option.Some(container) = kept_object(c"dm_dock_bar") else { return }
+    let ours = match DockSys.content(tile) { .Some(v) => DeskSys.same(v, container), .None => false }
+    let before = kept_object(c"dm_dock_before")
+    if before is .Some(v) {
+        let held = match DockSys.parent_view(v) { .Some(p) => DeskSys.same(p, container), .None => false }
+        if held { DockSys.remove_view(v) }
+        if ours { DockSys.set_content(tile, if held { .Some(v) } else { .None }) }
+    } else if ours { DockSys.set_content(tile, .None) }
+    keep_object(c"dm_dock_bar", .None)
+    keep_object(c"dm_dock_before", .None)
+}
+
+pub layer Dock: platform.Dock needs { DockSys, DeskSys, MenuSys, TraySys, ImageSys, Rt, std.Unsafe } {
+    fn set_menu(items: Vec<platform.MenuItem>) { keep_object(c"dm_dock_menu", if items.is_empty() { .None } else { .Some(menu_of(items)) }) }
+    fn set_badge(text: str) {
+        let tile = DockSys.tile(DeskSys.shared(DeskSys.app_class()))
+        DockSys.badge(tile, nsstring(text))
+        DockSys.display(tile)
+    }
+    fn set_progress(value: f64) {
+        let app = DeskSys.shared(DeskSys.app_class())
+        let tile = DockSys.tile(app)
+        clear_progress(tile)
+        if value >= 0.0 {
+            let size = DockSys.size(tile)
+            let sized = size.width > 0.0 && size.height > 0.0
+            let w = if sized { size.width } else { 128.0 }
+            let h = if sized { size.height } else { 128.0 }
+            let before = DockSys.content(tile)
+            keep_object(c"dm_dock_before", before)
+            let content = match before {
+                .Some(v) => v
+                .None => {
+                    let v = DeskSys.autorelease(DockSys.init_view(DeskSys.alloc(DockSys.image_view_class()), objc.CgRect.new(0.0, 0.0, w, h)))
+                    DockSys.set_image(v, DockSys.icon(app))
+                    DockSys.set_scaling(v, 3)
+                    v
+                }
+            }
+            // The tile lets go of its view when it gets another, so take it out first.
+            DockSys.set_content(tile, .None)
+            let container = progress_view(content, w, h, value)
+            keep_object(c"dm_dock_bar", .Some(container))
+            DockSys.set_content(tile, .Some(container))
+        }
+        DockSys.display(tile)
+    }
+    fn set_visible(on: bool) {
+        let app = DeskSys.shared(DeskSys.app_class())
+        let _ = DockSys.set_policy(app, if on { 0 } else { 1 })
+        if on { DockSys.activate(app, true) }
+    }
+    fn visible() -> bool { DockSys.policy(DeskSys.shared(DeskSys.app_class())) == 0 }
+}

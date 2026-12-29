@@ -1,0 +1,11 @@
+namespace platform_fake
+
+pub struct DockState { pub badge: str = "", pub visible: bool = true, pub progress: f64 = -1.0, pub menu: Vec<platform.MenuItem> = [] }
+
+pub layer Dock(st: view std.sync.Mutex<DockState>): platform.Dock {
+    fn set_menu(items: Vec<platform.MenuItem>) { st.with { mut s => s.menu = items.clone() } }
+    fn set_badge(text: str) { st.with { mut s => s.badge = text.clone() } }
+    fn set_progress(value: f64) { st.with { mut s => s.progress = value } }
+    fn set_visible(on: bool) { st.with { mut s => s.visible = on } }
+    fn visible() -> bool { st.with { s => s.visible } }
+}

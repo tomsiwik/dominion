@@ -1,0 +1,49 @@
+/// How core answers. A value is plain JSON. A failure is `{"error":"<status>","message":"<text>"}`, where the status is
+/// one of Electrobun's names, and the message is what `electrobun_core_last_error` returns afterwards.
+namespace core
+
+@derive(Copy, Eq)
+pub enum Status { Unavailable, Denied, Cancelled, Failed, InvalidArgument, InvalidHandle, BufferTooSmall, WouldBlock, Closed }
+
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .Unavailable => "unavailable"
+        .Denied => "denied"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+        .InvalidArgument => "invalid_argument"
+        .InvalidHandle => "invalid_handle"
+        .BufferTooSmall => "buffer_too_small"
+        .WouldBlock => "would_block"
+        .Closed => "closed"
+    }
+}
+
+/// Electrobun's number for a status. 0 is success.
+pub fn Status.code(s: Status) -> u32 {
+    match s {
+        .Unavailable => 1
+        .Denied => 2
+        .Cancelled => 3
+        .Failed => 4
+        .InvalidArgument => 5
+        .InvalidHandle => 6
+        .BufferTooSmall => 7
+        .WouldBlock => 8
+        .Closed => 9
+    }
+}
+
+/// For JSON that is well formed but has a value core can't take.
+pub fn bad() -> std.json.Bad { std.json.Bad { at: 0, expected: "a valid value", found: .Other } }
+
+/// `text` as a JSON string, with its quotes.
+pub fn quoted(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, text)
+    b.into_str_lossy()
+}
+
+pub fn failure(status: Status, message: str) -> str {
+    "{\"error\":\"${status.name()}\",\"message\":${quoted(message)}}"
+}

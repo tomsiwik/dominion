@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 09:11:00 +0100
+Subject: [PATCH] Two long Unicode tests are split
+
+The characters and the hashes are the same. There is one test for each kind of
+conversion and normalization, so that they run side by side.
+---
+diff --git a/unicode_tests.blood b/unicode_tests.blood
+index 93d3331..69d3f4a 100644
+--- a/unicode_tests.blood
++++ b/unicode_tests.blood
+@@ -17,23 +17,27 @@ fn hash_all(h: u32, a: [u32]) -> u32 {
+ }
+ fn bit(b: bool, n: u32) -> u32 { if b { 1u32 << n } else { 0 } }
+ 
+-test "every character: case conversion" {
++/// One test for each kind of conversion, so that they run side by side.
++fn conv_hash(t: u32) -> u32 {
+     let r: [u32; 3] = [0; 3]
+-    for t in 0u32..3 {
+-        let h: u32 = 1
+-        for c in 0u32..0x110000 {
+-            let n = lre_case_conv(mut r, c, t)
+-            h = mix(h, n)
+-            for i in 0..n { h = mix(h, r[i]) }
+-        }
+-        assert h == CONV[t]
+-    }
+-    for t in 0u32..2 {
+-        let h: u32 = 1
+-        for c in 0u32..0x110000 { h = mix(h, lre_canonicalize(c, t == 1)) }
+-        assert h == CANON[t]
++    let h: u32 = 1
++    for c in 0u32..0x110000 {
++        let n = lre_case_conv(mut r, c, t)
++        h = mix(h, n)
++        for i in 0..n { h = mix(h, r[i]) }
+     }
++    h
++}
++fn canon_hash(t: u32) -> u32 {
++    let h: u32 = 1
++    for c in 0u32..0x110000 { h = mix(h, lre_canonicalize(c, t == 1)) }
++    h
+ }
++test "every character: case conversion 0" { assert conv_hash(0) == CONV[0] }
++test "every character: case conversion 1" { assert conv_hash(1) == CONV[1] }
++test "every character: case conversion 2" { assert conv_hash(2) == CONV[2] }
++test "every character: canonical case 0" { assert canon_hash(0) == CANON[0] }
++test "every character: canonical case 1" { assert canon_hash(1) == CANON[1] }
+ /// All characters below 0x3000 and a sample of the others.
+ fn step(c: u32) -> u32 { if c < 0x3000 { 1 } else { 23 } }
+ 
+@@ -47,17 +51,19 @@ test "characters: classes" {
+     }
+     assert h == CLASSES
+ }
+-test "characters: normalization" {
+-    for t in 0u32..4 {
+-        let h: u32 = 1
+-        let c: u32 = 0
+-        while c < 0x110000 {
+-            h = hash_all(h, unicode_normalize([c, 0x323, 0x307, 0x1161], t))
+-            c += step(c)
+-        }
+-        assert h == NORM[t]
++fn norm_hash(t: u32) -> u32 {
++    let h: u32 = 1
++    let c: u32 = 0
++    while c < 0x110000 {
++        h = hash_all(h, unicode_normalize([c, 0x323, 0x307, 0x1161], t))
++        c += step(c)
+     }
++    h
+ }
++test "characters: normalization 0" { assert norm_hash(0) == NORM[0] }
++test "characters: normalization 1" { assert norm_hash(1) == NORM[1] }
++test "characters: normalization 2" { assert norm_hash(2) == NORM[2] }
++test "characters: normalization 3" { assert norm_hash(3) == NORM[3] }
+ test "canonicalized ranges" {
+     for t in 0u32..2 {
+         let h: u32 = 1

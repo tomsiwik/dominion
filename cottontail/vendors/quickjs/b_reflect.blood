@@ -1,0 +1,97 @@
+namespace quickjs
+
+const M_REFL: u32 = MOD_REFLECT << 16
+const NF_PROXY_REVOKE: u32 = M_REFL | 22
+
+const REFLECT_FUNCS: [Def; 14] = [
+    Def { name: "apply", len: 3, id: M_REFL | 1 },
+    Def { name: "construct", len: 2, id: M_REFL | 2 },
+    Def { name: "defineProperty", len: 3, id: M_REFL | 3, magic: 1 },
+    Def { name: "deleteProperty", len: 2, id: M_REFL | 4 },
+    Def { name: "get", len: 2, id: M_REFL | 5 },
+    Def { name: "getOwnPropertyDescriptor", len: 2, id: M_REFL | 6, magic: 1 },
+    Def { name: "getPrototypeOf", len: 1, id: M_REFL | 7, magic: 1 },
+    Def { name: "has", len: 2, id: M_REFL | 8 },
+    Def { name: "isExtensible", len: 1, id: M_REFL | 9, magic: 1 },
+    Def { name: "ownKeys", len: 1, id: M_REFL | 10 },
+    Def { name: "preventExtensions", len: 1, id: M_REFL | 11, magic: 1 },
+    Def { name: "set", len: 3, id: M_REFL | 12 },
+    Def { name: "setPrototypeOf", len: 2, id: M_REFL | 13 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Reflect", flags: PF_CONFIGURABLE },
+]
+
+pub fn b_reflect_init(mut cx: Rt) {
+    let o = js_new_object_proto_list(mut cx, cx.class_proto(CL_OBJECT), REFLECT_FUNCS)
+    let a = cx.atom("Reflect")
+    js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, o, PF_WRITABLE | PF_CONFIGURABLE)
+}
+/// Reflect, Proxy and Symbol.
+pub fn b_reflect_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_function_apply(mut cx, cx.arg(args, 0), cx.arg(args, 1), cx.arg(args, 2), 2)?,
+        2 => js_reflect_construct(mut cx, this, args)?,
+        3 => js_object_define_property(mut cx, this, args)?,
+        4 => js_reflect_delete_property(mut cx, this, args)?,
+        5 => js_reflect_get(mut cx, this, args)?,
+        6 => js_object_get_own_property_descriptor(mut cx, cx.arg(args, 0), cx.arg(args, 1), args.magic)?,
+        7 => js_object_get_prototype_of(mut cx, this, args)?,
+        8 => js_reflect_has(mut cx, this, args)?,
+        9 => js_object_is_extensible(mut cx, this, args)?,
+        10 => js_reflect_own_keys(mut cx, this, args)?,
+        11 => js_object_prevent_extensions(mut cx, this, args)?,
+        12 => js_reflect_set(mut cx, this, args)?,
+        13 => mk_bool(js_set_prototype_internal(mut cx, cx.arg(args, 0), cx.arg(args, 1), false)?),
+        20 => js_proxy_constructor(mut cx, this, args)?,
+        21 => js_proxy_revocable(mut cx, this, args)?,
+        22 => js_proxy_revoke(mut cx, this, args),
+        30 => js_symbol_constructor(mut cx, this, args)?,
+        31 => js_symbol_to_string(mut cx, this, args)?,
+        32 => js_this_symbol_value(mut cx, this)?,
+        33 => js_symbol_get_description(mut cx, this)?,
+        34 => js_symbol_for(mut cx, this, args)?,
+        35 => js_symbol_key_for(mut cx, this, args)?,
+        _ => { fail no_function(mut cx, i) },
+    }
+}
+
+fn js_reflect_construct(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let func = cx.arg(args, 0)
+    let new_target = func
+    if args.n > 2 {
+        new_target = cx.arg(args, 2)
+        if !js_is_constructor(cx, new_target) { fail cx.not_a_constructor(new_target) }
+    }
+    let tab = build_arg_list(mut cx, cx.arg(args, 1))?
+    js_call_constructor2(mut cx, func, new_target, tab)?
+}
+fn js_reflect_delete_property(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let atom = js_value_to_atom(mut cx, cx.arg(args, 1))?
+    mk_bool(js_delete_property(mut cx, obj, atom, 0)?)
+}
+fn js_reflect_get(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let receiver = if args.n > 2 { cx.arg(args, 2) } else { obj }
+    let atom = js_value_to_atom(mut cx, cx.arg(args, 1))?
+    js_get_property_internal(mut cx, obj, atom, receiver, false)?
+}
+fn js_reflect_has(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let atom = js_value_to_atom(mut cx, cx.arg(args, 1))?
+    mk_bool(js_has_property(mut cx, obj, atom)?)
+}
+fn js_reflect_set(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    let receiver = if args.n > 3 { cx.arg(args, 3) } else { obj }
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let atom = js_value_to_atom(mut cx, cx.arg(args, 1))?
+    mk_bool(js_set_property_internal(mut cx, obj, atom, cx.arg(args, 2), receiver, 0)?)
+}
+fn js_reflect_own_keys(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() { fail cx.not_an_object() }
+    js_get_own_property_names2(mut cx, obj, GPN_STRING_MASK | GPN_SYMBOL_MASK, ITERATOR_KIND_KEY)?
+}

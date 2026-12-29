@@ -1,0 +1,21 @@
+namespace platform
+
+/// Small private files of the app: the installation id, consent, and events that wait for delivery.
+pub service Records {
+    fn read(path: str) -> Option<str>
+    /// Replaces the file in one step. Only the user can read it.
+    fn write(path: str, text: str) -> bool
+    /// Like write, but false when the file is there already, so two first launches agree on one id.
+    fn create(path: str, text: str) -> bool
+}
+
+/// Sends events to the app's own endpoint, one request at a time, without waiting.
+pub service Telemetry {
+    fn post(url: str, body: str) -> bool
+    /// None while the request runs or when there was none; then once whether the server took it.
+    fn posted() -> Option<bool>
+    fn wall_ms() -> i64
+    /// Milliseconds of a steady clock, for durations.
+    fn awake_ms() -> i64
+    fn new_id() -> str
+}

@@ -1,0 +1,228 @@
+/// After Electrobun's launch.zig, single_instance.zig and host_queue.zig tests (MIT).
+namespace core
+
+priv fn ask_launch(mut q: Launches, name: str, args: str) -> str needs { platform.Events } {
+    try { launches(mut q, name, std.json.Cursor.new(args))? ?? "nobody" } catch { std.json.Bad { .. } => "bad" }
+}
+priv fn drained() -> Vec<str> needs { platform.Events } {
+    let out: Vec<str> = []
+    while platform.Events.next() is .Some(e) { out.push(e) }
+    out
+}
+
+test "launches wait in order, and the wake comes once until the queue is empty" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Events(e) } {
+        let q = Launches {}
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}").contains("would_block")
+        assert launches_event(mut q, "{\"type\":\"launchURL\",\"url\":\"app://a\"}") is .Drop
+        assert launch_url(mut q, "app://a") is .None
+        assert drained().len() == 0
+        assert ask_launch(mut q, "electrobunSetLaunchWakeHandler", "{\"enabled\":true}") == "null"
+        assert launch_url(mut q, "FILE:///tmp/x") is .None
+        assert drained() == ["{\"type\":\"launch\"}"]
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}") == "{\"kind\":\"url\",\"url\":\"app://a\"}"
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}") == "{\"kind\":\"url\",\"url\":\"app://a\"}"
+        assert launch_second(mut q, ["--x", "\"q\""], "/tmp") is .None
+        assert drained().len() == 0
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}") == "{\"kind\":\"file\",\"url\":\"FILE:///tmp/x\"}"
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}") == "{\"kind\":\"second-instance\",\"argv\":[\"--x\",\"\\\"q\\\"\"],\"cwd\":\"/tmp\"}"
+        assert launch_url(mut q, "app://b") is .None
+        assert drained() == ["{\"type\":\"launch\"}"]
+        // The older handler gets URLs once the reader is gone, and leaves second launches alone.
+        assert launch_second(mut q, [], "/") is .None
+        assert ask_launch(mut q, "setURLOpenHandler", "{\"enabled\":true}") == "null"
+        assert drained().len() == 0
+        assert ask_launch(mut q, "electrobunSetLaunchWakeHandler", "{\"enabled\":false}") == "null"
+        assert ask_launch(mut q, "setURLOpenHandler", "{\"enabled\":true}") == "null"
+        assert drained() == ["{\"type\":\"openURL\",\"url\":\"app://b\"}"]
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}").contains("second-instance")
+    }
+    let _ = e.into_inner()
+}
+
+test "launches are bounded, checked and refused after the end" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Events(e) } {
+        let q = Launches {}
+        assert launch_url(mut q, "") == .Some(.InvalidArgument)
+        assert launch_url(mut q, "a\0b") == .Some(.InvalidArgument)
+        assert launch_url(mut q, "x".repeat(262145)) == .Some(.InvalidArgument)
+        for _ in 0..3 { assert launch_url(mut q, "x".repeat(262144)) is .None }
+        assert launch_url(mut q, "x".repeat(262144)) == .Some(.WouldBlock)
+        for _ in 0..125 { assert launch_url(mut q, "x") is .None }
+        assert launch_url(mut q, "x") == .Some(.WouldBlock)
+        close_launches(mut q)
+        assert launch_url(mut q, "x") == .Some(.Closed)
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}").contains("closed")
+        assert ask_launch(mut q, "electrobunSetLaunchWakeHandler", "{\"enabled\":true}").contains("closed")
+    }
+    let _ = e.into_inner()
+}
+
+const CLAIM: str = "{\"identifier\":\"dev.a\",\"channel\":\"stable\",\"argv\":[\"one\"],\"cwd\":\"/w\"}"
+
+priv fn ask_instance(mut st: Instances, name: str, args: str) -> str needs { platform.App, platform.Instance } {
+    try { instances(mut st, name, std.json.Cursor.new(args))? ?? "nobody" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "the first process owns the name and takes the others' launches" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let a = std.sync.Mutex.new(platform_fake.AppState {})
+    provide { platform_fake.Events(e), platform_fake.App(a), platform_fake.Instance(a) } {
+        let st = Instances {}
+        let q = Launches {}
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM) == "true"
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM).contains("invalid_argument")
+        let frame = encode_launch(Vec.filled(16, 9), ["b", "é"], "/x")
+        a.with { mut s => s.arriving = [frame.clone(), frame.clone(), b"EBI1junk".to_vec(), encode_launch(Vec.filled(16, 8), ["b\0"], "/x")] }
+        assert instances_event(mut st, mut q, "{\"type\":\"instance\"}") is .Drop
+        // Asking twice with the same token counts once.
+        assert a.with { s => s.answers == [0, 0, 5, 5] }
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}") == "{\"kind\":\"second-instance\",\"argv\":[\"b\",\"é\"],\"cwd\":\"/x\"}"
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}").contains("would_block")
+        // The token is forgotten after 30 seconds.
+        a.with { mut s => { s.now += 30000; s.arriving = [frame.clone()] } }
+        assert instances_event(mut st, mut q, "{\"type\":\"instance\"}") is .Drop
+        assert ask_launch(mut q, "electrobunReadLaunchEvent", "{}").contains("second-instance")
+        assert ask_instance(mut st, "electrobunReleaseInstance", "{}") == "null"
+        assert a.with { s => s.released } == 1
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM) == "true"
+    }
+    let _ = e.into_inner()
+    let _ = a.into_inner()
+}
+
+test "a second process sends its launch and hears the answer" {
+    let a = std.sync.Mutex.new(platform_fake.AppState { election: .Secondary { answer: .Some(0) } })
+    provide { platform_fake.App(a), platform_fake.Instance(a) } {
+        let st = Instances {}
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM) == "false"
+        assert ask_instance(mut st, "electrobunClaimInstance", "{\"identifier\":\"dev.a\",\"channel\":\"dev\",\"argv\":[]}") == "false"
+        a.with { mut s => s.election = .Secondary { answer: .Some(9) } }
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM).contains("closed")
+        a.with { mut s => s.election = .Secondary { answer: .None } }
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM).contains("would_block")
+        a.with { mut s => s.election = .Failed }
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM).contains("\"failed\"")
+        for bad in ["{\"identifier\":\"\",\"channel\":\"\",\"argv\":[]}", "{\"identifier\":\"a\",\"channel\":\"\",\"argv\":[],\"cwd\":\"relative\"}", "{\"identifier\":\"a\\u0000\",\"channel\":\"\",\"argv\":[]}"] {
+            assert ask_instance(mut st, "electrobunClaimInstance", bad).contains("invalid_argument")
+        }
+        assert ask_instance(mut st, "electrobunClaimInstance", "{}") == "bad"
+        stop_instance(mut st, true)
+        assert ask_instance(mut st, "electrobunClaimInstance", CLAIM).contains("closed")
+    }
+    let s = a.into_inner()
+    assert s.elected.len() == 5
+    // Channels are separate names, and a name says nothing about the app.
+    assert s.elected[0].0 != s.elected[1].0
+    assert s.elected[0].0.len() == 64
+    assert s.elected[0].1 == encode_launch(Vec.filled(16, 1), ["one"], "/w")
+    assert s.elected[1].1 == encode_launch(Vec.filled(16, 2), [], "/fake")
+}
+
+priv fn ask_host(mut q: HostQueue, name: str, args: str) -> str needs { platform.Events } {
+    try { host_queue(mut q, name, std.json.Cursor.new(args))? ?? "nobody" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "page messages keep their order and wake once a burst" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Events(e) } {
+        let q = HostQueue {}
+        assert ask_host(mut q, "popNextQueuedHostMessage", "{}") == "null"
+        assert host_queue_event(mut q, "{\"type\":\"hostMessage\",\"webviewId\":7,\"message\":\"first\"}") is .Drop
+        assert ask_host(mut q, "setHostMessageWakeHandler", "{\"enabled\":true}") == "null"
+        enqueue_host_message(mut q, 8, "{\"a\":1}")
+        enqueue_host_message(mut q, 9, "third")
+        assert drained() == ["{\"type\":\"hostMessageWake\"}"]
+        assert ask_host(mut q, "popQueuedHostMessageBatch", "{\"maxCount\":0}") == "null"
+        assert ask_host(mut q, "popQueuedHostMessageBatch", "{\"maxCount\":2}") == "[{\"webviewId\":7,\"message\":\"first\"},{\"webviewId\":8,\"message\":\"{\\\"a\\\":1}\"}]"
+        enqueue_host_message(mut q, 1, "fourth")
+        assert drained().len() == 0
+        assert ask_host(mut q, "popNextQueuedHostMessage", "{}") == "{\"webviewId\":9,\"message\":\"third\"}"
+        assert ask_host(mut q, "popQueuedHostMessageBatch", "{}") == "[{\"webviewId\":1,\"message\":\"fourth\"}]"
+        enqueue_host_message(mut q, 1, "fifth")
+        assert drained().len() == 1
+        stop_host_wake(mut q)
+        assert ask_host(mut q, "setHostMessageWakeHandler", "{\"enabled\":true}").contains("closed")
+        assert ask_host(mut q, "popNextQueuedHostMessage", "{}").contains("fifth")
+    }
+    let _ = e.into_inner()
+}
+
+test "the wake for page messages goes from one named state to the next, and nowhere else" {
+    let off: HostWake = .Off
+    assert off.after(.Enable(true)) == .Armed
+    assert off.after(.Enable(true)).after(.Told) == .Told
+    assert off.after(.Enable(true)).after(.Told).after(.Emptied) == .Armed
+    for w in [HostWake.Armed, HostWake.Told] {
+        assert w.after(.Enable(true)) == w
+        assert w.after(.Enable(false)) == .Off
+    }
+    // Nothing was sent, so there is nothing to send again.
+    assert off.after(.Told) == .Off && off.after(.Emptied) == .Off && off.after(.Enable(false)) == .Off
+    assert HostWake.Armed.after(.Emptied) == .Armed
+    assert HostWake.Told.after(.Told) == .Told
+    for w in [HostWake.Off, HostWake.Armed, HostWake.Told, HostWake.Stopped] { assert w.after(.Stop) == .Stopped }
+    for t in [HostTurn.Enable(true), HostTurn.Enable(false), HostTurn.Told, HostTurn.Emptied] { assert HostWake.Stopped.after(t) == .Stopped }
+}
+
+test "a batch stops at 256 messages or 1 MB, but always moves" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Events(e) } {
+        let q = HostQueue {}
+        for i in 0..300 { enqueue_host_message(mut q, i.to_u32(), "m") }
+        let _ = ask_host(mut q, "popQueuedHostMessageBatch", "{\"maxCount\":1000}")
+        assert q.pending() == 44
+        assert ask_host(mut q, "popNextQueuedHostMessage", "{}") == "{\"webviewId\":256,\"message\":\"m\"}"
+        while ask_host(mut q, "popNextQueuedHostMessage", "{}") != "null" {}
+        enqueue_host_message(mut q, 1, "x".repeat(1048577))
+        enqueue_host_message(mut q, 2, "small")
+        assert ask_host(mut q, "popQueuedHostMessageBatch", "{}").len() > 1048577
+        assert q.pending() == 1
+        assert q.enqueued == 302
+    }
+    let _ = e.into_inner()
+}
+
+test "a URL that goes straight out needs no room in the queue" {
+    let e: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Events(e) } {
+        let q = Launches {}
+        assert ask_launch(mut q, "setURLOpenHandler", "{\"enabled\":true}") == "null"
+        // Second launches wait for a reader that the app never set, until the queue is full.
+        for _ in 0..128 { assert launch_second(mut q, [], "/") is .None }
+        assert launch_second(mut q, [], "/") == .Some(.WouldBlock)
+        assert launch_url(mut q, "app://a") is .None
+        assert drained() == ["{\"type\":\"openURL\",\"url\":\"app://a\"}"]
+        // With a reader the URL would wait too, and there is no room.
+        assert ask_launch(mut q, "electrobunSetLaunchWakeHandler", "{\"enabled\":true}") == "null"
+        assert drained() == ["{\"type\":\"launch\"}"]
+        assert launch_url(mut q, "app://b") == .Some(.WouldBlock)
+    }
+    let _ = e.into_inner()
+}
+
+priv fn turn_no(n: u64) -> Turn { match n { 0 => .Wake(true), 1 => .Wake(false), 2 => .Urls(true), 3 => .Urls(false), 4 => .Told, 5 => .Emptied, _ => .Close } }
+
+test "the reader of launches goes from one named state to the next, and nowhere else" {
+    // Each row: a state, and what follows it for every turn in the order of `turn_no`.
+    let rows: Vec<(Reader, Vec<Reader>)> = [
+        (.Nobody, [.Queue(false, false), .Nobody, .Urls, .Nobody, .Nobody, .Nobody, .Closed])
+        (.Urls, [.Queue(false, true), .Urls, .Urls, .Nobody, .Urls, .Urls, .Closed])
+        (.Queue(false, false), [.Queue(false, false), .Nobody, .Queue(false, true), .Queue(false, false), .Queue(true, false), .Queue(false, false), .Closed])
+        // Being told lasts until the queue was empty, whatever is set in between, and is forgotten with the reader.
+        (.Queue(true, true), [.Queue(true, true), .Urls, .Queue(true, true), .Queue(true, false), .Queue(true, true), .Queue(false, true), .Closed])
+        (.Closed, [.Closed, .Closed, .Closed, .Closed, .Closed, .Closed, .Closed])
+    ]
+    for row in rows { for n in 0u64..7 { assert row.0.after(turn_no(n)) == row.1[n] } }
+}
+
+test "the claim on the one instance goes from one named state to the next, and nowhere else" {
+    let free: Claim = .Free
+    assert free.after(.Won) == .Primary && Claim.Primary.after(.Release) == .Free
+    // Nothing is won twice, nothing is given back that is not owned, and quitting is the end.
+    assert Claim.Primary.after(.Won) == .Primary && free.after(.Release) == .Free
+    for c in [Claim.Free, Claim.Primary, Claim.Quitting] { assert c.after(.Quit) == .Quitting }
+    assert Claim.Quitting.after(.Won) == .Quitting && Claim.Quitting.after(.Release) == .Quitting
+}

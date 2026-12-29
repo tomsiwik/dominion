@@ -1,0 +1,34 @@
+namespace quickjs
+
+/// The bytes of properties and shapes after `src` ran out of memory, with a limit of 8 MB.
+priv fn held_after(src: str) -> u64 {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    cx.mem_limit = 8 << 20
+    provide { Host.Null } {
+        let r = try js_eval(mut cx, src, "<test>", EVAL_TYPE_GLOBAL)
+        assert r.is_err()
+        let e = cx.take_exc()
+        assert js_error_text(mut cx, e).starts_with("InternalError: out of memory")
+    }
+    let n = cx.slots.len() * 8
+    for i in 1..cx.shapes.len() { n += cx.shapes[i].props.len() * 12 + cx.shapes[i].table.len() * 4 }
+    n
+}
+test "an object stops growing at the memory limit" {
+    assert held_after("var o = {}; for (var i = 0; ; i++) o[i * 7] = i") < 16 << 20
+    assert held_after("Array.prototype.fill.call({length: 1e15}, 1)") < 16 << 20
+    assert held_after("var a = []; for (var i = 0; ; i++) { var o = {}; o['k' + i] = 1; a.push(o) }") < 16 << 20
+}
+test "bytecode of finished scripts is dropped" {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    provide { Host.Null } {
+        for _ in 0..300 {
+            assert (try js_eval(mut cx, "(function () { return [1, 2, 3].map(x => x + 1).join() })()", "<test>", EVAL_TYPE_GLOBAL)).is_ok()
+            cx.release(0)
+            js_run_gc(mut cx)
+        }
+    }
+    assert cx.code.len() < 2000
+}

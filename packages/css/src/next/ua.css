@@ -1,0 +1,98 @@
+/* Browser defaults, after the HTML standard's rendering section and Chromium's html.css. After a change run: node scripts/ua.ts */
+html { color: canvastext }
+address, blockquote, center, dialog, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp,
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, dir, dd, dl, dt, menu, ol, ul, details, summary, optgroup, option, fieldset, html, body { display: block }
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title, [hidden]:not([hidden=until-found i]) { display: none }
+input[type=hidden i] { display: none !important }
+body { margin: 8px }
+p, dl, listing, plaintext, pre, xmp, ul, ol, menu, dir { margin-block: 1em }
+blockquote, figure { margin: 1em 40px }
+dd { margin-inline-start: 40px }
+h1 { font-size: 2em; margin-block: .67em; font-weight: bold }
+h2 { font-size: 1.5em; margin-block: .83em; font-weight: bold }
+h3 { font-size: 1.17em; margin-block: 1em; font-weight: bold }
+h4 { margin-block: 1.33em; font-weight: bold }
+h5 { font-size: .83em; margin-block: 1.67em; font-weight: bold }
+h6 { font-size: .67em; margin-block: 2.33em; font-weight: bold }
+strong, b { font-weight: bolder }
+i, cite, em, var, dfn, address { font-style: italic }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+abbr[title], acronym[title] { text-decoration: underline dotted }
+tt, code, kbd, samp, pre, xmp, listing, plaintext { font-family: monospace }
+pre, xmp, listing, plaintext { white-space: pre }
+big { font-size: larger }
+small, sub, sup { font-size: smaller }
+sub { vertical-align: sub }
+sup { vertical-align: super }
+mark { background: mark; color: marktext }
+q::before { content: open-quote }
+q::after { content: close-quote }
+nobr { white-space: nowrap }
+center { text-align: -webkit-center }
+ul, menu, dir { list-style-type: disc; padding-inline-start: 40px }
+ol { list-style-type: decimal; padding-inline-start: 40px }
+li { display: list-item; text-align: match-parent }
+:is(ul, ol, menu, dir) ul, :is(ul, ol, menu, dir) menu { list-style-type: circle }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) :is(ul, menu) { list-style-type: square }
+:is(ul, ol, menu, dir, dl) :is(ul, ol, menu, dir, dl) { margin-block: 0 }
+ol[type="1"], li[type="1"] { list-style-type: decimal }
+ol[type=a s], li[type=a s] { list-style-type: lower-alpha }
+ol[type=A s], li[type=A s] { list-style-type: upper-alpha }
+ol[type=i s], li[type=i s] { list-style-type: lower-roman }
+ol[type=I s], li[type=I s] { list-style-type: upper-roman }
+::marker { font-variant-numeric: tabular-nums; text-transform: none; white-space: pre }
+a:any-link, area:any-link { color: linktext; text-decoration: underline; cursor: pointer }
+:focus-visible { outline: auto 1px accentcolor }
+hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden }
+table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box; text-indent: 0 }
+caption { display: table-caption; text-align: -webkit-center }
+colgroup { display: table-column-group }
+col { display: table-column }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px }
+th { font-weight: bold; text-align: -internal-center }
+fieldset { margin-inline: 2px; border: 2px groove threedface; padding: .35em .75em .625em; min-inline-size: min-content }
+legend { padding-inline: 2px }
+summary { display: list-item; list-style: disclosure-closed inside }
+details[open] > summary { list-style-type: disclosure-open }
+details:not([open]) > :not(summary) { display: none }
+dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; color: canvastext; background: canvas }
+dialog:not([open]) { display: none }
+dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
+dialog::backdrop { background: #0000001a }
+[popover]:not(:popover-open) { display: none }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em; overflow: auto; color: canvastext; background: canvas }
+img, video, canvas, audio, iframe, embed, object { display: inline }
+svg:not(:root), iframe, embed, object, video { overflow: clip }
+iframe { border: 2px inset }
+input, textarea, select, button { display: inline-block; margin: 0; font: 13.3333px Arial; color: fieldtext; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start }
+input { padding: 1px 2px; border: 2px inset light-dark(#767676, #858585); background: field; cursor: text }
+textarea { padding: 2px; border: 1px solid light-dark(#767676, #858585); background: field; font-family: monospace; white-space: pre-wrap; overflow-wrap: break-word; resize: both; overflow: auto; cursor: text }
+input::placeholder, textarea::placeholder { color: #757575; white-space: pre; overflow: hidden }
+textarea::placeholder { white-space: pre-wrap }
+select { border: 1px solid light-dark(#767676, #858585); border-radius: 0; background: field; box-sizing: border-box; white-space: pre; cursor: default; align-items: center }
+button, input:is([type=button i], [type=submit i], [type=reset i]) { padding: 1px 6px; border: 2px outset buttonborder; background: buttonface; color: buttontext; text-align: center; box-sizing: border-box; cursor: default; align-items: flex-start }
+input:is([type=checkbox i], [type=radio i]) { margin: 3px 3px 3px 4px; padding: 0; border: 0; box-sizing: border-box; cursor: default; background: transparent; width: 13px; height: 13px }
+input[type=radio i] { margin: 3px 3px 0 5px }
+input[type=range i] { margin: 2px; padding: 0; border: 0; background: transparent; cursor: default; width: 129px; height: 16px; color: #9d968e }
+input[type=color i] { width: 50px; height: 27px; padding: 1px 2px; border: 1px solid buttonborder; background: buttonface; box-sizing: border-box; cursor: default }
+input[type=file i] { padding: 0; border: 0; background: transparent; cursor: default; text-align: start }
+input[type=search i] { box-sizing: border-box }
+input[type=image i] { padding: 0; border: 0; background: transparent; cursor: pointer }
+::file-selector-button { font: 13.3333px Arial; padding: 1px 6px; border: 2px outset buttonborder; background: buttonface; color: buttontext }
+input:disabled, textarea:disabled, select:disabled { color: light-dark(#545454, #aaa); background-color: light-dark(#efefef4d, #3b3b3b4d); border-color: light-dark(#7676764d, #c3c3c34d); cursor: default }
+button:disabled, input:is([type=button i], [type=submit i], [type=reset i]):disabled { color: light-dark(#1010104d, #ffffff4d); background-color: light-dark(#efefef4d, #1301014d); border-color: light-dark(#7676764d, #c3c3c34d) }
+option:disabled { color: graytext }
+label { cursor: default }
+output { display: inline; unicode-bidi: isolate }
+progress { display: inline-block; box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; appearance: auto }
+meter { display: inline-block; box-sizing: border-box; width: 5em; height: 1em; vertical-align: -.2em }
+[contenteditable]:not([contenteditable=false i]) { overflow-wrap: break-word; white-space: pre-wrap }
+ruby { display: inline }
+rt { font-size: 50%; text-align: start }
+[dir=rtl i] { direction: rtl }
+[dir=ltr i] { direction: ltr }

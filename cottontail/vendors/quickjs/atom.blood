@@ -1,0 +1,212 @@
+namespace quickjs
+
+/// Set on atoms that are array indexes.
+pub const ATOM_INT: u32 = 0x8000_0000
+pub const ATOM_MAX_INT: u32 = 0x7fff_ffff
+
+@inline(always)
+pub fn atom_is_int(a: u32) -> bool { (a & ATOM_INT) != 0 }
+@inline(always)
+pub fn atom_to_u32(a: u32) -> u32 { a & ATOM_MAX_INT }
+@inline(always)
+pub fn atom_from_u32(i: u32) -> u32 { i | ATOM_INT }
+
+fn atoms_init(mut cx: Rt) {
+    cx.atom_hash = Vec.filled<u32>(512, 0)
+    cx.atoms.push(Atom {})
+    let i: u32 = 1
+    for s in ATOM_INIT {
+        let kind = if i >= A_Symbol_toPrimitive { ATOM_SYMBOL } else if i == A_Private_brand { ATOM_PRIVATE } else { ATOM_STRING }
+        let v = cx.str_of(std.bytes.of_str(s), false)
+        let _ = atom_add(mut cx, v, kind)
+        i += 1
+    }
+}
+
+fn atom_add(mut cx: Rt, v: Val, kind: u8) -> u32 {
+    let hash: u32 = 0
+    if v.is_str() { hash = str_hash(mut cx, v) }
+    if kind == ATOM_GLOBAL_SYMBOL { hash = hash ^ 0x5bd1_e995 }
+    let a = Atom { str: if v.is_str() { v.payload() } else { 0 }, hash, kind }
+    cx.alloc += 20
+    let at: u32 = 0
+    if cx.atoms_free.try_pop() is .Some(i) { at = i } else {
+        cx.atoms.push(Atom {})
+        at = (cx.atoms.len() - 1).to_u32()
+    }
+    if kind <= ATOM_GLOBAL_SYMBOL {
+        if cx.atoms.len() > cx.atom_hash.len() * 2 { atoms_rehash(mut cx) }
+        let b = hash.to_u64() & (cx.atom_hash.len() - 1)
+        a.next = cx.atom_hash[b]
+        cx.atom_hash[b] = at
+        if kind == ATOM_STRING { cx.strs[v.payload()].atom = at }
+    }
+    cx.atoms[at] = a
+    at
+}
+
+pub fn atoms_rehash(mut cx: Rt) {
+    let n = cx.atom_hash.len()
+    while n < cx.atoms.len() { n = n * 2 }
+    cx.atom_hash = Vec.filled<u32>(n, 0)
+    for i in 1..cx.atoms.len() {
+        if cx.atoms[i].kind == ATOM_STRING || cx.atoms[i].kind == ATOM_GLOBAL_SYMBOL {
+            let b = cx.atoms[i].hash.to_u64() & (n - 1)
+            cx.atoms[i].next = cx.atom_hash[b]
+            cx.atom_hash[b] = i.to_u32()
+        }
+    }
+}
+
+fn str_hash(mut cx: Rt, v: Val) -> u32 {
+    let h = v.payload()
+    if cx.strs[h].hash == 0 {
+        let _ = cx.flat(v)
+        let x = sv_hash(cx.sv(v), 1)
+        cx.strs[h].hash = if x == 0 { 1 } else { x }
+    }
+    cx.strs[h].hash
+}
+
+/// The array index a string spells ("0", "17", up to 2^31-1), if it does.
+pub fn sv_index(s: SV) -> Option<u32> {
+    let n = s.len()
+    if n == 0 || n > 10 { return .None }
+    let c = s.at(0)
+    if c < 48 || c > 57 || (c == 48 && n > 1) { return .None }
+    let r: u64 = 0
+    for i in 0..n {
+        let d = s.at(i)
+        if d < 48 || d > 57 { return .None }
+        r = r * 10 + (d - 48).to_u64()
+    }
+    if r > ATOM_MAX_INT.to_u64() { return .None }
+    .Some(r.to_u32())
+}
+
+fn atom_lookup(mut cx: Rt, v: Val, hash: u32, kind: u8) -> u32 {
+    let i = cx.atom_hash[hash.to_u64() & (cx.atom_hash.len() - 1)]
+    while i != 0 {
+        let a = cx.atoms[i]
+        if a.hash == hash && a.kind == kind && sv_eq(cx.sv(mk_str(a.str)), cx.sv(v)) { return i }
+        i = a.next
+    }
+    0
+}
+
+/// The atom of a string value (JS_NewAtomStr).
+pub fn Rt.atom_of(mut cx: Rt, v: Val) -> u32 {
+    let h = v.payload()
+    let known = cx.strs[h].atom
+    if known != 0 { return cx.keep_atom(known) }
+    let _ = cx.flat(v)
+    if sv_index(cx.sv(v)) is .Some(i) { return atom_from_u32(i) }
+    let hash = str_hash(mut cx, v)
+    let a = atom_lookup(mut cx, v, hash, ATOM_STRING)
+    if a == 0 {
+        a = atom_add(mut cx, v, ATOM_STRING)
+    } else {
+        cx.strs[h].atom = a
+    }
+    cx.keep_atom(a)
+}
+/// The atom of Blood text (JS_NewAtom).
+pub fn Rt.atom(mut cx: Rt, s: str) -> u32 {
+    let v = cx.str(s)
+    cx.atom_of(v)
+}
+/// The atom of an array index; indexes past 2^31-1 become string atoms.
+pub fn Rt.atom_u32(mut cx: Rt, i: u32) -> u32 {
+    if i <= ATOM_MAX_INT { return atom_from_u32(i) }
+    cx.atom("$i")
+}
+pub fn Rt.atom_i64(mut cx: Rt, i: i64) -> u32 {
+    if i >= 0 && i <= ATOM_MAX_INT.to_i64() { return atom_from_u32(i.to_u32()) }
+    cx.atom("$i")
+}
+/// A new symbol or private name; `desc` is a string value or undefined.
+pub fn Rt.new_symbol(mut cx: Rt, desc: Val, kind: u8) -> u32 {
+    let _ = cx.flat(desc)
+    if kind == ATOM_GLOBAL_SYMBOL {
+        let hash = str_hash(mut cx, desc) ^ 0x5bd1_e995
+        let a = atom_lookup(mut cx, desc, hash, kind)
+        if a != 0 { return cx.keep_atom(a) }
+    }
+    let a = atom_add(mut cx, desc, kind)
+    cx.keep_atom(a)
+}
+
+pub fn Rt.atom_kind(cx: Rt, a: u32) -> u8 { if atom_is_int(a) { ATOM_STRING } else { cx.atoms[a].kind } }
+pub fn Rt.atom_is_symbol(cx: Rt, a: u32) -> bool { !atom_is_int(a) && cx.atoms[a].kind != ATOM_STRING }
+
+/// The atom as a JavaScript value: a string or a symbol (JS_AtomToValue).
+pub fn Rt.atom_value(mut cx: Rt, a: u32) -> Val {
+    if atom_is_int(a) { return js_int_to_str(mut cx, atom_to_u32(a).to_i32()) }
+    if cx.atoms[a].kind == ATOM_STRING { return mk_str(cx.atoms[a].str) }
+    mk_symbol(a)
+}
+/// The atom's text as a string value; a symbol's description (JS_AtomToString).
+pub fn Rt.atom_str(mut cx: Rt, a: u32) -> Val {
+    if atom_is_int(a) { return js_int_to_str(mut cx, atom_to_u32(a).to_i32()) }
+    if cx.atoms[a].str == 0 { return cx.empty() }
+    mk_str(cx.atoms[a].str)
+}
+/// The atom as Blood text, for messages.
+pub fn Rt.atom_text(mut cx: Rt, a: u32) -> str {
+    let v = cx.atom_str(a)
+    cx.text(v)
+}
+
+/// The value of an atom that is an array index, 0 to 2^32-2 (JS_AtomIsArrayIndex).
+pub fn js_atom_is_array_index(cx: Rt, a: u32) -> Option<u32> {
+    if atom_is_int(a) { return .Some(atom_to_u32(a)) }
+    if cx.atoms[a].kind != ATOM_STRING { return .None }
+    let s = cx.sv(mk_str(cx.atoms[a].str))
+    let n = s.len()
+    if n != 10 { return .None }
+    let r: u64 = 0
+    for i in 0..n {
+        let d = s.at(i)
+        if d < 48 || d > 57 || (i == 0 && d == 48) { return .None }
+        r = r * 10 + (d - 48).to_u64()
+    }
+    if r >= 0xffff_ffff { return .None }
+    .Some(r.to_u32())
+}
+/// The number an atom spells when it is a canonical numeric index string, else undefined.
+pub fn js_atom_is_numeric_index1(mut cx: Rt, a: u32) -> Val {
+    if atom_is_int(a) { return mk_int(atom_to_u32(a).to_i32()) }
+    if cx.atoms[a].kind != ATOM_STRING { return UNDEFINED }
+    if a == A_minus_zero { return mk_f64(-0.0) }
+    if a == A_Infinity { return mk_f64(1.0 / 0.0) }
+    if a == A_minus_Infinity { return mk_f64(-1.0 / 0.0) }
+    if a == A_NaN { return mk_f64(0.0 / 0.0) }
+    let v = mk_str(cx.atoms[a].str)
+    let s = cx.sv(v)
+    if s.len() == 0 { return UNDEFINED }
+    let c = s.at(0)
+    if (c < 48 || c > 57) && c != 45 { return UNDEFINED }
+    let num = js_string_to_number(mut cx, v) ?? UNDEFINED
+    let t = js_dtoa2(mut cx, num.num(), 10, 0, JS_DTOA_FORMAT_FREE)
+    if js_string_eq(mut cx, v, t) { num } else { UNDEFINED }
+}
+pub fn js_atom_is_numeric_index(mut cx: Rt, a: u32) -> bool { !js_atom_is_numeric_index1(mut cx, a).is_undef() }
+/// `a` is a symbol with a description.
+pub fn js_atom_symbol_has_description(cx: Rt, a: u32) -> bool {
+    !atom_is_int(a) && (cx.atoms[a].kind == ATOM_SYMBOL || cx.atoms[a].kind == ATOM_GLOBAL_SYMBOL) && cx.atoms[a].str != 0
+}
+/// The string atom of `name` followed by `s`.
+pub fn js_atom_concat_str(mut cx: Rt, name: u32, s: str) -> u32 {
+    let b = StrBuf {}
+    let n = cx.atom_str(name)
+    b.put_str(mut cx, n)
+    b.put(s)
+    let v = b.end(mut cx)
+    cx.atom_of(v)
+}
+pub fn js_atom_concat_num(mut cx: Rt, name: u32, n: u32) -> u32 { js_atom_concat_str(mut cx, name, "$n") }
+/// A symbol value whose description is the text of string atom `descr`.
+pub fn js_new_symbol_from_atom(mut cx: Rt, descr: u32, kind: u8) -> Val {
+    let v = cx.atom_str(descr)
+    mk_symbol(cx.new_symbol(v, kind))
+}

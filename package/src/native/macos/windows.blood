@@ -1,0 +1,178 @@
+/// platform.Windows with AppKit, after Electrobun's nativeWrapper.mm (MIT). Main thread only.
+namespace platform_mac
+
+priv const NO_LIMIT: f64 = 3.4028234663852886e38
+
+/// AppKit keeps to the limits when the user drags an edge, but not in setFrame:.
+priv fn constrained(w: Id, r: objc.CgRect) -> objc.CgRect needs { WindowSys } {
+    let (lo, hi) = (WindowSys.min_size(w), WindowSys.max_size(w))
+    let c = WindowSys.content_rect(w, r)
+    let width = std.f64.min(std.f64.max(c.size.width, lo.width), hi.width)
+    let height = std.f64.min(std.f64.max(c.size.height, lo.height), hi.height)
+    if width == c.size.width && height == c.size.height { return r }
+    let f = WindowSys.frame_rect(w, objc.CgRect.new(c.origin.x, c.origin.y, width, height))
+    objc.CgRect.new(r.origin.x, r.origin.y + r.size.height - f.size.height, f.size.width, f.size.height)
+}
+
+priv fn with_window(id: u32) -> Option<Id> needs { Rt } { if id == 0 { .None } else { window_of(id) } }
+
+pub layer Windows: platform.Windows needs { Rt, WindowSys } {
+    fn create(id: u32, spec: platform.WindowSpec) -> bool {
+        // Windows need the application object.
+        let _ = WindowSys.shared(WindowSys.app_class())
+        let r = objc.CgRect.new(spec.rect.x, primary_height() - spec.rect.y - spec.rect.height, spec.rect.width, spec.rect.height)
+        // Not deferred: a deferred window has no window number until it is first shown, and getMediaSourceId needs one.
+        let Option.Some(w) = WindowSys.init_window(WindowSys.alloc(window_subclass()), r, spec.style.to_u64(), 2, false) else { return false }
+        WindowSys.set_released_when_closed(w, false)
+        let state = Rt.new_of(WindowSys.dictionary_class())
+        WindowSys.attach(w, Rt.sel(c"dm_window_state"), .Some(state), 1)
+        Rt.release(state)
+        remember_number(w, "id", id.to_f64())
+        remember_number(w, "ask", if spec.ask_before_close { 1.0 } else { 0.0 })
+        WindowSys.set_top_left(w, objc.CgPoint.new(spec.rect.x, primary_height() - spec.rect.y))
+        // Also for windows without a title bar.
+        WindowSys.set_behavior(w, WindowSys.behavior(w) | 128)
+        new_content(w)
+        WindowSys.accept_moves(w, true)
+        if spec.title_bar_style == "hiddenInset" {
+            WindowSys.set_clear_title_bar(w, true)
+            WindowSys.set_title_visibility(w, 1)
+            remember_number(w, "offset_x", spec.button_offset.x)
+            remember_number(w, "offset_y", spec.button_offset.y)
+        }
+        if spec.title_bar_style == "hidden" { hide_buttons(w, true); remember_number(w, "bare", 1.0) }
+        if spec.transparent {
+            WindowSys.set_background(w, WindowSys.clear_color(WindowSys.color_class()))
+            WindowSys.set_opaque(w, false)
+            WindowSys.set_shadow(w, false)
+        }
+        // Last, so that none of the above is reported.
+        WindowSys.set_delegate(w, window_delegate())
+        set_window(id, .Some(w))
+        Rt.release(w)
+        true
+    }
+    fn exists(id: u32) -> bool { with_window(id) is .Some(_) }
+    fn close(id: u32) { if with_window(id) is .Some(w) { WindowSys.close(w) } }
+    fn request_close(id: u32) { if with_window(id) is .Some(w) { WindowSys.perform_close(w, .None) } }
+    fn show(id: u32, activate: bool) {
+        let Option.Some(w) = with_window(id) else { return }
+        if activate {
+            WindowSys.make_key_and_front(w, .None)
+            WindowSys.activate_app(WindowSys.shared(WindowSys.app_class()), true)
+        } else { WindowSys.order_front_regardless(w) }
+        attach_shown(w)
+        WindowSys.later(window_delegate(), Rt.sel(c"dmPlaceButtons:"), .Some(w), 0.0)
+    }
+    fn hide(id: u32) { if with_window(id) is .Some(w) { suspend_child(w); WindowSys.order_out(w, .None) } }
+    fn activate(id: u32) {
+        let Option.Some(w) = with_window(id) else { return }
+        if !WindowSys.visible(w) { return }
+        WindowSys.make_key_and_front(w, .None)
+        WindowSys.activate_app(WindowSys.shared(WindowSys.app_class()), true)
+    }
+    fn set_title(id: u32, title: str) { if with_window(id) is .Some(w) { WindowSys.set_title(w, nsstring(title)) } }
+    fn set_flag(id: u32, f: platform.WindowFlag, on: bool) {
+        let Option.Some(w) = with_window(id) else { return }
+        match f {
+            // Restoring a window that isn't in the Dock would take the focus later.
+            .Minimized => { if on { WindowSys.minimize(w, .None) } else if WindowSys.minimized(w) { WindowSys.restore(w, .None) } }
+            .Maximized => { if WindowSys.zoomed(w) != on { WindowSys.zoom(w, .None) } }
+            .FullScreen => request_full_screen(w, on)
+            .AlwaysOnTop => WindowSys.set_level(w, if on { 3 } else { 0 })
+            .AllWorkspaces => { let b = WindowSys.behavior(w); WindowSys.set_behavior(w, if on { b | 1 } else { b & ~1u64 }) }
+            .Visible => {}
+        }
+    }
+    fn flag(id: u32, f: platform.WindowFlag) -> bool {
+        let Option.Some(w) = with_window(id) else { return false }
+        match f {
+            .Minimized => WindowSys.minimized(w)
+            .Maximized => WindowSys.zoomed(w)
+            .FullScreen => WindowSys.style(w) & 16384 != 0
+            .AlwaysOnTop => WindowSys.level(w) >= 3
+            .AllWorkspaces => WindowSys.behavior(w) & 1 != 0
+            .Visible => WindowSys.visible(w)
+        }
+    }
+    fn frame(id: u32) -> platform.Rect {
+        let Option.Some(w) = with_window(id) else { return platform.Rect {} }
+        let r = flipped(WindowSys.frame(w))
+        platform.Rect { x: r.origin.x, y: r.origin.y, width: r.size.width, height: r.size.height }
+    }
+    fn set_frame(id: u32, r: platform.Rect) {
+        let Option.Some(w) = with_window(id) else { return }
+        WindowSys.set_frame(w, constrained(w, flipped(objc.CgRect.new(r.x, r.y, r.width, r.height))), true, false)
+    }
+    fn content(id: u32) -> platform.Point {
+        let Option.Some(w) = with_window(id) else { return platform.Point {} }
+        let Option.Some(v) = WindowSys.content(w) else { return platform.Point {} }
+        let s = WindowSys.bounds(v).size
+        platform.Point { x: s.width, y: s.height }
+    }
+    /// On the primary display, without the menu bar and the Dock.
+    fn center(id: u32) {
+        let Option.Some(w) = with_window(id) else { return }
+        let all = WindowSys.screens(WindowSys.screen_class())
+        if Rt.array_count(all) == 0 { return }
+        let area = WindowSys.visible_frame(Rt.array_at(all, 0))
+        let s = WindowSys.frame(w).size
+        WindowSys.set_origin(w, objc.CgPoint.new(area.origin.x + (area.size.width - s.width) / 2.0, area.origin.y + (area.size.height - s.height) / 2.0))
+    }
+    fn buttons(id: u32) -> platform.Point {
+        let Option.Some(w) = with_window(id) else { return platform.Point {} }
+        let p = buttons_at(w)
+        platform.Point { x: p.x, y: p.y }
+    }
+    fn set_buttons(id: u32, p: platform.Point) { if with_window(id) is .Some(w) { set_buttons(w, p.x, p.y) } }
+    fn set_limits(id: u32, min: platform.Point, max: platform.Point) {
+        let Option.Some(w) = with_window(id) else { return }
+        // The old minimum may be above the new maximum.
+        WindowSys.set_min_size(w, objc.CgSize.zero())
+        WindowSys.set_max_size(w, objc.CgSize.new(if max.x > 0.0 { max.x } else { NO_LIMIT }, if max.y > 0.0 { max.y } else { NO_LIMIT }))
+        WindowSys.set_min_size(w, objc.CgSize.new(min.x, min.y))
+        if WindowSys.style(w) & 16384 != 0 { return }
+        let now = WindowSys.frame(w)
+        let r = constrained(w, now)
+        if r != now { WindowSys.set_frame(w, r, true, false) }
+    }
+    fn set_resizable(id: u32, on: bool) -> platform.Outcome {
+        let Option.Some(w) = with_window(id) else { return .Refused }
+        if changing_full_screen(w) { return .Busy }
+        let style = WindowSys.style(w)
+        if (style & 8 != 0) == on { return .Ok }
+        if style & 16384 != 0 { return .Busy }
+        // Changing the style shows hidden buttons, moves them, and can lose the focus.
+        let focus = WindowSys.responder(w)
+        let hidden: Vec<bool> = []
+        for i in 0..3 { hidden.push(match WindowSys.button(w, i) { .Some(b) => WindowSys.hidden(b), .None => false }) }
+        WindowSys.set_style(w, style ^ 8)
+        for i in 0..3 { if WindowSys.button(w, i) is .Some(b) { WindowSys.set_hidden(b, hidden[i]) } }
+        if focus is .Some(f) {
+            let kept = match WindowSys.responder(w) { .Some(now) => WindowSys.same(now, f), .None => false }
+            if !kept { let _ = WindowSys.set_responder(w, focus) }
+        }
+        place_buttons(w)
+        .Ok
+    }
+    fn set_parent(id: u32, parent: u32, modal: bool) -> platform.Outcome {
+        let Option.Some(w) = with_window(id) else { return .Refused }
+        if parent != 0 && with_window(parent) is .None { return .Refused }
+        set_owner(w, with_window(parent), modal)
+    }
+    fn begin_move(id: u32, press: Option<(f64, u32)>) { if with_window(id) is .Some(w) { begin_drag(w, press) } }
+}
+
+/// Puts a webview or another native view in a window, in points from the top left of its content.
+/// False when the window is gone. The window keeps the view.
+pub fn add_view(win: u32, view: Id, x: f64, y: f64, w: f64, h: f64) -> bool needs { Rt, WindowSys } {
+    let Option.Some(window) = with_window(win) else { return false }
+    let Option.Some(content) = WindowSys.content(window) else { return false }
+    set_view_frame(view, x, y, w, h)
+    WindowSys.add_subview(content, view)
+    true
+}
+
+pub fn set_view_frame(view: Id, x: f64, y: f64, w: f64, h: f64) needs { WindowSys } { WindowSys.set_view_frame(view, objc.CgRect.new(x, y, w, h)) }
+
+pub fn remove_view(view: Id) needs { WindowSys } { WindowSys.remove_view(view) }

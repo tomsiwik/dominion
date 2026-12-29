@@ -1,0 +1,617 @@
+/// The node tree of one window. `Page.apply` changes it, layout.blood gives every node its box, paint.blood shows it.
+namespace ui_view
+
+pub struct Bad { pub at: u64, pub why: str }
+
+@derive(Copy, Eq)
+enum Kind { Missing, View, Text, Input, Area, Image, Svg, Canvas }
+
+/// A child of a block container: a block, or a range of `items` that forms lines.
+@derive(Copy)
+struct Flow { block: u32, from: u32, to: u32 }
+
+@derive(Copy, Eq)
+enum ItemKind { Word, Space, Newline, Open, Close, Atom, Out, Float }
+
+/// A piece of inline content. a and b are its bytes in the container's `txt`.
+@derive(Copy)
+struct Item { k: ItemKind, node: u32, a: u32 = 0u32, b: u32 = 0u32, w: f64 = 0.0, breaks: bool = false }
+
+/// What a line holds: a piece of a text (`text`), or one line's part of an inline element.
+/// x and y are the top left of the text's or element's box, relative to the container's border box.
+@derive(Copy)
+struct Frag { text: bool, node: u32, x: f64, y: f64, w: f64, h: f64, base: f64, a: u32 = 0u32, b: u32 = 0u32, first: bool = false, last: bool = false, dots: bool = false }
+
+/// Margins that touch collapse to the largest positive plus the smallest negative one.
+@derive(Copy)
+struct Margin { pos: f64 = 0.0, neg: f64 = 0.0 }
+fn Margin.value(m: Margin) -> f64 { m.pos + m.neg }
+fn Margin.of(x: f64) -> Margin { if x >= 0.0 { Margin { pos: x } } else { Margin { neg: x } } }
+fn Margin.with(m: Margin, o: Margin) -> Margin { Margin { pos: std.f64.max(m.pos, o.pos), neg: std.f64.min(m.neg, o.neg) } }
+
+@derive(Copy)
+struct Quad { a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0 }
+
+/// What an `f` op carries. opacity is -1 when it is left out.
+struct Fast { tf: Vec<Tf> = Vec.new(), opacity: f64 = -1.0, bg: u32 = 0u32, has_bg: bool = false }
+
+/// A place in a text: the text's id, and bytes from its start as it is shown, with white space collapsed.
+@derive(Copy, Eq)
+struct Spot { node: u64 = 0, at: u32 = 0u32 }
+@derive(Copy)
+struct Span { a: u32 = 0u32, b: u32 = 0u32 }
+@derive(Copy)
+struct Pick { a: Spot = Spot {}, b: Spot = Spot {} }
+
+/// Where an image's picture is: none was asked for, it is being read, it is there, or it can't be had.
+@derive(Copy) pub enum Load { None, Asked, There, Failed }
+
+/// What happens to it: the image gets a source or loses it, and the answer about the source it has now.
+@derive(Copy) pub enum Loaded { Wanted, Cleared, Came, Missed }
+
+/// Every way from one state to the next. A pair that is not here changes nothing: an answer counts once, and only when one is awaited.
+pub fn Load.after(l: Load, e: Loaded) -> Load {
+    match (l, e) {
+        (_, .Wanted) => .Asked,
+        (_, .Cleared) => .None,
+        (.Asked, .Came) => .There,
+        (.Asked, .Missed) => .Failed,
+        (same, _) => same,
+    }
+}
+
+struct Node {
+    id: u64 = 0
+    kind: Kind = .Missing
+    style: u32 = 0u32
+    ev: u8 = 0u8
+    disabled: bool = false
+    password: bool = false
+    read_only: bool = false
+    /// Longest text, -1 for any.
+    most: f64 = -1.0
+    /// The letters and lines a text area shows when CSS sets no size.
+    cols: f64 = 20.0
+    rows: f64 = 2.0
+    /// tabIndex, -1 without one.
+    tab: i64 = -1i64
+    faint: u32 = 0u32
+    text: Vec<u8> = Vec.new()
+    placeholder: Vec<u8> = Vec.new()
+    label: str = ""
+    role: str = ""
+    /// ARIA states, as the JSON object they came in.
+    aria: str = ""
+    src: str = ""
+    /// Where the picture of `src` is.
+    load: Load = .None
+    canvas: u32 = 0u32
+    nat_w: f64 = 0.0
+    nat_h: f64 = 0.0
+    /// An svg's drawing program and its bytes, its box and preserveAspectRatio.
+    prog: Vec<f64> = Vec.new()
+    prog_text: Vec<u8> = Vec.new()
+    box: Quad = Quad {}
+    aspect: str = ""
+    /// The style is this node's alone.
+    own: bool = false
+    /// Holds tf, opacity and bg from an `f` op, which replace the style's.
+    fast: Option<Fast> = .None
+    /// Animations the compositor is running by name, those it has yet to start with their JSON, and those to stop.
+    runs: Vec<str> = Vec.new()
+    starts: Vec<(str, str)> = Vec.new()
+    halts: Vec<str> = Vec.new()
+    /// Columns and rows that a table cell spans. A column repeats over `cs`.
+    cs: u64 = 1
+    rs: u64 = 1
+    kids: Vec<u32> = Vec.new()
+    /// Slot + 1, 0 for none.
+    parent: u32 = 0u32
+
+    // Layout, from here on. Something in this subtree changed since the last one.
+    dirty: bool = true
+    /// It or one of its children changed, or it was never laid out. Otherwise only something deeper did.
+    whole: bool = true
+    /// In `hot`.
+    hot: bool = false
+    /// The last block layout of its children by number, and the one that made it an ordinary block of its parent. 0 for none.
+    seats: u64 = 0
+    seat: u64 = 0
+    /// The node whose border box x and y are relative to.
+    holder: u32 = 0u32
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+    /// What w, h, cw and ch the last layout was asked for.
+    ask: Quad = Quad { a: -1.0 }
+    top: Margin = Margin {}
+    bottom: Margin = Margin {}
+    /// The margins above and below touch, because nothing is in between.
+    through: bool = false
+    /// First and last baseline from the top of the border box. NaN when there is none.
+    base: f64 = std.f64.NAN
+    base_last: f64 = std.f64.NAN
+    /// Smallest and largest content width as a border box. -1 when unknown.
+    min: f64 = -1.0
+    max: f64 = -1.0
+    /// Where an absolute box would be if it weren't absolute.
+    still_x: f64 = 0.0
+    still_y: f64 = 0.0
+    ready: bool = false
+    /// Borders that a table decides: top, right, bottom, left. a is -1 for a box with its own; then b is a cell's column, a node or a number
+    /// past all nodes, and c is 1 when there is space between cells.
+    rim: Quad = Quad { a: -1.0 }
+    /// A cell of a table.
+    in_table: bool = false
+    /// A row, column or group whose background shows only behind cells.
+    spaced: bool = false
+    /// A cell's width, and its content's height and baseline at that width, and how far vertical-align moves the content down.
+    cell: Quad = Quad { a: -1.0 }
+    /// How high a text area's text is.
+    tall: f64 = 0.0
+    /// The floats around it that the last layout knew, and the ones in it that reach what follows, relative to its border box.
+    near: u64 = 0
+    drops: Vec<Float> = Vec.new()
+    /// `items` holds words cut for one width.
+    cut: bool = false
+    /// Inline, but holds a block, so it is laid out as one.
+    blocky: bool = false
+    flow: Vec<Flow> = Vec.new()
+    txt: Vec<u8> = Vec.new()
+    items: Vec<Item> = Vec.new()
+    frags: Vec<Frag> = Vec.new()
+    /// The selected bytes of `txt`.
+    sel: Span = Span {}
+    /// Grows when the lines change.
+    ink: u32 = 0u32
+    /// Classic scroll bars at the bottom and on the right, and when it scrolled last, in seconds.
+    bar_x: bool = false
+    bar_y: bool = false
+    flash: f64 = -1.0
+    scroll_x: f64 = 0.0
+    scroll_y: f64 = 0.0
+    /// Overflow of the subtree, relative to the border box: left, top, right, bottom
+    over: Quad = Quad {}
+    /// How far content goes to the right and down, for scrolling.
+    reach_w: f64 = 0.0
+    reach_h: f64 = 0.0
+    /// Lies in its container's lines instead of having a box: an inline element.
+    line: bool = false
+    /// A flex or grid item, whose z-index counts without a position.
+    item: bool = false
+    /// Place in the page while painting.
+    px: f64 = 0.0
+    py: f64 = 0.0
+    /// The painting that px and py are from.
+    pass: u32 = 0u32
+}
+
+pub struct Tree {
+    root: u32 = 0u32
+    has_root: bool = false
+    /// Slot + 1 in `nodes` by node id, 0 for none.
+    slots: Vec<u32> = Vec.new()
+    nodes: Vec<Node> = Vec.new()
+    free: Vec<u32> = Vec.new()
+    /// Absolute and fixed nodes, outer ones first. Collected again after a change.
+    outs: Vec<u32> = Vec.new()
+    /// Every node that has a box, outer ones first.
+    order: Vec<u32> = Vec.new()
+    /// The body, whose overflow and background belong to the window. All ones when there is none.
+    body: u64 = 0xffffffffffffffffu64
+    /// Whose background the window shows.
+    canvas_of: u64 = 0xffffffffffffffffu64
+    changed: bool = true
+    /// Nodes marked since the last layout, some of them more than once.
+    hot: Vec<u32> = Vec.new()
+    seats: u64 = 0
+    /// The last `lay` only replaced content that kept its size. `tops` are the boxes it laid out for that, and what they added to their parents.
+    quick: bool = false
+    tops: Vec<(u32, Quad, f64, f64)> = Vec.new()
+    /// Nodes came, went or changed places since `order` was made.
+    shape: bool = true
+    /// What boxes add to their parents may have changed without a layout of them.
+    wide: bool = true
+    /// Some box moves on its own or is transformed, so `measure` takes every node.
+    odd: bool = false
+    /// A point of the window in CSS pixels, 1 without a zoom.
+    point: f64 = 1.0
+    /// Some style floats. Without, layout skips everything about floats.
+    floaty: bool = false
+    /// The floats so far in the formatting context being laid out, and where in it the current block's border box is.
+    floats: Vec<Float> = Vec.new()
+    at_x: f64 = 0.0
+    at_y: f64 = 0.0
+    /// The grids of tables, by node.
+    tables: Map<u64, TableBox> = Map.new()
+}
+
+/// What a page still owes the screen, as one value: nothing, a painting, or a layout and then a painting.
+@derive(Copy, Eq) pub enum Owed { Nothing, Paint, Layout }
+/// What happens to that: something looks different, something has another place or size, the layout is done, the page is shown.
+@derive(Copy) pub enum Owing { Look, Move, Laid, Shown }
+
+/// Every way from one state to the next. A pair that is not here changes nothing: a page that owes a layout owes it until it is laid out.
+pub fn Owed.after(o: Owed, e: Owing) -> Owed {
+    match (o, e) {
+        (_, .Move) => .Layout,
+        (.Nothing, .Look) => .Paint,
+        (.Layout, .Laid) => .Paint,
+        (.Paint, .Shown) => .Nothing,
+        (same, _) => same,
+    }
+}
+
+pub struct Page {
+    pub t: Tree
+    pub styles: Vec<Style>
+    /// Free places in `styles`, of styles that belonged to one node.
+    spare: Vec<u32>
+    /// Index in `styles` by the protocol's number. After each comes the style for bare text in a flex or grid container, which has a box of its own.
+    numbers: Map<u64, u32>
+    pub w: f64
+    pub h: f64
+    win: u64 = 0
+    /// Pixels of the screen in a CSS pixel, zoom included.
+    scale: f64 = 2.0
+    zoom: f64 = 1.0
+    ink: Painter
+    owed: Owed = .Layout
+    /// Slots that scrolled since JS was told.
+    scrolled: Vec<u32> = Vec.new()
+    /// Id of the node with the keyboard.
+    focus: u64 = 0
+    /// What the button holds while it is down.
+    press: Press = .Up
+    /// A selection to make in a field, once AppKit's view lies over it.
+    select: Chosen = .Nothing
+    /// How far AppKit's view of that field is scrolled. NaN when the view has yet to hear it.
+    slid: f64 = std.f64.NAN
+    /// Selected text, from where it began to where it went, and the containers it marks.
+    pick: Option<Pick> = .None
+    marked: Vec<u32> = Vec.new()
+    /// A `pick` op that waits for a layout: a node and an offset, twice. What the page was last told of the selection.
+    asked: Option<[u64; 4]> = .None
+    said: str = "{\"k\":\"select\"}"
+    /// What follows once the page's answer to a copy, cut or paste is in.
+    waiting: Option<Step> = .None
+    cursor: str = ""
+    /// Whether the last sync request comes again.
+    answered: Reply = .Given
+}
+
+pub fn Page.new(w: f64, h: f64) -> Page needs { Native } {
+    let p = Page { t: Tree {}, styles: Vec.new(), spare: Vec.new(), numbers: Map.new(), w, h, ink: Painter {} }
+    let s = Style { disp: .Block }
+    load_font(mut s)
+    p.styles.push(move s)
+    p
+}
+
+pub fn Tree.slot(t: Tree, id: u64) -> Option<u32> {
+    if id < t.slots.len() && t.slots[id] != 0u32 { .Some(t.slots[id] - 1u32) } else { .None }
+}
+
+/// Applies one batch, a JSON array of Op. After `Bad`, the Ops before the bad one stay applied.
+pub fn Page.apply(mut p: Page, src: [u8]) needs { Native } fails { Bad } {
+    try { apply_ops(mut p, src)? } catch {
+        std.json.Bad { at, expected, .. } => fail Bad { at, why: "expected ${expected}" }
+        Bad { at, why } => fail Bad { at, why }
+    }
+}
+
+priv fn apply_ops(mut g: Page, src: [u8]) needs { Native } fails { std.json.Bad, Bad } {
+    let p = std.json.Pull.new(src)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let at = p.offset()
+        p.enter_array()?
+        let _ = p.next_elem_kind()?
+        let op = p.read_str()?
+        if op == "pick" {
+            let q: [u64; 4] = [0; 4]
+            let i: u64 = 0
+            while p.next_elem_kind()? is .Some(_) { if i < 4 { q[i] = p.read_u64()? } else { p.skip_value()? }; i += 1 }
+            g.asked = .Some(q)
+            continue
+        }
+        let _ = p.next_elem_kind()?
+        let id = p.read_u64()?
+        if op == "focus" && id == 0 {
+            g.set_focus(0)
+            while p.next_elem_kind()? is .Some(_) { p.skip_value()? }
+            continue
+        }
+        let n = slot_for(mut g.t, id, at)?.to_u64()
+        if op != "r" && op != "d" && op != "focus" { let _ = p.next_elem_kind()? }
+        match op {
+            "c" => {
+                let kind = p.read_str()?
+                let k: Kind = match kind {
+                    "view" => .View, "text" => .Text, "input" => .Input, "textarea" => .Area, "image" => .Image, "svg" => .Svg, "canvas" => .Canvas
+                    _ => fail Bad { at, why: "unknown kind ${kind}" }
+                }
+                if g.t.nodes[n].kind != .Missing { fail Bad { at, why: "node ${id} exists" } }
+                g.t.nodes[n].kind = k
+                let _ = p.next_elem_kind()?
+                read_props(mut g, n, src, mut p, at)?
+                touch(mut g.t, n)
+            }
+            "p" => {
+                touch(mut g.t, n)
+                read_props(mut g, n, src, mut p, at)?
+            }
+            "k" => {
+                touch(mut g.t, n)
+                read_kids(mut g.t, n, mut p, at)?
+            }
+            "r" => { g.t.root = n.to_u32(); g.t.has_root = true; touch(mut g.t, n) }
+            "d" => {
+                touch(mut g.t, n)
+                if g.t.nodes[n].own { g.spare.push(g.t.nodes[n].style) }
+                g.scrolled.retain({ x => x.to_u64() != n })
+                if g.ink.hot is .Some(h) && h.0 == n { g.ink.hot = .None }
+                // The page's DOM says nothing when the element with the keyboard goes.
+                if g.focus == id { g.set_focus(0) }
+                release(mut g.t, id, n)
+            }
+            "f" => {
+                let at = skipped(mut p)?
+                let had = turns(g.t, style_of(g.t, g.styles, n), n)
+                g.t.nodes[n].fast = .Some(parse_fast(std.json.Cursor.new(src[at.0..at.1]))?)
+                g.owed = g.owed.after(.Look)
+                // What a box can cover changes when it starts to move.
+                if !had { g.owed = g.owed.after(.Move) }
+            }
+            "a" => {
+                let name = p.read_str()?
+                let _ = p.next_elem_kind()?
+                let at = skipped(mut p)?
+                g.t.nodes[n].starts.push((name.clone(), std.text.from_utf8_lossy(src[at.0..at.1])))
+                if !g.t.nodes[n].runs.any({ x => x == name }) { g.t.nodes[n].runs.push(name) }
+                g.owed = g.owed.after(.Move)
+            }
+            "x" => {
+                let name = p.read_str()?
+                g.t.nodes[n].runs.retain({ x => x != name })
+                g.t.nodes[n].starts.retain({ x => x.0 != name })
+                g.t.nodes[n].halts.push(name)
+                g.owed = g.owed.after(.Move)
+            }
+            "s" => {
+                let x = p.read_f64()?
+                let _ = p.next_elem_kind()?
+                let y = p.read_f64()?
+                g.settle()
+                let _ = g.scroll_to(n, x, y)
+            }
+            "focus" => g.set_focus(id)
+            "sel" => {
+                let from = p.read_u64()?
+                let _ = p.next_elem_kind()?
+                if g.focus == id { let to = p.read_u64()?; g.select = g.select.after(.Asked(id, from, to)); g.owed = g.owed.after(.Look) } else { p.skip_value()? }
+            }
+            _ => p.skip_value()?
+        }
+        match op { "f" | "a" | "x" | "s" | "focus" | "sel" => {}, _ => g.owed = g.owed.after(.Move) }
+        match op { "f" | "a" | "x" => g.t.wide = true, "c" | "k" | "r" | "d" => g.t.shape = true, _ => {} }
+        while p.next_elem_kind()? is .Some(_) { p.skip_value()? }
+    }
+}
+
+/// The slot of a node, made when an op names it for the first time.
+priv fn slot_for(mut t: Tree, id: u64, at: u64) -> u32 fails { Bad } {
+    if t.slot(id) is .Some(s) { return s }
+    // Ids grow one by one, so a huge one is a mistake that would allocate the whole range.
+    if id == 0 || id > t.slots.len() + 16777216 { fail Bad { at, why: "bad id ${id}" } }
+    while t.slots.len() <= id { t.slots.push(0u32) }
+    let node = Node { id }
+    let s: u32 = 0u32
+    if (try t.free.pop()).ok() is .Some(f) {
+        s = f
+        t.nodes[s.to_u64()] = move node
+    } else {
+        s = t.nodes.len().to_u32()
+        t.nodes.push(move node)
+    }
+    t.slots[id] = s + 1u32
+    s
+}
+
+/// The other end of `slot_for`: the slot is free for the next new node. Nothing in the tree may name it then, or that node would be in two places.
+priv fn release(mut t: Tree, id: u64, n: u64) {
+    let me = n.to_u32() + 1u32
+    let up = t.nodes[n].parent
+    if up != 0u32 { t.nodes[up.to_u64() - 1].kids.retain({ k => k.to_u64() != n }) }
+    for i in 0..t.nodes[n].kids.len() {
+        let k = t.nodes[n].kids[i].to_u64()
+        if t.nodes[k].parent == me { t.nodes[k].parent = 0u32 }
+    }
+    t.nodes[n] = Node {}
+    t.slots[id] = 0u32
+    t.free.push(n.to_u32())
+}
+
+/// Marks a node and its ancestors for layout.
+fn touch(mut t: Tree, from: u64) {
+    t.changed = true
+    let n = from
+    // What changes inside a cell changes sizes, but not which cells a table has.
+    let deep = false
+    loop {
+        let kept = deep && t.nodes[n].ready && t.tables.contains(n)
+        stale(mut t.nodes[n])
+        t.nodes[n].ready = kept
+        if n == from || t.nodes[from].parent == n.to_u32() + 1u32 { t.nodes[n].whole = true }
+        if !t.nodes[n].hot { t.nodes[n].hot = true; t.hot.push(n.to_u32()) }
+        if n != from && t.nodes[n].in_table { deep = true } else if t.tables.contains(n) { deep = false }
+        if t.nodes[n].parent == 0u32 { return }
+        n = t.nodes[n].parent.to_u64() - 1
+    }
+}
+
+priv fn stale(mut n: Node) {
+    n.dirty = true
+    n.ready = false
+    n.min = -1.0
+}
+
+priv fn read_kids(mut t: Tree, n: u64, mut p: std.json.Pull, at: u64) fails { std.json.Bad, Bad } {
+    let me = n.to_u32() + 1u32
+    for i in 0..t.nodes[n].kids.len() {
+        let k = t.nodes[n].kids[i].to_u64()
+        if t.nodes[k].parent == me { t.nodes[k].parent = 0u32 }
+    }
+    let kids: Vec<u32> = []
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let k = slot_for(mut t, p.read_u64()?, at)?
+        t.nodes[k.to_u64()].parent = me
+        kids.push(k)
+    }
+    t.nodes[n].kids = move kids
+}
+
+priv fn skipped(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
+    let from = p.offset()
+    p.skip_value()?
+    (from, p.offset())
+}
+
+priv fn read_props(mut g: Page, n: u64, src: [u8], mut p: std.json.Pull, at: u64) needs { Native } fails { std.json.Bad, Bad } {
+    let node = Node { id: g.t.nodes[n].id }
+    let number: Option<u64> = .None
+    let style = (0u64, 0u64)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        match std.bytes.to_str(key) ?? "" {
+            "yi" => number = .Some(p.read_u64()?)
+            "y" => style = skipped(mut p)?
+            "t" | "value" => { let v = p.read_str()?; node.text.push_str(v) }
+            "placeholder" => { let v = p.read_str()?; node.placeholder.push_str(v) }
+            "disabled" => node.disabled = p.read_bool()?
+            "readOnly" => node.read_only = p.read_bool()?
+            "maxLength" => node.most = p.read_f64()?
+            "cols" => node.cols = p.read_f64()?
+            "rows" => node.rows = p.read_f64()?
+            "tabIndex" => node.tab = p.read_i64()?
+            "placeholderFg" => node.faint = (p.read_u64()? & 0xffffffffu64).to_u32()
+            "ev" => for e in p.decode<Vec<str>>()? { if e == "wheel" { node.ev |= EV_WHEEL }; if e == "scroll" { node.ev |= EV_SCROLL } }
+            "password" => node.password = p.read_bool()?
+            "label" => node.label = p.read_str()?
+            "role" => node.role = p.read_str()?
+            "aria" => { let at = skipped(mut p)?; node.aria = std.bytes.to_str(src[at.0..at.1]) ?? "" }
+            "src" => node.src = p.read_str()?
+            "colSpan" | "span" => node.cs = p.read_u64()?
+            "rowSpan" => node.rs = p.read_u64()?
+            "canvas" => node.canvas = p.read_u64()?.to_u32()
+            "shapes" => {
+                let at = skipped(mut p)?
+                let shapes = std.json.Cursor.new(src[at.0..at.1])
+                while shapes.next_elem()? is .Some(x) { shape_program(x, mut node.prog, mut node.prog_text)? }
+            }
+            "box" => { let v = p.decode<Vec<f64>>()?; if v.len() == 4 { node.box = Quad { a: v[0], b: v[1], c: v[2], d: v[3] } } }
+            "aspect" => node.aspect = p.read_str()?
+            "natural" => { let v = p.decode<Vec<f64>>()?; if v.len() == 2 { node.nat_w = v[0]; node.nat_h = v[1] } }
+            _ => p.skip_value()?
+        }
+    }
+    if number is .Some(i) {
+        if g.numbers.lookup(i) is .Some(known) { node.style = known } else {
+            if style.1 == 0 { fail Bad { at, why: "style ${i} was never sent" } }
+            let s = read_style(src, style)?
+            node.style = g.styles.len().to_u32()
+            g.styles.push(text_only(s))
+            g.styles.push(text_only(s))
+            g.styles[node.style.to_u64()] = move s
+            g.numbers.insert(i, node.style)
+        }
+    } else if style.1 != 0 {
+        // A style without a number is used once.
+        let s = read_style(src, style)?
+        if g.t.nodes[n].own { node.style = g.t.nodes[n].style } else if (try g.spare.pop()).ok() is .Some(f) { node.style = f } else {
+            node.style = g.styles.len().to_u32()
+            g.styles.push(Style {})
+            g.styles.push(Style {})
+        }
+        node.own = true
+        let i = node.style.to_u64()
+        g.styles[i + 1] = text_only(s)
+        g.styles[i] = move s
+    }
+    if g.styles[node.style.to_u64()].float != 0u8 { g.t.floaty = true }
+    if g.t.nodes[n].own && !node.own { g.spare.push(g.t.nodes[n].style) }
+    node.load = g.t.nodes[n].load
+    if g.t.nodes[n].kind == .Image && node.src != g.t.nodes[n].src {
+        let b = std.bytes.of_str(node.src)
+        node.load = node.load.after(if b.is_empty() { .Cleared } else { .Wanted })
+        if !b.is_empty() { Images.load(g.win, node.id, b.view_of()) }
+    } else if g.t.nodes[n].kind == .Image && node.nat_w == 0.0 { node.nat_w = g.t.nodes[n].nat_w; node.nat_h = g.t.nodes[n].nat_h }
+    set_props(mut g.t.nodes[n], move node)
+    // Text looks as its parent says.
+    for i in 0..g.t.nodes[n].kids.len() {
+        let k = g.t.nodes[n].kids[i].to_u64()
+        if g.t.nodes[k].kind == .Text { stale(mut g.t.nodes[k]); g.t.nodes[k].ink += 1u32 }
+    }
+}
+
+priv fn set_props(mut t: Node, move node: Node) {
+    t.style = node.style
+    t.ev = node.ev
+    t.read_only = node.read_only
+    t.most = node.most
+    t.tab = node.tab
+    t.cols = node.cols
+    t.rows = node.rows
+    t.faint = node.faint
+    t.disabled = node.disabled
+    t.password = node.password
+    t.text = move node.text
+    t.placeholder = move node.placeholder
+    t.label = move node.label
+    t.role = move node.role
+    t.aria = move node.aria
+    t.src = move node.src
+    t.load = node.load
+    t.canvas = node.canvas
+    t.cs = node.cs
+    t.rs = node.rs
+    t.nat_w = node.nat_w
+    t.nat_h = node.nat_h
+    t.prog = move node.prog
+    t.prog_text = move node.prog_text
+    t.box = node.box
+    t.aspect = move node.aspect
+    t.own = node.own
+    t.ink += 1u32
+}
+
+priv fn read_style(src: [u8], at: (u64, u64)) -> Style needs { Native } fails { Bad } {
+    let s = try { parse_style(src[at.0..at.1])? } catch { std.json.Bad { at: i, expected, .. } => fail Bad { at: at.0 + i, why: "style: expected ${expected}" } }
+    load_font(mut s)
+    s
+}
+
+fn load_font(mut s: Style) needs { Native } {
+    let spec: Vec<u8> = []
+    spec.push_str(s.families)
+    spec.push_str("|\n")
+    spec.push_str(s.settings)
+    let m: Vec<f64> = Vec.filled(7, 0.0)
+    s.font = Text.font(spec.view_of(), s.fs, s.fw, if s.italic { 1u32 } else { 0u32 }, s.stretch, mut m.view_of_mut())
+    // Whole points, as Chromium rounds them.
+    s.asc = std.f64.round(m[0])
+    s.desc = std.f64.round(m[1])
+    s.gap = m[2]
+    s.x_height = m[3]
+    s.space = m[6]
+}
+
+priv fn text_only(s: Style) -> Style {
+    Style {
+        disp: .Block, fg: s.fg, families: s.families.clone(), fs: s.fs, fw: s.fw, italic: s.italic, stretch: s.stretch, lh: s.lh, ls: s.ls, word_space: s.word_space
+        ta: s.ta, keep_ws: s.keep_ws, keep_nl: s.keep_nl, wraps: s.wraps, break_all: s.break_all, break_word: s.break_word, anywhere: s.anywhere, tab: s.tab, thin: s.thin
+        settings: s.settings.clone(), hidden: s.hidden, font: s.font, asc: s.asc, desc: s.desc, gap: s.gap, x_height: s.x_height, space: s.space
+    }
+}

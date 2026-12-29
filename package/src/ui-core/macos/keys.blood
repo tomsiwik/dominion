@@ -1,0 +1,66 @@
+/// Key names of the web for the Mac's keys.
+namespace ui_mac
+
+const SHIFT: u64 = 131072
+const CONTROL: u64 = 262144
+const OPTION: u64 = 524288
+const COMMAND: u64 = 1048576
+
+/// KeyboardEvent.code by key code.
+priv const CODES: str = "KeyA KeyS KeyD KeyF KeyH KeyG KeyZ KeyX KeyC KeyV IntlBackslash KeyB KeyQ KeyW KeyE KeyR KeyY KeyT Digit1 Digit2 Digit3 Digit4 Digit6 Digit5 Equal Digit9 Digit7 Minus Digit8 Digit0 BracketRight KeyO KeyU BracketLeft KeyI KeyP Enter KeyL KeyJ Quote KeyK Semicolon Backslash Comma Slash KeyN KeyM Period Tab Space Backquote Backspace - Escape MetaRight MetaLeft ShiftLeft CapsLock AltLeft ControlLeft ShiftRight AltRight ControlRight Fn F17 NumpadDecimal - NumpadMultiply - NumpadAdd - NumLock - - - NumpadDivide NumpadEnter - NumpadSubtract F18 F19 NumpadEqual Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 F20 Numpad8 Numpad9 IntlYen IntlRo NumpadComma F5 F6 F7 F3 F8 F9 Lang2 F11 Lang1 F13 F16 F14 - F10 ContextMenu F12 - F15 Help Home PageUp Delete F4 End F2 PageDown F1 ArrowLeft ArrowRight ArrowDown ArrowUp"
+fn code_of(key: u64) -> str {
+    let all = CODES.split(" ")
+    if key >= all.len() || all[key] == "-" { "" } else { all[key].clone() }
+}
+/// The names of keys that type nothing, "" for the others.
+fn named_key(code: str) -> str {
+    for m in ["Meta", "Shift", "Alt", "Control"] { if code.starts_with(m) { return m.clone() } }
+    match code {
+        "NumpadEnter" => "Enter"
+        "Enter" | "Tab" | "Backspace" | "Escape" | "CapsLock" | "Home" | "End" | "PageUp" | "PageDown" | "Delete" | "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "ContextMenu" | "Help" => code.clone()
+        _ => if code.len() > 1 && code.starts_with("F") && code.byte(1) >= 48u8 && code.byte(1) <= 57u8 { code.clone() } else { "" }
+    }
+}
+/// 1 shift, 2 control, 4 option, 8 command
+fn mods_of(flags: u64) -> f64 {
+    let m = 0.0
+    for (bit, value) in [(SHIFT, 1.0f64), (CONTROL, 2.0), (OPTION, 4.0), (COMMAND, 8.0)] { if flags & bit != 0 { m = m + value } }
+    m
+}
+fn flags_of(mods: u32) -> u64 {
+    let f: u64 = 0
+    for (bit, value) in [(SHIFT, 1u32), (CONTROL, 2u32), (OPTION, 4u32), (COMMAND, 8u32)] { if mods & value != 0u32 { f = f | bit } }
+    f
+}
+/// The key code and characters of a key by its KeyboardEvent.key, for tests that press keys. None for a name no key has.
+fn key_press(key: str) -> Option<(u16, str)> {
+    for (name, code, text) in [("Enter", 36u16, "\r"), ("Tab", 48u16, "\t"), ("Backspace", 51u16, "\u{7f}"), ("Escape", 53u16, "\u{1b}"), ("Delete", 117u16, "\u{f728}"), ("Home", 115u16, "\u{f729}"),
+        ("End", 119u16, "\u{f72b}"), ("PageUp", 116u16, "\u{f72c}"), ("PageDown", 121u16, "\u{f72d}"), ("ArrowLeft", 123u16, "\u{f702}"), ("ArrowRight", 124u16, "\u{f703}"),
+        ("ArrowDown", 125u16, "\u{f701}"), ("ArrowUp", 126u16, "\u{f700}"), (" ", 49u16, " ")] { if key == name { return .Some((code, text.clone())) } }
+    let chars: u64 = 0
+    for _ in key.chars() { chars += 1 }
+    if chars <= 1 {
+        let upper = if key.len() == 1 && key.byte(0) >= 97u8 && key.byte(0) <= 122u8 { std.text.from_utf8_lossy([key.byte(0) - 32u8]) } else { key.clone() }
+        let code: u16 = 0
+        for i in 0..50 { let c = code_of(i); if c == "Key$upper" || c == "Digit$upper" { code = i.to_u16() } }
+        return .Some((code, key.clone()))
+    }
+    // F1 to F20. No other name of a key types its letters.
+    for i in 0..128 {
+        if key.starts_with("F") && code_of(i) == key {
+            let n = std.num.parse_u64(key[1..key.len()]) ?? return .None
+            let c = 0xf703u64 + n
+            return .Some((i.to_u16(), std.text.from_utf8_lossy([(0xe0u64 | c >> 12).to_u8(), (0x80u64 | c >> 6 & 63).to_u8(), (0x80u64 | c & 63).to_u8()])))
+        }
+    }
+    .None
+}
+
+test "keys have the web's names" {
+    assert code_of(0) == "KeyA" && code_of(52) == "" && code_of(126) == "ArrowUp" && code_of(200) == ""
+    assert code_of(104) == "Lang1" && code_of(111) == "F12" && code_of(127) == ""
+    assert named_key("MetaLeft") == "Meta" && named_key("F12") == "F12" && named_key("KeyF") == "" && named_key("NumpadEnter") == "Enter" && named_key("Fn") == ""
+    assert mods_of(flags_of(13u32)) == 13.0
+    assert key_press("a") == .Some((0u16, "a")) && key_press("4") == .Some((21u16, "4")) && key_press("Nope") is .None
+    assert key_press("F5") == .Some((96u16, "\u{f708}"))
+}

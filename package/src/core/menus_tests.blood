@@ -1,0 +1,100 @@
+namespace core
+
+priv fn menu_config(items: str) -> str { "{\"menuConfig\":${quoted(items)}}" }
+
+priv fn built_menu(items: str) -> Vec<platform.MenuItem> {
+    try { menu_items(Images {}, std.json.Cursor.new(menu_config(items)), "\"type\":\"t\"")? ?? [] } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn ask_menus(name: str, args: str) -> str needs { platform.Menus } {
+    try { menus(Images {}, name, std.json.Cursor.new(args))? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "setApplicationMenu and showContextMenu build menus whose clicks name their source" {
+    let st = std.sync.Mutex.new(platform_fake.MenusState {})
+    provide { platform_fake.Menus(st) } {
+        assert ask_menus("setApplicationMenu", menu_config("[{\"label\":\"App\",\"submenu\":[{\"label\":\"Go\",\"action\":\"a|\\\"b\",\"enabled\":true}]}]")) == "null"
+        assert ask_menus("showContextMenu", menu_config("[{\"action\":\"x\"}]")) == "null"
+        assert ask_menus("setApplicationMenu", menu_config("7")).contains("invalid_argument")
+        assert ask_menus("showContextMenu", menu_config("[")).contains("invalid_argument")
+        assert ask_menus("setDockMenu", "{}") == "none"
+    }
+    let s = st.into_inner()
+    assert s.calls == 2
+    let sub = s.application[0].submenu ?? []
+    assert s.application[0].event == ""
+    assert sub[0].event == "{\"type\":\"application-menu-clicked\",\"id\":0,\"action\":\"a|\\\"b\"}"
+    assert sub[0].enabled
+    assert s.context[0].event == "{\"type\":\"context-menu-clicked\",\"id\":0,\"action\":\"x\"}"
+}
+
+test "roles become selectors with their usual shortcuts" {
+    let m = built_menu("[{\"role\":\"undo\"},{\"role\":\"redo\"},{\"role\":\"quit\"},{\"role\":\"delete\"},{\"role\":\"pasteAndMatchStyle\"},{\"role\":\"nope\"},{\"role\":\"copy\",\"accelerator\":\"F5\"}]")
+    assert m[0].selector == "undo:" && m[0].key == "z" && m[0].modifiers == 0x100000
+    assert m[1].key == "Z" && m[1].modifiers == 0x120000
+    assert m[2].selector == "terminate:" && m[2].key == ""
+    assert m[3].key == "\u{7f}" && m[3].modifiers == 0
+    assert m[4].selector == "pasteAsPlainText:" && m[4].modifiers == 0x180000
+    assert m[5].selector == "" && m[5].event == ""
+    assert m[6].selector == "copy:" && m[6].key == "\u{f708}" && m[6].modifiers == 0x100000
+}
+
+test "accelerators follow Electron's format" {
+    assert menu_key("CommandOrControl+Shift+T") == ("t", 0x120000)
+    assert menu_key("s") == ("s", 0x100000)
+    assert menu_key("Ctrl+Alt+Delete") == ("\u{7f}", 0xC0000)
+    assert menu_key("cmd+plus") == ("+", 0x100000)
+    assert menu_key("Shift+Up") == ("\u{f700}", 0x20000)
+    let a = parse_accelerator("Super+K")
+    assert a.super && !a.bare && a.key == "k"
+}
+
+test "an explicit modifierMask wins over the accelerator, and a submenu has neither shortcut nor action" {
+    let m = built_menu("[{\"accelerator\":\"Q\",\"modifierMask\":524288,\"action\":\"q\"},{\"accelerator\":\"Q\",\"action\":\"q\",\"submenu\":[]},{\"type\":\"divider\"}]")
+    assert m[0].key == "q" && m[0].modifiers == 524288
+    assert m[1].key == "" && m[1].event == "" && m[1].submenu is .Some(_)
+    assert m[2].divider
+}
+
+test "items with fields of the wrong type are refused at any depth" {
+    for bad in ["{}", "[1]", "[{\"label\":1}]", "[{\"enabled\":1}]", "[{\"modifierMask\":-1}]", "[{\"modifierMask\":1.5}]", "[{\"submenu\":{}}]", "[{\"submenu\":[{\"checked\":\"x\"}]}]"] {
+        assert built_menu(bad).len() == 0
+    }
+    let deep = "[]"
+    for _ in 0..32 { deep = "[{\"submenu\":$deep}]" }
+    assert built_menu(deep).len() == 1
+    assert built_menu("[{\"submenu\":$deep}]").len() == 0
+}
+
+test "items take a second line, a number for their submenu and an icon, and a lost image is refused" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1,\"scale\":2000}", [1, 2, 3, 4])
+    let _ = fake_call(m, mut c, "showContextMenu", menu_config("[{\"label\":\"A\",\"sublabel\":\"B\",\"iconImage\":1,\"iconTemplate\":true},{\"icon\":\"/i.png\",\"menu\":8,\"submenu\":[]}]"))
+    let s = m.desktop.menus.with { s => s.clone() }
+    let p = s.context[0].pixels ?? platform.Pixels {}
+    assert s.context[0].sublabel == "B" && p.rgba == [1, 2, 3, 4] && p.scale == 2000 && p.template
+    assert s.context[1].icon == "/i.png" && s.context[1].menu == 8 && s.context[1].pixels is .None
+    assert s.menu == 0 && s.place.at is .None
+    for name in ["showContextMenu", "setApplicationMenu", "setDockMenu"] { assert why(fake_call(m, mut c, name, menu_config("[{\"iconImage\":2}]"))) == "invalid_argument" }
+    m.drop()
+}
+
+test "a context menu opens at a point of a window, and tells when it opens and closes" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let at = "{\"menuConfig\":\"[]\",\"menu\":5,\"window\":3,\"x\":10.5,\"y\":-2,\"positioningItem\":1}"
+    assert fake_call(m, mut c, "showContextMenu", at) == "null"
+    let s = m.desktop.menus.with { s => s.clone() }
+    let p = s.place.at ?? platform.Point {}
+    assert s.menu == 5 && s.place.window == 3 && p.x == 10.5 && p.y == -2.0 && s.place.item == .Some(1)
+    let _ = fake_call(m, mut c, "showContextMenu", "{\"menuConfig\":\"[]\",\"positioningItem\":2}")
+    assert m.desktop.menus.with { s => s.place.at is .None && s.place.item == .Some(2) }
+    assert why(fake_call(m, mut c, "showContextMenu", "{\"menuConfig\":\"[]\",\"window\":0,\"x\":1,\"y\":1}")) == "invalid_handle"
+    for bad in ["\"x\":1", "\"x\":1,\"y\":1", "\"x\":\"1\",\"y\":1,\"window\":1"] { assert why(fake_call(m, mut c, "showContextMenu", "{\"menuConfig\":\"[]\",$bad}")) == "invalid_argument" }
+    for (event, name) in [("\"menu-state\",\"menu\":5,\"open\":true", "menu-will-show"), ("\"menu-state\",\"menu\":5,\"open\":false", "menu-will-close"), ("\"menu-done\",\"menu\":5", "context-menu-closed")] {
+        fake_push(m, mut c, "{\"type\":$event}")
+        assert fake_next(m, mut c) == "{\"type\":\"$name\",\"menu\":5}"
+    }
+    m.drop()
+}

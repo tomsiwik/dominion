@@ -1,0 +1,121 @@
+/// Views that show a canvas, after WGPUInputView and WGPUViewImpl in Electrobun's nativeWrapper.mm (MIT, see NOTICE.md). The layer here is a plain one
+/// that ui-core/gfx gives its pictures to, so a view needs no GPU. Main thread only.
+namespace platform_mac
+
+pub extern service GpuViewSys {
+    @objc_class("CALayer") fn layer_class() -> Class
+    @objc("new") fn new_layer(c: Class) -> Id
+    @objc("setLayer:") fn set_layer(v: Id, l: Id)
+    @objc("setOpaque:") fn set_layer_opaque(l: Id, on: bool)
+    @objc("keyCode") fn key_code(e: Id) -> u16
+    @objc("isARepeat") fn repeated(e: Id) -> bool
+    @objc_super("hitTest:") fn super_hit(v: Id, c: Class, move p: objc.CgPoint) -> Option<Id>
+    @c_symbol("dm_gpu_hit") fn hit_ptr() -> std.ffi.CFn<fn(Id, Sel, f64, f64) -> Option<Id>>
+    @c_symbol("dm_gpu_first_mouse") fn first_mouse_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>
+    @c_symbol("dm_gpu_key_down") fn key_down_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_gpu_key_up") fn key_up_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_gpu_flags") fn flags_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+}
+
+pub fn gpu_view(id: u32) -> Option<Id> needs { Rt, WindowSys } { web_kept("gpu.$id") }
+
+/// Lets the click through where the view has a hole, or everywhere when it should.
+@c_fn("dm_gpu_hit")
+pub fn on_gpu_hit(this: Id, cmd: Sel, x: f64, y: f64) -> Option<Id> {
+    provide { Rt, WindowSys, WebSys, GpuViewSys } {
+        if noted(this, c"dm_web_through") is .Some(_) { return .None }
+        if noted(this, c"dm_web_holes") is .Some(list) {
+            let f = WindowSys.frame(this)
+            let (px, py) = (x - f.origin.x, y - f.origin.y)
+            for n in 0..Rt.array_count(list) / 5 {
+                let i = n * 5
+                if px >= hole(list, i) && py >= hole(list, i + 1) && px < hole(list, i) + hole(list, i + 2) && py < hole(list, i + 1) + hole(list, i + 3) { return .None }
+            }
+        }
+        GpuViewSys.super_hit(this, gpu_view_class(), objc.CgPoint.new(x, y))
+    }
+}
+@c_fn("dm_gpu_first_mouse") pub fn on_gpu_first_mouse(this: Id, cmd: Sel, event: Option<Id>) -> bool { true }
+
+priv fn key_mask(flags: u64) -> u32 {
+    let m: u32 = 0
+    for (bit, value) in [(131072u64, 1u32), (262144, 2), (524288, 4), (1048576, 8)] { if flags & bit != 0 { m |= value } }
+    m
+}
+/// Whether the modifier key `code` is held down, None for another key.
+priv fn modifier_down(code: u16, flags: u64) -> Option<bool> {
+    let mask = key_mask(flags)
+    match code { 56 | 60 => .Some(mask & 1 != 0), 59 | 62 => .Some(mask & 2 != 0), 58 | 61 => .Some(mask & 4 != 0), 55 | 54 => .Some(mask & 8 != 0), _ => .None }
+}
+priv fn post_key(this: Id, code: u16, flags: u64, down: bool, again: bool) needs { Rt, WindowSys, WebSys } {
+    let .Some(w) = WebSys.window(this) else { return }
+    let id = id_of(w)
+    if id != 0 { post("{\"type\":\"windowKey\",\"id\":$id,\"keyCode\":$code,\"modifiers\":${key_mask(flags)},\"down\":$down,\"repeat\":$again}") }
+}
+@c_fn("dm_gpu_key_down") pub fn on_gpu_key_down(this: Id, cmd: Sel, event: Option<Id>) {
+    provide { Rt, WindowSys, WebSys, GpuViewSys } { if event is .Some(e) { post_key(this, GpuViewSys.key_code(e), WindowSys.modifiers(e), true, GpuViewSys.repeated(e)) } }
+}
+@c_fn("dm_gpu_key_up") pub fn on_gpu_key_up(this: Id, cmd: Sel, event: Option<Id>) {
+    provide { Rt, WindowSys, WebSys, GpuViewSys } { if event is .Some(e) { post_key(this, GpuViewSys.key_code(e), WindowSys.modifiers(e), false, false) } }
+}
+@c_fn("dm_gpu_flags") pub fn on_gpu_flags(this: Id, cmd: Sel, event: Option<Id>) {
+    provide { Rt, WindowSys, WebSys, GpuViewSys } {
+        let .Some(e) = event else { return }
+        let (code, flags) = (GpuViewSys.key_code(e), WindowSys.modifiers(e))
+        if modifier_down(code, flags) is .Some(down) { post_key(this, code, flags, down, false) }
+    }
+}
+
+pub fn gpu_view_class() -> Class needs { Rt, WindowSys, GpuViewSys, WebSys } {
+    if Rt.class_named(c"DmGpuView") is .Some(c) { return c }
+    let c = Rt.allocate(WindowSys.view_class(), c"DmGpuView", std.ffi.CSize.from_u64(0)) ?? return WindowSys.view_class()
+    let _ = WebSys.add_hit(c, Rt.sel(c"hitTest:"), GpuViewSys.hit_ptr(), c"@@:{CGPoint=dd}")
+    let _ = WindowSys.add_b0(c, Rt.sel(c"acceptsFirstResponder"), WindowSys.yes_ptr(), c"B@:")
+    let _ = WindowSys.add_b1(c, Rt.sel(c"acceptsFirstMouse:"), GpuViewSys.first_mouse_ptr(), c"B@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"keyDown:"), GpuViewSys.key_down_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"keyUp:"), GpuViewSys.key_up_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"flagsChanged:"), GpuViewSys.flags_ptr(), c"v@:@")
+    Rt.register(c)
+    c
+}
+
+pub layer GpuViews: platform.GpuViews needs { Rt, WindowSys, WebSys, WebMoreSys, GpuViewSys } {
+    fn create(v: platform.GpuView) -> bool {
+        let .Some(window) = window_of(v.window) else { return false }
+        let view = WindowSys.init_view(WindowSys.alloc(gpu_view_class()), objc.CgRect.new(v.x, v.y, v.width, v.height))
+        web_keep("gpu.${v.id}", .Some(view))
+        Rt.release(view)
+        let l = GpuViewSys.new_layer(GpuViewSys.layer_class())
+        // The layer first: then it is ours, and AppKit never draws into it.
+        GpuViewSys.set_layer(view, l)
+        WebMoreSys.want_layer(view, true)
+        Rt.release(l)
+        WindowSys.set_autoresizing(view, if v.auto_resize { 18 } else { 0 })
+        if !add_view(v.window, view, v.x, v.y, v.width, v.height) { web_keep("gpu.${v.id}", .None); return false }
+        if v.transparent {
+            WindowSys.set_opaque(window, false)
+            WindowSys.set_background(window, WindowSys.clear_color(WindowSys.color_class()))
+            make_transparent(view, true)
+        }
+        if v.passthrough { note_on(view, c"dm_web_through", .Some(yes_number(true))) }
+        let _ = WindowSys.set_responder(window, .Some(view))
+        true
+    }
+    fn remove(id: u32) {
+        let .Some(kept) = gpu_view(id) else { return }
+        let view = WindowSys.autorelease(Rt.retain(kept))
+        web_keep("gpu.$id", .None)
+        remove_view(view)
+    }
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64) { if gpu_view(id) is .Some(v) { set_view_frame(v, x, y, width, height) } }
+    fn set_masks(id: u32, rects: Vec<f64>) { if gpu_view(id) is .Some(v) { cut_holes(v, rects) } }
+    fn set_hidden(id: u32, on: bool) { if gpu_view(id) is .Some(v) { WindowSys.set_hidden(v, on) } }
+    fn set_transparent(id: u32, on: bool) { if gpu_view(id) is .Some(v) { make_transparent(v, on) } }
+    fn set_passthrough(id: u32, on: bool) { if gpu_view(id) is .Some(v) { note_on(v, c"dm_web_through", if on { Option.Some(yes_number(true)) } else { Option.None }) } }
+    fn set_blending(id: u32, on: bool) {
+        let .Some(v) = gpu_view(id) else { return }
+        make_transparent(v, false)
+        if WebMoreSys.layer(v) is .Some(l) { GpuViewSys.set_layer_opaque(l, !on) }
+    }
+    fn layer(id: u32) -> u64 { match gpu_view(id) { .Some(v) => match WebMoreSys.layer(v) { .Some(l) => l.raw, .None => 0 }, .None => 0 } }
+}

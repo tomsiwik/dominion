@@ -1,0 +1,87 @@
+/// Quitting, relaunching and the loop, with Electrobun's names and rules (core/main.zig and relaunch.zig, MIT).
+///
+/// JavaScript, core and the system share one thread, so quitGracefully and stopEventLoop return to their caller, and the
+/// program ends when that turn is over. There is nothing left for waitForShutdownComplete to wait for.
+namespace core
+
+/// Whether the program runs or ends. It is one value, for core and for whoever runs the loop.
+@derive(Copy, Eq)
+pub enum Ending {
+    Running,
+    /// The program ends when this turn is over. The code, if one was given, and whether the app starts itself again.
+    Stopping(Option<u8>, bool),
+    /// Every feature has been ended, which happens once.
+    Stopped(Option<u8>, bool),
+}
+
+/// What ends the program: a quit with or without a code, a restart, and `stop` in call.blood having ended the features.
+@derive(Copy, Eq)
+pub enum EndTurn { Quit(Option<u8>), Relaunch, FeaturesEnded }
+
+/// Every way from one state to the next. Nothing leads back to running, and a later code replaces an earlier one.
+pub fn Ending.after(e: Ending, t: EndTurn) -> Ending {
+    match (e, t) {
+        (.Running, .Quit(code)) => .Stopping(code, false),
+        (.Stopping(_, again), .Quit(.Some(code))) => .Stopping(.Some(code), again),
+        (.Stopped(_, again), .Quit(.Some(code))) => .Stopped(.Some(code), again),
+        (.Running, .Relaunch) => .Stopping(.None, true),
+        (.Stopping(code, _), .Relaunch) => .Stopping(code, true),
+        (.Stopped(code, _), .Relaunch) => .Stopped(code, true),
+        (.Running, .FeaturesEnded) => .Stopped(.None, false),
+        (.Stopping(code, again), .FeaturesEnded) => .Stopped(code, again),
+        (same, _) => same,
+    }
+}
+
+pub fn Ending.stopping(e: Ending) -> bool { e != .Running }
+pub fn Ending.stopped(e: Ending) -> bool { match e { .Stopped(_, _) => true, _ => false } }
+pub fn Ending.relaunching(e: Ending) -> bool { match e { .Stopping(_, again) => again, .Stopped(_, again) => again, .Running => false } }
+/// The code to exit with, once the program should end.
+pub fn Ending.code(e: Ending) -> Option<u8> { match e { .Running => .None, .Stopping(code, _) => .Some(code ?? 0), .Stopped(code, _) => .Some(code ?? 0) } }
+
+pub struct Lifecycle {
+    pub quit_handler: bool = false
+    pub reopen_handler: bool = false
+    pub ending: Ending = .Running
+}
+
+priv fn exit_status(args: std.json.Cursor) -> u8 fails { std.json.Bad } { args.i64_or("code", 0)?.to_u8() }
+
+/// At most 4096 arguments and 64 KB of JSON, without NUL.
+priv fn relaunch(mut st: Lifecycle, args: std.json.Cursor) -> str needs { platform.App } fails { std.json.Bad } {
+    let list = args.field("args")?
+    if list.raw()?.len() > 65536 { return failure(.InvalidArgument, "The arguments are too long") }
+    let argv: Vec<str> = list.decode()?
+    if argv.len() > 4096 || argv.any({ a => !launch_text_ok(a) }) { return failure(.InvalidArgument, "Invalid arguments") }
+    if st.ending.relaunching() { return failure(.WouldBlock, "The app is already restarting") }
+    if !platform.App.relaunch(argv) { return failure(.Unavailable, "The app cannot restart itself") }
+    st.ending = st.ending.after(.Relaunch)
+    "null"
+}
+
+pub fn lifecycle(mut st: Lifecycle, name: str, args: std.json.Cursor) -> Option<str> needs { platform.App } fails { std.json.Bad } {
+    match name {
+        "setQuitRequestedHandler" => { st.quit_handler = args.field("enabled")?.as_bool()? }
+        "setAppReopenHandler" => { st.reopen_handler = args.field("enabled")?.as_bool()? }
+        "runNativeEventLoopTick" => platform.App.tick(std.num.clamp(args.i64_or("timeoutMs", 0)?, 0, 50).to_u64())
+        "quitGracefully" => { st.ending = st.ending.after(.Quit(.Some(exit_status(args)?))) }
+        "stopEventLoop" => { st.ending = st.ending.after(.Quit(.None)) }
+        "waitForShutdownComplete" => {}
+        "electrobunRelaunchApproved" => return .Some(relaunch(mut st, args)?)
+        _ => return .None
+    }
+    .Some("null")
+}
+
+/// Without a handler, a request to quit ends the program.
+pub fn lifecycle_event(mut st: Lifecycle, json: str) -> Seen {
+    match event_type(json) {
+        "quitRequested" => {
+            if st.quit_handler && !st.ending.stopping() { return .Deliver(json.clone()) }
+            st.ending = st.ending.after(.Quit(.None))
+            .Drop
+        }
+        "reopen" => if st.reopen_handler { .Deliver(json.clone()) } else { .Drop }
+        _ => .NotMine
+    }
+}

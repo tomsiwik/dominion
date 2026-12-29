@@ -1,0 +1,72 @@
+namespace quickjs
+
+const SYMBOL_PROTO_FUNCS: [Def; 5] = [
+    Def { name: "toString", len: 0, id: M_REFL | 31 },
+    Def { name: "valueOf", len: 0, id: M_REFL | 32 },
+    Def { name: "[Symbol.toPrimitive]", len: 1, id: M_REFL | 32 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Symbol", flags: PF_CONFIGURABLE },
+    Def { name: "description", kind: DEF_GETSET, id: M_REFL | 33 },
+]
+const SYMBOL_FUNCS: [Def; 17] = [
+    Def { name: "for", len: 1, id: M_REFL | 34 },
+    Def { name: "keyFor", len: 1, id: M_REFL | 35 },
+    Def { name: "toPrimitive", kind: DEF_ATOM, id: A_Symbol_toPrimitive, flags: 0 },
+    Def { name: "iterator", kind: DEF_ATOM, id: A_Symbol_iterator, flags: 0 },
+    Def { name: "match", kind: DEF_ATOM, id: A_Symbol_match, flags: 0 },
+    Def { name: "matchAll", kind: DEF_ATOM, id: A_Symbol_matchAll, flags: 0 },
+    Def { name: "replace", kind: DEF_ATOM, id: A_Symbol_replace, flags: 0 },
+    Def { name: "search", kind: DEF_ATOM, id: A_Symbol_search, flags: 0 },
+    Def { name: "split", kind: DEF_ATOM, id: A_Symbol_split, flags: 0 },
+    Def { name: "toStringTag", kind: DEF_ATOM, id: A_Symbol_toStringTag, flags: 0 },
+    Def { name: "isConcatSpreadable", kind: DEF_ATOM, id: A_Symbol_isConcatSpreadable, flags: 0 },
+    Def { name: "hasInstance", kind: DEF_ATOM, id: A_Symbol_hasInstance, flags: 0 },
+    Def { name: "species", kind: DEF_ATOM, id: A_Symbol_species, flags: 0 },
+    Def { name: "unscopables", kind: DEF_ATOM, id: A_Symbol_unscopables, flags: 0 },
+    Def { name: "asyncIterator", kind: DEF_ATOM, id: A_Symbol_asyncIterator, flags: 0 },
+    Def { name: "dispose", kind: DEF_ATOM, id: A_Symbol_dispose, flags: 0 },
+    Def { name: "asyncDispose", kind: DEF_ATOM, id: A_Symbol_asyncDispose, flags: 0 },
+]
+
+pub fn b_symbol_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_SYMBOL, "Symbol", M_REFL | 30, 0, CF_CTOR_OR_FUNC, 0, UNDEFINED, SYMBOL_FUNCS, SYMBOL_PROTO_FUNCS, 0)
+}
+
+fn js_symbol_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !new_target.is_undef() { fail cx.not_a_constructor(new_target) }
+    let desc = cx.arg(args, 0)
+    if !desc.is_undef() { desc = js_to_string(mut cx, desc)? }
+    mk_symbol(cx.new_symbol(desc, ATOM_SYMBOL))
+}
+fn js_this_symbol_value(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    if this.is_symbol() { return this }
+    if cx.class_of(this) == CL_SYMBOL {
+        let v = js_object_data(cx, this.payload())
+        if v.is_symbol() { return v }
+    }
+    fail cx.not_a_symbol()
+}
+fn js_symbol_to_string(mut cx: Rt, this: Val, _args: Args) -> Val fails { Throw } {
+    let val = js_this_symbol_value(mut cx, this)?
+    let desc = cx.atom_str(val.payload())
+    let b = StrBuf {}
+    b.put("Symbol(")
+    b.put_str(mut cx, desc)
+    b.put(")")
+    b.check(mut cx)?
+    b.end(mut cx)
+}
+fn js_symbol_get_description(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let val = js_this_symbol_value(mut cx, this)?
+    if cx.atoms[val.payload()].str == 0 { return UNDEFINED }
+    cx.atom_str(val.payload())
+}
+fn js_symbol_for(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string(mut cx, cx.arg(args, 0))?
+    mk_symbol(cx.new_symbol(str, ATOM_GLOBAL_SYMBOL))
+}
+fn js_symbol_key_for(mut cx: Rt, _this: Val, args: Args) -> Val fails { Throw } {
+    let v = cx.arg(args, 0)
+    if !v.is_symbol() { fail cx.not_a_symbol() }
+    if cx.atom_kind(v.payload()) != ATOM_GLOBAL_SYMBOL { return UNDEFINED }
+    cx.atom_str(v.payload())
+}

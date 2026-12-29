@@ -1,0 +1,21 @@
+{
+  "name": "zerolang-example",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "dominion dev",
+    "build": "dominion build",
+    "start": "dominion start",
+    "bundle": "dominion bundle"
+  },
+  "devDependencies": {
+    "@dominion/cli": "workspace:*",
+    "@dominion/electron": "workspace:*",
+    "@dominion/vite-plugin-vessel": "workspace:*",
+    "@dominion/wasm": "workspace:*",
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3",
+    "vite": "8.4.6"
+  }
+}

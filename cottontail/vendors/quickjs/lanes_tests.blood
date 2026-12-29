@@ -1,0 +1,123 @@
+namespace quickjs
+
+layer Leaving: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn random_seed() -> u64 { 1 }
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { fail cx.type_error("no such extension") }
+    /// Runs the text as if another thread did while this call waits.
+    fn call(mut cx: Rt, _id: u32, _this: Val, args: Args) -> Val fails { Throw } {
+        provide { Leaving } { leaving(mut cx, args)? }
+        UNDEFINED
+    }
+    fn module_name(_base: str, name: str) -> str fails { NoModule } { name.clone() }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn sleep_ns(_ns: u64) {}
+}
+
+fn leaving(mut cx: Rt, args: Args) needs { Host } fails { Throw } {
+    let src = js_to_text(mut cx, cx.arg(args, 0))?
+    let lane = js_leave(mut cx)
+    assert cx.sp == 0 && cx.frames.len() == 0 && cx.depth == 0
+    let r = try js_eval(mut cx, src, "other.js", 0)
+    if r is .Err(_) { let _ = js_take_error(mut cx) }
+    cx.release(0)
+    js_run_gc(mut cx)
+    js_return(mut cx, lane)
+}
+
+test "calls that wait keep their values while other JavaScript runs" {
+    provide { Leaving } {
+        let cx = js_new_engine(Limits {})
+        let global = js_get_global_object(cx)
+        let f = js_new_host_function(mut cx, 1, "wait", 1)
+        let _ = js_set_property_str(mut cx, global, "wait", f)?
+        cx.gc_stress = true
+        let v = try js_eval(mut cx, "
+var log = [];
+function deep(n) { let o = { n: ['v', n].join('') }; if (n) { [1].forEach(() => { o.in = deep(n - 1) }) } else wait('log.push(inner()); wait(\"log.push(1); throw 2\"); log.push(3)'); return o.n + (o.in ?? ''); }
+function inner() { let s = ''; for (let i = 0; i < 50; i++) s += String.fromCharCode(97 + i % 26); return s.length }
+let caught = ''; try { wait('null.x'); throw new Error(['a', 'b'].join('')) } catch (e) { caught = e.message }
+deep(5) + caught + log.join()", "a.js", 0)
+        assert v is .Ok(x) && (js_to_text(mut cx, x) ?? "") == "v5v4v3v2v1v0ab50,1,3"
+        assert js_waiting_lanes(cx) == 0
+    }
+}
+
+test "jobs run in the context that made them" {
+    provide { Leaving } {
+        let cx = js_new_engine(Limits {})
+        js_set_context(mut cx, mk_int(1))
+        let _ = js_eval(mut cx, "let go; let p = new Promise(r => { go = r }); (async () => { await p; await 0 })(); 0", "a.js", 0)?
+        js_set_context(mut cx, mk_int(2))
+        let _ = js_eval(mut cx, "go(); Promise.resolve().then(() => 0); 0", "a.js", 0)?
+        let seen: Vec<i32> = []
+        while js_next_job_context(cx) is .Some(c) {
+            js_set_context(mut cx, c)
+            seen.push(c.as_int())
+            let _ = js_execute_pending_job(mut cx)?
+        }
+        assert seen.len() == 3 && seen[0] == 1 && seen[1] == 2 && seen[2] == 1
+    }
+}
+
+test "jobs of one context" {
+    provide { Leaving } {
+        let cx = js_new_engine(Limits {})
+        for i in 1..4 {
+            js_set_context(mut cx, mk_int(i.to_i32()))
+            let _ = js_eval(mut cx, "globalThis.log ??= ''; (async () => { await 0; log += $i; await 0; log += $i })(); 0", "a.js", 0)?
+        }
+        assert js_job_contexts(cx).len() == 3
+        js_set_context(mut cx, mk_int(3))
+        while js_execute_job_in(mut cx, 3.0, 4.0)? {}
+        js_set_context(mut cx, mk_int(1))
+        while js_execute_job_in(mut cx, 0.0, 2.0)? {}
+        let v = js_eval(mut cx, "log", "a.js", 0)?
+        let s = js_to_text(mut cx, v)?
+        assert s == "3311"
+        assert js_job_contexts(cx).len() == 1
+    }
+}
+
+test "stopped calls go on only for others" {
+    provide { Leaving } {
+        let cx = js_new_engine(Limits {})
+        js_set_context(mut cx, mk_int(1))
+        let _ = js_eval(mut cx, "globalThis.log = ''; let go; const p = new Promise(r => { go = r }); globalThis.shared = (async () => { await p; log += 'a'; await 0; log += 'b'; return 'c' })(); (async () => { await p; log += 'never' })(); 0", "a.js", 0)?
+        js_stop_context(mut cx, mk_int(1))
+        js_set_context(mut cx, mk_int(2))
+        let _ = js_eval(mut cx, "go(); 0", "a.js", 0)?
+        js_sort_stopped(mut cx)
+        assert !js_is_job_pending(cx)
+        // Another one waits for it now, through a promise of all.
+        js_set_context(mut cx, mk_int(3))
+        let _ = js_eval(mut cx, "(async () => { const all = await Promise.all([shared, 1]); log += all[0] })(); 0", "a.js", 0)?
+        loop {
+            js_sort_stopped(mut cx)
+            if !js_execute_job_in(mut cx, 0.0, 9.0)? { break }
+        }
+        let v = js_eval(mut cx, "log", "a.js", 0)?
+        assert js_to_text(mut cx, v)? == "abc"
+    }
+}
+
+test "a stopped call that left many jobs" {
+    provide { Leaving } {
+        let cx = js_new_engine(Limits {})
+        js_set_context(mut cx, mk_int(2))
+        let _ = js_eval(mut cx, "globalThis.n = 0; for (let i = 0; i < 3; i++) Promise.resolve().then(() => { n++ })", "a.js", 0)?
+        js_set_context(mut cx, mk_int(1))
+        let _ = js_eval(mut cx, "for (let i = 0; i < 300000; i++) Promise.resolve().then(() => { n = -1 })", "a.js", 0)?
+        assert js_execute_job_in(mut cx, 2.0, 3.0)?
+        js_stop_context(mut cx, mk_int(1))
+        js_set_context(mut cx, mk_int(2))
+        let _ = js_eval(mut cx, "Promise.resolve().then(() => { n += 10 })", "a.js", 0)?
+        js_sort_stopped(mut cx)
+        assert js_pending_job_count(cx) == 3
+        while js_execute_job_in(mut cx, 0.0, 9.0)? { js_sort_stopped(mut cx) }
+        assert js_to_text(mut cx, js_eval(mut cx, "n", "a.js", 0)?)? == "13"
+    }
+}

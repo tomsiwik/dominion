@@ -1,0 +1,50 @@
+namespace launcher.pages
+
+priv fn fake_field(q: view std.sync.Mutex<FakePages>) -> (str, u64, u64) { q.with { s => if s.field is .Some(f) { (f.text.clone(), f.from, f.to) } else { ("", 0, 0) } } }
+priv fn fake_found(n: u64) -> str needs { ui_view.Board } { let out: Vec<u8> = Vec.filled(n, 0u8); ui_view.Board.board_text(mut out.view_of_mut()); std.text.from_utf8_lossy(out.view_of()) }
+
+test "the fake field has a selection, and the fake clipboard keeps what is copied" {
+    let q = std.sync.Mutex.new(FakePages {})
+    provide { FakeField(q), FakeBoard(q), FakeProbe(q) } {
+        // A field's caret starts at the end, and laying the same field out again leaves it.
+        assert ui_view.Field.field(7, [3.0], b"h\xc3\xa9llo") == 1
+        assert fake_field(q) == ("h\u{e9}llo", 6, 6)
+        ui_view.Field.select(7, 1, 3)
+        assert fake_field(q) == ("h\u{e9}llo", 1, 4)
+        assert ui_view.Field.field(7, [3.0], b"h\xc3\xa9llo") == 1
+        assert fake_field(q) == ("h\u{e9}llo", 1, 4)
+        // What is selected is handed out once, and only for the field's own page.
+        assert ui_view.Field.field_picked(8) == 0
+        assert ui_view.Field.field_picked(7) == 3
+        assert fake_found(3) == "\u{e9}l"
+        assert fake_found(3) == "\0\0\0"
+        // Text goes in place of the selection, and the page hears where the caret is, in UTF-16 units.
+        ui_view.Field.insert(7, 4, b"no", 1u32)
+        assert q.with { s => s.queue.is_empty() }
+        ui_view.Field.insert(7, 3, b"ipp", 1u32)
+        assert fake_field(q) == ("hipplo", 4, 4)
+        assert q.with { s => s.queue.len() == 1 && s.queue[0].kind == 12 && s.queue[0].n == [3.0, 4.0, 4.0, 1.0] && s.queue[0].text == "hipplo" }
+        // Command-A selects everything and types nothing. A key alone is typed over it.
+        let _ = ui_view.Probe.key(7, b"a", 8u32)
+        ui_view.Field.press(7)
+        assert fake_field(q) == ("hipplo", 0, 6)
+        let _ = ui_view.Probe.key(7, b"z", 0u32)
+        ui_view.Field.press(7)
+        assert fake_field(q) == ("z", 1, 1)
+        // Another text in the field moves the caret to its end.
+        assert ui_view.Field.field(7, [3.0], b"other") == 1
+        assert fake_field(q) == ("other", 5, 5)
+
+        let size: u64 = 9
+        assert ui_view.Board.board_read(7, mut size) == 1 && size == 0
+        ui_view.Board.copy(b"kept")
+        assert ui_view.Board.board_read(7, mut size) == 1 && size == 4
+        assert fake_found(4) == "kept"
+        ui_view.Board.conceal_board()
+        assert ui_view.Board.board_read(7, mut size) == 2 && size == 4
+        ui_view.Board.copy(b"open")
+        assert ui_view.Board.board_read(7, mut size) == 1
+        assert fake_found(4) == "open"
+    }
+    let _ = q.into_inner()
+}

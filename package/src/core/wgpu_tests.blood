@@ -1,0 +1,148 @@
+/// GPU views on the fake system.
+namespace core
+
+priv fn gv_new(m: view platform_fake.Machine, mut c: State, more: str) -> str { fake_call(m, mut c, "createWGPUView", "{\"windowId\":1,\"x\":1,\"y\":2,\"width\":30,\"height\":20$more}") }
+priv fn gv_say(id: str, payload: str) -> str { "{\"type\":\"message\",\"id\":\"$id\",\"payload\":$payload}" }
+priv fn gv_calls(m: view platform_fake.Machine) -> Vec<str> { m.gpu.with { mut s => std.mem.take(mut s.calls) } }
+
+test "createWGPUView, getWGPUViewPointer, getWGPUViewNativeHandle and removeWGPUView" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.gpu.with { mut s => s.gone.push(9) }
+    for bad in ["{\"windowId\":0}", "{\"windowId\":9}", "{}"] { assert fake_call(m, mut c, "createWGPUView", bad) == "{\"error\":\"failed\",\"message\":\"Failed to create WGPUView\"}" }
+    assert gv_new(m, mut c, ",\"autoResize\":true,\"startTransparent\":true,\"startPassthrough\":true") == "1"
+    assert fake_call(m, mut c, "createWGPUView", "{\"windowId\":2,\"x\":null,\"width\":-3,\"height\":0}") == "2"
+    m.gpu.with { s =>
+        assert s.views[0].frame == [1.0, 2.0, 30.0, 20.0] && s.views[0].auto_resize && s.views[0].transparent && s.views[0].passthrough && s.views[0].window == 1
+        assert s.views[1].frame == [0.0, 0.0, 100.0, 100.0] && !s.views[1].auto_resize && !s.views[1].transparent && !s.views[1].passthrough
+    }
+    assert fake_call(m, mut c, "getWGPUViewPointer", "{\"id\":2}") == "2"
+    assert fake_call(m, mut c, "getWGPUViewPointer", "{\"id\":3}") == "null"
+    assert fake_call(m, mut c, "getWGPUViewNativeHandle", "{\"id\":2}") == "1002"
+    assert fake_call(m, mut c, "getWGPUViewNativeHandle", "{\"id\":0}") == "{\"error\":\"invalid_handle\",\"message\":\"WGPUView 0 not found\"}"
+    assert fake_call(m, mut c, "removeWGPUView", "{\"id\":1}") == "null"
+    assert fake_call(m, mut c, "removeWGPUView", "{\"id\":1}") == "null"
+    assert m.gpu.with { s => s.views.len() } == 1
+    // An id is not used again until all others were, and never 0.
+    c.gpu.next_id = 4294967295
+    assert gv_new(m, mut c, "") == "4294967295"
+    assert gv_new(m, mut c, "") == "1"
+    assert gv_new(m, mut c, "") == "3"
+    m.drop()
+}
+
+test "setWGPUViewFrame, resizeWGPUView and the view's switches" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = gv_new(m, mut c, "")
+    assert fake_call(m, mut c, "setWGPUViewFrame", "{\"id\":1,\"x\":5,\"y\":6,\"width\":7,\"height\":8}") == "null"
+    assert m.gpu.with { s => s.views[0].frame.clone() } == [5.0, 6.0, 7.0, 8.0]
+    assert fake_call(m, mut c, "resizeWGPUView", "{\"id\":1,\"x\":null,\"y\":1,\"width\":0,\"height\":9,\"masks\":${quoted("[{\"x\":1,\"y\":2,\"width\":3,\"height\":4}]")}}") == "null"
+    assert m.gpu.with { s => s.views[0].frame == [0.0, 1.0, 100.0, 9.0] && s.views[0].masks == [1.0, 2.0, 3.0, 4.0, 0.0] }
+    // Masks that can't be read change nothing.
+    for bad in ["{", "7", "{}"] { assert fake_call(m, mut c, "resizeWGPUView", "{\"id\":1,\"x\":50,\"masks\":${quoted(bad)}}").contains("invalid_argument") }
+    assert m.gpu.with { s => s.views[0].frame[0] == 0.0 && s.views[0].masks.len() == 5 }
+    assert fake_call(m, mut c, "resizeWGPUView", "{\"id\":1,\"width\":5,\"height\":5,\"masks\":\"[]\"}") == "null"
+    assert m.gpu.with { s => s.views[0].masks.is_empty() }
+    for on in [true, false] {
+        assert fake_call(m, mut c, "setWGPUViewTransparent", "{\"id\":1,\"transparent\":$on}") == "null"
+        assert fake_call(m, mut c, "setWGPUViewPassthrough", "{\"id\":1,\"passthrough\":$on}") == "null"
+        assert fake_call(m, mut c, "setWGPUViewHidden", "{\"id\":1,\"hidden\":$on}") == "null"
+        assert fake_call(m, mut c, "wgpuViewSetAlphaBlending", "{\"id\":1,\"enabled\":$on}") == "null"
+        assert m.gpu.with { s => s.views[0].transparent == on && s.views[0].passthrough == on && s.views[0].hidden == on && s.views[0].blending == on }
+    }
+    for name in ["setWGPUViewFrame", "resizeWGPUView", "setWGPUViewTransparent", "setWGPUViewPassthrough", "setWGPUViewHidden", "wgpuViewSetAlphaBlending", "runWGPUViewTest", "toggleWGPUViewTestShader", "wgpuCreateSurfaceForView", "wgpuReleaseSurfaceForView"] {
+        assert fake_call(m, mut c, name, "{\"id\":7}") == "{\"error\":\"invalid_handle\",\"message\":\"WGPUView 7 not found\"}"
+    }
+    m.drop()
+}
+
+test "wgpuCreateSurfaceForView and wgpuReleaseSurfaceForView connect one canvas to one view" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = (gv_new(m, mut c, ""), gv_new(m, mut c, ""))
+    assert fake_call(m, mut c, "wgpuCreateSurfaceForView", "{\"id\":1}").contains("invalid_argument")
+    assert fake_call(m, mut c, "wgpuReleaseSurfaceForView", "{\"id\":1}") == "false"
+    assert gv_calls(m).is_empty()
+    assert fake_call(m, mut c, "wgpuCreateSurfaceForView", "{\"id\":1,\"canvas\":5}") == "1"
+    assert fake_call(m, mut c, "wgpuCreateSurfaceForView", "{\"id\":1,\"canvas\":6}") == "1"
+    assert gv_calls(m) == ["attach 5 1001", "attach 5 0", "attach 6 1001"]
+    // The canvas moves to the other view, so the first has none to release.
+    assert fake_call(m, mut c, "wgpuCreateSurfaceForView", "{\"id\":2,\"canvas\":6}") == "2"
+    assert fake_call(m, mut c, "wgpuReleaseSurfaceForView", "{\"id\":1}") == "false"
+    assert fake_call(m, mut c, "wgpuReleaseSurfaceForView", "{\"id\":2}") == "true"
+    assert gv_calls(m) == ["attach 6 1002", "attach 6 0"]
+    let _ = fake_call(m, mut c, "wgpuCreateSurfaceForView", "{\"id\":2,\"canvas\":6}")
+    let _ = fake_call(m, mut c, "removeWGPUView", "{\"id\":2}")
+    assert gv_calls(m) == ["attach 6 1002", "attach 6 0"]
+    m.drop()
+}
+
+test "runWGPUViewTest asks the SDK to draw, and toggleWGPUViewTestShader changes the shader of a running test" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = gv_new(m, mut c, "")
+    assert fake_call(m, mut c, "toggleWGPUViewTestShader", "{\"id\":1}") == "null"
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "runWGPUViewTest", "{\"id\":1}") == "null"
+    for _ in 0..2 { let _ = fake_call(m, mut c, "toggleWGPUViewTestShader", "{\"id\":1}") }
+    for shader in [0u32, 1, 0] { assert fake_next(m, mut c) == "{\"type\":\"wgpuViewTest\",\"id\":1,\"shader\":$shader}" }
+    m.drop()
+}
+
+test "canvasRun passes only known functions on, and stopping frees the canvases once" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for bad in ["{\"name\":\"evaluate\",\"args\":[]}", "{\"args\":[]}", "{\"name\":\"gpu\",\"args\":{}}", "{\"name\":\"gpu\"}"] {
+        assert fake_bytes(m, mut c, "canvasRun", bad) == "0 bytes"
+        assert !c.last_error.is_empty()
+    }
+    assert gv_calls(m).is_empty()
+    assert fake_bytes(m, mut c, "canvasRun", "{\"name\":\"create\",\"args\":[4,5]}") == "2 bytes"
+    let _ = gv_new(m, mut c, "")
+    assert fake_call(m, mut c, "forceExit", "{}") == "null"
+    assert gv_calls(m) == ["create [4,5] 0", "stop"]
+    assert m.gpu.with { s => s.views.is_empty() }
+    m.drop()
+}
+
+test "a closed window takes its GPU views along" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = (gv_new(m, mut c, ""), fake_call(m, mut c, "createWGPUView", "{\"windowId\":2}"))
+    let _ = wv_see(m, mut c, "{\"type\":\"windowClose\",\"id\":1}")
+    assert m.gpu.with { s => s.views.len() == 1 && s.views[0].window == 2 }
+    m.drop()
+}
+
+test "a page's GPU tag lives in its own window, obeys only that page and goes with it" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    wv_start(m, mut c)
+    let _ = (wv_new(m, mut c, ""), wv_new(m, mut c, ""), wv_new(m, mut c, ",\"sandbox\":true"))
+    let make = "{\"type\":\"request\",\"id\":\"r1\",\"method\":\"wgpuTagInit\",\"params\":{\"windowId\":99,\"frame\":{\"x\":1,\"y\":2,\"width\":30,\"height\":40},\"transparent\":true,\"passthrough\":false,\"autoResize\":true}}"
+    let _ = wv_see(m, mut c, wv_message(3, "internal", make))
+    assert m.gpu.with { s => s.views.is_empty() }
+    let _ = wv_see(m, mut c, wv_message(1, "internal", make))
+    assert wv_ran(m, 1) == ["window.__electrobun.receiveInternalMessageFromHost({\"type\":\"response\",\"id\":\"r1\",\"success\":true,\"payload\":1});"]
+    assert m.gpu.with { s => s.views[0].window == 1 && s.views[0].frame == [1.0, 2.0, 30.0, 40.0] && s.views[0].transparent && !s.views[0].passthrough && !s.views[0].auto_resize }
+    let _ = wv_see(m, mut c, wv_message(2, "internal", gv_say("wgpuTagSetHidden", "{\"id\":1,\"hidden\":true}")))
+    assert !m.gpu.with { s => s.views[0].hidden }
+    for (id, payload) in [("wgpuTagSetHidden", "{\"id\":1,\"hidden\":true}"), ("wgpuTagSetTransparent", "{\"id\":1,\"transparent\":false}"), ("wgpuTagSetPassthrough", "{\"id\":1,\"passthrough\":true}")
+        ("wgpuTagResize", "{\"id\":1,\"frame\":{\"x\":9,\"y\":8,\"width\":7,\"height\":6},\"masks\":\"[{\\\"x\\\":1}]\"}"), ("wgpuTagNone", "{\"id\":1}")] {
+        let _ = wv_see(m, mut c, wv_message(1, "internal", gv_say(id, payload)))
+    }
+    assert m.gpu.with { s => s.views[0].hidden && !s.views[0].transparent && s.views[0].passthrough && s.views[0].frame == [9.0, 8.0, 7.0, 6.0] && s.views[0].masks == [1.0, 0.0, 0.0, 0.0, 0.0] }
+    assert wv_see(m, mut c, wv_message(1, "internal", gv_say("wgpuTagRunTest", "{\"id\":1}"))) == ["{\"type\":\"wgpuViewTest\",\"id\":1,\"shader\":0}"]
+    // <electrobun-ui> names what belongs in its view.
+    assert wv_see(m, mut c, wv_message(1, "internal", gv_say("uiTagMount", "{\"id\":1,\"name\":\"a \\\"b\"}"))) == ["{\"type\":\"uiTagMount\",\"id\":1,\"name\":\"a \\\"b\"}"]
+    assert wv_see(m, mut c, wv_message(2, "internal", gv_say("uiTagMount", "{\"id\":1,\"name\":\"a\"}"))).is_empty()
+    let _ = wv_see(m, mut c, wv_message(1, "internal", make))
+    let _ = wv_see(m, mut c, wv_message(1, "internal", gv_say("wgpuTagRemove", "{\"id\":1}")))
+    assert m.gpu.with { s => s.views.len() == 1 && s.views[0].id == 2 }
+    // The app's own view has no page.
+    let _ = gv_new(m, mut c, "")
+    let _ = fake_call(m, mut c, "webviewRemove", "{\"id\":1}")
+    assert m.gpu.with { s => s.views.len() == 1 && s.views[0].id == 3 }
+    m.drop()
+}

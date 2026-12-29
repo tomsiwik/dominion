@@ -1,0 +1,379 @@
+/// The WebGL calls that bring data or want an answer, in the order of Call in packages/canvas/src/glops.ts. See webgl.blood.
+/// Ported from Dominion's earlier Objective-C version, webgl.m.
+namespace ui_gfx
+
+/// gl(canvas, call, ...)
+pub fn gl_call(root: u64, js: Js, a: Args) -> Val needs { All } {
+    let canvas = if a.n < 2 { 0 } else { canvas_in(root, js, a.num(0)) }
+    if canvas == 0 || get<Canvas>(canvas).kind != 2 { return Jsc.null(js) }
+    let names = if a.int(1) == 23 { texts_in(js, a.val(3), a.int(5)) } else { 0 }
+    // Reading that list can run the page's code, which may have freed the canvas
+    if canvas_in(root, js, a.num(0)) != canvas || get<Canvas>(canvas).kind != 2 { free_texts(names); return Jsc.null(js) }
+    let at = get<Canvas>(canvas).source
+    let c = get<GlState>(at)
+    enter(mut c)
+    let v: [i64; 14] = [0; 14]
+    for i in 0..14 { v[i] = a.int(i + 2) }
+    let answer = asked(mut c, root, js, a, v, names)
+    put(at, c)
+    free_texts(names)
+    answer
+}
+
+/// Text for GL, which the caller frees. It ends at its first zero, as in C.
+priv fn c_text(s: str) -> u64 needs { Heap, std.Unsafe } {
+    let at = Heap.calloc(s.len() + 1, 1)
+    if at != 0 { for i in 0..s.len() { put(at + i, s.byte(i)) } }
+    at
+}
+priv fn c_string(at: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if at == 0 { return "" }
+    let p = at
+    while get<u8>(p) != 0 && out.len() < 1000000 { out.push(get<u8>(p)); p += 1 }
+    std.text.from_utf8_lossy(out)
+}
+/// Up to 256 names from a list: their count, then the address of each.
+priv fn texts_in(js: Js, list: Val, n: i64) -> u64 needs { Jsc, Cf, Heap, std.Unsafe } {
+    if !Jsc.is_object(js, list) { return 0 }
+    let count = std.num.max(0, std.num.min(n, 256)).to_u64()
+    let all = Heap.calloc(257, 8)
+    put(all, count)
+    for i in 0..count { put(all + 8 + i * 8, c_text(match Jsc.at(js, list, i.to_u32(), 0) { .Some(v) => str_in(js, v), .None => "" })) }
+    all
+}
+priv fn free_texts(all: u64) needs { Heap, std.Unsafe } {
+    if all == 0 { return }
+    for i in 0..get<u64>(all) { Heap.free(get<u64>(all + 8 + i * 8)) }
+    Heap.free(all)
+}
+/// Name, size and type of an attribute, uniform or varying
+priv fn js_info(js: Js, name: str, size: i64, kind: i64) -> Val needs { Jsc, Cf } {
+    let a = Jsc.array(js, 0, 0, 0)
+    Jsc.set_at(js, a, 0, js_text(js, name), 0)
+    Jsc.set_at(js, a, 1, Jsc.number(js, size.to_f64()), 0)
+    Jsc.set_at(js, a, 2, Jsc.number(js, kind.to_f64()), 0)
+    a
+}
+/// With a name that GL takes as text
+priv fn asked_by_name(f: G, program: i64, name: str) -> i64 needs { Gl, Heap, std.Unsafe } {
+    let t = c_text(name)
+    let v = if t == 0 { -1 } else { Gl.run(f, [program, t.to_i64()]) }
+    Heap.free(t)
+    v
+}
+priv fn log_of(c: GlState, name: i64, program: bool) -> str needs { Gl, Heap, std.Unsafe } {
+    let size = std.num.min(ask(c, if program { .GetProgramiv } else { .GetShaderiv }, name, 0x8B84), 1000000)
+    if size <= 0 { return "" }
+    let at = Heap.calloc(size.to_u64() + 1, 1)
+    if at == 0 { return "" }
+    gl(if program { .GetProgramInfoLog } else { .GetShaderInfoLog }, [name, size, 0, at.to_i64()])
+    let s = c_string(at)
+    Heap.free(at)
+    s
+}
+
+priv fn upload(dims: i64, sub: bool, target: i64, level: i64, s: Stored, x: i64, y: i64, z: i64, w: i64, h: i64, d: i64, from: i64) needs { Gl } {
+    if dims == 2 && sub { gl(.TexSubImage2D, [target, level, x, y, w, h, s.format, s.kind, from]) }
+    else if dims == 2 { gl(.TexImage2D, [target, level, s.internal, w, h, 0, s.format, s.kind, from]) }
+    else if sub { gl(.TexSubImage3D, [target, level, x, y, z, w, h, d, s.format, s.kind, from]) }
+    else { gl(.TexImage3D, [target, level, s.internal, w, h, d, 0, s.format, s.kind, from]) }
+}
+/// Notes a level that was just made, and sets what sampling it needs.
+priv fn made_level(c: GlState, target: i64, level: i64, w: i64, h: i64, d: i64, format: i64, swizzle: u64) needs { Gl, Heap, std.Unsafe } {
+    set_level(texture_at(c, target), target, level, GlLevel { w, h, d, format })
+    if level == 0 { set_swizzle(c, target, swizzle) }
+}
+
+/// The compressed formats are blocks of 4x4, so their size follows from the picture's.
+priv fn compressed_image(mut c: GlState, v: [i64; 14], m: Memory) needs { Gl, Cf, Heap, std.Unsafe } { // dimensions, sub, target, level, format, x, y, z, w, h, d
+    let dims = v[0]
+    let sub = v[1] != 0
+    let d = if dims == 2 { 1 } else { v[10] }
+    let target = v[2]
+    let flat = target == TEX_2D || is_face(target)
+    let block = block_bytes(v[4])
+    if block == 0 || !between(dims, 2, 3) || (dims == 2) != flat || (dims == 3 && (c.version != 2 || target != TEX_LAYERS)) { no(mut c, BAD_ENUM, "a compressed format or target"); return }
+    let at = texture_at(c, target)
+    if at == 0 || c.bound[2] != 0 || (!sub && get<GlTexture>(at).fixed) { no(mut c, BAD_OPERATION, "a compressed image without a texture"); return }
+    if sub {
+        let same = match level_of(get<GlTexture>(at), target, v[3]) { .Some(l) => l.format == v[4], .None => false }
+        if !same || !into_level(c, target, v[3], v[5], v[6], if dims == 3 { v[7] } else { 0 }, v[8], v[9], d, true) { no(mut c, BAD_OPERATION, "a compressed image outside of its texture"); return }
+    } else if !level_fits(c, target, v[3], v[8], v[9], d) { no(mut c, BAD_VALUE, "the size of a texture"); return }
+    let size = (v[8] + 3) / 4 * ((v[9] + 3) / 4) * d * block
+    if m.size != size.to_u64() || size > 2147483647 || (size != 0 && m.at == 0) { no(mut c, BAD_VALUE, "compressed data of another size"); return }
+    let p = m.at.to_i64()
+    if dims == 2 && sub { gl(.CompressedTexSubImage2D, [target, v[3], v[5], v[6], v[8], v[9], v[4], size, p]) }
+    else if dims == 2 { gl(.CompressedTexImage2D, [target, v[3], v[4], v[8], v[9], 0, size, p]) }
+    else if sub { gl(.CompressedTexSubImage3D, [target, v[3], v[5], v[6], v[7], v[8], v[9], v[10], v[4], size, p]) }
+    else { gl(.CompressedTexImage3D, [target, v[3], v[4], v[8], v[9], v[10], 0, size, p]) }
+    if !sub { made_level(c, target, v[3], v[8], v[9], d, v[4], 0) }
+}
+
+priv fn asked(mut c: GlState, root: u64, js: Js, a: Args, v: [i64; 14], names: u64) -> Val needs { All } {
+    let nothing = Jsc.undefined(js)
+    let null = Jsc.null(js)
+    let m = c.scratch.to_i64()
+    let what = a.int(1)
+    let program = gl_name(c, PROGRAM, v[0])
+    // Those whose first argument is a program
+    if (between(what, 10, 16) || what == 21 || between(what, 23, 30)) && program == 0 {
+        no(mut c, BAD_VALUE, "a program that isn't there")
+        return if what == 10 { Jsc.number(js, 0.0) } else if what == 11 || what == 29 { js_text(js, "") } else if what == 14 || what == 15 || what == 30 { Jsc.number(js, -1.0) }
+            else if what == 25 || what == 27 { Jsc.number(js, 4294967295.0) } else if what == 16 || what == 23 { nothing } else if what == 21 { js_list(js, [0.0; 16]) } else { null }
+    }
+    match what {
+        0 => { // target, size or data, usage
+            let b = bound(c, v[0])
+            let count = Jsc.is_number(js, a.val(3))
+            let from = if count { Memory { at: 0, size: 0 } } else { a.memory(3) }
+            if slot_for(c.version, v[0]) == 9 || !among(v[2], [0x88E0, 0x88E1, 0x88E2, 0x88E4, 0x88E5, 0x88E6, 0x88E8, 0x88E9, 0x88EA]) { no(mut c, BAD_ENUM, "a buffer target or usage"); return nothing }
+            if b == 0 || written(c, b) { no(mut c, BAD_OPERATION, "data without a buffer"); return nothing }
+            let size = if count { v[1] } else { from.size.to_i64() }
+            if size < 0 { no(mut c, BAD_VALUE, "a buffer size"); return nothing }
+            // GL would hand out memory with whatever was in it before
+            let zeros = if count && size > 0 && size <= 4294967295 { Heap.calloc(1, size.to_u64()) } else { 0 }
+            if size > 4294967295 || (count && size > 0 && zeros == 0) { no(mut c, NO_MEMORY, "a buffer"); return nothing }
+            gl(.BufferData, [v[0], size, if count { zeros.to_i64() } else { from.at.to_i64() }, v[2]])
+            Heap.free(zeros)
+            changed(b)
+            gl(.GetBufferParameteri64v, [v[0], 0x8764, m]) // less than asked when there was no room
+            let r = get<GlBuffer>(b)
+            r.size = get<i64>(c.scratch)
+            put(b, r)
+            nothing
+        }
+        1 | 6 => { // target, offset, data: write and read
+            let b = bound(c, v[0])
+            let d = a.memory(4)
+            if slot_for(c.version, v[0]) == 9 { no(mut c, BAD_ENUM, "a buffer target"); return nothing }
+            if b == 0 || written(c, b) { no(mut c, BAD_OPERATION, "data without a buffer"); return nothing }
+            if d.at == 0 || d.size == 0 { return nothing }
+            if !holds(v[1], d.size.to_i64(), get<GlBuffer>(b).size) { no(mut c, BAD_VALUE, "data outside of its buffer"); return nothing }
+            if what == 1 { changed(b) }
+            gl(if what == 1 { .BufferSubData } else { .GetBufferSubData }, [v[0], v[1], d.size.to_i64(), d.at.to_i64()])
+            nothing
+        }
+        2 | 41 => { // dimensions, sub, target, level, internal format or 0, x, y, z, w, h, d, format, type, data or null, or an offset into the bound buffer: false when there is too little
+            let dims = v[0]
+            let sub = v[1] != 0
+            let d = if dims == 2 { 1 } else { v[10] }
+            let from = if what == 2 { a.memory(15) } else { Memory { at: 0, size: 0 } }
+            let px = gl_texel(v[11], v[12])
+            let r = rows_of(unpacking(c, dims), v[8], v[9], d, px)
+            let empty = v[8] == 0 || v[9] == 0 || d == 0
+            if what == 41 {
+                let b = c.bound[2]
+                if b == 0 || r.need <= 0 || written(c, b) || !holds(v[13], r.need, get<GlBuffer>(b).size) { return Jsc.boolean(js, false) }
+            } else if c.bound[2] != 0 || px == 0 || r.need < 0 || (sub && from.at == 0 && !empty) || (!empty && from.at != 0 && r.need.to_u64() > from.size) || (from.at == 0 && !empty && Jsc.is_object(js, a.val(15))) { return Jsc.boolean(js, false) }
+            // What it refuses from here on is in getError
+            if !image_fits(mut c, dims, sub, v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], d) { return Jsc.boolean(js, true) }
+            if what == 41 {
+                upload(dims, sub, v[2], v[3], stored(if sub { v[11] } else { v[4] }, v[11], v[12]), v[5], v[6], v[7], v[8], v[9], d, v[13])
+                if !sub { made_level(c, v[2], v[3], v[8], v[9], d, v[4], stored(v[4], v[11], v[12]).swizzle) }
+                return Jsc.boolean(js, true)
+            }
+            let made = if from.at != 0 && !empty { arranged(c, from.at, r, v[8], v[9], d, v[11], v[12]) } else { 0 }
+            if made != 0 { tight(c, 1) }
+            let s = stored(if sub { v[11] } else { v[4] }, v[11], v[12])
+            upload(dims, sub, v[2], v[3], s, v[5], v[6], v[7], v[8], v[9], d, (if made != 0 { made } else { from.at }).to_i64())
+            if !sub { made_level(c, v[2], v[3], v[8], v[9], d, v[4], s.swizzle) }
+            if made != 0 { loose(c); Heap.free(made) }
+            Jsc.boolean(js, true)
+        }
+        3 => { compressed_image(mut c, v, a.memory(13)); nothing }
+        4 => { // sub, target, level, internal format, x, y, canvas, format, type, z, dimensions
+            let source = canvas_in(root, js, a.num(8))
+            if source == 0 || c.bound[2] != 0 { return nothing }
+            let k = get<Canvas>(source)
+            let w = k.w.to_i64()
+            let h = k.h.to_i64()
+            let sub = v[0] != 0
+            let dims: i64 = if v[10] == 3 { 3 } else { 2 }
+            if (dims == 3 && !sub) || gl_texel(v[7], v[8]) == 0 || deep(v[7]) { no(mut c, BAD_ENUM, "a canvas for a texture of this format"); return nothing }
+            if !image_fits(mut c, dims, sub, v[1], v[2], v[3], v[4], v[5], v[9], w, h, 1) { return nothing }
+            // It may be this canvas, or another one with a context of its own
+            let own = get<Canvas>(c.canvas).source
+            put(own, c)
+            let out = pixels_of(root, source, c.flip, c.premultiply)
+            c = get<GlState>(own)
+            gl(.UseContext, [c.cgl])
+            if out == 0 { return nothing }
+            // ALPHA and LUMINANCE_ALPHA live in the red and green channels
+            if v[7] == 0x1906 || v[7] == 0x190A { for i in 0..k.w * k.h { put(out + i * 4 + (if v[7] == 0x190A { 1 } else { 0 }), get<u8>(out + i * 4 + 3)) } }
+            let s = stored(if sub { v[7] } else { v[3] }, v[7], v[8])
+            s.format = 0x1908 // GL converts from RGBA bytes to whatever the texture has
+            s.kind = 0x1401
+            tight(c, 4)
+            upload(dims, sub, v[1], v[2], s, v[4], v[5], v[9], w, h, 1, out.to_i64())
+            if !sub { made_level(c, v[1], v[2], w, h, 1, v[3], s.swizzle) }
+            loose(c)
+            Heap.free(out)
+            nothing
+        }
+        5 | 40 => { // x, y, w, h, format, type, data, or an offset into the bound buffer: false when it doesn't fit
+            let r = rows_of(packing(c), v[2], v[3], 1, gl_texel(v[4], v[5]))
+            let b = c.bound[1]
+            let to = if what == 5 { a.memory(8) } else { Memory { at: 0, size: 0 } }
+            if r.need <= 0 || !between(v[0], -2147483648, 2147483647 - v[2]) || !between(v[1], -2147483648, 2147483647 - v[3]) { return Jsc.boolean(js, false) }
+            // Without a buffer the offset would be an address
+            if if what == 5 { b != 0 || to.at == 0 || r.need.to_u64() > to.size } else { b == 0 || written(c, b) || !holds(v[6], r.need, get<GlBuffer>(b).size) } { return Jsc.boolean(js, false) }
+            if what == 40 { changed(b) }
+            if c.read_fb == 0 { read_canvas(c) }
+            gl(.ReadPixels, [v[0], v[1], v[2], v[3], v[4], if v[5] == 0x8D61 { 0x140B } else { v[5] }, if what == 5 { to.at.to_i64() } else { v[6] }])
+            bind_read(c)
+            Jsc.boolean(js, true)
+        }
+        7 | 8 | 9 => { // a shader's source, parameter and log
+            let s = gl_name(c, SHADER, v[0])
+            if s == 0 { no(mut c, BAD_VALUE, "a shader that isn't there") }
+            if what == 8 { return Jsc.number(js, if s == 0 { 0.0 } else { ask(c, .GetShaderiv, s, v[1]).to_f64() }) }
+            if what == 9 { return js_text(js, if s == 0 { "" } else { log_of(c, s, false) }) }
+            let t = if s == 0 { 0 } else { c_text(a.str(3)) }
+            if t != 0 { put(c.scratch, t); gl(.ShaderSource, [s, 1, m, 0]) }
+            Heap.free(t)
+            nothing
+        }
+        10 => Jsc.number(js, ask(c, .GetProgramiv, program, v[1]).to_f64())
+        11 => js_text(js, log_of(c, program, true))
+        12 | 13 | 24 => { // an attribute, uniform or varying
+            let count = ask(c, .GetProgramiv, program, if what == 12 { 0x8B89 } else if what == 13 { 0x8B86 } else { 0x8C83 })
+            if !between(v[1], 0, count - 1) { no(mut c, BAD_VALUE, "an index of a program"); return null }
+            let _ = Heap.fill(c.scratch, 0, SCRATCH)
+            gl(if what == 12 { .GetActiveAttrib } else if what == 13 { .GetActiveUniform } else { .GetTransformFeedbackVarying }, [program, v[1], 1024, 0, m, m + 4, m + 8])
+            let name = c_string(c.scratch + 8)
+            if name == "" { null } else { js_info(js, name, get<i32>(c.scratch).to_i64(), get<u32>(c.scratch + 4).to_i64()) }
+        }
+        14 => Jsc.number(js, asked_by_name(.GetUniformLocation, program, a.str(3)).to_f64())
+        15 => Jsc.number(js, asked_by_name(.GetAttribLocation, program, a.str(3)).to_f64())
+        16 => { // index, name
+            if !between(v[1], 0, 15) { no(mut c, BAD_VALUE, "a vertex attribute"); return nothing }
+            let t = c_text(a.str(4))
+            if t != 0 { gl(.BindAttribLocation, [program, v[1], t.to_i64()]) }
+            Heap.free(t)
+            nothing
+        }
+        17 => { // name, count: a list. Some of GL's lists can be of any length
+            let _ = Heap.fill(c.scratch, 0, 512)
+            if !among(v[0], [0x86A3, 0x87FF, 0x8DF8]) { gl(.GetDoublev, [v[0], m]) }
+            let out: Vec<f64> = []
+            for i in 0..std.num.max(0, std.num.min(v[1], 16)).to_u64() { out.push(get<f64>(c.scratch + i * 8)) }
+            js_list(js, out)
+        }
+        18 => js_text(js, if among(v[0], [0x1F00, 0x1F01, 0x1F02, 0x8B8C]) { c_string(Gl.run(.GetString, [v[0]]).to_u64()) } else { "" })
+        19 => { let e = c.error; c.error = 0; Jsc.number(js, (if e != 0 { e } else { Gl.run(.GetError, []) }).to_f64()) }
+        20 => Jsc.number(js, (if among(v[0], [0x8D40, READ_FB, DRAW_FB]) { Gl.run(.CheckFramebufferStatus, [v[0]]) } else { 0 }).to_f64())
+        21 => { // program, location, count, kind: 0 float, 1 int, 2 unsigned
+            let _ = Heap.fill(c.scratch, 0, 512)
+            if v[1] >= 0 { gl(if v[3] == 0 { .GetUniformfv } else if v[3] == 1 { .GetUniformiv } else { .GetUniformuiv }, [program, v[1], m]) }
+            let out: Vec<f64> = []
+            for i in 0..std.num.max(0, std.num.min(v[2], 16)).to_u64() {
+                let p = c.scratch + i * 4
+                out.push(if v[3] == 0 { get<f32>(p).to_f64() } else if v[3] == 1 { get<i32>(p).to_f64() } else { get<u32>(p).to_f64() })
+            }
+            js_list(js, out)
+        }
+        22 => { // index, name
+            if !between(v[0], 0, 15) { no(mut c, BAD_VALUE, "a vertex attribute"); return if v[1] == 0x8645 { Jsc.number(js, 0.0) } else { js_list(js, [0.0; 4]) } }
+            let _ = Heap.fill(c.scratch, 0, 512)
+            if v[1] == 0x8645 { gl(.GetVertexAttribPointerv, [v[0], v[1], m]); return Jsc.number(js, get<u64>(c.scratch).to_f64()) }
+            gl(.GetVertexAttribdv, [v[0], v[1], m])
+            let all: Vec<f64> = []
+            let count: u64 = if v[1] == 0x8626 { 4 } else { 1 }
+            for i in 0..count { all.push(get<f64>(c.scratch + i * 8)) }
+            js_list(js, all)
+        }
+        23 => { // program, names, mode
+            if names == 0 { return nothing }
+            if !among(v[2], [0x8C8C, 0x8C8D]) || get<GlFeedback>(c.feedback).active { no(mut c, BAD_OPERATION, "varyings to write"); return nothing }
+            gl(.TransformFeedbackVaryings, [program, get<u64>(names).to_i64(), (names + 8).to_i64(), v[2]])
+            nothing
+        }
+        25 => { // the index of a uniform
+            let t = c_text(a.str(3))
+            put(c.scratch, t)
+            put(c.scratch + 8, 4294967295u32)
+            if t != 0 { gl(.GetUniformIndices, [program, 1, m, m + 8]) }
+            Heap.free(t)
+            Jsc.number(js, get<u32>(c.scratch + 8).to_f64())
+        }
+        26 => { // index, name
+            if !between(v[1], 0, ask(c, .GetProgramiv, program, 0x8B86) - 1) { no(mut c, BAD_VALUE, "an index of a program"); return Jsc.number(js, 0.0) }
+            put(c.scratch, v[1].to_i32())
+            put(c.scratch + 8, 0i32)
+            gl(.GetActiveUniformsiv, [program, 1, m, v[2], m + 8])
+            Jsc.number(js, get<i32>(c.scratch + 8).to_f64())
+        }
+        27 => Jsc.number(js, asked_by_name(.GetUniformBlockIndex, program, a.str(3)).to_u32().to_f64())
+        28 => { // block, name
+            let list = v[2] == 0x8A43
+            if !between(v[1], 0, ask(c, .GetProgramiv, program, 0x8A36) - 1) { no(mut c, BAD_VALUE, "a uniform block"); return if list { js_list(js, []) } else { Jsc.number(js, 0.0) } }
+            if !list { return Jsc.number(js, block_param(c, program, v[1], v[2]).to_f64()) }
+            let count = block_param(c, program, v[1], 0x8A42)
+            let out: Vec<f64> = []
+            if between(count, 1, 65536) {
+                let all = Heap.calloc(count.to_u64(), 4)
+                if all != 0 { gl(.GetActiveUniformBlockiv, [program, v[1], v[2], all.to_i64()]); for i in 0..count.to_u64() { out.push(get<i32>(all + i * 4).to_f64()) } }
+                Heap.free(all)
+            }
+            js_list(js, out)
+        }
+        29 => {
+            if !between(v[1], 0, ask(c, .GetProgramiv, program, 0x8A36) - 1) { no(mut c, BAD_VALUE, "a uniform block"); return js_text(js, "") }
+            let _ = Heap.fill(c.scratch, 0, SCRATCH)
+            gl(.GetActiveUniformBlockName, [program, v[1], 1024, 0, m])
+            js_text(js, c_string(c.scratch))
+        }
+        30 => Jsc.number(js, asked_by_name(.GetFragDataLocation, program, a.str(3)).to_f64())
+        31 => { // query, name
+            let q = gl_name(c, QUERY, v[0])
+            if q == 0 || c.queries[0] == q || c.queries[1] == q || !between(v[1], 0x8866, 0x8867) { no(mut c, BAD_OPERATION, "the result of a query that isn't there, or that runs"); return Jsc.number(js, 0.0) }
+            Jsc.number(js, ask(c, .GetQueryObjectuiv, q, v[1]).to_u32().to_f64())
+        }
+        32 => { // sync, flags, nanoseconds
+            let s = entry(c, SYNC, v[0])
+            Jsc.number(js, (if s == 0 || !between(v[1], 0, 1) { 0x911D } else { Gl.run(.ClientWaitSync, [s.to_i64(), v[1], std.num.max(0, v[2])]) }).to_f64())
+        }
+        33 => { // target, name
+            if texture_at(c, v[0]) == 0 || is_face(v[0]) { no(mut c, BAD_OPERATION, "a parameter without a texture"); return Jsc.number(js, 0.0) }
+            let _ = ask(c, .GetTexParameterfv, v[0], v[1])
+            Jsc.number(js, get<f32>(c.scratch).to_f64())
+        }
+        34 => { // target, attachment, name
+            if !among(v[0], [0x8D40, READ_FB, DRAW_FB]) || !attachment_known(c, v[1]) || (if v[0] == READ_FB { c.read_fb } else { c.draw_fb }) == 0 { no(mut c, BAD_OPERATION, "an attachment"); return Jsc.number(js, 0.0) }
+            let _ = Heap.fill(c.scratch, 0, 512)
+            gl(.GetFramebufferAttachmentParameteriv, [v[0], v[1], v[2], m])
+            Jsc.number(js, get<i32>(c.scratch).to_f64())
+        }
+        35 => {
+            if c.rb == 0 { no(mut c, BAD_OPERATION, "a parameter without a renderbuffer"); return Jsc.number(js, 0.0) }
+            Jsc.number(js, ask(c, .GetRenderbufferParameteriv, RB, v[0]).to_f64())
+        }
+        36 => {
+            let s = gl_name(c, SAMPLER, v[0])
+            if s == 0 { no(mut c, BAD_OPERATION, "a sampler that isn't there"); return Jsc.number(js, 0.0) }
+            let _ = ask(c, .GetSamplerParameterfv, s, v[1])
+            Jsc.number(js, get<f32>(c.scratch).to_f64())
+        }
+        37 => { // target, format: the sample counts, highest first
+            let out: Vec<f64> = []
+            if v[0] == RB && can_draw(v[1]) {
+                let _ = Heap.fill(c.scratch, 0, 512)
+                gl(.GetInternalformativ, [v[0], rb_format(v[1]), 0x9380, 1, m])
+                let count = std.num.min(std.num.max(get<i32>(c.scratch).to_i64(), 0), 16)
+                if count > 0 { gl(.GetInternalformativ, [v[0], rb_format(v[1]), 0x80A9, count, m]) }
+                for i in 0..count.to_u64() { out.push(get<i32>(c.scratch + i * 4).to_f64()) }
+            } else { no(mut c, BAD_ENUM, "a format to draw to") }
+            js_list(js, out)
+        }
+        38 => { // name, index
+            let most = if between(v[0], 0x8A28, 0x8A2A) { c.most_uniforms } else if among(v[0], [0x8C84, 0x8C85, 0x8C8F]) { 4 } else { 0 }
+            if !between(v[1], 0, most - 1) { no(mut c, BAD_VALUE, "an indexed binding"); return Jsc.number(js, 0.0) }
+            let _ = Heap.fill(c.scratch, 0, 512)
+            gl(.GetInteger64iv, [v[0], v[1], m])
+            Jsc.number(js, get<i64>(c.scratch).to_f64())
+        }
+        39 => Jsc.boolean(js, is_on(v[0]))
+        _ => null
+    }
+}

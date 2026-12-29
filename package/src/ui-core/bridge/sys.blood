@@ -1,0 +1,185 @@
+/// What the bridge uses of the system, and memory. Objects and pointers are plain addresses here, since any of them can come from a script.
+namespace ui_bridge
+
+@derive(Copy) @repr(transparent) pub struct Js { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Val { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(C) pub struct Spot { x: f64, y: f64 }
+/// struct objc_super
+@derive(Copy) @repr(C) pub struct Super { receiver: u64, class: u64 }
+
+pub extern service Jsc {
+    fn context_new(global_class: u64) -> Js = "JSGlobalContextCreate"
+    fn context_release(c: Js) = "JSGlobalContextRelease"
+    fn global(c: Js) -> Val = "JSContextGetGlobalObject"
+    fn undefined(c: Js) -> Val = "JSValueMakeUndefined"
+    fn null(c: Js) -> Val = "JSValueMakeNull"
+    fn boolean(c: Js, v: bool) -> Val = "JSValueMakeBoolean"
+    fn number(c: Js, v: f64) -> Val = "JSValueMakeNumber"
+    fn string(c: Js, s: u64) -> Val = "JSValueMakeString"
+    fn big_signed(c: Js, v: i64, exc: u64) -> Val = "JSBigIntCreateWithInt64"
+    fn big_unsigned(c: Js, v: u64, exc: u64) -> Val = "JSBigIntCreateWithUInt64"
+    fn kind(c: Js, v: Val) -> u32 = "JSValueGetType"
+    fn is_big(c: Js, v: Val) -> bool = "JSValueIsBigInt"
+    fn is_array(c: Js, v: Val) -> bool = "JSValueIsArray"
+    fn is_date(c: Js, v: Val) -> bool = "JSValueIsDate"
+    fn is_function(c: Js, v: Val) -> bool = "JSObjectIsFunction"
+    fn is_of(c: Js, v: Val, class: u64) -> bool = "JSValueIsObjectOfClass"
+    fn to_number(c: Js, v: Val, exc: u64) -> f64 = "JSValueToNumber"
+    fn to_boolean(c: Js, v: Val) -> bool = "JSValueToBoolean"
+    fn to_signed(c: Js, v: Val, exc: u64) -> i64 = "JSValueToInt64"
+    fn to_unsigned(c: Js, v: Val, exc: u64) -> u64 = "JSValueToUInt64"
+    fn compare_signed(c: Js, v: Val, x: i64, exc: u64) -> u32 = "JSValueCompareInt64"
+    fn compare_unsigned(c: Js, v: Val, x: u64, exc: u64) -> u32 = "JSValueCompareUInt64"
+    fn to_string(c: Js, v: Val, exc: u64) -> u64 = "JSValueToStringCopy"
+    fn string_c(s: u64) -> u64 = "JSStringCreateWithUTF8CString"
+    fn string_cf(s: u64) -> u64 = "JSStringCreateWithCFString"
+    fn string_to_cf(allocator: u64, s: u64) -> u64 = "JSStringCopyCFString"
+    fn string_most(s: u64) -> u64 = "JSStringGetMaximumUTF8CStringSize"
+    fn string_bytes(s: u64, to: u64, n: u64) -> u64 = "JSStringGetUTF8CString"
+    fn string_release(s: u64) = "JSStringRelease"
+    fn get(c: Js, o: Val, name: u64, exc: u64) -> Option<Val> = "JSObjectGetProperty"
+    fn set(c: Js, o: Val, name: u64, v: Val, attributes: u32, exc: u64) = "JSObjectSetProperty"
+    fn at(c: Js, o: Val, i: u32, exc: u64) -> Option<Val> = "JSObjectGetPropertyAtIndex"
+    fn set_at(c: Js, o: Val, i: u32, v: Val, exc: u64) = "JSObjectSetPropertyAtIndex"
+    fn names(c: Js, o: Val) -> u64 = "JSObjectCopyPropertyNames"
+    fn names_count(a: u64) -> u64 = "JSPropertyNameArrayGetCount"
+    fn names_at(a: u64, i: u64) -> u64 = "JSPropertyNameArrayGetNameAtIndex"
+    fn names_release(a: u64) = "JSPropertyNameArrayRelease"
+    fn array(c: Js, n: u64, items: u64, exc: u64) -> Val = "JSObjectMakeArray"
+    fn array_of(c: Js, n: u64, @ptr items: [Val], exc: u64) -> Val = "JSObjectMakeArray"
+    fn error(c: Js, n: u64, @ptr args: [Val], exc: u64) -> Val = "JSObjectMakeError"
+    fn promise(c: Js, resolve: u64, reject: u64, exc: u64) -> Option<Val> = "JSObjectMakeDeferredPromise"
+    fn function(c: Js, name: u64, f: u64) -> Val = "JSObjectMakeFunctionWithCallback"
+    fn prototype(c: Js, o: Val) -> Val = "JSObjectGetPrototype"
+    fn set_prototype(c: Js, o: Val, p: Val) = "JSObjectSetPrototype"
+    fn object(c: Js, class: u64, private: u64) -> Val = "JSObjectMake"
+    fn private(o: Val) -> u64 = "JSObjectGetPrivate"
+    fn set_private(o: Val, p: u64) -> bool = "JSObjectSetPrivate"
+    fn class(definition: u64) -> u64 = "JSClassCreate"
+    fn call(c: Js, f: Val, this: u64, n: u64, @ptr args: [Val], exc: u64) -> Option<Val> = "JSObjectCallAsFunction"
+    fn protect(c: Js, v: Val) = "JSValueProtect"
+    fn unprotect(c: Js, v: Val) = "JSValueUnprotect"
+    fn array_type(c: Js, v: Val, exc: u64) -> i32 = "JSValueGetTypedArrayType"
+    fn buffer_bytes(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetArrayBufferBytesPtr"
+    fn buffer_size(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetArrayBufferByteLength"
+    fn view_bytes(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayBytesPtr"
+    fn view_size(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayByteLength"
+    fn view_offset(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayByteOffset"
+    fn buffer_over(c: Js, p: u64, n: u64, free: std.ffi.CFn<fn(u64, u64) -> ()>, info: u64, exc: u64) -> Option<Val> = "JSObjectMakeArrayBufferWithBytesNoCopy"
+    fn evaluate(c: Js, script: u64, this: u64, url: u64, line: i32, exc: u64) -> Option<Val> = "JSEvaluateScript"
+}
+
+/// The Objective-C runtime, libffi, dispatch and libc
+pub extern service Rt {
+    fn sel(name: u64) -> u64 = "sel_registerName"
+    fn sel_name(s: u64) -> u64 = "sel_getName"
+    fn class_named(name: u64) -> u64 = "objc_getClass"
+    fn class_of(o: u64) -> u64 = "object_getClass"
+    fn is_class(o: u64) -> bool = "object_isClass"
+    fn class_name(k: u64) -> u64 = "class_getName"
+    fn super_of(k: u64) -> u64 = "class_getSuperclass"
+    fn method(k: u64, sel: u64) -> u64 = "class_getInstanceMethod"
+    fn method_types(m: u64) -> u64 = "method_getTypeEncoding"
+    fn implementation(k: u64, sel: u64) -> u64 = "class_getMethodImplementation"
+    fn protocol(name: u64) -> u64 = "objc_getProtocol"
+    fn protocol_method(p: u64, sel: u64, required: bool, instance: bool) -> Described = "protocol_getMethodDescription"
+    fn allocate(parent: u64, name: u64, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn register(k: u64) = "objc_registerClassPair"
+    fn dispose_class(k: u64) = "objc_disposeClassPair"
+    fn add_protocol(k: u64, p: u64) -> bool = "class_addProtocol"
+    fn add_method(k: u64, sel: u64, f: u64, types: u64) -> bool = "class_addMethod"
+    fn add_ivar(k: u64, name: u64, size: u64, align: u8, types: u64) -> bool = "class_addIvar"
+    fn ivar(k: u64, name: u64) -> u64 = "class_getInstanceVariable"
+    fn ivar_offset(i: u64) -> i64 = "ivar_getOffset"
+    fn send_super(to: Super, sel: u64) = "objc_msgSendSuper"
+    fn retain(o: u64) -> u64 = "objc_retain"
+    fn release(o: u64) = "objc_release"
+    fn autorelease(o: u64) -> u64 = "objc_autorelease"
+    fn keep(o: u64, key: u64, v: u64, policy: u64) = "objc_setAssociatedObject"
+    fn kept(o: u64, key: u64) -> u64 = "objc_getAssociatedObject"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn block_copy(b: u64) -> u64 = "_Block_copy"
+
+    fn prepare(cif: u64, abi: u32, n: u32, ret: u64, args: u64) -> u32 = "ffi_prep_cif"
+    fn prepare_variadic(cif: u64, abi: u32, fixed: u32, n: u32, ret: u64, args: u64) -> u32 = "ffi_prep_cif_var"
+    fn call(cif: u64, f: u64, ret: u64, values: u64) = "ffi_call"
+    fn offsets(abi: u32, t: u64, to: u64) -> u32 = "ffi_get_struct_offsets"
+    fn closure(size: u64, code: u64) -> u64 = "ffi_closure_alloc"
+    fn closure_free(c: u64) = "ffi_closure_free"
+    fn closure_prepare(c: u64, cif: u64, f: u64, user: u64, code: u64) -> u32 = "ffi_prep_closure_loc"
+
+    fn open_library(path: u64, how: i32) -> u64 = "dlopen"
+    fn open_error() -> u64 = "dlerror"
+    fn symbol(from: u64, name: u64) -> u64 = "dlsym"
+    fn errno_at() -> u64 = "__error"
+    fn on_main() -> i32 = "pthread_main_np"
+    fn queue(kind: i64, flags: u64) -> u64 = "dispatch_get_global_queue"
+    fn later(queue: u64, info: u64, f: u64) = "dispatch_async_f"
+    fn now(queue: u64, info: u64, f: u64) = "dispatch_sync_f"
+    fn write(fd: i32, bytes: u64, n: u64) -> i64 = "write"
+
+    @objc("isKindOfClass:") fn is_kind(o: Obj, k: Obj) -> bool
+    @objc("copy") fn copy_of(o: Obj) -> u64
+    @objc("objCType") fn number_type(o: Obj) -> u64
+    @objc("longLongValue") fn number_signed(o: Obj) -> i64
+    @objc("unsignedLongLongValue") fn number_unsigned(o: Obj) -> u64
+    @objc("doubleValue") fn number_double(o: Obj) -> f64
+    @objc("numberWithLongLong:") fn number_with(k: Obj, v: i64) -> Obj
+    @objc("numberWithDouble:") fn number_with_double(k: Obj, v: f64) -> Obj
+    @objc("dateWithTimeIntervalSince1970:") fn date(k: Obj, v: f64) -> Obj
+    @objc("dataWithBytes:length:") fn data(k: Obj, p: u64, n: u64) -> Obj
+    @objc("array") fn array(k: Obj) -> Obj
+    @objc("addObject:") fn array_add(a: Obj, o: Obj)
+    @objc("dictionary") fn map(k: Obj) -> Obj
+    @objc("setObject:forKey:") fn map_set(d: Obj, o: Obj, key: Obj)
+    @objc("methodSignatureForSelector:") fn forwarded(o: Obj, sel: u64) -> Option<Obj>
+    @objc("methodReturnType") fn forwarded_return(s: Obj) -> u64
+    @objc("numberOfArguments") fn forwarded_count(s: Obj) -> u64
+    @objc("getArgumentTypeAtIndex:") fn forwarded_type(s: Obj, i: u64) -> u64
+    @objc("localizedDescription") fn error_text(e: Obj) -> Option<Obj>
+    @objc("domain") fn error_domain(e: Obj) -> Option<Obj>
+    @objc("code") fn error_code(e: Obj) -> i64
+    @objc("sharedApplication") fn app(k: Obj) -> Option<Obj>
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn event(k: Obj, kind: u64, move at: Spot, flags: u64, time: f64, window: i64, context: u64, subtype: i16, a: i64, b: i64) -> Option<Obj>
+    @objc("postEvent:atStart:") fn post(app: Obj, e: Obj, first: bool)
+}
+/// struct objc_method_description
+@derive(Copy) @repr(C) pub struct Described { name: u64, types: u64 }
+
+pub extern service Heap {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memmove"
+}
+pub fn get<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+pub fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(v) }
+pub fn room<T: std.Copy>() -> u64 needs { Heap } { Heap.calloc(1, std.mem.size_of<T>()) }
+
+/// A C string, which the caller frees.
+pub fn c_text(s: str) -> u64 needs { Heap, std.Unsafe } {
+    let at = Heap.calloc(s.len() + 1, 1)
+    for i in 0..s.len() { put(at + i, s.byte(i)) }
+    at
+}
+pub fn text_at(at: u64) -> str needs { std.Unsafe } { if at == 0 { "" } else { text_between(at, end_of(at)) } }
+pub fn text_between(from: u64, to: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    for p in from..to { out.push(get<u8>(p)) }
+    std.text.from_utf8_lossy(out)
+}
+pub fn end_of(at: u64) -> u64 needs { std.Unsafe } { let p = at; while get<u8>(p) != 0 { p += 1 }; p }
+/// Whether a C string is `s`, up to `to` or its end.
+pub fn is_text(at: u64, s: str) -> bool needs { std.Unsafe } {
+    if at == 0 { return false }
+    for i in 0..s.len() { if get<u8>(at + i) != s.byte(i) { return false } }
+    get<u8>(at + s.len()) == 0
+}
+/// With a C string for the length of a call
+pub fn named(s: str, f: u64 -> u64) -> u64 needs { Heap, std.Unsafe } { let t = c_text(s); let v = f(t); Heap.free(t); v }
+pub fn class_(name: str) -> Obj needs { Rt, Heap, std.Unsafe } { let t = c_text(name); let k = Rt.class_named(t); Heap.free(t); Obj { raw: k } }
+/// The address of something that a loaded library exports, 0 when there is none.
+pub fn exported(name: str) -> u64 needs { Rt, Heap, std.Unsafe } { let t = c_text(name); let p = Rt.symbol(18446744073709551614, t); Heap.free(t); p }
+pub fn sel_(name: str) -> u64 needs { Rt, Heap, std.Unsafe } { let t = c_text(name); let s = Rt.sel(t); Heap.free(t); s }

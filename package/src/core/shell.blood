@@ -1,0 +1,104 @@
+/// Files, links, dialogs and the login item.
+/// Ported from Electrobun (native/macos/nativeWrapper.mm, native/macos/login_item.h). Copyright Blackboard Technologies
+/// Inc., MIT license; see NOTICE.md.
+namespace core
+
+pub fn shell(name: str, args: std.json.Cursor) -> Option<str> needs { platform.Shell, platform.Dialogs, platform.LoginItem } fails { std.json.Bad } {
+    match name {
+        "moveToTrash" => .Some(true_or_false(platform.Shell.trash(args.field("path")?.as_str()?)))
+        "showItemInFolder" => { platform.Shell.reveal(args.field("path")?.as_str()?); .Some("null") }
+        "openExternal" => .Some(true_or_false(platform.Shell.open_url(args.field("url")?.as_str()?)))
+        "openPath" => .Some(true_or_false(platform.Shell.open_path(args.field("path")?.as_str()?)))
+        "systemBeep" => { platform.Shell.beep(); .Some("null") }
+        // Electrobun's Utils.ts asks CoreGraphics itself.
+        "hasScreenCaptureAccess" => .Some(true_or_false(platform.Shell.may_record()))
+        "requestScreenCaptureAccess" => .Some(true_or_false(platform.Shell.ask_to_record()))
+        // Not in Electrobun, up to setAppActiveHandler.
+        "systemLocale" => {
+            let l = platform.Shell.locale()
+            .Some("{\"languages\":${std.json.encode<Vec<str>>(l.languages)},\"locale\":${quoted(l.name)},\"country\":${match l.country { .Some(c) => quoted(c), .None => "null" }}}")
+        }
+        "networkOnline" => .Some(match platform.Shell.online() { .Some(on) => true_or_false(on), .None => "null" })
+        "activateApp" => { platform.Shell.activate(args.bool_or("steal", false)?); .Some("null") }
+        "hideApp" => { platform.Shell.hide(); .Some("null") }
+        "showApp" => { platform.Shell.unhide(); .Some("null") }
+        "appState" => { let (active, hidden) = platform.Shell.app_state(); .Some("{\"active\":$active,\"hidden\":$hidden}") }
+        "setAppActiveHandler" => { platform.Shell.watch_app(args.field("enabled")?.as_bool()?); .Some("null") }
+        "userFolders" => {
+            let (home, temp) = platform.Shell.folders()
+            let end = if temp.len() > 1 && temp.ends_with("/") { temp.len() - 1 } else { temp.len() }
+            .Some("{\"home\":${quoted(home)},\"temp\":${quoted(temp[0..end])}}")
+        }
+        "openFileDialog" => {
+            let types = args.str_or("allowedFileTypes", "*")?
+            .Some(std.json.encode<Vec<str>>(platform.Dialogs.open_files(platform.OpenPanel {
+                folder: args.str_or("startingFolder", "")?, types: if types.is_empty() || types == "*" { [] } else { types.split(",") },
+                files: args.bool_or("canChooseFiles", true)?, directories: args.bool_or("canChooseDirectory", true)?,
+                multiple: args.bool_or("allowsMultipleSelection", true)?, look: panel_look(args)?,
+            })))
+        }
+        "showMessageBox" => .Some("${message_box(args)?.0}")
+        // The same for a box with a checkbox: {response, checked}.
+        "messageBoxWithCheckbox" => {
+            let (response, checked) = message_box(args)?
+            .Some("{\"response\":$response,\"checked\":$checked}")
+        }
+        "electrobunGetLoginItem" => .Some(login_answer(name, .None))
+        "electrobunSetLoginItem" => .Some(login_answer(name, .Some(args.field("enabled")?.as_bool()?)))
+        _ => .None
+    }
+}
+
+/// The optional looks of an open or a save panel.
+pub fn panel_look(args: std.json.Cursor) -> platform.PanelLook fails { std.json.Bad } {
+    let create: Option<bool> = match args.opt_field("canCreateDirectories")? { .Some(c) => .Some(c.as_bool()?), .None => .None }
+    platform.PanelLook { button: args.str_or("buttonLabel", "")?, message: args.str_or("panelMessage", "")?, hidden: args.bool_or("showsHiddenFiles", false)?, create }
+}
+
+/// Shows a box. Buttons without a text are left out; `defaultId`, `cancelId` and the answer count the ones that are shown.
+/// Electrobun ignores `detail`, `defaultId` and `cancelId` here; its own defaults, "", 0 and -1, change nothing.
+priv fn message_box(args: std.json.Cursor) -> (i64, bool) needs { platform.Dialogs } fails { std.json.Bad } {
+    let buttons: Vec<str> = []
+    if args.opt_field("buttons")? is .Some(list) {
+        for b in strings(list)? { let t = b.trim(); if !t.is_empty() { buttons.push(t) } }
+    }
+    if buttons.is_empty() { buttons.push("OK") }
+    let count = buttons.len().to_i64()
+    let enter = args.i64_or("defaultId", 0)?
+    let escape = args.i64_or("cancelId", -1)?
+    let message = args.str_or("message", "")?
+    let detail = args.str_or("detail", "")?
+    platform.Dialogs.message(platform.MessageBox {
+        level: match args.str_or("type", "info")? { "warning" => 1, "error" | "critical" => 2, _ => 0 }, title: args.str_or("title", "")?
+        message: if message.is_empty() || detail.is_empty() { "$message$detail" } else { "$message\n\n$detail" }, buttons
+        enter: if enter > 0 && enter < count { enter.to_u64() } else { 0 }, escape: if escape >= 0 && escape < count { .Some(escape.to_u64()) } else { .None }
+        checkbox: args.str_or("checkboxLabel", "")?, checked: args.bool_or("checkboxChecked", false)?
+    })
+}
+
+/// `{state}`, or the failure. The user can change it at any time, so it's read again after a change.
+priv fn login_answer(name: str, want: Option<bool>) -> str needs { platform.LoginItem } {
+    let (code, state) = login_item(want)
+    if code == 0 { "{\"state\":$state}" } else { "{\"error\":\"${status_of(code).name()}\",\"message\":\"$name: ${status_of(code).name()}\",\"state\":$state}" }
+}
+
+/// A status code and the state.
+pub fn login_item(want: Option<bool>) -> (u32, u32) needs { platform.LoginItem } {
+    if !platform.LoginItem.supported() { return (1, 3) }
+    let before = platform.LoginItem.state()
+    if before > 3 { return (4, 3) }
+    let .Some(on) = want else { return (0, before) }
+    let goal: u32 = if on { 1 } else { 0 }
+    if before == 3 { return (1, 3) }
+    if before == goal { return (0, before) }
+    // Registered already. Only the user can approve it.
+    if on && before == 2 { return (2, 2) }
+    let error = platform.LoginItem.set(on)
+    let after = platform.LoginItem.state()
+    if after > 3 { return (4, before) }
+    if after == goal { return (0, after) }
+    if after == 3 { return (1, 3) }
+    if on && after == 2 { return (2, 2) }
+    // kSMErrorAuthorizationFailure and kSMErrorLaunchDeniedByUser, then kSMErrorServiceUnavailable.
+    (if error == 4 || error == 11 { 2 } else if error == 7 { 1 } else { 4 }, after)
+}

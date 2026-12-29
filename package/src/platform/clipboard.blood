@@ -1,0 +1,16 @@
+namespace platform
+
+pub struct ClipboardContent { pub text: Option<str> = .None, pub html: Option<str> = .None, pub png: Vec<u8> = [], pub files: Vec<str> = [] }
+pub struct ClipboardRead { pub status: u32 = 0, pub items: Vec<Vec<u8>> = [] }
+
+pub service Clipboard {
+    /// Replaces the clipboard with every format at once. Answers Electrobun's status code.
+    fn write(content: ClipboardContent) -> u32
+    /// One format: 1 text, 2 HTML, 4 PNG, 8 paths of files. Only files give more than one item.
+    fn read(format: u32) -> ClipboardRead
+    /// PNG or TIFF, answered as PNG.
+    fn read_image() -> Option<Vec<u8>>
+    fn clear()
+    /// Of text, image, files, html, in this order.
+    fn formats() -> Vec<str>
+}

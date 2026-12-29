@@ -1,0 +1,156 @@
+namespace quickjs
+
+/// Declares the variables of a script or module as closure variables of its top level function, and
+/// resolves the local names of a module's exports.
+fn add_global_variables(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    // In the non strict direct eval not in global scope, the global variables are created in the
+    // enclosing scope so they are not created as variable references.
+    let need_global_closures = true
+    if s.fds[fd].eval_type == EVAL_TYPE_DIRECT && !s.fds[fd].strict {
+        for cv in s.fds[fd].closure {
+            if cv.name == A__var_ || cv.name == A__arg_var_ {
+                need_global_closures = false
+                break
+            }
+        }
+    }
+    let m = s.fds[fd].module
+    if need_global_closures {
+        let closure_type = if m != 0 { CV_MODULE_DECL } else { CV_GLOBAL_DECL }
+        for i in 0..s.fds[fd].global_vars.len() {
+            let hf = s.fds[fd].global_vars[i]
+            let var_kind = if hf.cpool_idx >= 0 && !hf.is_lexical { VK_GLOBAL_FUNCTION_DECL } else { VK_NORMAL }
+            let _ = add_closure_var(mut cx, mut s, fd, closure_type, i.to_i32(), hf.name, hf.is_const, hf.is_lexical, var_kind)?
+        }
+    }
+    if m == 0 { return }
+
+    // convert local exports to indirect if the local name was imported
+    for i in 0..cx.modules[m].exports.len() {
+        let me = cx.modules[m].exports[i]
+        if me.kind != EXP_LOCAL { continue }
+        for mi in cx.modules[m].imports {
+            if s.fds[fd].closure[mi.var_idx.to_u64()].name == me.local_name {
+                me.kind = EXP_INDIRECT
+                me.idx = mi.req_module_idx
+                // a star import is a namespace import re-exported
+                me.local_name = if mi.is_star { A__star_ } else { mi.import_name }
+                break
+            }
+        }
+        cx.modules[m].exports[i] = me
+    }
+    // resolve the variable names of the local exports
+    for i in 0..cx.modules[m].exports.len() {
+        let me = cx.modules[m].exports[i]
+        if me.kind != EXP_LOCAL { continue }
+        let idx = find_closure_var(s, fd, me.local_name)
+        if idx < 0 {
+            let name = cx.atom_text(me.local_name)
+            fail cx.syntax_error("exported variable '$name' does not exist")
+        }
+        cx.modules[m].exports[i].idx = idx
+    }
+}
+
+/// The atoms, other than predefined ones and array indexes, that final code refers to.
+fn code_atoms(code: Vec<u8>) -> Vec<u32> {
+    let atoms: Vec<u32> = []
+    let pos: u64 = 0
+    while pos < code.len() {
+        let op = code[pos]
+        match OPI_FMT[op] {
+            FMT_atom | FMT_atom_u8 | FMT_atom_u16 | FMT_atom_label_u8 | FMT_atom_label_u16 => {
+                let a = bc_u32(code, pos + 1)
+                if a >= A_END && !atom_is_int(a) { atoms.push(a) }
+            },
+            _ => {},
+        }
+        pos += OPI_SIZE[op].to_u64()
+    }
+    atoms.sort_unstable()
+    atoms.dedup()
+    atoms
+}
+
+fn var_def(v: VarInfo) -> VarDef {
+    VarDef { name: v.name, scope_next: v.scope_next, is_const: v.is_const, is_lexical: v.is_lexical, is_captured: v.is_captured, has_scope: v.scope_level != 0, kind: v.kind }
+}
+
+/// Compiles the parsed function `fd` and its children: a `CELL_FUNCB` value.
+pub fn js_create_function(mut cx: Rt, mut s: Parser, fd: u64) -> Val needs { Host } fails { Throw } {
+    // recompute scope linkage
+    let n_scopes = s.fds[fd].scopes.len()
+    for i in 0..n_scopes { s.fds[fd].scopes[i].first = -1 }
+    // special end of variable list marker for the argument scope
+    if s.fds[fd].has_parameter_expressions { s.fds[fd].scopes[ARG_SCOPE_INDEX.to_u64()].first = ARG_SCOPE_END }
+    let n_vars = s.fds[fd].vars.len()
+    for i in 0..n_vars {
+        let level = s.fds[fd].vars[i].scope_level
+        s.fds[fd].vars[i].scope_next = s.fds[fd].scopes[level.to_u64()].first
+        s.fds[fd].scopes[level.to_u64()].first = i.to_i32()
+    }
+    for i in 2..n_scopes {
+        if s.fds[fd].scopes[i].first < 0 { s.fds[fd].scopes[i].first = s.fds[fd].scopes[s.fds[fd].scopes[i].parent.to_u64()].first }
+    }
+    for i in 0..n_vars {
+        let v = s.fds[fd].vars[i]
+        if v.scope_next < 0 && v.scope_level > 1 {
+            let parent = s.fds[fd].scopes[v.scope_level.to_u64()].parent
+            s.fds[fd].vars[i].scope_next = s.fds[fd].scopes[parent.to_u64()].first
+        }
+    }
+
+    // if the function contains an eval call, the closure variables are used to compile the eval and
+    // they must be ordered by scope, so they are created before any other variable lookup
+    if s.fds[fd].has_eval_call { add_eval_variables(mut cx, mut s, fd)? }
+    // the module global variables
+    if s.fds[fd].is_eval { add_global_variables(mut cx, mut s, fd)? }
+
+    // the children first: they decide which variables are captured
+    for i in 0..s.fds[fd].children.len() {
+        let c = s.fds[fd].children[i]
+        let f = js_create_function(mut cx, mut s, c)?
+        s.fds[fd].cpool[s.fds[c].parent_cpool_idx.to_u64()] = f
+    }
+
+    resolve_variables(mut cx, mut s, fd)?
+    resolve_labels(mut cx, mut s, fd)?
+    let stack_size = compute_stack_size(mut cx, s.fds[fd].code)?
+
+    let b = FuncB { name: s.fds[fd].func_name, stack_size: stack_size.to_u32() }
+    for v in s.fds[fd].args { b.vardefs.push(var_def(v)) }
+    for v in s.fds[fd].vars { b.vardefs.push(var_def(v)) }
+    for i in 0..b.vardefs.len() {
+        if b.vardefs[i].is_captured { b.captured.push(i.to_u32()) }
+    }
+    b.arg_count = s.fds[fd].args.len().to_u32()
+    b.var_count = s.fds[fd].vars.len().to_u32()
+    b.defined_arg_count = s.fds[fd].defined_arg_count.to_u32()
+    b.cpool = std.mem.take(mut s.fds[fd].cpool)
+    b.closure = std.mem.take(mut s.fds[fd].closure)
+    b.pc2line = std.mem.take(mut s.fds[fd].pc2line)
+    let code = std.mem.take(mut s.fds[fd].code)
+    b.atoms = code_atoms(code)
+    b.filename = s.fds[fd].filename
+    b.source = s.source
+    b.source_start = s.fds[fd].source_start
+    b.source_end = s.fds[fd].source_end
+    b.strict = s.fds[fd].strict
+    b.has_prototype = s.fds[fd].has_prototype
+    b.simple_params = s.fds[fd].has_simple_parameter_list
+    b.derived_ctor = s.fds[fd].is_derived_class_constructor
+    b.kind = s.fds[fd].func_kind
+    b.need_home_object = s.fds[fd].home_object_var_idx >= 0 || s.fds[fd].need_home_object
+    b.new_target_allowed = s.fds[fd].new_target_allowed
+    b.super_call_allowed = s.fds[fd].super_call_allowed
+    b.super_allowed = s.fds[fd].super_allowed
+    b.arguments_allowed = s.fds[fd].arguments_allowed
+    b.is_eval = s.fds[fd].eval_type == EVAL_TYPE_DIRECT || s.fds[fd].eval_type == EVAL_TYPE_INDIRECT
+    b.backtrace_barrier = s.fds[fd].backtrace_barrier
+    let v = cx.new_func(move b, code)
+    let (line, col) = find_line_num(cx, v.payload(), -1)
+    cx.funcs[v.payload()].line = line.to_u32()
+    cx.funcs[v.payload()].col = col.to_u32()
+    v
+}

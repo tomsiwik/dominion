@@ -1,0 +1,1113 @@
+namespace quickjs
+
+/// Allow a normal function declaration.
+pub const DECL_MASK_FUNC: u32 = 1
+/// With DECL_MASK_FUNC: also with a label.
+pub const DECL_MASK_FUNC_WITH_LABEL: u32 = 2
+pub const DECL_MASK_USING: u32 = 4
+/// All other declarations.
+pub const DECL_MASK_OTHER: u32 = 8
+pub const DECL_MASK_ALL: u32 = 15
+
+/// Pushes a break/continue target of function `fd` and returns its index in `breaks`, for later
+/// changes of its fields.
+pub fn push_break_entry(mut s: Parser, fd: u64, label_name: u32, label_break: i32, label_cont: i32, drop_count: i32) -> u64 {
+    let scope_level = s.fds[fd].scope_level
+    s.fds[fd].breaks.push(BlockEnv { label_name, label_break, label_cont, drop_count, scope_level })
+    s.fds[fd].breaks.len() - 1
+}
+
+/// Emits the disposal of the `using` variables of `scope`, last first.
+pub fn js_emit_dispose_scope(mut s: Parser, scope: i32, is_await_using: bool) {
+    let fd = s.fd
+    let idx = s.fds[fd].scopes[scope.to_u64()].first
+    while idx >= 0 {
+        let vd = s.fds[fd].vars[idx.to_u64()]
+        if vd.scope_level != scope { break }
+        if vd.kind == VK_USING {
+            if is_await_using {
+                let label_catch = emit_goto(mut s, OP_catch, -1)
+                emit_op_u16(mut s, OP_using_dispose_async, idx)
+                emit_op(mut s, OP_await)
+                emit_op(mut s, OP_drop)
+                emit_op(mut s, OP_drop)
+                let label_end = emit_goto(mut s, OP_goto, -1)
+                let _ = emit_label(mut s, label_catch)
+                emit_op(mut s, OP_using_dispose_merge)
+                let _ = emit_label(mut s, label_end)
+            } else {
+                emit_op_u16(mut s, OP_using_dispose, idx)
+            }
+        }
+        idx = vd.scope_next
+    }
+}
+
+pub fn pop_break_entry(mut s: Parser) {
+    let fd = s.fd
+    let be = s.fds[fd].breaks[s.fds[fd].breaks.len() - 1]
+    if be.has_using {
+        let scope = s.fds[fd].scope_level
+        // normal exit: drop catch_offset, dispose
+        if js_is_live_code(s) {
+            emit_op(mut s, OP_drop)
+            emit_op(mut s, OP_using_dispose_init)
+            js_emit_dispose_scope(mut s, scope, be.is_await_using)
+            emit_op(mut s, OP_using_dispose_end)
+            let _ = emit_goto(mut s, OP_goto, be.using_label_end)
+        }
+        // catch handler: exception on stack
+        let _ = emit_label(mut s, be.using_label_catch)
+        js_emit_dispose_scope(mut s, scope, be.is_await_using)
+        emit_op(mut s, OP_throw)
+        let _ = emit_label(mut s, be.using_label_end)
+    }
+    let _ = s.fds[fd].breaks.try_pop()
+}
+
+pub fn emit_iterator_close(mut s: Parser, is_async: bool, preserve_completion: bool) {
+    if !is_async {
+        if preserve_completion {
+            emit_op(mut s, OP_rot3r)
+            emit_op(mut s, OP_undefined) // dummy catch offset
+        }
+        emit_op(mut s, OP_iterator_close)
+        return
+    }
+    if preserve_completion {
+        // iter_obj next completion -> completion iter_obj
+        emit_op(mut s, OP_nip)
+        emit_op(mut s, OP_swap)
+    } else {
+        // iter_obj next catch_offset -> iter_obj
+        emit_op(mut s, OP_drop)
+        emit_op(mut s, OP_drop)
+    }
+    emit_op(mut s, OP_dup)
+    emit_op(mut s, OP_is_undefined)
+    let label_done = emit_goto(mut s, OP_if_true, -1)
+    emit_op(mut s, OP_get_field2)
+    emit_atom(mut s, A_return)
+    // completion? iter_obj return_func
+    emit_op(mut s, OP_dup)
+    emit_op(mut s, OP_is_undefined_or_null)
+    let label_no_return = emit_goto(mut s, OP_if_true, -1)
+    emit_op_u16(mut s, OP_call_method, 0)
+    emit_op(mut s, OP_await)
+    let _ = emit_goto(mut s, OP_goto, label_done)
+    let _ = emit_label(mut s, label_no_return)
+    emit_op(mut s, OP_drop)
+    let _ = emit_label(mut s, label_done)
+    emit_op(mut s, OP_drop)
+}
+
+/// Emits a `break` or `continue` to label `name` (0: none).
+pub fn emit_break(mut cx: Rt, mut s: Parser, name: u32, is_cont: bool) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let scope_level = s.fds[fd].scope_level
+    let k = s.fds[fd].breaks.len()
+    while k > 0 {
+        k -= 1
+        let top = s.fds[fd].breaks[k]
+        close_scopes(mut s, scope_level, top.scope_level)
+        scope_level = top.scope_level
+        if is_cont && top.label_cont != -1 && (name == 0 || top.label_name == name) {
+            // continue stays inside the same block
+            let _ = emit_goto(mut s, OP_goto, top.label_cont)
+            return
+        }
+        if !is_cont && top.label_break != -1 && ((name == 0 && !top.is_regular_stmt) || top.label_name == name) {
+            let _ = emit_goto(mut s, OP_goto, top.label_break)
+            return
+        }
+        let i: i32 = 0
+        if top.has_iterator {
+            emit_iterator_close(mut s, top.is_async_iterator, false)
+            i += 3
+        }
+        while i < top.drop_count {
+            emit_op(mut s, OP_drop)
+            i += 1
+        }
+        if top.has_using {
+            emit_op(mut s, OP_using_dispose_init)
+            js_emit_dispose_scope(mut s, top.scope_level, top.is_await_using)
+            emit_op(mut s, OP_using_dispose_end)
+        }
+        if top.label_finally != -1 {
+            // must push dummy value to keep same stack depth
+            emit_op(mut s, OP_undefined)
+            let _ = emit_goto(mut s, OP_gosub, top.label_finally)
+            emit_op(mut s, OP_drop)
+        }
+    }
+    if name != 0 { fail js_parse_error(mut cx, mut s, "break/continue label not found") }
+    if is_cont { fail js_parse_error(mut cx, mut s, "continue must be inside loop") }
+    fail js_parse_error(mut cx, mut s, "break must be inside loop or switch")
+}
+
+/// Emits a return, with the `finally` blocks and iterator closes before it. `hasval`: the value
+/// is on the stack.
+pub fn emit_return(mut s: Parser, hasval0: bool) {
+    let hasval = hasval0
+    let fd = s.fd
+    if s.fds[fd].func_kind != FK_NORMAL {
+        if !hasval {
+            // no value: direct return in case of async generator
+            emit_op(mut s, OP_undefined)
+            hasval = true
+        } else if s.fds[fd].func_kind == FK_ASYNC_GENERATOR {
+            // the await must be done before handling the "finally" in case it raises an exception
+            emit_op(mut s, OP_await)
+        }
+    }
+    let k = s.fds[fd].breaks.len()
+    while k > 0 {
+        k -= 1
+        let top = s.fds[fd].breaks[k]
+        if !(top.has_iterator || top.label_finally != -1 || top.has_using) { continue }
+        if !hasval {
+            emit_op(mut s, OP_undefined)
+            hasval = true
+        }
+        // Remove the stack elements up to and including the catch offset. When 'yield' is used in
+        // an expression there is no easy way to count them, hence this instruction.
+        emit_op(mut s, OP_nip_catch)
+        // stack: iter_obj next ret_val
+        if top.has_iterator {
+            emit_iterator_close(mut s, top.is_async_iterator, true)
+        } else if top.has_using {
+            // stack: ret_val
+            emit_op(mut s, OP_using_dispose_init) // initial error_state
+            js_emit_dispose_scope(mut s, top.scope_level, top.is_await_using)
+            emit_op(mut s, OP_using_dispose_end)
+        } else {
+            // execute the "finally" block
+            let _ = emit_goto(mut s, OP_gosub, top.label_finally)
+        }
+    }
+    if s.fds[fd].is_derived_class_constructor {
+        let label_return: i32 = -1
+        // 'this' can be uninitialized, so it may be accessed only if the derived class
+        // constructor does not return an object
+        if hasval {
+            emit_op(mut s, OP_check_ctor_return)
+            label_return = emit_goto(mut s, OP_if_false, -1)
+            emit_op(mut s, OP_drop)
+        }
+        // the error should be raised in the caller context, so a specific opcode is used
+        emit_scope_op(mut s, OP_scope_get_var_checkthis, A_this, 0)
+        let _ = emit_label(mut s, label_return)
+        emit_op(mut s, OP_return)
+    } else if s.fds[fd].func_kind != FK_NORMAL {
+        emit_op(mut s, OP_return_async)
+    } else {
+        emit_op(mut s, if hasval { OP_return } else { OP_return_undef })
+    }
+}
+
+pub fn js_parse_statement(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    js_parse_statement_or_decl(mut cx, mut s, 0)?
+}
+
+pub fn js_parse_block(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    js_parse_expect(mut cx, mut s, '{')?
+    if s.token.val != '}' {
+        let _ = push_scope(mut cx, mut s)?
+        // for potential 'using' declarations
+        let _ = push_break_entry(mut s, s.fd, 0, -1, -1, 0)
+        while true {
+            js_parse_statement_or_decl(mut cx, mut s, DECL_MASK_ALL)?
+            if s.token.val == '}' { break }
+        }
+        pop_break_entry(mut s)
+        pop_scope(mut s)
+    }
+    next_token(mut cx, mut s)?
+}
+
+/// The name of the hidden variable that stores the dispose method of `using` variable `name`.
+priv fn js_get_using_method_name(mut cx: Rt, name: u32) -> u32 {
+    let b = StrBuf {}
+    b.put("<dispose>")
+    let v = cx.atom_str(name)
+    let _ = cx.flat(v)
+    let sv = cx.sv(v)
+    b.put_sv(sv, 0, sv.len())
+    let r = b.end(mut cx)
+    cx.atom_of(r)
+}
+
+/// Adds the hidden variable for the dispose method. It must come right after the variable of the
+/// value: OP_using_dispose finds it there.
+priv fn js_add_using_method_var(mut cx: Rt, mut s: Parser, name: u32) -> i32 needs { Host } fails { Throw } {
+    let fd = s.fd
+    let method_name = js_get_using_method_name(mut cx, name)
+    let idx = add_scope_var(mut cx, mut s, fd, method_name, VK_USING_METHOD)?
+    s.fds[fd].vars[idx.to_u64()].is_lexical = true
+    s.fds[fd].vars[idx.to_u64()].is_const = true
+    idx
+}
+
+priv fn js_add_using_catch(mut s: Parser, is_await_using: bool) {
+    let fd = s.fd
+    let b = s.fds[fd].breaks.len() - 1
+    if !s.fds[fd].breaks[b].has_using {
+        let label_catch = new_label(mut s)
+        let label_end = new_label(mut s)
+        s.fds[fd].breaks[b].using_label_catch = label_catch
+        s.fds[fd].breaks[b].using_label_end = label_end
+        let _ = emit_goto(mut s, OP_catch, label_catch)
+        s.fds[fd].breaks[b].has_using = true
+        s.fds[fd].breaks[b].drop_count += 1
+    }
+    if is_await_using { s.fds[fd].breaks[b].is_await_using = true }
+}
+
+/// Emits the check of a `using` value on the stack and the store of its dispose method.
+priv fn emit_using_check(mut s: Parser, is_await_using: bool, method_idx: i32) {
+    emit_op(mut s, OP_using_check)
+    emit_u8(mut s, if is_await_using { 1 } else { 0 })
+    emit_op_u16(mut s, OP_put_loc, method_idx)
+}
+
+priv fn is_lexical_tok(tok: i32) -> bool { tok == TOK_CONST || tok == TOK_LET || tok == TOK_USING }
+
+/// Parses the variables after `var`, `let`, `const` or `using`. `parse_flags`: PE_IN_ACCEPTED or 0.
+pub fn js_parse_var(mut cx: Rt, mut s: Parser, parse_flags: u32, tok: i32, export_flag: bool, is_await_using: bool) needs { Host } fails { Throw } {
+    let fd = s.fd
+    while true {
+        if s.token.val == TOK_IDENT {
+            if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+            let name = s.token.atom
+            if name == A_let && is_lexical_tok(tok) {
+                fail js_parse_error(mut cx, mut s, "'let' is not a valid lexical identifier")
+            }
+            next_token(mut cx, mut s)?
+            js_define_var(mut cx, mut s, name, tok)?
+            let using_method_idx: i32 = -1
+            if tok == TOK_USING { using_method_idx = js_add_using_method_var(mut cx, mut s, name)? }
+            if export_flag { let _ = add_export_entry(mut cx, mut s, s.fds[fd].module, name, name, EXP_LOCAL)? }
+
+            if s.token.val == '=' {
+                let source_ptr = s.token.ptr
+                next_token(mut cx, mut s)?
+                if need_var_reference(s, tok) {
+                    // must make a reference for proper `with` semantics
+                    emit_scope_op(mut s, OP_scope_get_var, name, s.fds[fd].scope_level)
+                    let lv = get_lvalue(mut cx, mut s, false, '=')?
+                    js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+                    set_object_name(mut s, name)
+                    emit_source_pos(mut s, source_ptr)
+                    put_lvalue(mut s, lv, PLV_NOKEEP, false)
+                } else {
+                    if tok == TOK_USING { js_add_using_catch(mut s, is_await_using) }
+                    js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+                    set_object_name(mut s, name)
+                    if tok == TOK_USING { emit_using_check(mut s, is_await_using, using_method_idx) }
+                    emit_source_pos(mut s, source_ptr)
+                    emit_scope_op(mut s, if is_lexical_tok(tok) { OP_scope_put_var_init } else { OP_scope_put_var }, name, s.fds[fd].scope_level)
+                }
+            } else {
+                if tok == TOK_CONST || tok == TOK_USING {
+                    fail js_parse_error(mut cx, mut s, "missing initializer for const variable")
+                }
+                if tok == TOK_LET {
+                    // initialize lexical variable upon entering its scope
+                    emit_op(mut s, OP_undefined)
+                    emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[fd].scope_level)
+                }
+            }
+        } else {
+            let ok = false
+            if s.token.val == '[' || s.token.val == '{' {
+                let r = js_parse_skip_parens_token(mut cx, mut s, false)?
+                if r.0 == '=' {
+                    // using declarations do not allow binding patterns
+                    if tok == TOK_USING {
+                        fail js_parse_error(mut cx, mut s, "binding patterns are not allowed in using declarations")
+                    }
+                    emit_op(mut s, OP_undefined)
+                    let _ = js_parse_destructuring_element(mut cx, mut s, tok, false, true, r.1 & SKIP_HAS_ELLIPSIS, true, export_flag)?
+                    ok = true
+                }
+            }
+            if !ok { fail js_parse_error(mut cx, mut s, "variable name expected") }
+        }
+        if s.token.val != ',' { break }
+        next_token(mut cx, mut s)?
+    }
+}
+
+/// Is the current token a label?
+priv fn is_label(s: Parser) -> bool {
+    s.token.val == TOK_IDENT && !s.token.is_reserved && peek_token(s, false) == ':'
+}
+
+/// Is the current token a `let` that starts a declaration?
+pub fn is_let(mut cx: Rt, mut s: Parser, decl_mask: u32) -> bool needs { Host } fails { Throw } {
+    if !token_is_pseudo_keyword(s, A_let) { return false }
+    let pos = js_parse_get_pos(s)
+    let last_token_ptr = s.token.ptr
+    let res = false
+    next_token(mut cx, mut s)?
+    if s.token.val == '[' {
+        // let [ is a syntax restriction: it never introduces an ExpressionStatement
+        res = true
+    } else if s.token.val == '{' || (s.token.val == TOK_IDENT && !s.token.is_reserved) || s.token.val == TOK_LET
+        || s.token.val == TOK_YIELD || s.token.val == TOK_AWAIT {
+        // check for possible ASI if not scanning for a declaration
+        if !has_lf_in_range(s, last_token_ptr, s.token.ptr) || (decl_mask & DECL_MASK_OTHER) != 0 { res = true }
+    }
+    js_parse_seek_token(mut cx, mut s, pos)?
+    res
+}
+
+/// Is the current token the `using` of 'using <binding>'?
+priv fn is_using(s: Parser) -> bool {
+    if !token_is_pseudo_keyword(s, A_using) { return false }
+    let tok1 = peek_token(s, true)
+    tok1 == TOK_IDENT || tok1 == TOK_OF
+}
+
+/// The current token is `await`. When it starts an `await using` declaration, moves to `using`
+/// and returns true.
+priv fn check_await_using(mut cx: Rt, mut s: Parser) -> bool needs { Host } fails { Throw } {
+    if (s.fds[s.fd].func_kind & FK_ASYNC) == 0 { return false }
+    let pos = js_parse_get_pos(s)
+    next_token(mut cx, mut s)?
+    if is_using(s) { return true }
+    // not 'await using': restore to parse as expression
+    js_parse_seek_token(mut cx, mut s, pos)?
+    false
+}
+
+/// Moves the code in `[from, to)` to the end, leaving nops, and relocates the labels from
+/// `first_label` on. The moved code must end with a goto.
+priv fn move_code_to_end(mut s: Parser, from: u64, to: u64, first_label: i32) {
+    let fd = s.fd
+    let offset = (s.fds[fd].code.len() - from).to_i32()
+    for i in from..to {
+        let b = s.fds[fd].code[i]
+        s.fds[fd].code.push(b)
+        s.fds[fd].code[i] = OP_nop
+    }
+    s.fds[fd].last_opcode_pos = s.fds[fd].code.len().to_i32() - 5
+    for i in first_label.to_u64()..s.fds[fd].labels.len() {
+        let p = s.fds[fd].labels[i].pos
+        if p >= from.to_i32() && p < to.to_i32() { s.fds[fd].labels[i].pos = p + offset }
+    }
+}
+
+/// Parses `for (.. in ..)`, `for (.. of ..)` and `for await (.. of ..)` after the `(`.
+pub fn js_parse_for_in_of(mut cx: Rt, mut s: Parser, label_name: u32, is_async: bool) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let is_await_using = false
+    let has_initializer = false
+    let has_destructuring = false
+    let is_for_of = false
+    let block_scope_level = s.fds[fd].scope_level
+    let label_cont = new_label(mut s)
+    let label_body = new_label(mut s)
+    let label_break = new_label(mut s)
+    let label_next = new_label(mut s)
+
+    // Create a scope for the lexical variables declared in the enumeration expressions.
+    let _ = push_scope(mut cx, mut s)?
+
+    // The local for_in scope starts here so individual elements can be closed in statement.
+    let be = push_break_entry(mut s, fd, label_name, label_break, label_cont, 1)
+    s.fds[fd].breaks[be].scope_level = block_scope_level
+
+    let label_expr = emit_goto(mut s, OP_goto, -1)
+
+    let pos_next = s.fds[fd].code.len()
+    let _ = emit_label(mut s, label_next)
+
+    let var_name: u32 = 0
+    let tok = s.token.val
+    if is_let(mut cx, mut s, DECL_MASK_OTHER)? { tok = TOK_LET }
+
+    if tok == TOK_AWAIT && (s.fds[fd].func_kind & FK_ASYNC) != 0 {
+        next_token(mut cx, mut s)?
+        if !is_using(s) { fail js_parse_error(mut cx, mut s, "'using' expected") }
+        tok = TOK_USING
+        is_await_using = true
+        s.fds[fd].has_await = true
+    } else if tok == TOK_IDENT && token_is_pseudo_keyword(s, A_using) {
+        let tok1 = peek_token(s, true)
+        if tok1 != '\n' && tok1 != TOK_OF { tok = TOK_USING }
+    }
+
+    if tok == TOK_VAR || is_lexical_tok(tok) {
+        next_token(mut cx, mut s)?
+        if !(s.token.val == TOK_IDENT && !s.token.is_reserved) {
+            if s.token.val != '[' && s.token.val != '{' {
+                fail js_parse_error(mut cx, mut s, "variable name expected")
+            }
+            let _ = js_parse_destructuring_element(mut cx, mut s, tok, false, true, -1, false, false)?
+            has_destructuring = true
+        } else {
+            var_name = s.token.atom
+            if var_name == A_let && is_lexical_tok(tok) {
+                fail js_parse_error(mut cx, mut s, "'let' is not a valid lexical identifier")
+            }
+            next_token(mut cx, mut s)?
+            js_define_var(mut cx, mut s, var_name, tok)?
+            if tok == TOK_USING {
+                let method_idx = js_add_using_method_var(mut cx, mut s, var_name)?
+                emit_using_check(mut s, is_await_using, method_idx)
+            }
+            emit_scope_op(mut s, if is_lexical_tok(tok) { OP_scope_put_var_init } else { OP_scope_put_var }, var_name, s.fds[fd].scope_level)
+        }
+    } else if !is_async && token_is_pseudo_keyword(s, A_async) && peek_token(s, false) == TOK_OF {
+        fail js_parse_error(mut cx, mut s, "'for of' expression cannot start with 'async'")
+    } else {
+        let done = false
+        if s.token.val == '[' || s.token.val == '{' {
+            let r = js_parse_skip_parens_token(mut cx, mut s, false)?
+            if r.0 == TOK_IN || r.0 == TOK_OF {
+                let _ = js_parse_destructuring_element(mut cx, mut s, 0, false, true, r.1 & SKIP_HAS_ELLIPSIS, true, false)?
+                done = true
+            }
+        }
+        if !done {
+            js_parse_left_hand_side_expr(mut cx, mut s)?
+            let lv = get_lvalue(mut cx, mut s, false, TOK_FOR)?
+            put_lvalue(mut s, lv, PLV_NOKEEP_BOTTOM, false)
+        }
+    }
+    let _ = emit_goto(mut s, OP_goto, label_body)
+
+    let pos_expr = s.fds[fd].code.len()
+    let _ = emit_label(mut s, label_expr)
+    if s.token.val == '=' {
+        let source_ptr = s.token.ptr
+        // evaluate the initializer prior to the object (only used with "for in" with a non
+        // lexical variable in non strict mode)
+        has_initializer = true
+        next_token(mut cx, mut s)?
+        js_parse_assign_expr2(mut cx, mut s, 0)?
+        set_object_name(mut s, var_name)
+        emit_source_pos(mut s, source_ptr)
+        if var_name != 0 { emit_scope_op(mut s, OP_scope_put_var, var_name, s.fds[fd].scope_level) }
+    }
+
+    if token_is_pseudo_keyword(s, A_of) {
+        is_for_of = true
+        if has_initializer {
+            fail js_parse_error(mut cx, mut s, "a declaration in the head of a for-of loop can't have an initializer")
+        }
+    } else if s.token.val == TOK_IN {
+        if is_async { fail js_parse_error(mut cx, mut s, "'for await' loop should be used with 'of'") }
+        if tok == TOK_USING { fail js_parse_error(mut cx, mut s, "using declaration not allowed in for-in") }
+        if has_initializer && (tok != TOK_VAR || s.fds[fd].strict || has_destructuring) {
+            fail js_parse_error(mut cx, mut s, "a declaration in the head of a for-in loop can't have an initializer")
+        }
+    } else {
+        fail js_parse_error(mut cx, mut s, "expected 'of' or 'in' in for control expression")
+    }
+    next_token(mut cx, mut s)?
+    if is_for_of { js_parse_assign_expr(mut cx, mut s)? } else { js_parse_expr(mut cx, mut s)? }
+    // close the scope after having evaluated the expression so that the TDZ values are in the
+    // closures
+    close_scopes(mut s, s.fds[fd].scope_level, block_scope_level)
+    if is_for_of {
+        // set has_iterator after the iterable expression is parsed so that a yield in the
+        // expression does not try to close a not-yet-created iterator
+        s.fds[fd].breaks[be].has_iterator = true
+        s.fds[fd].breaks[be].is_async_iterator = is_async
+        s.fds[fd].breaks[be].drop_count += 2
+        emit_op(mut s, if is_async { OP_for_await_of_start } else { OP_for_of_start })
+        // on stack: enum_rec
+    } else {
+        emit_op(mut s, OP_for_in_start)
+        // on stack: enum_obj
+    }
+    let _ = emit_goto(mut s, OP_goto, label_cont)
+
+    js_parse_expect(mut cx, mut s, ')')?
+
+    // move the `next` code here
+    move_code_to_end(mut s, pos_next, pos_expr, label_cont)
+
+    let _ = emit_label(mut s, label_body)
+
+    if tok == TOK_USING {
+        let _ = push_break_entry(mut s, fd, 0, -1, -1, 0)
+        js_add_using_catch(mut s, is_await_using)
+    }
+    js_parse_statement(mut cx, mut s)?
+    if tok == TOK_USING { pop_break_entry(mut s) }
+
+    close_scopes(mut s, s.fds[fd].scope_level, block_scope_level)
+
+    let _ = emit_label(mut s, label_cont)
+    if is_for_of {
+        if is_async {
+            // stack: iter_obj next catch_offset; call the next method
+            emit_op(mut s, OP_for_await_of_next)
+            // get the result of the promise
+            emit_op(mut s, OP_await)
+            // unwrap the value and done values
+            emit_op(mut s, OP_iterator_get_value_done)
+        } else {
+            emit_op(mut s, OP_for_of_next)
+            emit_u8(mut s, 0)
+        }
+    } else {
+        emit_op(mut s, OP_for_in_next)
+    }
+    // on stack: enum_rec / enum_obj value bool
+    let _ = emit_goto(mut s, OP_if_false, label_next)
+    // drop the undefined value from for_xx_next
+    emit_op(mut s, OP_drop)
+
+    let _ = emit_label(mut s, label_break)
+    if is_for_of {
+        // close and drop enum_rec
+        emit_iterator_close(mut s, is_async, false)
+    } else {
+        emit_op(mut s, OP_drop)
+    }
+    pop_break_entry(mut s)
+    pop_scope(mut s)
+}
+
+priv fn set_eval_ret_undefined(mut s: Parser) {
+    let idx = s.fds[s.fd].eval_ret_idx
+    if idx >= 0 {
+        emit_op(mut s, OP_undefined)
+        emit_op_u16(mut s, OP_put_loc, idx)
+    }
+}
+
+/// Parses a statement, or a declaration of the kinds in `decl_mask` (`DECL_MASK_*`).
+pub fn js_parse_statement_or_decl(mut cx: Rt, mut s: Parser, decl_mask: u32) needs { Host } fails { Throw } {
+    if cx.depth >= cx.max_depth { fail js_parse_error(mut cx, mut s, "stack overflow") }
+    cx.depth += 1
+    statement_or_decl(mut cx, mut s, decl_mask)?
+    // after a failure js_eval_internal restores it
+    cx.depth -= 1
+}
+
+priv fn statement_or_decl(mut cx: Rt, mut s: Parser, decl_mask: u32) needs { Host } fails { Throw } {
+    let label_name: u32 = 0
+    if is_label(s) {
+        label_name = s.token.atom
+        for be in s.fds[s.fd].breaks {
+            if be.label_name == label_name { fail js_parse_error(mut cx, mut s, "duplicate label name") }
+        }
+        next_token(mut cx, mut s)?
+        js_parse_expect(mut cx, mut s, ':')?
+        if s.token.val != TOK_FOR && s.token.val != TOK_DO && s.token.val != TOK_WHILE {
+            // labelled regular statement
+            let label_break = new_label(mut s)
+            let be = push_break_entry(mut s, s.fd, label_name, label_break, -1, 0)
+            s.fds[s.fd].breaks[be].is_regular_stmt = true
+            let mask: u32 = 0
+            if !s.fds[s.fd].strict && (decl_mask & DECL_MASK_FUNC_WITH_LABEL) != 0 {
+                mask = DECL_MASK_FUNC | DECL_MASK_FUNC_WITH_LABEL
+            }
+            js_parse_statement_or_decl(mut cx, mut s, mask)?
+            let _ = emit_label(mut s, label_break)
+            pop_break_entry(mut s)
+            return
+        }
+    }
+
+    let tok = s.token.val
+    match tok {
+        '{' => js_parse_block(mut cx, mut s)?,
+        ';' => next_token(mut cx, mut s)?,
+        TOK_RETURN => js_parse_return(mut cx, mut s)?,
+        TOK_THROW => js_parse_throw(mut cx, mut s)?,
+        TOK_AWAIT => {
+            if !check_await_using(mut cx, mut s)? {
+                js_parse_expr_statement(mut cx, mut s)?
+                return
+            }
+            if (decl_mask & DECL_MASK_USING) == 0 {
+                fail js_parse_error(mut cx, mut s, "using declaration is not allowed in this context")
+            }
+            s.fds[s.fd].has_await = true
+            next_token(mut cx, mut s)? // skip 'using'
+            js_parse_var(mut cx, mut s, PE_IN_ACCEPTED, TOK_USING, false, true)?
+            js_parse_expect_semi(mut cx, mut s)?
+        },
+        TOK_LET | TOK_CONST => js_parse_lexical_decl(mut cx, mut s, tok, decl_mask)?,
+        TOK_VAR => js_parse_var_statement(mut cx, mut s, tok)?,
+        TOK_IF => js_parse_if(mut cx, mut s)?,
+        TOK_WHILE => js_parse_while(mut cx, mut s, label_name)?,
+        TOK_DO => js_parse_do(mut cx, mut s, label_name)?,
+        TOK_FOR => js_parse_for(mut cx, mut s, label_name)?,
+        TOK_BREAK | TOK_CONTINUE => {
+            next_token(mut cx, mut s)?
+            let label: u32 = 0
+            if !s.got_lf && s.token.val == TOK_IDENT && !s.token.is_reserved { label = s.token.atom }
+            emit_break(mut cx, mut s, label, tok == TOK_CONTINUE)?
+            if label != 0 { next_token(mut cx, mut s)? }
+            js_parse_expect_semi(mut cx, mut s)?
+        },
+        TOK_SWITCH => js_parse_switch(mut cx, mut s, label_name)?,
+        TOK_TRY => js_parse_try(mut cx, mut s)?,
+        TOK_WITH => js_parse_with(mut cx, mut s)?,
+        TOK_FUNCTION => {
+            // ES6 Annex B.3.2 and B.3.3 semantics
+            if (decl_mask & DECL_MASK_FUNC) == 0
+                || ((decl_mask & DECL_MASK_OTHER) == 0 && peek_token(s, false) == '*') {
+                fail func_decl_error(mut cx, mut s)
+            }
+            js_parse_function_decl(mut cx, mut s, PFT_VAR, FK_NORMAL, 0, s.token.ptr)?
+        },
+        TOK_IDENT => js_parse_ident_statement(mut cx, mut s, decl_mask)?,
+        TOK_CLASS => {
+            if (decl_mask & DECL_MASK_OTHER) == 0 {
+                fail js_parse_error(mut cx, mut s, "class declarations can't appear in single-statement context")
+            }
+            js_parse_class(mut cx, mut s, false, EXPORT_NONE)?
+        },
+        TOK_DEBUGGER => {
+            // no debugger, so just skip the keyword
+            next_token(mut cx, mut s)?
+            js_parse_expect_semi(mut cx, mut s)?
+        },
+        TOK_ENUM | TOK_EXPORT | TOK_EXTENDS => { fail js_unsupported_keyword(mut cx, mut s, s.token.atom) },
+        _ => js_parse_expr_statement(mut cx, mut s)?,
+    }
+}
+
+priv fn func_decl_error(mut cx: Rt, mut s: Parser) -> Throw {
+    js_parse_error(mut cx, mut s, "function declarations can't appear in single-statement context")
+}
+
+priv fn js_parse_expr_statement(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    emit_source_pos(mut s, s.token.ptr)
+    js_parse_expr(mut cx, mut s)?
+    let idx = s.fds[s.fd].eval_ret_idx
+    if idx >= 0 {
+        // store the expression value so that it can be returned by eval()
+        emit_op_u16(mut s, OP_put_loc, idx)
+    } else {
+        emit_op(mut s, OP_drop) // drop the result
+    }
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+/// A statement that starts with an identifier: `let`, `async function`, `using` or an expression.
+priv fn js_parse_ident_statement(mut cx: Rt, mut s: Parser, decl_mask: u32) needs { Host } fails { Throw } {
+    if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+    // determine if `let` introduces a Declaration or an ExpressionStatement
+    if is_let(mut cx, mut s, decl_mask)? {
+        js_parse_lexical_decl(mut cx, mut s, TOK_LET, decl_mask)?
+        return
+    }
+    if token_is_pseudo_keyword(s, A_async) && peek_token(s, true) == TOK_FUNCTION {
+        if (decl_mask & DECL_MASK_OTHER) == 0 { fail func_decl_error(mut cx, mut s) }
+        js_parse_function_decl(mut cx, mut s, PFT_VAR, FK_NORMAL, 0, s.token.ptr)?
+    } else if is_using(s) {
+        let fd = s.fd
+        if (decl_mask & DECL_MASK_USING) == 0 {
+            fail js_parse_error(mut cx, mut s, "using declaration is not allowed in this context")
+        }
+        if s.fds[fd].is_eval && s.fds[fd].eval_type != EVAL_TYPE_MODULE && s.fds[fd].scope_level == s.fds[fd].body_scope {
+            fail js_parse_error(mut cx, mut s, "using declaration is not allowed at the top level of a script")
+        }
+        next_token(mut cx, mut s)?
+        js_parse_var(mut cx, mut s, PE_IN_ACCEPTED, TOK_USING, false, false)?
+        js_parse_expect_semi(mut cx, mut s)?
+    } else {
+        js_parse_expr_statement(mut cx, mut s)?
+    }
+}
+
+priv fn js_parse_lexical_decl(mut cx: Rt, mut s: Parser, tok: i32, decl_mask: u32) needs { Host } fails { Throw } {
+    if (decl_mask & DECL_MASK_OTHER) == 0 {
+        fail js_parse_error(mut cx, mut s, "lexical declarations can't appear in single-statement context")
+    }
+    js_parse_var_statement(mut cx, mut s, tok)?
+}
+priv fn js_parse_var_statement(mut cx: Rt, mut s: Parser, tok: i32) needs { Host } fails { Throw } {
+    next_token(mut cx, mut s)?
+    js_parse_var(mut cx, mut s, PE_IN_ACCEPTED, tok, false, false)?
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+priv fn js_parse_return(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if s.fds[s.fd].is_eval { fail js_parse_error(mut cx, mut s, "return not in a function") }
+    if s.fds[s.fd].func_type == PFT_CLASS_STATIC_INIT {
+        fail js_parse_error(mut cx, mut s, "return in a static initializer block")
+    }
+    let op_token_ptr = s.token.ptr
+    next_token(mut cx, mut s)?
+    if s.token.val != ';' && s.token.val != '}' && !s.got_lf {
+        js_parse_expr(mut cx, mut s)?
+        emit_source_pos(mut s, op_token_ptr)
+        emit_return(mut s, true)
+    } else {
+        emit_source_pos(mut s, op_token_ptr)
+        emit_return(mut s, false)
+    }
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+priv fn js_parse_throw(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let op_token_ptr = s.token.ptr
+    next_token(mut cx, mut s)?
+    if s.got_lf { fail js_parse_error(mut cx, mut s, "line terminator not allowed after throw") }
+    js_parse_expr(mut cx, mut s)?
+    emit_source_pos(mut s, op_token_ptr)
+    emit_op(mut s, OP_throw)
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+priv fn js_parse_if(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let mask = if s.fds[s.fd].strict { 0 } else { DECL_MASK_FUNC } // Annex B.3.4
+    // `else if` does not nest here, so that a long chain does not reach the nesting limit
+    let ends: Vec<i32> = []
+    while true {
+        next_token(mut cx, mut s)?
+        // create a new scope for `let f;if(1) function f(){}`
+        let _ = push_scope(mut cx, mut s)?
+        set_eval_ret_undefined(mut s)
+        js_parse_expr_paren(mut cx, mut s)?
+        let label1 = emit_goto(mut s, OP_if_false, -1)
+        js_parse_statement_or_decl(mut cx, mut s, mask)?
+        if s.token.val != TOK_ELSE {
+            ends.push(label1)
+            break
+        }
+        ends.push(emit_goto(mut s, OP_goto, -1))
+        next_token(mut cx, mut s)?
+        let _ = emit_label(mut s, label1)
+        if s.token.val == TOK_IF { continue }
+        js_parse_statement_or_decl(mut cx, mut s, mask)?
+        break
+    }
+    while ends.try_pop() is .Some(label) {
+        let _ = emit_label(mut s, label)
+        pop_scope(mut s)
+    }
+}
+
+priv fn js_parse_while(mut cx: Rt, mut s: Parser, label_name: u32) needs { Host } fails { Throw } {
+    let label_cont = new_label(mut s)
+    let label_break = new_label(mut s)
+    let _ = push_break_entry(mut s, s.fd, label_name, label_break, label_cont, 0)
+    next_token(mut cx, mut s)?
+    set_eval_ret_undefined(mut s)
+    let _ = emit_label(mut s, label_cont)
+    js_parse_expr_paren(mut cx, mut s)?
+    let _ = emit_goto(mut s, OP_if_false, label_break)
+    js_parse_statement(mut cx, mut s)?
+    let _ = emit_goto(mut s, OP_goto, label_cont)
+    let _ = emit_label(mut s, label_break)
+    pop_break_entry(mut s)
+}
+
+priv fn js_parse_do(mut cx: Rt, mut s: Parser, label_name: u32) needs { Host } fails { Throw } {
+    let label_cont = new_label(mut s)
+    let label_break = new_label(mut s)
+    let label1 = new_label(mut s)
+    let _ = push_break_entry(mut s, s.fd, label_name, label_break, label_cont, 0)
+    next_token(mut cx, mut s)?
+    let _ = emit_label(mut s, label1)
+    set_eval_ret_undefined(mut s)
+    js_parse_statement(mut cx, mut s)?
+    let _ = emit_label(mut s, label_cont)
+    js_parse_expect(mut cx, mut s, TOK_WHILE)?
+    js_parse_expr_paren(mut cx, mut s)?
+    // insert semicolon if missing
+    if s.token.val == ';' { next_token(mut cx, mut s)? }
+    let _ = emit_goto(mut s, OP_if_true, label1)
+    let _ = emit_label(mut s, label_break)
+    pop_break_entry(mut s)
+}
+
+priv fn js_parse_for(mut cx: Rt, mut s: Parser, label_name: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    set_eval_ret_undefined(mut s)
+    let bits: i32 = 0
+    let is_async = false
+    if s.token.val == '(' {
+        bits = js_parse_skip_parens_token(mut cx, mut s, false)?.1
+    } else if s.token.val == TOK_AWAIT {
+        if (s.fds[fd].func_kind & FK_ASYNC) == 0 {
+            fail js_parse_error(mut cx, mut s, "for await is only valid in asynchronous functions")
+        }
+        is_async = true
+        next_token(mut cx, mut s)?
+        s.fds[fd].has_await = true
+    }
+    js_parse_expect(mut cx, mut s, '(')?
+
+    if (bits & SKIP_HAS_SEMI) == 0 {
+        js_parse_for_in_of(mut cx, mut s, label_name, is_async)?
+        return
+    }
+    let block_scope_level = s.fds[fd].scope_level
+
+    // create scope for the lexical variables declared in the initial, test and increment
+    // expressions
+    let _ = push_scope(mut cx, mut s)?
+
+    let label_cont = new_label(mut s)
+    let label_break = new_label(mut s)
+    let be = push_break_entry(mut s, fd, label_name, label_break, label_cont, 0)
+
+    // initial expression
+    let tok = s.token.val
+    if tok != ';' {
+        let is_await_using = false
+        if is_let(mut cx, mut s, DECL_MASK_OTHER)? { tok = TOK_LET }
+        if tok == TOK_AWAIT {
+            if check_await_using(mut cx, mut s)? {
+                tok = TOK_USING
+                is_await_using = true
+                s.fds[fd].has_await = true
+            }
+        } else if tok == TOK_IDENT && is_using(s) {
+            tok = TOK_USING
+        }
+        if tok == TOK_VAR || is_lexical_tok(tok) {
+            next_token(mut cx, mut s)?
+            js_parse_var(mut cx, mut s, 0, tok, false, is_await_using)?
+        } else {
+            js_parse_expr2(mut cx, mut s, 0)?
+            emit_op(mut s, OP_drop)
+        }
+        // close the closures before the first iteration
+        close_scopes(mut s, s.fds[fd].scope_level, block_scope_level)
+    }
+    js_parse_expect(mut cx, mut s, ';')?
+
+    let label_test = new_label(mut s)
+    let label_body = new_label(mut s)
+
+    // test expression
+    if s.token.val == ';' {
+        label_test = label_body
+    } else {
+        let _ = emit_label(mut s, label_test)
+        js_parse_expr(mut cx, mut s)?
+        let _ = emit_goto(mut s, OP_if_false, label_break)
+    }
+    js_parse_expect(mut cx, mut s, ';')?
+
+    let pos_cont: u64 = 0
+    if s.token.val == ')' {
+        // no end expression
+        label_cont = label_test
+        s.fds[fd].breaks[be].label_cont = label_test
+    } else {
+        // skip the end expression
+        let _ = emit_goto(mut s, OP_goto, label_body)
+        pos_cont = s.fds[fd].code.len()
+        let _ = emit_label(mut s, label_cont)
+        js_parse_expr(mut cx, mut s)?
+        emit_op(mut s, OP_drop)
+        if label_test != label_body { let _ = emit_goto(mut s, OP_goto, label_test) }
+    }
+    js_parse_expect(mut cx, mut s, ')')?
+
+    let pos_body = s.fds[fd].code.len()
+    let _ = emit_label(mut s, label_body)
+    js_parse_statement(mut cx, mut s)?
+
+    // close the closures before the next iteration
+    close_scopes(mut s, s.fds[fd].scope_level, block_scope_level)
+
+    if label_test != label_body && label_cont != label_test {
+        // move the increment code here
+        move_code_to_end(mut s, pos_cont, pos_body, label_cont)
+    } else {
+        let _ = emit_goto(mut s, OP_goto, label_cont)
+    }
+    let _ = emit_label(mut s, label_break)
+    pop_break_entry(mut s)
+    pop_scope(mut s)
+}
+
+priv fn js_parse_switch(mut cx: Rt, mut s: Parser, label_name: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    set_eval_ret_undefined(mut s)
+    js_parse_expr_paren(mut cx, mut s)?
+    let _ = push_scope(mut cx, mut s)?
+    let label_break = new_label(mut s)
+    let _ = push_break_entry(mut s, fd, label_name, label_break, -1, 1)
+    js_parse_expect(mut cx, mut s, '{')?
+
+    let default_label_pos: i32 = -1
+    let label_case: i32 = -1
+    while s.token.val != '}' {
+        if s.token.val == TOK_CASE {
+            let label1: i32 = -1
+            // skip the case if needed
+            if label_case >= 0 { label1 = emit_goto(mut s, OP_goto, -1) }
+            let _ = emit_label(mut s, label_case)
+            label_case = -1
+            while true {
+                // parse a sequence of case clauses
+                next_token(mut cx, mut s)?
+                emit_op(mut s, OP_dup)
+                js_parse_expr(mut cx, mut s)?
+                js_parse_expect(mut cx, mut s, ':')?
+                emit_op(mut s, OP_strict_eq)
+                if s.token.val != TOK_CASE {
+                    label_case = emit_goto(mut s, OP_if_false, -1)
+                    let _ = emit_label(mut s, label1)
+                    break
+                }
+                label1 = emit_goto(mut s, OP_if_true, label1)
+            }
+        } else if s.token.val == TOK_DEFAULT {
+            next_token(mut cx, mut s)?
+            js_parse_expect(mut cx, mut s, ':')?
+            if default_label_pos >= 0 { fail js_parse_error(mut cx, mut s, "duplicate default") }
+            // falling thru direct from switch expression
+            if label_case < 0 { label_case = emit_goto(mut s, OP_goto, -1) }
+            // A dummy label opcode, patched after the end of the switch body. emit_label(s, 0)
+            // would clobber the address of label 0.
+            emit_op(mut s, OP_label)
+            emit_u32(mut s, 0)
+            default_label_pos = s.fds[fd].code.len().to_i32() - 4
+        } else {
+            if label_case < 0 { fail js_parse_error(mut cx, mut s, "invalid switch statement") }
+            js_parse_statement_or_decl(mut cx, mut s, DECL_MASK_ALL & ~DECL_MASK_USING)?
+        }
+    }
+    js_parse_expect(mut cx, mut s, '}')?
+    if default_label_pos >= 0 {
+        // the switch expression can end in dead code
+        if label_case < 0 { label_case = new_label(mut s) }
+        fd_put_u32(mut s, fd, default_label_pos, label_case.to_u32())
+        s.fds[fd].labels[label_case.to_u64()].pos = default_label_pos + 4
+    } else {
+        let _ = emit_label(mut s, label_case)
+    }
+    let _ = emit_label(mut s, label_break)
+    emit_op(mut s, OP_drop) // drop the switch expression
+    pop_break_entry(mut s)
+    pop_scope(mut s)
+}
+
+priv fn js_parse_try(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    let label_catch = new_label(mut s)
+    let label_catch2 = new_label(mut s)
+    let label_finally = new_label(mut s)
+    let label_end = new_label(mut s)
+
+    let _ = emit_goto(mut s, OP_catch, label_catch)
+
+    let be = push_break_entry(mut s, fd, 0, -1, -1, 1)
+    s.fds[fd].breaks[be].label_finally = label_finally
+
+    set_eval_ret_undefined(mut s)
+    js_parse_block(mut cx, mut s)?
+    pop_break_entry(mut s)
+
+    if js_is_live_code(s) { emit_finally_exit(mut s, label_finally, label_end) }
+
+    if s.token.val == TOK_CATCH {
+        next_token(mut cx, mut s)?
+        let _ = push_scope(mut cx, mut s)? // catch variable
+        let _ = emit_label(mut s, label_catch)
+
+        if s.token.val == '{' {
+            // optional catch binding
+            emit_op(mut s, OP_drop) // pop the exception object
+        } else {
+            js_parse_expect(mut cx, mut s, '(')?
+            if !(s.token.val == TOK_IDENT && !s.token.is_reserved) {
+                if s.token.val != '[' && s.token.val != '{' {
+                    fail js_parse_error(mut cx, mut s, "identifier expected")
+                }
+                let _ = js_parse_destructuring_element(mut cx, mut s, TOK_LET, false, true, -1, true, false)?
+            } else {
+                let name = s.token.atom
+                next_token(mut cx, mut s)?
+                js_define_var(mut cx, mut s, name, TOK_CATCH)?
+                // store the exception value in the catch variable
+                emit_scope_op(mut s, OP_scope_put_var, name, s.fds[fd].scope_level)
+            }
+            js_parse_expect(mut cx, mut s, ')')?
+        }
+        let _ = emit_goto(mut s, OP_catch, label_catch2)
+
+        let _ = push_scope(mut cx, mut s)? // catch block
+        let be2 = push_break_entry(mut s, fd, 0, -1, -1, 1)
+        s.fds[fd].breaks[be2].label_finally = label_finally
+
+        set_eval_ret_undefined(mut s)
+        js_parse_block(mut cx, mut s)?
+        pop_break_entry(mut s)
+        pop_scope(mut s) // catch block
+        pop_scope(mut s) // catch variable
+
+        if js_is_live_code(s) { emit_finally_exit(mut s, label_finally, label_end) }
+        // catch exceptions thrown in the catch block to execute the finally clause and rethrow
+        // the exception
+        let _ = emit_label(mut s, label_catch2)
+        // catch value is at TOS, no need to push undefined
+        let _ = emit_goto(mut s, OP_gosub, label_finally)
+        emit_op(mut s, OP_throw)
+    } else if s.token.val == TOK_FINALLY {
+        // finally without catch: execute the finally clause and rethrow the exception
+        let _ = emit_label(mut s, label_catch)
+        // catch value is at TOS, no need to push undefined
+        let _ = emit_goto(mut s, OP_gosub, label_finally)
+        emit_op(mut s, OP_throw)
+    } else {
+        fail js_parse_error(mut cx, mut s, "expecting catch or finally")
+    }
+    let _ = emit_label(mut s, label_finally)
+    if s.token.val == TOK_FINALLY {
+        next_token(mut cx, mut s)?
+        // on the stack: ret_value gosub_ret_value
+        let _ = push_break_entry(mut s, fd, 0, -1, -1, 2)
+        let saved_eval_ret_idx: i32 = 0
+        if s.fds[fd].eval_ret_idx >= 0 {
+            // 'finally' updates eval_ret only if not a normal termination
+            saved_eval_ret_idx = add_var(mut cx, mut s, fd, A__ret_)?
+            emit_op_u16(mut s, OP_get_loc, s.fds[fd].eval_ret_idx)
+            emit_op_u16(mut s, OP_put_loc, saved_eval_ret_idx)
+            set_eval_ret_undefined(mut s)
+        }
+        js_parse_block(mut cx, mut s)?
+        if s.fds[fd].eval_ret_idx >= 0 {
+            emit_op_u16(mut s, OP_get_loc, saved_eval_ret_idx)
+            emit_op_u16(mut s, OP_put_loc, s.fds[fd].eval_ret_idx)
+        }
+        pop_break_entry(mut s)
+    }
+    emit_op(mut s, OP_ret)
+    let _ = emit_label(mut s, label_end)
+}
+
+/// Leaves a `try` or `catch` block: drops the catch offset and runs the `finally` code.
+priv fn emit_finally_exit(mut s: Parser, label_finally: i32, label_end: i32) {
+    emit_op(mut s, OP_drop)
+    // must push dummy value to keep same stack size
+    emit_op(mut s, OP_undefined)
+    let _ = emit_goto(mut s, OP_gosub, label_finally)
+    emit_op(mut s, OP_drop)
+    let _ = emit_goto(mut s, OP_goto, label_end)
+}
+
+priv fn js_parse_with(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if s.fds[s.fd].strict { fail js_parse_error(mut cx, mut s, "invalid keyword: with") }
+    next_token(mut cx, mut s)?
+    js_parse_expr_paren(mut cx, mut s)?
+    let _ = push_scope(mut cx, mut s)?
+    let with_idx = define_var(mut cx, mut s, s.fd, A__with_, VD_WITH)?
+    emit_op(mut s, OP_to_object)
+    emit_op_u16(mut s, OP_put_loc, with_idx)
+    set_eval_ret_undefined(mut s)
+    js_parse_statement(mut cx, mut s)?
+    // popping scope drops lexical context for the with object variable
+    pop_scope(mut s)
+}

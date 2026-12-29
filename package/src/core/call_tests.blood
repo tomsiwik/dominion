@@ -1,0 +1,21 @@
+namespace core
+
+test "call asks each feature, and says so when nobody answers" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "setDockBadge", "{\"text\":\"7\"}") == "null"
+    assert fake_call(m, mut c, "isDockIconVisible", "") == "true"
+    assert fake_call(m, mut c, "electrobun_core_last_error", "{}") == "\"\""
+    assert fake_call(m, mut c, "nope", "{}") == "{\"error\":\"unavailable\",\"message\":\"nope is not a core function\"}"
+    assert fake_call(m, mut c, "electrobun_core_last_error", "{}") == "\"nope is not a core function\""
+    assert fake_call(m, mut c, "setDockBadge", "{\"text\":3}") == "{\"error\":\"invalid_argument\",\"message\":\"setDockBadge: invalid arguments\"}"
+    assert fake_call(m, mut c, "isDockIconVisible", "{}") == "true"
+    assert fake_call(m, mut c, "electrobun_core_last_error", "{}") == "\"\""
+    assert fake_bytes(m, mut c, "nope", "{}") == "0 bytes"
+    assert fake_call(m, mut c, "electrobun_core_last_error", "{}") == "\"nope: no answer\""
+    fake_push(m, mut c, "{\"type\":\"a\"}")
+    assert fake_next(m, mut c) == "{\"type\":\"a\"}"
+    assert fake_next(m, mut c) == "none"
+    assert m.dock.with { s => s.badge == "7" }
+    m.drop()
+}

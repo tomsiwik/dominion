@@ -1,0 +1,24 @@
+{
+  "name": "dominion-template-packages",
+  "private": true,
+  "description": "The packages that templates/ name, so package/checks/apps.sh can build every template.",
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tanstack/react-router": "^1.172.1",
+    "@tanstack/react-start": "^1.170.3",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "solid-js": "^1.9.0",
+    "svelte": "^5.63.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.2",
+    "vite": "^8.4.6",
+    "vite-plugin-solid": "^2.11.17",
+    "vue": "^3.5.48"
+  }
+}

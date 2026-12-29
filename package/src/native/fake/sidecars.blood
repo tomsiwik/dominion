@@ -1,0 +1,66 @@
+namespace platform_fake
+
+/// Every child echoes what it gets, and ends with code 0 when its input closes.
+pub struct SidecarsState {
+    pub manifest: Option<str> = .None
+    pub links: Vec<str> = []
+    pub started: Vec<str> = []
+    pub vars: Vec<Vec<str>> = []
+    pub echo: Vec<Vec<u8>> = []
+    pub input_open: Vec<bool> = []
+    pub killed: Vec<bool> = []
+    pub released: Vec<bool> = []
+}
+
+pub layer Sidecars(st: view std.sync.Mutex<SidecarsState>): platform.Sidecars {
+    fn manifest(_resources: str) -> Option<str> { st.with { s => s.manifest.clone() } }
+    fn regular(_root: str, path: str) -> bool { st.with { s => !s.links.contains(path) } }
+    fn start(program: str, args: Vec<str>, vars: Vec<str>, folder: str) -> Option<u64> {
+        st.with { mut s =>
+            s.started.push("$folder: $program ${std.text.join(args, " ")}")
+            s.vars.push(vars.clone())
+            s.echo.push([])
+            s.input_open.push(true)
+            s.killed.push(false)
+            s.released.push(false)
+            Option.Some(s.started.len())
+        }
+    }
+    fn read(id: u64, output: u64, max: u64) -> platform.Pipe {
+        st.with { mut s =>
+            let i = id - 1
+            if output == 1 && s.echo[i].len() > 0 {
+                let n = std.num.min(max, s.echo[i].len())
+                let out = s.echo[i].slice(0, n)
+                s.echo[i] = s.echo[i].slice(n, s.echo[i].len())
+                platform.Pipe.Data(out)
+            } else if s.input_open[i] && !s.killed[i] { platform.Pipe.Pending } else { platform.Pipe.Closed }
+        }
+    }
+    fn write(id: u64, data: [u8]) -> Option<u64> {
+        st.with { mut s =>
+            let i = id - 1
+            if !s.input_open[i] || s.killed[i] { Option.None } else {
+                let n = std.num.min(data.len(), 65536 - s.echo[i].len())
+                s.echo[i].push_bytes(data[0..n])
+                Option.Some(n)
+            }
+        }
+    }
+    fn ready(id: u64, stream: u64, _timeout_ms: u64) -> bool {
+        st.with { s =>
+            let i = id - 1
+            let closed = !s.input_open[i] || s.killed[i]
+            closed || (stream == 0 && s.echo[i].len() < 65536) || (stream == 1 && s.echo[i].len() > 0)
+        }
+    }
+    fn close_input(id: u64) { st.with { mut s => s.input_open[id - 1] = false } }
+    fn ended(id: u64, _timeout_ms: u64) -> Option<platform.SidecarEnd> {
+        st.with { s =>
+            if s.killed[id - 1] { Option.Some(platform.SidecarEnd.Signal { number: 9 }) }
+            else if !s.input_open[id - 1] { Option.Some(platform.SidecarEnd.Exited { code: 0 }) } else { Option.None }
+        }
+    }
+    fn kill(id: u64) { st.with { mut s => s.killed[id - 1] = true } }
+    fn release(id: u64) { st.with { mut s => s.released[id - 1] = true } }
+}

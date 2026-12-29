@@ -1,0 +1,452 @@
+/// Calls into C and Objective-C, and callbacks out of them. Ported from Dominion's earlier Objective-C version, native.m.
+///
+/// JavaScript runs on the main thread only. A callback on another thread waits for the main one if it has an answer to give, and otherwise
+/// copies its arguments and lets the caller go on.
+namespace ui_bridge
+
+/// A JavaScript function behind a C function pointer, block or method. `skip`: a bit for each argument that JavaScript doesn't get.
+@derive(Copy) @repr(C) pub struct Callback { bridge: u64, sig: u64, f: Val, closure: u64, code: u64, skip: u64, sync: bool, next: u64, hold: Hold }
+
+/// Who still needs a callback's memory: nobody calls it, so many calls of it are under way, it is to go when those have ended, or it is gone.
+@derive(Copy, Eq) pub enum Hold { Idle, Busy(u64), Ending(u64), Gone }
+/// What happens to a callback on the main thread: a call of it starts or ends, or the word that it was freed arrives.
+@derive(Copy) pub enum Held { Enter, Leave, Free }
+
+/// Every way from one state to the next. A pair that is not here changes nothing. Only the step to Gone releases the memory.
+pub fn Hold.after(h: Hold, e: Held) -> Hold {
+    match (h, e) {
+        (.Idle, .Enter) => .Busy(1),
+        (.Busy(n), .Enter) => .Busy(n + 1),
+        (.Busy(n), .Leave) => if n == 1 { .Idle } else { .Busy(n - 1) },
+        (.Idle, .Free) => .Gone,
+        (.Busy(n), .Free) => .Ending(n),
+        (.Ending(n), .Enter) => .Ending(n + 1),
+        (.Ending(n), .Leave) => if n == 1 { .Gone } else { .Ending(n - 1) },
+        (same, _) => same,
+    }
+}
+/// A callback on its way to the main thread
+@derive(Copy) @repr(C) priv struct Passing { callback: u64, ret: u64, args: u64 }
+/// What on_guarded reads
+@derive(Copy) @repr(C) priv struct Guarded { cif: u64, f: u64, ret: u64, values: u64, errno: i32 }
+/// Prepared for a class: what a method name means there
+@derive(Copy) @repr(C) priv struct Message { class: u64, argc: u64, sel: u64, sig: u64, init: bool, error: bool, next: u64 }
+/// A callable JavaScript object. `which`: 0 a C function, 1 a method's name, others a function of the bridge.
+@derive(Copy) @repr(C) pub struct Fn { bridge: u64, which: u64, address: u64, sig: u64, name: u64, exact: bool, methods: u64 }
+
+pub extern service Hooks {
+    @c_symbol("dm_native_cb_called") fn cb_called() -> std.ffi.CFn<fn(Js, Val, Option<Val>, u64, u64, u64) -> Val>
+    @c_symbol("dm_native_cb_gone_object") fn cb_gone_object() -> std.ffi.CFn<fn(Val) -> ()>
+    @c_symbol("dm_native_cb_gone_fn") fn cb_gone_fn() -> std.ffi.CFn<fn(Val) -> ()>
+    @c_symbol("dm_native_cb_release") fn cb_release() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_closure") fn cb_closure() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("dm_native_cb_passed") fn cb_passed() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_copied") fn cb_copied() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_free") fn cb_free() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_guarded") fn cb_guarded() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+    @c_symbol("dm_native_cb_forwarded") fn cb_forwarded() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>
+    @c_symbol("dm_native_cb_block_copy") fn cb_block_copy() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("dm_native_cb_block_gone") fn cb_block_gone() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_dealloc") fn cb_dealloc() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("dm_native_cb_dead") fn cb_dead() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_bytes") fn cb_bytes() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("dm_native_cb_work") fn cb_work() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_native_cb_worked") fn cb_worked() -> std.ffi.CFn<fn(u64) -> ()>
+}
+pub bundle All = { Jsc, Rt, Hooks, Heap, std.Unsafe, objc.TryRuntime, objc.Runtime }
+/// What the launcher provides, inside `std.Unsafe`
+pub bundle Live = { Jsc, Rt, Hooks, Heap, objc.TryRuntime, objc.Runtime }
+
+pub fn main_queue() -> u64 needs { Rt, Heap, std.Unsafe } { exported("_dispatch_main_q") }
+
+// Callbacks
+
+/// The run loop waits for events. An empty one makes it read the messages that a callback sent.
+pub fn wake(at: u64) needs { Base } {
+    let b = get<Bridge>(at)
+    b.wakes = b.wakes.wrapping_add(1)
+    put(at, b)
+    if b.quiet { return }
+    let k = class_("NSApplication")
+    let ev = class_("NSEvent")
+    if k.raw == 0 || ev.raw == 0 { return }
+    if Rt.app(k) is .Some(app) {
+        if Rt.event(ev, 15, Spot { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0, 0, 0) is .Some(e) { Rt.post(app, e, false) } // 15: application defined
+    }
+}
+/// An error that nobody up the stack can catch goes to native.onerror.
+priv fn report(b: Bridge, error: Val) needs { Base } {
+    let f = get_of(b.js, b.object, "onerror")
+    if is_function(b.js, f) { let _ = Jsc.call(b.js, f, 0, 1, [error], 0) }
+    else { let t = c_text("dominion: uncaught in a native callback: ${text_of(b.js, error)}\n"); let _ = Rt.write(2, t, end_of(t) - t); Heap.free(t) }
+}
+priv fn deeper(at: u64, by: i64) -> i64 needs { std.Unsafe } { let b = get<Bridge>(at); b.depth += by; put(at, b); b.depth }
+
+priv fn run_callback(at: u64, ret: u64, args: u64) needs { Base } {
+    let c = get<Callback>(at)
+    let b = get<Bridge>(c.bridge)
+    let s = get<Sig>(c.sig)
+    if b.closed { if ret != 0 { for i in 0..std.num.max(bytes_of_type(s.ret), 8) { if code_of(s.ret) != 'v' { put(ret + i, 0u8) } } }; return }
+    step(at, .Enter)
+    let pool = Rt.pool_push()
+    let v: [Val; 24] = [Jsc.undefined(b.js); 24]
+    let n: u64 = 0
+    for i in 0..s.n { if (c.skip >> i) & 1 == 0 { v[n] = to_js(b, s.args[i], get<u64>(args + i * 8), false); n += 1 } }
+    let outermost = deeper(c.bridge, 1) == 1
+    let e = Heap.calloc(1, 8)
+    let r = Jsc.call(b.js, c.f, 0, n, v, e)
+    let error = get<Val>(e)
+    let _ = deeper(c.bridge, -1)
+    let answer: u64 = 0 // an object that has to outlive this pool
+    let k = code_of(s.ret)
+    if ret != 0 && k != 'v' {
+        let size = bytes_of_type(s.ret)
+        for i in 0..std.num.max(size, 8) { put(ret + i, 0u8) }
+        if error.raw == 0 && r is .Some(x) {
+            if to_c(b, s.ret, x, ret, 0, e) && k == '@' { answer = get<u64>(ret); if answer != 0 { let _ = Rt.retain(answer) } }
+            error = get<Val>(e)
+        }
+        // libffi reads a whole register, so extend the sign
+        match k {
+            'c' => put(ret, get<i8>(ret).to_i64())
+            's' => put(ret, get<i16>(ret).to_i64())
+            'i' | 'l' => put(ret, get<i32>(ret).to_i64())
+            _ => {}
+        }
+    }
+    Heap.free(e)
+    if error.raw != 0 {
+        let now = get<Bridge>(c.bridge)
+        if outermost { report(now, error) }
+        else if now.pending == 0 { Jsc.protect(b.js, error); now.pending = error.raw; put(c.bridge, now) }
+    }
+    if outermost { wake(c.bridge) }
+    Rt.pool_pop(pool)
+    if answer != 0 { let _ = Rt.autorelease(answer) }
+    // JavaScript may have freed it meanwhile. Its signature and closure were needed until here.
+    step(at, .Leave)
+}
+@c_fn("dm_native_cb_closure") pub fn on_closure(cif: u64, ret: u64, args: u64, at: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Hooks, Heap } {
+        if Rt.on_main() != 0 { run_callback(at, ret, args); return }
+        let c = get<Callback>(at)
+        let s = get<Sig>(c.sig)
+        let pass = room<Passing>()
+        if c.sync || code_of(s.ret) != 'v' {
+            put(pass, Passing { callback: at, ret, args })
+            Rt.now(get<Bridge>(c.bridge).queue, pass, Hooks.cb_passed().raw())
+            Heap.free(pass)
+            return
+        }
+        // The arguments are gone once this returns, so take copies. Memory behind plain pointers is not copied
+        let copy = Heap.calloc(s.n + 1, 8)
+        for i in 0..s.n {
+            let size = bytes_of_type(s.args[i])
+            let m = Heap.calloc(1, size)
+            let from = get<u64>(args + i * 8)
+            let _ = Heap.copy(m, from, size)
+            if code_of(s.args[i]) == '@' { let o = get<u64>(from); if o != 0 { put(m, if get<Type>(s.args[i]).name != 0 { Rt.copy_of(Obj { raw: o }) } else { Rt.retain(o) }) } }
+            put(copy + i * 8, m)
+        }
+        put(pass, Passing { callback: at, ret: 0, args: copy })
+        Rt.later(get<Bridge>(c.bridge).queue, pass, Hooks.cb_copied().raw())
+    } }
+}
+@c_fn("dm_native_cb_passed") pub fn on_passed(at: u64) { provide { std.Unsafe } { provide { Jsc, Rt, Heap } { let p = get<Passing>(at); run_callback(p.callback, p.ret, p.args) } } }
+@c_fn("dm_native_cb_copied") pub fn on_copied(at: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Heap } {
+        let p = get<Passing>(at)
+        let s = get<Sig>(get<Callback>(p.callback).sig)
+        // The signature is read again below, so the callback stays until then, whatever its function does.
+        step(p.callback, .Enter)
+        run_callback(p.callback, 0, p.args)
+        for i in 0..s.n {
+            let m = get<u64>(p.args + i * 8)
+            if code_of(s.args[i]) == '@' { Rt.release(get<u64>(m)) }
+            Heap.free(m)
+        }
+        step(p.callback, .Leave)
+        Heap.free(p.args)
+        Heap.free(at)
+    } }
+}
+/// From any thread. The word goes through the main thread's queue, behind the calls that other threads have put there already.
+pub fn free_callback(at: u64) needs { Base, Hooks } {
+    Rt.later(get<Bridge>(get<Callback>(at).bridge).queue, at, Hooks.cb_free().raw())
+}
+@c_fn("dm_native_cb_free") pub fn on_free(at: u64) { provide { std.Unsafe } { provide { Jsc, Rt, Hooks, Heap } { step(at, .Free) } } }
+/// Takes a callback to its next state, on the main thread, and releases what it has when that is its end.
+priv fn step(at: u64, e: Held) needs { Base } {
+    let c = get<Callback>(at)
+    let next = c.hold.after(e)
+    if next == c.hold { return }
+    c.hold = next
+    put(at, c)
+    if next != .Gone { return }
+    let b = get<Bridge>(c.bridge)
+    if !b.closed { Jsc.unprotect(b.js, c.f) }
+    Rt.closure_free(c.closure)
+    free_sig(c.sig)
+    Heap.free(at)
+}
+
+/// The signature for a C string of types, or 0 and an error.
+pub fn signature_or(js: Js, types: u64, e: u64) -> u64 needs { Base } {
+    let s = signature(types)
+    if s == 0 { let _ = type_error(js, e, "Unsupported type in \"${text_at(types)}\"") }
+    s
+}
+pub fn make_callback(bridge: u64, types: u64, f: Val, skip: u64, sync: bool, e: u64) -> u64 needs { Base, Hooks } {
+    let js = get<Bridge>(bridge).js
+    if !is_function(js, f) { let _ = type_error(js, e, "Expected a function"); return 0 }
+    let sig = signature_or(js, types, e)
+    if sig == 0 { return 0 }
+    let at = room<Callback>()
+    let cell = Heap.calloc(1, 8)
+    let closure = Rt.closure(40, cell)
+    let code = get<u64>(cell)
+    Heap.free(cell)
+    if closure == 0 || Rt.closure_prepare(closure, sig, Hooks.cb_closure().raw(), at, code) != 0 {
+        let _ = refuse(js, e, "ERR_NATIVE_CLOSURE", "The system refused to create a callback")
+        if closure != 0 { Rt.closure_free(closure) }
+        free_sig(sig)
+        Heap.free(at)
+        return 0
+    }
+    Jsc.protect(js, f)
+    put(at, Callback { bridge, sig, f, closure, code, skip, sync, next: 0, hold: .Idle })
+    at
+}
+
+// Blocks: https://clang.llvm.org/docs/Block-ABI-Apple.html
+
+@derive(Copy) @repr(C) pub struct BlockInfo { reserved: u64, size: u64, copy: u64, dispose: u64, types: u64 }
+@derive(Copy) @repr(C) pub struct Block { isa: u64, flags: u32, reserved: i32, invoke: u64, info: u64, callback: u64 }
+priv const HAS_COPY: u32 = 0x2000000
+priv const HAS_TYPES: u32 = 0x40000000
+
+@c_fn("dm_native_cb_block_copy") pub fn on_block_copy(to: u64, from: u64) {}
+@c_fn("dm_native_cb_block_gone") pub fn on_block_gone(at: u64) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Hooks, Heap } {
+        let b = get<Block>(at)
+        Heap.free(get<BlockInfo>(b.info).types)
+        Heap.free(b.info)
+        free_callback(b.callback)
+    } }
+}
+/// A retained block for a callback. It takes `types`, a C string.
+pub fn make_block(callback: u64, types: u64) -> u64 needs { Base, Hooks } {
+    let info = room<BlockInfo>()
+    put(info, BlockInfo { reserved: 0, size: std.mem.size_of<Block>(), copy: Hooks.cb_block_copy().raw(), dispose: Hooks.cb_block_gone().raw(), types })
+    let first = room<Block>()
+    put(first, Block { isa: exported("_NSConcreteStackBlock"), flags: HAS_COPY | HAS_TYPES, reserved: 0, invoke: get<Callback>(callback).code, info, callback })
+    let out = Rt.block_copy(first)
+    Heap.free(first)
+    out
+}
+/// The types that the compiler stored in a block, 0 when it didn't.
+pub fn block_types(at: u64) -> u64 needs { std.Unsafe } {
+    let b = get<Block>(at)
+    if b.flags & HAS_TYPES == 0 { 0 } else { get<u64>(b.info + 16 + (if b.flags & HAS_COPY != 0 { 16 } else { 0 })) }
+}
+
+// Calls
+
+@c_fn("dm_native_cb_guarded") pub fn on_guarded(p: Option<std.ffi.Ptr<u8>>) {
+    provide { std.Unsafe } { provide { Rt } {
+        if p is .Some(x) {
+            let at = x.raw()
+            let g = get<Guarded>(at)
+            put(Rt.errno_at(), 0i32)
+            Rt.call(g.cif, g.f, g.ret, g.values)
+            g.errno = get<i32>(Rt.errno_at())
+            put(at, g)
+        }
+    } }
+}
+// Of a call's memory: Guarded, 24 values' addresses, 24 small values, a small result, and Temps
+priv const VALUES: u64 = 64
+priv const SMALL: u64 = 256
+priv const RESULT: u64 = 1024
+priv const TEMPS: u64 = 1088
+priv const CALL: u64 = 1296
+
+/// Calls `address`. The first `given` arguments are `ready`, the others come from `argv`, and then `last` if it isn't 0. `init`: retain the
+/// receiver, which the method takes over but the JavaScript object still holds. None when `e` has an error.
+pub fn invoke(at: u64, address: u64, sig: u64, ready: [u64; 2], given: u64, argc: u64, argv: u64, last: u64, init: bool, e: u64) -> Option<Val> needs { All } {
+    let b = get<Bridge>(at)
+    let s = get<Sig>(sig)
+    let m = Heap.calloc(1, CALL)
+    let done: u64 = 0
+    for i in 0..s.n {
+        let size = bytes_of_type(s.args[i])
+        let v = if size <= 32 { m + SMALL + i * 32 } else { Heap.calloc(1, size) }
+        put(m + VALUES + i * 8, v)
+        done += 1
+        if i < given { put(v, ready[i]) }
+        else if i - given < argc { let _ = to_c(b, s.args[i], Val { raw: get<u64>(argv + (i - given) * 8) }, v, m + TEMPS, e) }
+        else if last != 0 { put(v, last) }
+        if get<u64>(e) != 0 { break }
+    }
+    let out: Option<Val> = .None
+    if get<u64>(e) == 0 {
+        if init { let _ = Rt.retain(ready[0]) }
+        let size = bytes_of_type(s.ret)
+        let ret = if size <= 64 { m + RESULT } else { Heap.calloc(1, size) }
+        put(m, Guarded { cif: sig, f: address, ret, values: m + VALUES, errno: b.errno })
+        let _ = deeper(at, 1)
+        let thrown: Option<objc.Exception> = try { objc.try_c_fn(Hooks.cb_guarded(), m)?; .None } catch { x => .Some(x) }
+        let _ = deeper(at, -1)
+        let now = get<Bridge>(at)
+        now.errno = get<Guarded>(m).errno
+        let pending = now.pending
+        now.pending = 0
+        put(at, now)
+        // An error from a JavaScript callback further down goes on up
+        if pending != 0 {
+            if get<u64>(e) == 0 { put(e, pending) }
+            Jsc.unprotect(b.js, Val { raw: pending })
+        }
+        if thrown is .Some(x) {
+            let _ = if x.name == objc.UNKNOWN_EXCEPTION { refuse(b.js, e, "ERR_FOREIGN_EXCEPTION", "Native code threw an exception that is not an NSException") }
+                else { refuse(b.js, e, "ERR_OBJC_EXCEPTION", "${x.name}: ${x.reason}") }
+        }
+        if get<u64>(e) == 0 { out = .Some(if s.raw && get<u64>(ret) != 0 { js_object(now, get<u64>(ret)) } else { to_js(now, s.ret, ret, s.owns) }) }
+        if size > 64 { Heap.free(ret) }
+    }
+    for i in 0..done { let v = get<u64>(m + VALUES + i * 8); if v != m + SMALL + i * 32 { Heap.free(v) } }
+    free_temps(m + TEMPS)
+    Heap.free(m)
+    out
+}
+
+@derive(Copy) @repr(C) priv struct Asked { target: u64, sel: u64, answer: u64 }
+@c_fn("dm_native_cb_forwarded") pub fn on_forwarded(p: Option<std.ffi.Ptr<u8>>) {
+    provide { std.Unsafe } { provide { Rt } {
+        if p is .Some(x) {
+            let a = get<Asked>(x.raw())
+            if Rt.forwarded(Obj { raw: a.target }, a.sel) is .Some(s) { a.answer = s.raw; put(x.raw(), a) }
+        }
+    } }
+}
+/// The types of a method that an object forwards, "" when it doesn't.
+priv fn forwarded_types(target: u64, sel: u64) -> str needs { All } {
+    let m = room<Asked>()
+    put(m, Asked { target, sel, answer: 0 })
+    let fine = try { objc.try_c_fn(Hooks.cb_forwarded(), m)?; true } catch { _ => false }
+    let s = Obj { raw: get<Asked>(m).answer }
+    Heap.free(m)
+    if !fine || s.raw == 0 { return "" }
+    let out = text_at(Rt.forwarded_return(s))
+    for i in 0..Rt.forwarded_count(s) { out = "$out${text_at(Rt.forwarded_type(s, i))}" }
+    out
+}
+priv fn find_method(b: Bridge, at: u64, target: u64, argc: u64, e: u64) -> u64 needs { All } {
+    let f = get<Fn>(at)
+    let k = Rt.class_of(target)
+    let m = f.methods
+    while m != 0 { let x = get<Message>(m); if x.class == k && x.argc == argc { return m }; m = x.next }
+
+    let name = selector_for(text_at(f.name), f.exact, argc)
+    let want: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == ':' { want += 1 } }
+    let error = want == argc + 1 && (name.ends_with(":error:") || (name.ends_with("error:") && name.len() > 6 && want == 1))
+    if name == "release" || name == "autorelease" || name == "dealloc" {
+        let _ = type_error(b.js, e, "JavaScript's collector releases objects. Use dispose(object) to do it now")
+        return 0
+    }
+    let sel = sel_(name)
+    let class = Rt.is_class(target)
+    let label = "${if class { "+" } else { "-" }}[${text_at(Rt.class_name(if class { target } else { k }))} $name]"
+    let found = Rt.method(k, sel)
+    let types = if found != 0 { text_at(Rt.method_types(found)) } else { forwarded_types(target, sel) }
+    if types == "" { let _ = refuse(b.js, e, "ERR_NATIVE_NO_METHOD", "$label does not exist"); return 0 }
+    if want != argc && !error { let _ = type_error(b.js, e, "$label takes $want argument${if want == 1 { "" } else { "s" }}, got $argc"); return 0 }
+    let t = c_text(types)
+    let sig = signature_or(b.js, t, e)
+    Heap.free(t)
+    if sig == 0 { return 0 }
+    let s = get<Sig>(sig)
+    // A method that ends in error: but means something else by it
+    if s.n != want + 2 || (error && code_of(s.args[s.n - 1]) != '^') { free_sig(sig); let _ = type_error(b.js, e, "$label takes $want argument${if want == 1 { "" } else { "s" }}, got $argc"); return 0 }
+    let object = code_of(s.ret) == '@'
+    let init = !class && object && in_family(name, "init")
+    s.owns = object && (init || in_family(name, "alloc") || in_family(name, "new") || in_family(name, "copy") || in_family(name, "mutableCopy"))
+    s.raw = object && in_family(name, "alloc")
+    put(sig, s)
+    m = room<Message>()
+    put(m, Message { class: k, argc, sel, sig, init, error, next: f.methods })
+    f.methods = m
+    put(at, f)
+    m
+}
+priv fn send(at: u64, f: u64, target: Option<Val>, argc: u64, argv: u64, e: u64) -> Option<Val> needs { All } {
+    let b = get<Bridge>(at)
+    let to: u64 = match target { .Some(t) => held(b, t), .None => 0 }
+    if to == 0 { let _ = type_error(b.js, e, "${text_at(get<Fn>(f).name)} needs a native object as its receiver"); return .None }
+    let found = find_method(b, f, to, argc, e)
+    if found == 0 { return .None }
+    let m = get<Message>(found)
+    let go = exported("objc_msgSend")
+    if !m.error { return invoke(at, go, m.sig, [to, m.sel], 2, argc, argv, 0, m.init, e) }
+    // The caller left out `error:`, so a failure becomes an exception
+    let cell = Heap.calloc(1, 8)
+    let out = invoke(at, go, m.sig, [to, m.sel], 2, argc, argv, cell, m.init, e)
+    let error = Obj { raw: get<u64>(cell) }
+    Heap.free(cell)
+    if out is .Some(v) {
+        if error.raw == 0 || (Jsc.to_boolean(b.js, v) && !is_nothing(b.js, v)) { return out }
+        let _ = refuse(b.js, e, "ERR_NSERROR", text_of(b.js, js_nsstring_or(b.js, Rt.error_text(error))))
+        let made = get<Val>(e)
+        set(b.js, made, "domain", js_nsstring_or(b.js, Rt.error_domain(error)))
+        set(b.js, made, "errno", Jsc.number(b.js, Rt.error_code(error).to_f64()))
+    }
+    .None
+}
+/// Every call of a native function
+@c_fn("dm_native_cb_called") pub fn on_called(js: Js, callee: Val, target: Option<Val>, argc: u64, argv: u64, e: u64) -> Val {
+    provide { std.Unsafe } { provide { Live } {
+        let at = Jsc.private(callee)
+        let f = get<Fn>(at)
+        let pool = Rt.pool_push()
+        let out: Option<Val> = .None
+        if f.which > 1 { out = own_function(f.bridge, f.which - 2, argc, argv, e) }
+        else if argc > MOST - 3 { let _ = type_error(js, e, "Too many arguments") }
+        else if f.which == 1 { out = send(f.bridge, at, target, argc, argv, e) }
+        else {
+            let n = get<Sig>(f.sig).n
+            if argc != n { let _ = type_error(js, e, "Expected $n arguments, got $argc") }
+            else { out = invoke(f.bridge, f.address, f.sig, [0, 0], 0, argc, argv, 0, false, e) }
+        }
+        Rt.pool_pop(pool)
+        out ?? Jsc.undefined(js)
+    } }
+}
+/// A callable object with call, apply and bind.
+pub fn make_fn(b: Bridge, f: Fn) -> Val needs { Base } {
+    let at = room<Fn>()
+    put(at, f)
+    let o = Jsc.object(b.js, b.fn_class, at)
+    Jsc.set_prototype(b.js, o, Jsc.prototype(b.js, Jsc.function(b.js, 0, 0)))
+    o
+}
+// The collector may finalize on any thread, in the middle of a collection
+@c_fn("dm_native_cb_gone_fn") pub fn on_gone_fn(o: Val) {
+    provide { std.Unsafe } { provide { Jsc, Heap } {
+        let at = Jsc.private(o)
+        if at == 0 { return }
+        let f = get<Fn>(at)
+        let m = f.methods
+        while m != 0 { let x = get<Message>(m); free_sig(x.sig); Heap.free(m); m = x.next }
+        free_sig(f.sig)
+        Heap.free(f.name)
+        Heap.free(at)
+    } }
+}
+@c_fn("dm_native_cb_gone_object") pub fn on_gone_object(o: Val) {
+    provide { std.Unsafe } { provide { Jsc, Rt, Hooks, Heap } {
+        let p = Jsc.private(o)
+        if p != 0 { Rt.later(main_queue(), p, Hooks.cb_release().raw()) }
+    } }
+}
+@c_fn("dm_native_cb_release") pub fn on_release(o: u64) { provide { Rt } { let pool = Rt.pool_push(); Rt.release(o); Rt.pool_pop(pool) } }

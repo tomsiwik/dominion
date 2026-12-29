@@ -1,0 +1,37 @@
+/// The small program beside the launcher that does what can't happen inside the app.
+///
+///     dominion-helper check|prepare|apply|result RESOURCES ROOT HASH APP_PID
+///     dominion-helper watch APP_PID CHILD_PID
+///
+/// It answers with one JSON object per line.
+namespace cli.helper
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.KqueueSys } {
+    std.sys.Process.ignore_sigpipe()
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    provide { cli.Real } {
+        try { run(args)?; 0 } catch {
+            cli.Trouble { text } => { cli.Outside.tell("{\"error\":${std.json.encode(text)}}"); 1 }
+        }
+    }
+}
+
+fn number(s: str) -> u64 fails { cli.Trouble } {
+    let n = std.num.parse_u64(s) ?? 0
+    if n < 2 { fail cli.Trouble { text: "\"$s\" is not a process" } }
+    n
+}
+
+fn run(args: Vec<str>) needs { cli.Outside, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.KqueueSys } fails { cli.Trouble } {
+    if args.len() == 3 && args[0] == "watch" { return cli.supervise(number(args[1])?, number(args[2])?)? }
+    if args.len() != 5 || !args[1].ends_with(".app/Contents/Resources") || !args[2].starts_with("/") { fail cli.Trouble { text: "This program is only for the app it is in" } }
+    let job = cli.Job { app: args[1][0..args[1].len() - 19].clone(), root: args[2].clone(), pid: number(args[4])? }
+    match args[0] {
+        "check" => cli.check(job)?
+        "prepare" => cli.prepare(job, args[3])?
+        "apply" => cli.apply(job, args[3])?
+        "result" => cli.result(job)?
+        _ => fail cli.Trouble { text: "This program is only for the app it is in" }
+    }
+}

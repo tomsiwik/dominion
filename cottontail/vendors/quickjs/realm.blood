@@ -1,0 +1,89 @@
+namespace quickjs
+
+/// A runtime without a realm.
+pub fn js_new_runtime() -> Rt { Rt.bare() }
+
+/// Adds a realm with all the built-in objects and makes it the current one; its index in
+/// `cx.realms`.
+pub fn js_new_context(mut cx: Rt) -> u32 {
+    let m = cx.mark()
+    cx.realms.push(Realm {})
+    let r = (cx.realms.len() - 1).to_u32()
+    cx.realm = r
+    js_add_intrinsic_basic_objects(mut cx)
+    js_add_intrinsic_base_objects(mut cx)
+    b_date_init(mut cx)
+    b_regexp_init(mut cx)
+    b_json_init(mut cx)
+    b_proxy_init(mut cx)
+    b_map_init(mut cx)
+    b_typed_array_init(mut cx)
+    b_atomics_init(mut cx)
+    b_promise_init(mut cx)
+    b_weakref_init(mut cx)
+    cx.release(m)
+    r
+}
+
+fn js_add_intrinsic_basic_objects(mut cx: Rt) {
+    let r = cx.realm
+    cx.realms[r].class_proto = Vec.filled<Val>(CL_INIT_COUNT.to_u64(), NULL)
+    let op = js_new_object_proto_class_alloc(mut cx, 0, CL_OBJECT)
+    cx.realms[r].class_proto[CL_OBJECT] = op
+    js_set_immutable_prototype(mut cx, op)
+    let fp = js_new_cfunction3(mut cx, ID_FUNCTION_PROTO, "", 0, CF_FUNC, 0, op)
+    cx.realms[r].function_proto = fp
+    cx.realms[r].class_proto[CL_BYTECODE_FUNCTION] = fp
+    let g = js_new_object_proto_class_alloc(mut cx, op.payload(), CL_GLOBAL_OBJECT)
+    let u = js_new_object_proto_class_alloc(mut cx, 0, CL_OBJECT)
+    cx.objs[g.payload()].vals.push(u)
+    cx.realms[r].global_obj = g
+    cx.realms[r].global_var_obj = js_new_object_proto_class_alloc(mut cx, 0, CL_OBJECT)
+
+    b_error_init(mut cx)
+    b_array_init(mut cx)
+    if cx.realms[r].class_proto[CL_ARRAY].is_null() {
+        let a = js_new_object_proto_class_alloc(mut cx, op.payload(), CL_ARRAY)
+        cx.realms[r].class_proto[CL_ARRAY] = a
+    }
+    let ap = cx.realms[r].class_proto[CL_ARRAY].payload()
+    cx.objs[ap].flags |= OF_STD_ARRAY_PROTO
+    if cx.realms[r].array_shape == 0 { cx.realms[r].array_shape = js_new_shape_with(mut cx, ap, [(A_length, PF_WRITABLE | PF_LENGTH)]) }
+    cx.realms[r].function_shape = js_new_shape_with(mut cx, cx.realms[r].function_proto.payload(), [(A_length, PF_CONFIGURABLE), (A_name, PF_CONFIGURABLE)])
+    cx.realms[r].iter_result_shape = js_new_shape_with(mut cx, op.payload(), [(A_value, PF_C_W_E), (A_done, PF_C_W_E)])
+    let wc = PF_WRITABLE | PF_CONFIGURABLE
+    cx.realms[r].arguments_shape = js_new_shape_with(mut cx, op.payload(), [(A_length, wc), (A_Symbol_iterator, wc), (A_callee, PF_GETSET)])
+    cx.realms[r].mapped_arguments_shape = js_new_shape_with(mut cx, op.payload(), [(A_length, wc), (A_Symbol_iterator, wc), (A_callee, wc)])
+}
+
+fn js_add_intrinsic_base_objects(mut cx: Rt) {
+    let r = cx.realm
+    let t = js_new_cfunction(mut cx, ID_THROW_TYPE_ERROR, "", 0, CF_FUNC, 0)
+    cx.realms[r].throw_type_error = t
+    let fp = cx.realms[r].function_proto
+    js_init_getset(mut cx, fp, A_caller, t, t, PF_CONFIGURABLE)
+    js_init_getset(mut cx, fp, A_arguments, t, t, PF_CONFIGURABLE)
+    // Freeze it.
+    let to = t.payload()
+    cx.objs[to].flags &= ~OF_EXTENSIBLE
+    js_update_property_flags(mut cx, to, find_own_property(cx, to, A_length), 0)
+    js_update_property_flags(mut cx, to, find_own_property(cx, to, A_name), 0)
+
+    b_object_init(mut cx)
+    b_function_init(mut cx)
+    b_iterator_init(mut cx)
+    cx.realms[r].array_proto_values = js_get_builtin(mut cx, cx.realms[r].class_proto[CL_ARRAY], A_values)
+    // parseFloat and parseInt come before Number, which has aliases of them.
+    b_global_init(mut cx)
+    b_number_init(mut cx)
+    b_string_init(mut cx)
+    b_math_init(mut cx)
+    b_reflect_init(mut cx)
+    b_symbol_init(mut cx)
+    b_generator_init(mut cx)
+    b_disposable_stack_init(mut cx)
+    let g = cx.realms[r].global_obj
+    cx.realms[r].eval_obj = js_get_builtin(mut cx, g, A_eval)
+    js_init_property(mut cx, g, A_globalThis, g, PF_WRITABLE | PF_CONFIGURABLE)
+    b_bigint_init(mut cx)
+}

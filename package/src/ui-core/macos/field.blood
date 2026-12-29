@@ -1,0 +1,391 @@
+/// The one text field of a window that has the focus. It lies over its node, which doesn't draw its own text meanwhile.
+/// Being AppKit's text view it brings selection, input methods, undo, the clipboard, spell checking and accessibility.
+namespace ui_mac
+
+/// What a field knows besides its text. Its box goes with the view.
+@derive(Copy) pub struct FieldState {
+    win: u64, node: f64
+    single: bool, secret: bool
+    /// The page changes the text, not the user.
+    quiet: bool
+    /// The page scrolls, not AppKit.
+    sliding: bool
+    pad_x: f64, pad_y: f64
+    /// 1 while it pastes, 2 while it cuts.
+    how: f64
+    /// The longest text, or -1.
+    most: i64
+    clip: platform_mac.Id, undo: platform_mac.Id
+}
+
+pub extern service Fields {
+    @objc_class("NSTextView") fn class() -> platform_mac.Class
+    @objc_class("NSClipView") fn clip_class() -> platform_mac.Class
+    @objc_class("NSUndoManager") fn undo_class() -> platform_mac.Class
+    fn add_dealloc(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_undo(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> Option<platform_mac.Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_change(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, move Range, Option<platform_mac.Id>) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_range(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move Range) -> Option<platform_mac.Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_point(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> objc.CgPoint>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_glyphs(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, u64, u64, u64, platform_mac.Id, move Range) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_field_act") fn act() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    @c_symbol("dm_field_free") fn free() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> ()>
+    @c_symbol("dm_field_undo") fn undo() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> Option<platform_mac.Id>>
+    @c_symbol("dm_field_change") fn change() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, move Range, Option<platform_mac.Id>) -> bool>
+    @c_symbol("dm_field_shortcut") fn shortcut() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id) -> bool>
+    @c_symbol("dm_field_gets") fn gets() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>
+    @c_symbol("dm_field_range") fn ranged() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, move Range) -> Option<platform_mac.Id>>
+    @c_symbol("dm_field_origin") fn origin() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> objc.CgPoint>
+    @c_symbol("dm_field_first") fn first() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> bool>
+    @c_symbol("dm_field_glyphs") fn glyphs() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, platform_mac.Id, u64, u64, u64, platform_mac.Id, move Range) -> u64>
+    fn super_gets(s: Super, sel: platform_mac.Sel) -> Option<platform_mac.Id> = "objc_msgSendSuper"
+    fn super_yes(s: Super, sel: platform_mac.Sel) -> bool = "objc_msgSendSuper"
+    fn super_range(s: Super, sel: platform_mac.Sel, move r: Range) -> Option<platform_mac.Id> = "objc_msgSendSuper"
+    fn secure_on() -> i32 = "EnableSecureEventInput"
+    fn secure_off() -> i32 = "DisableSecureEventInput"
+    @objc("string") fn text(f: platform_mac.Id) -> platform_mac.Id
+    @objc("setString:") fn set_text(f: platform_mac.Id, s: platform_mac.Id)
+    @objc("selectedRange") fn selection(f: platform_mac.Id) -> Range
+    @objc("setSelectedRange:") fn select(f: platform_mac.Id, move r: Range)
+    @objc("hasMarkedText") fn marked(f: platform_mac.Id) -> bool
+    @objc("insertText:replacementRange:") fn insert(f: platform_mac.Id, s: platform_mac.Id, move r: Range)
+    @objc("breakUndoCoalescing") fn new_undo(f: platform_mac.Id)
+    @objc("isEditable") fn editable(f: platform_mac.Id) -> bool
+    @objc("setEditable:") fn set_editable(f: platform_mac.Id, on: bool)
+    @objc("selectAll:") fn select_all(f: platform_mac.Id, from: Option<platform_mac.Id>)
+    @objc("undo") fn go_back(u: platform_mac.Id)
+    @objc("redo") fn go_on(u: platform_mac.Id)
+    @objc("setDelegate:") fn delegate(o: platform_mac.Id, d: Option<platform_mac.Id>)
+    @objc("layoutManager") fn layout(f: platform_mac.Id) -> platform_mac.Id
+    @objc("textContainer") fn container(f: platform_mac.Id) -> platform_mac.Id
+    @objc("textStorage") fn storage(f: platform_mac.Id) -> platform_mac.Id
+    @objc("setDrawsBackground:") fn background(f: platform_mac.Id, on: bool)
+    @objc("setRichText:") fn rich(f: platform_mac.Id, on: bool)
+    @objc("setAllowsUndo:") fn undoes(f: platform_mac.Id, on: bool)
+    @objc("setImportsGraphics:") fn graphics(f: platform_mac.Id, on: bool)
+    @objc("setAutomaticQuoteSubstitutionEnabled:") fn quotes(f: platform_mac.Id, on: bool)
+    @objc("setAutomaticDashSubstitutionEnabled:") fn dashes(f: platform_mac.Id, on: bool)
+    @objc("setAutomaticTextReplacementEnabled:") fn replaces(f: platform_mac.Id, on: bool)
+    @objc("setAutomaticSpellingCorrectionEnabled:") fn corrects(f: platform_mac.Id, on: bool)
+    @objc("setDocumentView:") fn document(clip: platform_mac.Id, f: platform_mac.Id)
+    @objc("setFrame:") fn set_frame(v: platform_mac.Id, move r: objc.CgRect)
+    @objc("setBoundsSize:") fn set_bounds(v: platform_mac.Id, move z: objc.CgSize)
+    @objc("scrollToPoint:") fn scroll(clip: platform_mac.Id, move p: objc.CgPoint)
+    @objc("setTextContainerInset:") fn inset(f: platform_mac.Id, move z: objc.CgSize)
+    @objc("setMinSize:") fn min(f: platform_mac.Id, move z: objc.CgSize)
+    @objc("setMaxSize:") fn max(f: platform_mac.Id, move z: objc.CgSize)
+    @objc("setVerticallyResizable:") fn grows_down(f: platform_mac.Id, on: bool)
+    @objc("setHorizontallyResizable:") fn grows_wide(f: platform_mac.Id, on: bool)
+    @objc("setWidthTracksTextView:") fn tracks(c: platform_mac.Id, on: bool)
+    @objc("setSize:") fn size(c: platform_mac.Id, move z: objc.CgSize)
+    @objc("setAttributes:range:") fn attributes(s: platform_mac.Id, a: platform_mac.Id, move r: Range)
+    @objc("setTypingAttributes:") fn typing(f: platform_mac.Id, a: platform_mac.Id)
+    @objc("setDefaultParagraphStyle:") fn paragraph(f: platform_mac.Id, p: platform_mac.Id)
+    @objc("setInsertionPointColor:") fn caret(f: platform_mac.Id, c: platform_mac.Id)
+    @objc("characterIndexForInsertionAtPoint:") fn index_at(f: platform_mac.Id, move p: objc.CgPoint) -> u64
+    @objc("substringWithRange:") fn part(s: platform_mac.Id, move r: Range) -> platform_mac.Id
+    @objc("componentsSeparatedByCharactersInSet:") fn split(s: platform_mac.Id, set: platform_mac.Id) -> platform_mac.Id
+    @objc("componentsJoinedByString:") fn join(a: platform_mac.Id, s: platform_mac.Id) -> platform_mac.Id
+    @objc_class("NSCharacterSet") fn set_class() -> platform_mac.Class
+    @objc("newlineCharacterSet") fn newlines(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setGlyphs:properties:characterIndexes:font:forGlyphRange:") fn set_glyphs(m: platform_mac.Id, @ptr g: [u16], properties: u64, characters: u64, font: platform_mac.Id, move r: Range)
+}
+
+priv fn field_class() -> platform_mac.Class needs { platform_mac.Rt, Fields, ViewSys, Classes } {
+    if platform_mac.Rt.class_named(c"DmBloodField") is .Some(c) { return c }
+    let .Some(c) = platform_mac.Rt.allocate(Fields.class(), c"DmBloodField", std.ffi.CSize.from_u64(0)) else { return Fields.class() }
+    for s in [c"textDidChange:", c"dmSlid:", c"keyDown:", c"keyUp:", c"mouseDown:", c"mouseMoved:", c"scrollWheel:", c"copy:", c"cut:", c"paste:", c"pasteAsPlainText:", c"pasteAsRichText:", c"undo:", c"redo:"] {
+        let _ = ViewSys.add_action(c, platform_mac.Rt.sel(s), Fields.act(), c"v@:@")
+    }
+    for s in [c"accessibilityRole", c"accessibilitySubrole", c"accessibilityValue", c"accessibilitySelectedText"] { let _ = ViewSys.add_gets(c, platform_mac.Rt.sel(s), Fields.gets(), c"@@:") }
+    for s in [c"accessibilityAttributedStringForRange:", c"accessibilityStringForRange:"] { let _ = Fields.add_range(c, platform_mac.Rt.sel(s), Fields.ranged(), c"@@:{_NSRange=QQ}") }
+    for s in [c"becomeFirstResponder", c"resignFirstResponder"] { let _ = ViewSys.add_yes(c, platform_mac.Rt.sel(s), Fields.first(), c"B@:") }
+    let _ = ViewSys.add_yes(c, platform_mac.Rt.sel(c"isAccessibilityEnabled"), ViewSys.yes(), c"B@:")
+    let _ = ViewSys.add_asks(c, platform_mac.Rt.sel(c"performKeyEquivalent:"), Fields.shortcut(), c"B@:@")
+    let _ = Fields.add_dealloc(c, platform_mac.Rt.sel(c"dealloc"), Fields.free(), c"v@:")
+    let _ = Fields.add_undo(c, platform_mac.Rt.sel(c"undoManagerForTextView:"), Fields.undo(), c"@@:@")
+    let _ = Fields.add_change(c, platform_mac.Rt.sel(c"textView:shouldChangeTextInRange:replacementString:"), Fields.change(), c"B@:@{_NSRange=QQ}@")
+    let _ = Fields.add_point(c, platform_mac.Rt.sel(c"textContainerOrigin"), Fields.origin(), c"{CGPoint=dd}@:")
+    let _ = Fields.add_glyphs(c, platform_mac.Rt.sel(c"layoutManager:shouldGenerateGlyphs:properties:characterIndexes:font:forGlyphRange:"), Fields.glyphs(), c"Q@:@^S^q^Q@{_NSRange=QQ}")
+    for p in [c"NSTextViewDelegate", c"NSLayoutManagerDelegate"] { if Classes.protocol(p) is .Some(x) { let _ = Classes.conform(c, x) } }
+    platform_mac.Rt.register(c)
+    c
+}
+priv fn above_field(f: platform_mac.Id) -> Super needs { Fields } { Super { receiver: f, class: Fields.class() } }
+/// None while AppKit still sets the view up.
+fn state_of(f: platform_mac.Id) -> Option<FieldState> needs { platform_mac.Rt, Assoc } {
+    let h = attached_u64(f, c"dm_state")
+    if h == 0 { .None } else { .Some(std.hot.with_box<FieldState, FieldState>(h) { s => s }) }
+}
+priv fn keep_state(f: platform_mac.Id, s: FieldState) needs { platform_mac.Rt, Assoc } {
+    let h = attached_u64(f, c"dm_state")
+    if h != 0 { std.hot.with_box_mut<FieldState, ()>(h) { mut old => old = s } }
+}
+/// None also while the window has no view yet: a page's scripts run before that.
+fn field_of(r: Rig, win: u64) -> Option<platform_mac.Id> {
+    let h = sheet_of(r, win)
+    if h == 0 { return .None }
+    std.hot.with_box<Sheet, Option<platform_mac.Id>>(h) { s => s.field }
+}
+
+@c_fn("dm_field_free") pub fn dm_field_free(f: platform_mac.Id, cmd: platform_mac.Sel) {
+    provide { Mac } {
+        let h = attached_u64(f, c"dm_state")
+        if h != 0 {
+            let s = std.hot.box_into_inner<FieldState>(h)
+            platform_mac.Rt.release(s.undo)
+        }
+        ViewSys.super_plain(above_field(f), cmd)
+    }
+}
+@c_fn("dm_field_act") pub fn dm_field_act(f: platform_mac.Id, cmd: platform_mac.Sel, sender: Option<platform_mac.Id>) {
+    provide { std.Unsafe } { provide { Mac } {
+        let .Some(r) = rig() else { return }
+        let .Some(s) = state_of(f) else { return }
+        if is_sel(cmd, c"textDidChange:") {
+            if s.quiet { return }
+            let at = Fields.selection(f)
+            push(r, 12, s.win, [s.node, at.at.to_f64(), (at.at + at.len).to_f64(), s.how], std.bytes.of_str(Img.utf8(Fields.text(f)) ?? ""), .None)
+        } else if is_sel(cmd, c"dmSlid:") {
+            // AppKit keeps the caret in view.
+            if !s.sliding && !s.single { push(r, 17, s.win, [s.node, Ev.bounds(s.clip).origin.y], [], .None) }
+        } else if is_sel(cmd, c"undo:") { Fields.go_back(s.undo) }
+        else if is_sel(cmd, c"redo:") { Fields.go_on(s.undo) }
+        else if sender is .Some(e) && (is_sel(cmd, c"keyDown:") || is_sel(cmd, c"keyUp:") || is_sel(cmd, c"mouseDown:") || is_sel(cmd, c"mouseMoved:") || is_sel(cmd, c"scrollWheel:")) { field_event(r, f, s, cmd, e) }
+        else { push_edit(r, s.win, cmd) } // from a menu. The page hears of these first, as of the keys, and then Field.insert does it.
+    } }
+}
+priv fn field_event(r: Rig, f: platform_mac.Id, s: FieldState, cmd: platform_mac.Sel, e: platform_mac.Id) needs { Mac } {
+    if is_sel(cmd, c"keyDown:") {
+        // A key that an input method is working with isn't the page's.
+        if Fields.marked(f) { ViewSys.super_with(above_field(f), cmd, .Some(e)) } else { push_key(r, s.win, e, false) }
+        return
+    }
+    if is_sel(cmd, c"keyUp:") { push_key(r, s.win, e, true); return }
+    let .Some(v) = view_of(r, s.win) else { return }
+    if is_sel(cmd, c"scrollWheel:") { push_wheel(r, v, s.win, e); return }
+    if is_sel(cmd, c"mouseMoved:") { ViewSys.super_with(above_field(f), cmd, .Some(e)); push_mouse(r, v, s.win, e, 2); return }
+    push_mouse(r, v, s.win, e, 1)
+    ViewSys.super_with(above_field(f), cmd, .Some(e)) // returns when the button is up
+    if Ev.current(App.shared(App.class())) is .Some(now) { push_mouse(r, v, s.win, now, 3) }
+}
+@c_fn("dm_field_undo") pub fn dm_field_undo(f: platform_mac.Id, _cmd: platform_mac.Sel, _v: platform_mac.Id) -> Option<platform_mac.Id> { provide { Mac } { match state_of(f) { .Some(s) => .Some(s.undo), .None => .None } } }
+@c_fn("dm_field_change") pub fn dm_field_change(f: platform_mac.Id, _cmd: platform_mac.Sel, _v: platform_mac.Id, move at: Range, text: Option<platform_mac.Id>) -> bool {
+    provide { Mac } {
+        let .Some(s) = state_of(f) else { return true }
+        let .Some(t) = text else { return true }
+        if s.quiet { return true }
+        if s.single {
+            let lines = Fields.split(t, Fields.newlines(Fields.set_class()))
+            if Ns.count(lines) > 1 { Fields.insert(f, Fields.join(lines, ns_str(" ")), at); return false }
+        }
+        let n = Ns.length(t)
+        s.most < 0 || (Ns.length(Fields.text(f)) + n).to_i64() - at.len.to_i64() <= s.most || n <= at.len
+    }
+}
+@c_fn("dm_field_shortcut") pub fn dm_field_shortcut(f: platform_mac.Id, _cmd: platform_mac.Sel, e: platform_mac.Id) -> bool {
+    provide { Mac } {
+        if !commands(f, e) { return false }
+        if !edits(e) && menu_takes(e) { return true }
+        if rig() is .Some(r) { if state_of(f) is .Some(s) { push_key(r, s.win, e, false) } }
+        true
+    }
+}
+@c_fn("dm_field_gets") pub fn dm_field_gets(f: platform_mac.Id, cmd: platform_mac.Sel) -> Option<platform_mac.Id> {
+    provide { Mac } {
+        let .Some(s) = state_of(f) else { return Fields.super_gets(above_field(f), cmd) }
+        if is_sel(cmd, c"accessibilityRole") { return .Some(ns_str(if s.single { "AXTextField" } else { "AXTextArea" })) }
+        if is_sel(cmd, c"accessibilitySubrole") { return if s.secret { .Some(ns_str("AXSecureTextField")) } else { .None } }
+        if !s.secret { return Fields.super_gets(above_field(f), cmd) }
+        if is_sel(cmd, c"accessibilitySelectedText") { return .None }
+        let dots = ""
+        for _ in 0..Ns.length(Fields.text(f)) { dots.push("\u{2022}") }
+        .Some(ns_str(dots))
+    }
+}
+@c_fn("dm_field_range") pub fn dm_field_range(f: platform_mac.Id, cmd: platform_mac.Sel, move at: Range) -> Option<platform_mac.Id> {
+    provide { Mac } {
+        if state_of(f) is .Some(s) { if s.secret { return .None } }
+        Fields.super_range(above_field(f), cmd, at)
+    }
+}
+/// The inset is the same on opposite sides, padding isn't.
+@c_fn("dm_field_origin") pub fn dm_field_origin(f: platform_mac.Id, _cmd: platform_mac.Sel) -> objc.CgPoint { provide { Mac } { match state_of(f) { .Some(s) => objc.CgPoint.new(s.pad_x, s.pad_y), .None => objc.CgPoint.zero() } } }
+@c_fn("dm_field_first") pub fn dm_field_first(f: platform_mac.Id, cmd: platform_mac.Sel) -> bool {
+    provide { Mac } {
+        if state_of(f) is .Some(s) { if s.secret { let _ = if is_sel(cmd, c"becomeFirstResponder") { Fields.secure_on() } else { Fields.secure_off() } } }
+        Fields.super_yes(above_field(f), cmd)
+    }
+}
+/// Shows a password as bullets.
+@c_fn("dm_field_glyphs") pub fn dm_field_glyphs(f: platform_mac.Id, _cmd: platform_mac.Sel, m: platform_mac.Id, _glyphs: u64, properties: u64, characters: u64, font: platform_mac.Id, move at: Range) -> u64 {
+    provide { Mac } {
+        let .Some(s) = state_of(f) else { return 0 }
+        if !s.secret || at.len == 0 { return 0 }
+        let g: [u16; 1] = [0u16]
+        let _ = Ct.glyphs(font, [0x2022u16], mut g, 1)
+        let all: Vec<u16> = Vec.filled(at.len, g[0])
+        Fields.set_glyphs(m, all.view_of(), properties, characters, font, at)
+        at.len
+    }
+}
+
+/// Takes the field away and gives the keyboard to the page.
+fn blur_field(r: Rig, win: u64) needs { Mac } {
+    let .Some(f) = field_of(r, win) else { return }
+    std.hot.with_box_mut<Sheet, ()>(sheet_of(r, win)) { mut s => s.field = .None }
+    if view_of(r, win) is .Some(v) {
+        if Window.of(v) is .Some(w) { if Window.first(w) is .Some(first) { if Img.same(first, f) { let _ = Window.focus(w, .Some(v)) } } }
+    }
+    Fields.delegate(f, .None)
+    if state_of(f) is .Some(s) {
+        Ev.ignore(Ev.center(Ev.center_class()), f)
+        Ev.remove(s.clip)
+        platform_mac.Rt.release(s.clip)
+    }
+    platform_mac.Rt.release(f)
+}
+priv fn new_field(r: Rig, win: u64, v: platform_mac.Id, n: [f64]) -> platform_mac.Id needs { Mac, std.Unsafe } {
+    let f = Ev.init_frame(Ns.alloc(field_class()), box(0.0, 0.0, n[3], n[4]))
+    let clip = Ev.init_frame(Ns.alloc(Fields.clip_class()), objc.CgRect.zero())
+    let s = FieldState {
+        win, node: n[0], single: false, secret: false, quiet: false, sliding: false, pad_x: 0.0, pad_y: 0.0, how: 0.0, most: -1
+        clip, undo: platform_mac.Rt.new_of(Fields.undo_class())
+    }
+    attach_u64(f, c"dm_state", std.hot.box_new<FieldState>(s))
+    Fields.delegate(f, .Some(f))
+    Fields.delegate(Fields.layout(f), .Some(f))
+    Fields.background(f, false)
+    Fields.rich(f, false)
+    Fields.undoes(f, true)
+    Fields.graphics(f, false)
+    Fields.quotes(f, false)
+    Fields.dashes(f, false)
+    Fields.replaces(f, false)
+    Fields.corrects(f, false)
+    TextView.padding(Fields.container(f), 0.0)
+    Fields.background(clip, false)
+    Fields.document(clip, f)
+    Ev.observe(Ev.center(Ev.center_class()), f, platform_mac.Rt.sel(c"dmSlid:"), constant(c"NSViewBoundsDidChangeNotification"), .Some(clip))
+    Ev.add(v, clip)
+    std.hot.with_box_mut<Sheet, ()>(sheet_of(r, win)) { mut s => s.field = .Some(f) }
+    f
+}
+
+pub layer MacField(r: view Rig): ui_view.Field needs { Mac, std.Unsafe } {
+    /// Shows the field of a node, or updates it. n: node, x y w h of its content, font, fg rgba, caret rgba, line height, letter spacing,
+    /// alignment (0 left, 1 center, 2 right), flags (1 single line, 2 password, 4 read only), longest text or -1,
+    /// padding (top, right, bottom, left), how far to scroll or NaN. Returns 0 while there is no view.
+    fn field(win: u64, n: [f64], text: [u8]) -> i32 {
+        let .Some(v) = view_of(r, win) else { return 0 }
+        if n.len() < 18 { return 0 }
+        let known: Option<platform_mac.Id> = match field_of(r, win) { .Some(f) => match state_of(f) { .Some(s) => if s.node == n[0] { Option.Some(f) } else { Option.None }, .None => Option.None }, .None => Option.None }
+        let fresh = known is .None
+        let f = match known { .Some(f) => f, .None => { blur_field(r, win); new_field(r, win, v, n) } }
+        let .Some(s) = state_of(f) else { return 0 }
+        let flags = n[11].to_u64()
+        s.single = flags & 1 != 0
+        s.secret = flags & 2 != 0
+        s.most = n[12].to_i64()
+        s.sliding = true
+        s.pad_x = n[16]
+        s.pad_y = n[13]
+        keep_state(f, s)
+        Fields.set_editable(f, flags & 4 == 0)
+        // The field itself stays in CSS pixels. A clip view scales what it shows by its bounds, as in NSScrollView's magnification.
+        let z = zoom_of(r, win)
+        Fields.set_frame(s.clip, box(n[1] * z, n[2] * z, n[3] * z, n[4] * z))
+        Fields.set_bounds(s.clip, objc.CgSize.new(n[3], n[4]))
+        Fields.inset(f, objc.CgSize.new((n[14] + n[16]) / 2.0, (n[13] + n[15]) / 2.0))
+        Fields.min(f, objc.CgSize.new(n[3], 0.0))
+        Fields.max(f, objc.CgSize.new(if s.single { 1000000.0 } else { n[3] }, 1000000.0))
+        Fields.grows_down(f, true)
+        Fields.grows_wide(f, s.single)
+        Fields.tracks(Fields.container(f), !s.single)
+        if s.single { Fields.size(Fields.container(f), objc.CgSize.new(1000000.0, 1000000.0)) }
+        let look = ns_str("${n[5]} ${n[6]} ${n[7]} ${n[8]} ${n[9]} ${n[10]}")
+        let same_look = match attached(f, c"dm_look") { .Some(old) => Img.same(old, look), .None => false }
+        let t = ns_text(text)
+        let changed = !Img.same(t, Fields.text(f)) && !Fields.marked(f)
+        if changed || !same_look {
+            if font_at(r.fonts, n[5].to_u32()) is .Some(font) {
+                attach(f, c"dm_look", .Some(look))
+                s.quiet = true
+                keep_state(f, s)
+                let fg = cg_color(n[6].to_u32())
+                let caret = cg_color(n[7].to_u32())
+                let (a, p) = field_text(font, fg, n[8], n[9], n[10], false)
+                let at = Fields.selection(f)
+                if changed { Fields.set_text(f, t) }
+                Fields.attributes(Fields.storage(f), a, Range { at: 0, len: Ns.length(Fields.text(f)) })
+                Fields.typing(f, a)
+                Fields.paragraph(f, p)
+                Fields.caret(f, TextDraw.color(TextDraw.color_class(), caret))
+                if changed { let most = Ns.length(t); Fields.select(f, Range { at: std.num.min(if fresh { most } else { at.at }, most), len: 0 }) }
+                Ct.release(fg)
+                Ct.release(caret)
+                s.quiet = false
+            }
+        }
+        if !std.f64.is_nan(n[17]) { Fields.scroll(s.clip, objc.CgPoint.new(0.0, n[17])) }
+        s.sliding = false
+        keep_state(f, s)
+        if fresh {
+            if Window.of(v) is .Some(w) { let _ = Window.focus(w, .Some(f)) }
+            // The press that gave it the focus also places the caret.
+            let press = attached(v, c"dm_pressed")
+            if press is .Some(e) {
+                let e = Ns.autorelease(platform_mac.Rt.retain(e))
+                attach(v, c"dm_pressed", .None)
+                let p = Ev.from_view(v, Ev.place(e), .None)
+                let b = Ev.frame(s.clip)
+                if p.x >= b.origin.x && p.x < b.origin.x + b.size.width && p.y >= b.origin.y && p.y < b.origin.y + b.size.height {
+                    Fields.select(f, Range { at: Fields.index_at(f, Ev.from_view(f, Ev.place(e), .None)), len: 0 })
+                    // The button may be up already, with nobody left to end the tracking.
+                    if Ev.held(App.event_class()) & 1 != 0 {
+                        ViewSys.super_with(above_field(f), platform_mac.Rt.sel(c"mouseDown:"), .Some(e))
+                        if Ev.current(App.shared(App.class())) is .Some(now) { push_mouse(r, v, win, now, 3) }
+                    }
+                }
+            }
+        }
+        1
+    }
+    fn field_picked(win: u64) -> u64 {
+        let .Some(f) = field_of(r, win) else { return keep_text(r, .None) }
+        let secret = match state_of(f) { .Some(s) => s.secret, .None => true }
+        keep_text(r, if secret { Option.None } else { Option.Some(Fields.part(Fields.text(f), Fields.selection(f))) })
+    }
+    fn insert(win: u64, node: u64, text: [u8], how: u32) {
+        let .Some(f) = field_of(r, win) else { return }
+        let .Some(s) = state_of(f) else { return }
+        if s.node != node.to_f64() || !Fields.editable(f) { return }
+        s.how = how.to_f64()
+        keep_state(f, s)
+        Fields.new_undo(f)
+        Fields.insert(f, ns_text(text), Fields.selection(f))
+        Fields.new_undo(f)
+        s.how = 0.0
+        keep_state(f, s)
+    }
+    fn blur(win: u64) { blur_field(r, win) }
+    /// Lets the last key do what it does in a field. An app's menu may have no Edit commands, so the usual ones are here.
+    fn press(win: u64) {
+        let .Some(f) = field_of(r, win) else { return }
+        let .Some(s) = state_of(f) else { return }
+        let key = std.hot.with_box<Events, Option<platform_mac.Id>>(r.events) { e => e.key }
+        let .Some(e) = key else { return }
+        if Ev.kind(e) != 10 { return }
+        if Ev.flags(e) & COMMAND != 0 {
+            let k = match Ev.plain_characters(e) { .Some(t) => Img.utf8(t) ?? "", .None => "" }
+            if k == "a" || k == "A" { Fields.select_all(f, .None); return }
+            if k == "z" || k == "Z" { if Ev.flags(e) & SHIFT != 0 { Fields.go_on(s.undo) } else { Fields.go_back(s.undo) }; return }
+        }
+        ViewSys.super_with(above_field(f), platform_mac.Rt.sel(c"keyDown:"), .Some(e))
+    }
+    fn select(win: u64, from: u64, to: u64) {
+        let .Some(f) = field_of(r, win) else { return }
+        let most = Ns.length(Fields.text(f))
+        if to >= from { let a = std.num.min(from, most); Fields.select(f, Range { at: a, len: std.num.min(to, most) - a }) }
+    }
+}

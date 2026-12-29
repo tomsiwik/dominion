@@ -1,0 +1,30 @@
+namespace platform
+
+/// `languages` are the user's, the first one first. `name` is like en_US.
+pub struct Locale { pub languages: Vec<str> = [], pub name: str = "", pub country: Option<str> = .None }
+
+/// The system around the app.
+pub service Shell {
+    fn trash(path: str) -> bool
+    fn reveal(path: str)
+    fn open_url(url: str) -> bool
+    fn open_path(path: str) -> bool
+    fn beep()
+    /// Whether the app may record the screen.
+    fn may_record() -> bool
+    /// The same, but asks the user the first time.
+    fn ask_to_record() -> bool
+    fn locale() -> Locale
+    /// Whether there is a network to send through. None when the system can't tell.
+    fn online() -> Option<bool>
+    /// Brings the app to the front. `steal` also takes the keyboard from the app that has it.
+    fn activate(steal: bool)
+    fn hide()
+    fn unhide()
+    /// Whether the app is active, and whether it is hidden.
+    fn app_state() -> (bool, bool)
+    /// Posts `app-active` {active} when the app becomes active or stops being it.
+    fn watch_app(on: bool)
+    /// The user's home folder and the folder for temporary files.
+    fn folders() -> (str, str)
+}

@@ -1,0 +1,153 @@
+/// Requests a sandboxed page may make: only the methods and grants its host named, only for one origin, and only for
+/// the document that is loaded right now. Ported from Electrobun (MIT, see NOTICE.md): core/webview_policy.zig.
+namespace core
+
+const MAX_ID: u64 = 9007199254740991
+const MAX_JSON: u64 = 32768
+const MAX_PENDING: u64 = 32
+const MAX_PENDING_BYTES: u64 = 262144
+
+const RPC: u32 = 1
+const CAMERA: u32 = 2
+const MICROPHONE: u32 = 4
+const GEOLOCATION: u32 = 8
+
+/// One complete JSON value, at most 32 KiB and 64 levels deep.
+pub fn valid_json(s: str) -> bool {
+    if s.len() > MAX_JSON { return false }
+    try { let _ = std.json.decode_value_bytes(std.bytes.of_str(s), 64)?; true } catch { _ => false }
+}
+
+priv fn grant_bit(name: str) -> u32 {
+    match name { "camera" => CAMERA, "microphone" => MICROPHONE, "geolocation" => GEOLOCATION, _ => 0 }
+}
+
+/// What the page has proven of itself. Where the document is in its load is the view's `Load`, which `transition` is told.
+@derive(Copy, Eq)
+priv enum Stage { Suspended, Committed, Ready, Gone }
+
+pub struct PolicyRequest { id: u64, native: u64, epoch: u64, json: str, unread: bool }
+pub struct Policy { origin: str, flags: u32, methods: Vec<str>, epoch: u64 = 0, stage: Stage = .Suspended, pending: Vec<PolicyRequest> = [], bytes: u64 = 0 }
+
+/// None when any field is unknown, repeated, empty or of the wrong kind.
+pub fn Policy.parse(json: str) -> Option<Policy> {
+    if json.len() > 8192 || !valid_json(json) { return .None }
+    let v = try { std.json.Value.parse(json)? } catch { _ => return .None }
+    let .Object { keys, .. } = v else { return .None }
+    let flags: u32 = 0
+    let origin = ""
+    let methods: Vec<str> = []
+    let seen: Vec<str> = []
+    for k in 0..keys.len() {
+        let key = keys[k].clone()
+        if seen.contains(key) { return .None }
+        seen.push(key.clone())
+        let .Some(field) = v.get_view(key) else { return .None }
+        if key == "origin" {
+            let .Some(o) = field.as_str() else { return .None }
+            if !valid_origin(o) { return .None }
+            origin = o
+            continue
+        }
+        if !field.is_array() { return .None }
+        for i in 0..field.len() {
+            let .Some(item) = field.at_view(i) else { return .None }
+            let .Some(name) = item.as_str() else { return .None }
+            if key == "methods" {
+                if i >= 64 || !method_name(name) || methods.contains(name) { return .None }
+                methods.push(name)
+                flags = flags | RPC
+            } else if key == "grants" {
+                let bit = grant_bit(name)
+                if bit == 0 || (flags & bit) != 0 { return .None }
+                flags = flags | bit
+            } else { return .None }
+        }
+        if key != "methods" && key != "grants" { return .None }
+    }
+    if flags == 0 || origin.is_empty() { return .None }
+    .Some(Policy { origin, flags, methods })
+}
+
+priv fn method_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for c in std.bytes.of_str(s) { if !letter_or_digit(c) && c != 95 && c != 46 && c != 45 { return false } }
+    true
+}
+
+pub fn letter_or_digit(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+priv fn revoke(mut p: Policy) { p.stage = .Suspended; p.pending.clear(); p.bytes = 0 }
+
+/// `was` is the view's state before the phase.
+pub fn Policy.transition(mut p: Policy, was: Load, phase: Phase, url: str) {
+    if p.stage == .Gone { return }
+    let provisional = was is .Provisional(_)
+    match phase {
+        .Started => revoke(mut p)
+        .Redirected => { if !provisional { revoke(mut p) } }
+        .Committed => {
+            revoke(mut p)
+            if !provisional || p.epoch == MAX_ID { return }
+            p.epoch = p.epoch + 1
+            if url.len() > 16384 || !url.starts_with(p.origin) { return }
+            if url.len() > p.origin.len() && !(match url.byte(p.origin.len()) { 47 | 63 | 35 => true, _ => false }) { return }
+            p.stage = .Committed
+        }
+        .Cancelled | .Failed | .Refused => revoke(mut p)
+        // The host's side of a policy ends with the renderer, so this one stays closed when the view loads again.
+        .RendererGone | .Destroyed => { revoke(mut p); p.stage = .Gone }
+        .Blocked | .Finished => {}
+    }
+}
+
+/// WebKit's own word on the committed document's origin. It works once per document and gives its number, or 0.
+pub fn Policy.current(mut p: Policy, origin: str, main: bool) -> u64 {
+    if p.stage != .Committed || !main || origin != p.origin { return 0 }
+    p.stage = .Ready
+    p.epoch
+}
+
+priv fn matches(p: Policy, epoch: u64, origin: str, main: bool) -> bool { main && p.stage == .Ready && p.epoch == epoch && origin == p.origin }
+
+/// None when the page may ask for this, else what is wrong.
+pub fn Policy.grant(p: Policy, epoch: u64, origin: str, main: bool, name: str) -> Option<Status> {
+    let bit = grant_bit(name)
+    if matches(p, epoch, origin, main) && bit != 0 && (p.flags & bit) != 0 { .None } else { .Some(.Denied) }
+}
+
+/// None when the request is queued, else what is wrong.
+pub fn Policy.enqueue(mut p: Policy, view_id: u32, epoch: u64, origin: str, main: bool, native: u64, method: str, params: str, mut serial: u64) -> Option<Status> {
+    if !matches(p, epoch, origin, main) || !p.methods.contains(method) { return .Some(.Denied) }
+    if native == 0 { return .Some(.InvalidArgument) }
+    if (p.pending.any { r => r.native == native }) { return .Some(.Denied) }
+    if p.pending.len() >= MAX_PENDING || serial >= MAX_ID { return .Some(.WouldBlock) }
+    if !valid_json(params) { return .Some(.InvalidArgument) }
+    let id = serial + 1
+    let json = "{\"webviewId\":$view_id,\"requestId\":$id,\"documentEpoch\":$epoch,\"origin\":\"${p.origin}\",\"method\":\"$method\",\"params\":$params}"
+    if p.bytes + json.len() > MAX_PENDING_BYTES { return .Some(.WouldBlock) }
+    serial = id
+    p.bytes = p.bytes + json.len()
+    p.pending.push(PolicyRequest { id, native, epoch, json, unread: true })
+    .None
+}
+
+pub fn Policy.read(mut p: Policy) -> Result<str, Status> {
+    if p.stage == .Gone { return .Err(.Closed) }
+    let .Some(i) = (p.pending.find_index { r => r.unread }) else { return .Err(.WouldBlock) }
+    if p.stage != .Ready || p.epoch != p.pending[i].epoch { return .Err(.Denied) }
+    p.pending[i].unread = false
+    let json = std.mem.take(mut p.pending[i].json)
+    p.bytes = p.bytes - json.len()
+    .Ok(json)
+}
+
+/// The native number of a request that was read, once.
+pub fn Policy.take(mut p: Policy, id: u64) -> Option<u64> {
+    if p.stage != .Ready { return .None }
+    let epoch = p.epoch
+    let .Some(i) = (p.pending.find_index { r => r.id == id && r.epoch == epoch && !r.unread }) else { return .None }
+    let native = p.pending[i].native
+    let _ = try p.pending.remove(i)
+    .Some(native)
+}

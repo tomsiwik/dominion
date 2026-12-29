@@ -1,0 +1,7 @@
+/// Electrobun's core functions, by name, with JSON in and out. It reaches the system only through `platform`.
+Package {
+    name: "core"
+    caps: []
+    deps: [Dep { name: "platform" }, Dep { name: "extractor" }]
+    test_deps: [Dep { name: "platform_fake" }]
+}

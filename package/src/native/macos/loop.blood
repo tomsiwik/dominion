@@ -1,0 +1,80 @@
+/// What the program's own loop needs from AppKit, besides `app_start` and `app_turn`.
+namespace platform_mac
+
+pub extern service LoopSys {
+    @objc_class("NSFileHandle") fn handle_class() -> Class
+    @objc_class("NSNotificationCenter") fn center_class() -> Class
+    @objc_class("NSBundle") fn bundle_class() -> Class
+    @objc("alloc") fn alloc(c: Class) -> Id
+    @objc("initWithFileDescriptor:closeOnDealloc:") fn handle(h: Id, fd: i32, close: bool) -> Id
+    @objc("waitForDataInBackgroundAndNotify") fn wait_for_data(h: Id)
+    @objc("defaultCenter") fn center(c: Class) -> Id
+    @objc("addObserver:selector:name:object:") fn observe(c: Id, who: Id, what: Sel, name: Id, from: Option<Id>)
+    @objc("object") fn object_of(n: Id) -> Id
+    @objc("setActivationPolicy:") fn set_policy(app: Id, policy: i64) -> bool
+    @objc("finishLaunching") fn finish(app: Id)
+    @objc("mainBundle") fn bundle(c: Class) -> Id
+    @objc("executablePath") fn program(b: Id) -> Option<Id>
+    @objc("resourcePath") fn resources(b: Id) -> Option<Id>
+    fn attached(o: Id, key: Sel) -> Option<Id> = "objc_getAssociatedObject"
+    fn attach(o: Id, key: Sel, v: Option<Id>, policy: u64) = "objc_setAssociatedObject"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @c_symbol("dm_loop_readable") fn readable_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+}
+
+@c_fn("dm_loop_readable")
+pub fn on_loop_readable(_this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, LoopSys } {
+        if n is .Some(note) { LoopSys.attach(LoopSys.object_of(note), Rt.sel(c"dm_armed"), .None, 0) }
+        wake()
+    }
+}
+
+/// Something `app_turn` also wakes up for: bytes to read from `fd`. Call `arm` before each wait.
+pub fn watch_fd(fd: i32) -> Id needs { Rt, LoopSys } {
+    let key = Rt.sel(c"dm_loop_observer")
+    let who = match Rt.associated(Rt.object_class(), key) {
+        .Some(o) => o
+        .None => {
+            let c = Rt.allocate(Rt.object_class(), c"DmLoopObserver", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+            let _ = Rt.add_method(c, Rt.sel(c"readable:"), LoopSys.readable_ptr(), c"v@:@")
+            Rt.register(c)
+            let o = Rt.new_of(c)
+            Rt.set_associated(Rt.object_class(), key, .Some(o), 1)
+            Rt.release(o)
+            o
+        }
+    }
+    let h = LoopSys.handle(LoopSys.alloc(LoopSys.handle_class()), fd, false)
+    LoopSys.observe(LoopSys.center(LoopSys.center_class()), who, Rt.sel(c"readable:"), nsstring("NSFileHandleDataAvailableNotification"), .Some(h))
+    h
+}
+
+pub fn arm(h: Id) needs { Rt, LoopSys } {
+    let key = Rt.sel(c"dm_armed")
+    if LoopSys.attached(h, key) is .Some(_) { return }
+    LoopSys.attach(h, key, .Some(h), 0)
+    LoopSys.wait_for_data(h)
+}
+
+/// Delivers what the system held back for the start, such as the URL that opened the app. `dock` shows the program in the
+/// Dock and lets its windows take the keyboard; an app bundle says so itself, in Info.plist.
+pub fn app_ready(app: Id, dock: bool) needs { LoopSys } {
+    if dock { let _ = LoopSys.set_policy(app, 0) }
+    LoopSys.finish(app)
+}
+
+pub fn program_path() -> str needs { Rt, LoopSys } {
+    match LoopSys.program(LoopSys.bundle(LoopSys.bundle_class())) { .Some(p) => Rt.utf8(p) ?? "", .None => "" }
+}
+
+/// The folder of the app's files: Contents/Resources in a bundle.
+pub fn resource_path() -> str needs { Rt, LoopSys } {
+    match LoopSys.resources(LoopSys.bundle(LoopSys.bundle_class())) { .Some(p) => Rt.utf8(p) ?? "", .None => "" }
+}
+
+/// The empty states of the layers that keep one.
+pub fn no_telemetry() -> TelemetryTask { TelemetryTask {} }
+pub fn no_children() -> ChildTable { ChildTable {} }
+pub fn no_update() -> UpdateWork { UpdateWork {} }

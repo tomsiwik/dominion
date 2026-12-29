@@ -1,0 +1,77 @@
+namespace core
+
+const ORIGIN: str = "https://app.test"
+
+/// One phase for a policy and the state of its view, which the test keeps as `View.load` does.
+priv fn turn(mut p: Policy, mut at: Load, phase: Phase, url: str) {
+    p.transition(at, phase, url)
+    at = at.after(phase, 1)
+}
+
+priv fn sample() -> Policy { Policy.parse("{\"origin\":\"https://app.test\",\"methods\":[\"getTheme\"],\"grants\":[\"camera\"]}") ?? Policy { origin: "", flags: 0, methods: [] } }
+
+test "a policy with anything unclear in it is refused" {
+    for bad in ["{\"origin\":\"https://app.test\",\"methods\":[]}", "{\"origin\":\"https://app.test\",\"methods\":[[65]]}", "{\"origin\":\"https://app.test\",\"methods\":[\"*\"]}",
+        "{\"origin\":\"https://app.test\",\"methods\":[\"a\",\"a\"]}", "{\"origin\":\"https://app.test\",\"grants\":[\"unknown\"]}", "{\"origin\":\"https://app.test\",\"grants\":[\"camera\",\"camera\"]}",
+        "{\"origin\":\"https://app.test\",\"grants\":[\"camera\"],\"all\":true}", "{\"origin\":\"https://app.test\",\"grants\":[\"camera\"],\"all\":[]}", "{\"methods\":[\"a\"]}", "[]", "{"] {
+        assert Policy.parse(bad) is .None
+    }
+    assert (Policy.parse("{\"origin\":\"views://app\",\"grants\":[\"microphone\",\"geolocation\"]}") ?? sample()).flags == 12
+}
+
+test "a page needs two proofs, and a navigation takes everything back" {
+    let p = sample()
+    let at: Load = .Idle(false)
+    assert p.current(ORIGIN, true) == 0
+    for url in ["https://app.test.evil/", "https://app.test@another.test", "https://app.test:123", "views://app"] {
+        turn(mut p, mut at, .Started, "")
+        turn(mut p, mut at, .Committed, url)
+        assert p.current(ORIGIN, true) == 0
+    }
+    turn(mut p, mut at, .Started, "")
+    turn(mut p, mut at, .Committed, "https://app.test/home")
+    assert p.current("https://elsewhere", true) == 0
+    assert p.current(ORIGIN, false) == 0
+    let epoch = p.current(ORIGIN, true)
+    assert epoch != 0
+    assert p.current(ORIGIN, true) == 0
+    assert p.grant(epoch, ORIGIN, false, "camera") == .Some(.Denied)
+    assert p.grant(epoch, "https://elsewhere", true, "camera") == .Some(.Denied)
+    assert p.grant(epoch, ORIGIN, true, "microphone") == .Some(.Denied)
+    turn(mut p, mut at, .Blocked, "")
+    assert p.grant(epoch, ORIGIN, true, "camera") is .None
+    turn(mut p, mut at, .Started, ORIGIN)
+    assert p.grant(epoch, ORIGIN, true, "camera") == .Some(.Denied)
+    turn(mut p, mut at, .Cancelled, "")
+    turn(mut p, mut at, .Committed, ORIGIN)
+    assert p.current(ORIGIN, true) == 0
+    turn(mut p, mut at, .RendererGone, "")
+    turn(mut p, mut at, .Started, "")
+    turn(mut p, mut at, .Committed, ORIGIN)
+    assert p.current(ORIGIN, true) == 0
+}
+
+test "requests are bounded, also those waiting for an answer" {
+    let p = sample()
+    let at: Load = .Idle(false)
+    turn(mut p, mut at, .Started, "")
+    turn(mut p, mut at, .Committed, ORIGIN)
+    let epoch = p.current(ORIGIN, true)
+    let serial: u64 = 0
+    assert p.enqueue(1, epoch, ORIGIN, true, 1, "other", "{}", mut serial) == .Some(.Denied)
+    assert p.enqueue(1, epoch, ORIGIN, false, 1, "getTheme", "{}", mut serial) == .Some(.Denied)
+    assert p.enqueue(1, epoch, ORIGIN, true, 1, "getTheme", "null,null", mut serial) == .Some(.InvalidArgument)
+    for id in 1..33 {
+        assert p.enqueue(1, epoch, ORIGIN, true, id, "getTheme", "{\"key\":42}", mut serial) is .None
+        assert p.take(serial) is .None
+        assert p.read() == .Ok("{\"webviewId\":1,\"requestId\":$id,\"documentEpoch\":$epoch,\"origin\":\"https://app.test\",\"method\":\"getTheme\",\"params\":{\"key\":42}}")
+    }
+    assert p.enqueue(1, epoch, ORIGIN, true, 100, "getTheme", "null", mut serial) == .Some(.WouldBlock)
+    assert p.take(1) == .Some(1)
+    assert p.take(1) is .None
+    assert p.enqueue(1, epoch, ORIGIN, true, 100, "getTheme", "null", mut serial) is .None
+    turn(mut p, mut at, .Failed, "")
+    assert p.read() == .Err(.WouldBlock)
+    assert p.take(2) is .None
+    assert p.bytes == 0
+}

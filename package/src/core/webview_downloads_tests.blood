@@ -1,0 +1,97 @@
+namespace core
+
+const FILE: str = "/private/report.txt"
+
+priv fn read_phase(mut q: Downloads, phase: str, received: i64) -> bool {
+    match q.read() { .Ok(j) => j.contains("\"phase\":\"$phase\"") && j.contains("\"receivedBytes\":$received,"), .Err(_) => false }
+}
+
+test "a download waits for approval, can be tried again, and ends once" {
+    let q = Downloads {}
+    assert q.push(7, DownloadNews { id: 1, phase: .Requested, url: "https://test", filename: "report.txt" }) is .None
+    assert q.push(7, DownloadNews { id: 1, phase: .Started, caps: 1, destination: FILE }) == .Some(.Denied)
+    assert q.begin(1, 1, "relative") == .Some(.InvalidArgument)
+    assert q.begin(1, 2, FILE) == .Some(.InvalidArgument)
+    assert q.begin(1, 1, FILE) is .None
+    assert q.begin(1, 2, "") == .Some(.WouldBlock)
+    q.end(1, 1, false)
+    assert q.begin(1, 1, FILE) is .None
+    q.end(1, 1, true)
+    assert q.begin(1, 1, FILE) == .Some(.Denied)
+    assert q.push(7, DownloadNews { id: 1, phase: .Started, caps: 1, destination: FILE }) is .None
+    assert q.begin(1, 4, "") == .Some(.Unavailable)
+    assert q.begin(1, 3, "") is .None
+    q.end(1, 3, true)
+    assert q.push(7, DownloadNews { id: 1, phase: .Paused, caps: 2, received: 10 }) is .None
+    assert q.begin(1, 4, "") is .None
+    q.end(1, 4, true)
+    assert read_phase(mut q, "requested", 0)
+    assert read_phase(mut q, "started", 0)
+    for i in 11..101 { assert q.push(7, DownloadNews { id: 1, phase: .Progress, caps: 1, received: i.to_i64(), total: 100, destination: FILE }) is .None }
+    assert q.push(7, DownloadNews { id: 1, phase: .Completed, received: 100, total: 100 }) == .Some(.Denied)
+    assert q.push(7, DownloadNews { id: 1, phase: .Completed, received: 100, total: 100, destination: FILE }) is .None
+    assert q.push(7, DownloadNews { id: 1, phase: .Cancelled }) == .Some(.Closed)
+    assert read_phase(mut q, "progress", 100)
+    match q.read() { .Ok(j) => assert j.contains("\"phase\":\"completed\"") && j.contains("\"destinationPath\":\"$FILE\""), .Err(_) => assert false }
+    assert q.begin(1, 2, "") == .Some(.InvalidHandle)
+    assert q.push(7, DownloadNews { id: 1, phase: .Requested }) == .Some(.Denied)
+    assert q.read() == .Err(.WouldBlock)
+}
+
+test "sixteen downloads at once, and room for each end" {
+    let q = Downloads {}
+    for i in 1..17 { assert q.push(7, DownloadNews { id: i.to_u32(), phase: .Requested }) is .None }
+    assert q.push(7, DownloadNews { id: 17, phase: .Requested }) == .Some(.WouldBlock)
+    for i in 1..17 {
+        assert q.begin(i.to_u32(), 2, "") is .None
+        q.end(i.to_u32(), 2, true)
+        assert q.begin(i.to_u32(), 1, FILE) == .Some(.Closed)
+        assert q.push(7, DownloadNews { id: i.to_u32(), phase: .Cancelled }) is .None
+    }
+    for _i in 0..16 { assert read_phase(mut q, "requested", 0) }
+    assert q.push(7, DownloadNews { id: 17, phase: .Requested }) == .Some(.WouldBlock)
+    assert read_phase(mut q, "cancelled", 0)
+    assert q.push(7, DownloadNews { id: 17, phase: .Requested }) is .None
+}
+
+priv fn download_turn(n: u64) -> DownloadTurn {
+    match n {
+        0 => .Begin(1), 1 => .Begin(2), 2 => .Begin(3), 3 => .End(1, true), 4 => .End(1, false), 5 => .End(2, true), 6 => .End(2, false)
+        7 => .News(.Started, true), 8 => .News(.Started, false), 9 => .News(.Progress, false), 10 => .News(.Paused, false)
+        11 => .News(.Completed, true), 12 => .News(.Completed, false), 13 => .News(.Cancelled, false), _ => .News(.Failed, false)
+    }
+}
+
+priv fn download_word(r: Result<DownloadState, Status>) -> str {
+    match r {
+        .Err(why) => why.name()
+        .Ok(.Ended) => "ended"
+        .Ok(.Live(life, command)) => "${match life { .Requested => "requested", .Accepted => "accepted", .Started => "started" }} ${match command { .Idle => "idle", .Busy => "busy", .Stopping => "stopping", .Cancelling => "cancelling" }}"
+    }
+}
+
+priv fn download_row(s: DownloadState) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 0u64..15 { out.push(download_word(s.step(download_turn(n)))) }
+    out
+}
+
+test "a download goes from one named state to the next, and every other step is refused with its reason" {
+    // The turns: approve, cancel and pause begin; approve and cancel are answered with yes and no; then the system's
+    // news: started with and without a place, progress, paused, completed with and without a place, cancelled, failed.
+    assert download_row(.Live(.Requested, .Idle)) == ["accepted busy", "requested stopping", "requested busy", "requested idle", "requested idle", "requested idle", "requested idle",
+        "denied", "denied", "denied", "denied", "denied", "denied", "ended", "ended"]
+    // A place that the system refused can be given again. One that it took can't.
+    assert download_row(.Live(.Accepted, .Busy)) == ["would_block", "would_block", "would_block", "accepted idle", "requested idle", "accepted idle", "accepted idle",
+        "started busy", "denied", "denied", "denied", "denied", "denied", "ended", "ended"]
+    assert download_row(.Live(.Accepted, .Idle))[0] == "denied" && download_row(.Live(.Started, .Idle))[0] == "denied"
+    // It starts once, and ends well only with a place.
+    assert download_row(.Live(.Started, .Idle)) == ["denied", "started stopping", "started busy", "started idle", "started idle", "started idle", "started idle",
+        "denied", "denied", "started idle", "started idle", "ended", "denied", "ended", "ended"]
+    // A cancel that the system took leaves nothing to command. One that it refused can be tried again.
+    assert download_row(.Live(.Started, .Stopping)) == ["closed", "closed", "closed", "started cancelling", "started idle", "started cancelling", "started idle",
+        "denied", "denied", "started stopping", "started stopping", "ended", "denied", "ended", "ended"]
+    assert download_row(.Live(.Started, .Cancelling)) == ["closed", "closed", "closed", "started cancelling", "started cancelling", "started cancelling", "started cancelling",
+        "denied", "denied", "started cancelling", "started cancelling", "ended", "denied", "ended", "ended"]
+    assert download_row(.Ended) == ["closed", "closed", "closed", "ended", "ended", "ended", "ended", "closed", "closed", "closed", "closed", "closed", "closed", "closed", "closed"]
+}

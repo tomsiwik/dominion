@@ -1,0 +1,824 @@
+/// The WKWebView subclass and the one delegate all views share, after Electrobun's nativeWrapper.mm, webview_lifecycle.h,
+/// webview_policy.h and webview_downloads.h (MIT). The delegate decides nothing: it posts an event, keeps WebKit's handler
+/// under a token, and core answers. Main thread only.
+namespace platform_mac
+
+pub extern service WebSys {
+    @objc_class("WKWebView") fn webview_class() -> Class
+    @objc_class("WKWebViewConfiguration") fn config_class() -> Class
+    @objc_class("WKUserScript") fn script_class() -> Class
+    @objc_class("WKContentWorld") fn world_class() -> Class
+    @objc_class("NSHTTPURLResponse") fn http_class() -> Class
+    @objc_class("NSError") fn error_class() -> Class
+    @objc_class("NSURL") fn url_class() -> Class
+    @objc_class("NSJSONSerialization") fn json_class() -> Class
+    @objc_class("NSOpenPanel") fn open_panel_class() -> Class
+    fn add_v2(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_v3(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_v4(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_popup(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, Option<Id>) -> Option<Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_media(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, i64, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_hit(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, f64, f64) -> Option<Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_printed(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, bool, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_web_action") fn action_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_response") fn response_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_started") fn started_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_redirected") fn redirected_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_committed") fn committed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_finished") fn finished_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_failed") fn failed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_gone") fn gone_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_web_scheme") fn scheme_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_scheme_stop") fn scheme_stop_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_message") fn message_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_ask") fn ask_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_popup") fn popup_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, Option<Id>) -> Option<Id>>
+    @c_symbol("dm_web_choose") fn choose_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_media") fn media_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, i64, Option<Id>) -> ()>
+    @c_symbol("dm_web_became_download") fn became_download_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_download_ask") fn download_ask_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_download_done") fn download_done_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_web_download_failed") fn download_failed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_web_download_tick") fn download_tick_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_web_download_expire") fn download_expire_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_web_clean") fn clean_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_web_printed") fn printed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, bool, u64) -> ()>
+    @c_symbol("dm_web_hit") fn hit_ptr() -> std.ffi.CFn<fn(Id, Sel, f64, f64) -> Option<Id>>
+    @objc_super("hitTest:") fn super_hit(v: Id, c: Class, move p: objc.CgPoint) -> Option<Id>
+    @objc("copy") fn copy(o: Id) -> Id
+    @objc("allKeys") fn keys(d: Id) -> Id
+    @objc("allValues") fn values(d: Id) -> Id
+    @objc("firstObject") fn first(a: Id) -> Option<Id>
+    @objc("isKindOfClass:") fn is_a(o: Id, c: Class) -> bool
+    @objc("name") fn name(o: Id) -> Id
+    @objc("URL") fn url(o: Id) -> Option<Id>
+    @objc("absoluteString") fn absolute(u: Id) -> Id
+    @objc("request") fn request(o: Id) -> Id
+    @objc("originalRequest") fn original_request(o: Id) -> Option<Id>
+    @objc("targetFrame") fn target_frame(action: Id) -> Option<Id>
+    @objc("isMainFrame") fn is_main(frame: Id) -> bool
+    @objc("shouldPerformDownload") fn wants_download(action: Id) -> bool
+    @objc("navigationType") fn navigation_type(action: Id) -> i64
+    @objc("response") fn response(o: Id) -> Id
+    @objc("canShowMIMEType") fn showable(o: Id) -> bool
+    @objc("isForMainFrame") fn for_main(o: Id) -> bool
+    @objc("statusCode") fn status(o: Id) -> i64
+    @objc("expectedContentLength") fn expected(o: Id) -> i64
+    @objc("code") fn code(e: Id) -> i64
+    @objc("domain") fn domain(e: Id) -> Id
+    @objc("userInfo") fn info(e: Id) -> Id
+    @objc("errorWithDomain:code:userInfo:") fn error(c: Class, domain: Id, code: i64, info: Option<Id>) -> Id
+    @objc("body") fn body(message: Id) -> Id
+    @objc("webView") fn webview_of(o: Id) -> Option<Id>
+    @objc("frameInfo") fn frame_info(message: Id) -> Id
+    @objc("world") fn world(message: Id) -> Id
+    @objc("securityOrigin") fn origin(frame: Id) -> Id
+    @objc("protocol") fn scheme(origin: Id) -> Id
+    @objc("host") fn host(origin: Id) -> Id
+    @objc("port") fn port(origin: Id) -> i64
+    @objc("isValidJSONObject:") fn json_ok(c: Class, o: Id) -> bool
+    @objc("dataWithJSONObject:options:error:") fn json_data(c: Class, o: Id, options: u64, e: Option<Id>) -> Option<Id>
+    @objc("JSONObjectWithData:options:error:") fn json_value(c: Class, d: Id, options: u64, e: Option<Id>) -> Option<Id>
+    @objc("length") fn data_len(d: Id) -> u64
+    @objc("getBytes:length:") fn data_copy(d: Id, @ptr mut out: [u8], n: u64)
+    @objc("didReceiveResponse:") fn task_response(t: Id, r: Id)
+    @objc("didReceiveData:") fn task_data(t: Id, d: Id)
+    @objc("didFinish") fn task_finish(t: Id)
+    @objc("didFailWithError:") fn task_fail(t: Id, e: Id)
+    @objc("initWithURL:statusCode:HTTPVersion:headerFields:") fn init_http(r: Id, url: Id, status: i64, version: Id, headers: Id) -> Id
+    @objc("openPanel") fn open_panel(c: Class) -> Id
+    @objc("setAllowsMultipleSelection:") fn allow_many(p: Id, on: bool)
+    @objc("setCanChooseDirectories:") fn allow_folders(p: Id, on: bool)
+    @objc("allowsMultipleSelection") fn many(p: Id) -> bool
+    @objc("allowsDirectories") fn folders(p: Id) -> bool
+    @objc("runModal") fn run_modal(p: Id) -> i64
+    @objc("URLs") fn urls(p: Id) -> Id
+    @objc("fileURLWithPath:isDirectory:") fn file_url(c: Class, path: Id, folder: bool) -> Id
+    // Views.
+    @objc("setValue:forKey:") fn set_value(o: Id, v: Id, key: Id)
+    @objc("preferences") fn preferences(c: Id) -> Id
+    @objc("setWebsiteDataStore:") fn set_store(c: Id, s: Id)
+    @objc("handlesURLScheme:") fn knows_scheme(c: Class, scheme: Id) -> bool
+    @objc("HTTPMethod") fn method(r: Id) -> Option<Id>
+    @objc("allHTTPHeaderFields") fn header_fields(r: Id) -> Option<Id>
+    @objc("HTTPBody") fn http_body(r: Id) -> Option<Id>
+    @objc("setURLSchemeHandler:forURLScheme:") fn handle_scheme(c: Id, h: Id, scheme: Id)
+    @objc("configuration") fn config(w: Id) -> Id
+    @objc("userContentController") fn controller(c: Id) -> Id
+    @objc("addScriptMessageHandler:name:") fn add_handler(c: Id, h: Id, name: Id)
+    @objc("addScriptMessageHandlerWithReply:contentWorld:name:") fn add_asking(c: Id, h: Id, world: Id, name: Id)
+    @objc("addScriptMessageHandler:contentWorld:name:") fn add_handler_in(c: Id, h: Id, world: Id, name: Id)
+    @objc("removeAllScriptMessageHandlers") fn remove_handlers(c: Id)
+    @objc("addUserScript:") fn add_script(c: Id, s: Id)
+    @objc("removeAllUserScripts") fn remove_scripts(c: Id)
+    @objc("initWithSource:injectionTime:forMainFrameOnly:") fn init_script(s: Id, js: Id, when: i64, main: bool) -> Id
+    @objc("initWithSource:injectionTime:forMainFrameOnly:inContentWorld:") fn init_script_in(s: Id, js: Id, when: i64, main: bool, world: Id) -> Id
+    @objc("pageWorld") fn page_world(c: Class) -> Id
+    @objc("worldWithName:") fn named_world(c: Class, name: Id) -> Id
+    @objc("initWithFrame:configuration:") fn init_webview(w: Id, move r: objc.CgRect, c: Id) -> Id
+    @objc("setInspectable:") fn set_inspectable(w: Id, on: bool)
+    @objc("setNavigationDelegate:") fn set_navigation(w: Id, d: Option<Id>)
+    @objc("setUIDelegate:") fn set_ui(w: Id, d: Option<Id>)
+    @objc("window") fn window(v: Id) -> Option<Id>
+    @objc("URLWithString:") fn make_url(c: Class, s: Id) -> Option<Id>
+    @objc("isFileURL") fn is_file(u: Id) -> bool
+    @objc("URLByDeletingLastPathComponent") fn parent_url(u: Id) -> Option<Id>
+    @objc("loadRequest:") fn load(w: Id, r: Id) -> Option<Id>
+    @objc("loadFileURL:allowingReadAccessToURL:") fn load_file(w: Id, u: Id, folder: Id) -> Option<Id>
+    @objc("loadHTMLString:baseURL:") fn load_html(w: Id, html: Id, base: Option<Id>) -> Option<Id>
+    @objc("stopLoading") fn stop(w: Id)
+    @objc("canGoBack") fn can_back(w: Id) -> bool
+    @objc("canGoForward") fn can_forward(w: Id) -> bool
+    @objc("goBack") fn back(w: Id) -> Option<Id>
+    @objc("goForward") fn forward(w: Id) -> Option<Id>
+    @objc("reload") fn reload(w: Id) -> Option<Id>
+    @objc("evaluateJavaScript:completionHandler:") fn evaluate(w: Id, js: Id, done: Option<Id>)
+    @objc("evaluateJavaScript:inFrame:inContentWorld:completionHandler:") fn evaluate_in(w: Id, js: Id, frame: Option<Id>, world: Id, done: Option<Id>)
+    @objc("callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:") fn call_js(w: Id, js: Id, args: Id, frame: Option<Id>, world: Id, done: Option<Id>)
+    @objc("setPageZoom:") fn set_zoom(w: Id, z: f64)
+    @objc("pageZoom") fn zoom(w: Id) -> f64
+    @objc("_setContinuousSpellCheckingEnabledForTesting:") fn set_spelling(w: Id, on: bool)
+    @objc("_inspector") fn inspector(w: Id) -> Option<Id>
+    @objc("show") fn inspector_show(i: Id)
+    @objc("close") fn inspector_close(i: Id)
+    @objc("isVisible") fn inspector_visible(i: Id) -> bool
+    // Downloads.
+    @objc("setDelegate:") fn set_download_delegate(d: Id, h: Option<Id>)
+    @objc("progress") fn progress(d: Id) -> Id
+    @objc("completedUnitCount") fn completed(p: Id) -> i64
+    @objc("totalUnitCount") fn total(p: Id) -> i64
+    @objc("cancel:") fn cancel(d: Id, done: Option<Id>)
+    fn mkdir(path: std.ffi.CStr, mode: u16) -> i32 = "mkdir"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir"
+    /// 4 is RENAME_EXCL: fails when the target is there.
+    fn rename_new(from_: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "renamex_np"
+}
+
+/// Calls a block that WebKit gave us. `fp` is the function inside it.
+pub extern service WebCall {
+    @indirect fn with_number(fp: u64, block: Id, v: i64)
+    @indirect fn with_object(fp: u64, block: Id, v: Option<Id>)
+    @indirect fn with_two(fp: u64, block: Id, v: Option<Id>, e: Option<Id>)
+}
+
+/// Where a block keeps its function (Block_literal_1.invoke).
+priv fn block_code(block: Id) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(block.raw + 16).read() }
+priv fn call_number(b: Id, v: i64) needs { WebCall, std.Unsafe } { let f = block_code(b); WebCall.with_number(f, b, v) }
+priv fn call_object(b: Id, v: Option<Id>) needs { WebCall, std.Unsafe } { let f = block_code(b); WebCall.with_object(f, b, v) }
+priv fn call_two(b: Id, v: Option<Id>, e: Option<Id>) needs { WebCall, std.Unsafe } { let f = block_code(b); WebCall.with_two(f, b, v, e) }
+
+// What has to survive between two calls is in one dictionary.
+
+priv fn box_of(name: std.ffi.CStr) -> Id needs { Rt, WindowSys } {
+    let key = Rt.sel(name)
+    if Rt.associated(Rt.object_class(), key) is .Some(d) { return d }
+    let d = Rt.new_of(WindowSys.dictionary_class())
+    Rt.set_associated(Rt.object_class(), key, .Some(d), 1)
+    Rt.release(d)
+    d
+}
+pub fn web_keep(key: str, v: Option<Id>) needs { Rt, WindowSys } {
+    let d = box_of(c"dm_web")
+    match v { .Some(o) => WindowSys.dict_set(d, o, nsstring(key)), .None => WindowSys.dict_remove(d, nsstring(key)) }
+}
+pub fn web_kept(key: str) -> Option<Id> needs { Rt, WindowSys } { WindowSys.dict_get(box_of(c"dm_web"), nsstring(key)) }
+priv fn next_number(key: str) -> u64 needs { Rt, WindowSys } {
+    let n = match web_kept(key) { .Some(o) => WindowSys.number_of(o), .None => 0.0 } + 1.0
+    web_keep(key, .Some(WindowSys.number(WindowSys.number_class(), n)))
+    n.to_u64()
+}
+priv fn put(d: Id, key: str, v: Id) needs { Rt, WindowSys } { WindowSys.dict_set(d, v, nsstring(key)) }
+priv fn put_number(d: Id, key: str, v: f64) needs { Rt, WindowSys } { put(d, key, WindowSys.number(WindowSys.number_class(), v)) }
+priv fn get(d: Id, key: str) -> Option<Id> needs { Rt, WindowSys } { WindowSys.dict_get(d, nsstring(key)) }
+priv fn get_number(d: Id, key: str) -> f64 needs { Rt, WindowSys } { match get(d, key) { .Some(n) => WindowSys.number_of(n), .None => 0.0 } }
+
+pub fn webview(id: u32) -> Option<Id> needs { Rt, WindowSys } { web_kept("view.$id") }
+
+/// Core's id of a view, or 0.
+pub fn web_id(view: Option<Id>) -> u32 needs { Rt, WindowSys } {
+    let .Some(v) = view else { return 0 }
+    match WindowSys.attached(v, Rt.sel(c"dm_web_id")) { .Some(n) => WindowSys.number_of(n).to_u32(), .None => 0 }
+}
+pub fn set_web_id(o: Id, id: u32) needs { Rt, WindowSys } { WindowSys.attach(o, Rt.sel(c"dm_web_id"), .Some(WindowSys.number(WindowSys.number_class(), id.to_f64())), 1) }
+
+/// Something small that belongs to one view.
+priv fn note_on(v: Id, key: std.ffi.CStr, o: Option<Id>) needs { Rt, WindowSys } { WindowSys.attach(v, Rt.sel(key), o, 1) }
+priv fn noted(v: Id, key: std.ffi.CStr) -> Option<Id> needs { Rt, WindowSys } { WindowSys.attached(v, Rt.sel(key)) }
+
+priv fn text_of(s: Id) -> str needs { Rt } { Rt.utf8(s) ?? "" }
+priv fn js(s: str) -> str { std.json.encode(s) }
+priv fn url_text(o: Id) -> str needs { Rt, WebSys } { match WebSys.url(o) { .Some(u) => text_of(WebSys.absolute(u)), .None => "" } }
+
+// Questions to core.
+
+@derive(Copy, Eq)
+pub enum Ask { Action, Response, Grant, Reply, Task, Choose }
+priv fn Ask.number(a: Ask) -> f64 { match a { .Action => 1.0, .Response => 2.0, .Grant => 3.0, .Reply => 4.0, .Task => 5.0, .Choose => 6.0 } }
+priv fn ask_of(n: u32) -> Option<Ask> { match n { 1 => .Some(.Action), 2 => .Some(.Response), 3 => .Some(.Grant), 4 => .Some(.Reply), 5 => .Some(.Task), 6 => .Some(.Choose), _ => .None } }
+
+/// How far the answer to a question is. It is one value, and only `after` says what follows what.
+@derive(Copy, Eq)
+pub enum Waits { Asked, Begun, Over }
+
+/// What core says to a question. `Stopped` is WebKit itself, which wants no answer any more.
+@derive(Copy, Eq)
+pub enum Told { Allow, Serve, Refuse, Begin, Write, End(bool), Reply, Reject, Stopped }
+
+/// Every answer that a question takes, and how far it is then. None for an answer of another kind or out of its order:
+/// WebKit throws on those, so they are not passed on, and the question waits as before.
+pub fn Waits.after(w: Waits, kind: Ask, told: Told) -> Option<Waits> {
+    match (kind, w, told) {
+        (.Action, .Asked, .Allow) => .Some(.Over),
+        (.Response, .Asked, .Allow) => .Some(.Over),
+        (.Grant, .Asked, .Allow) => .Some(.Over),
+        (.Choose, .Asked, .Allow) => .Some(.Over),
+        (.Reply, .Asked, .Reply) => .Some(.Over),
+        (.Reply, .Asked, .Reject) => .Some(.Over),
+        (.Task, .Asked, .Serve) => .Some(.Over),
+        (.Task, .Asked, .Refuse) => .Some(.Over),
+        (.Task, .Asked, .Begin) => .Some(.Begun),
+        (.Task, .Begun, .Write) => .Some(.Begun),
+        (.Task, .Begun, .End(_)) => .Some(.Over),
+        // Giving up needs no beginning.
+        (.Task, .Asked, .End(false)) => .Some(.Over),
+        (.Task, .Asked, .Stopped) => .Some(.Over),
+        (.Task, .Begun, .Stopped) => .Some(.Over),
+        _ => .None,
+    }
+}
+
+/// Keeps WebKit's handler until core answers. WebKit throws when a handler is dropped without a call.
+priv fn ask(kind: Ask, view: u32, on: Id, more: Option<Id>) -> u64 needs { Rt, WindowSys, WebSys } {
+    let token = next_number("token")
+    let d = Rt.new_of(WindowSys.dictionary_class())
+    put_number(d, "kind", kind.number())
+    put_number(d, "view", view.to_f64())
+    put_number(d, "token", token.to_f64())
+    if kind is .Task { put(d, "on", on) } else { let kept = WebSys.copy(on); put(d, "on", kept); Rt.release(kept) }
+    if more is .Some(o) { put(d, "more", o) }
+    WindowSys.dict_set(box_of(c"dm_web_asked"), d, nsstring("$token"))
+    Rt.release(d)
+    token
+}
+
+/// The question, when it takes this answer now. Then it is one step further, and forgotten at its end. It lives until
+/// the current pool is emptied.
+priv fn takes(token: u64, told: Told) -> Option<Id> needs { Rt, WindowSys } {
+    let all = box_of(c"dm_web_asked")
+    let .Some(d) = WindowSys.dict_get(all, nsstring("$token")) else { return .None }
+    let .Some(kind) = ask_of(get_number(d, "kind").to_u32()) else { return .None }
+    let now: Waits = if get(d, "begun") is .Some(_) { .Begun } else { .Asked }
+    let .Some(next) = now.after(kind, told) else { return .None }
+    let kept = WindowSys.autorelease(Rt.retain(d))
+    if next == .Over { WindowSys.dict_remove(all, nsstring("$token")) } else if next == .Begun { put_number(d, "begun", 1.0) }
+    .Some(kept)
+}
+
+pub fn web_allow(token: u64, answer: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+    let .Some(q) = takes(token, .Allow) else { return }
+    let .Some(on) = get(q, "on") else { return }
+    match get_number(q, "kind").to_u32() {
+        1 => call_number(on, answer.to_i64())
+        2 => {
+            // The load ends here for the page. The error WebKit still reports about it is no news.
+            if answer != 1 { if get(q, "more") is .Some(view) { note_on(view, c"dm_web_load", .None) } }
+            call_number(on, answer.to_i64())
+        }
+        // WKPermissionDecision: 0 asks the user, 1 grants, 2 denies.
+        3 => call_number(on, match answer { 0 => 2, 1 => 1, _ => 0 })
+        6 => {
+            let .Some(params) = get(q, "more") else { call_object(on, .None); return }
+            if answer != 1 { call_object(on, .None); return }
+            let p = WebSys.open_panel(WebSys.open_panel_class())
+            WebSys.allow_many(p, WebSys.many(params))
+            WebSys.allow_folders(p, WebSys.folders(params))
+            call_object(on, if WebSys.run_modal(p) == 1 { Option.Some(WebSys.urls(p)) } else { Option.None })
+        }
+        _ => {}
+    }
+}
+
+pub fn web_serve(token: u64, mime: str, body: [u8]) needs { Rt, WindowSys, WebSys, HttpSys } {
+    let .Some(q) = takes(token, .Serve) else { return }
+    let .Some(task) = get(q, "on") else { return }
+    let .Some(url) = WebSys.url(WebSys.request(task)) else { return }
+    let headers = WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class()))
+    put(headers, "Content-Type", nsstring(mime))
+    put(headers, "Access-Control-Allow-Origin", nsstring("*"))
+    put(headers, "X-Content-Type-Options", nsstring("nosniff"))
+    WebSys.task_response(task, WindowSys.autorelease(WebSys.init_http(WindowSys.alloc(WebSys.http_class()), url, 200, nsstring("HTTP/1.1"), headers)))
+    WebSys.task_data(task, HttpSys.data(HttpSys.data_class(), body))
+    WebSys.task_finish(task)
+}
+
+pub fn web_begin(token: u64, status: u32, headers: Vec<(str, str)>) -> bool needs { Rt, WindowSys, WebSys } {
+    let .Some(q) = takes(token, .Begin) else { return false }
+    let .Some(task) = get(q, "on") else { return false }
+    let .Some(url) = WebSys.url(WebSys.request(task)) else { return false }
+    let all = WindowSys.autorelease(Rt.new_of(WindowSys.dictionary_class()))
+    for h in headers { put(all, h.0, nsstring(h.1)) }
+    WebSys.task_response(task, WindowSys.autorelease(WebSys.init_http(WindowSys.alloc(WebSys.http_class()), url, status.to_i64(), nsstring("HTTP/1.1"), all)))
+    true
+}
+
+pub fn web_write(token: u64, body: [u8]) -> bool needs { Rt, WindowSys, WebSys, HttpSys } {
+    let .Some(q) = takes(token, .Write) else { return false }
+    let .Some(task) = get(q, "on") else { return false }
+    WebSys.task_data(task, HttpSys.data(HttpSys.data_class(), body))
+    true
+}
+
+pub fn web_end(token: u64, ok: bool) -> bool needs { Rt, WindowSys, WebSys } {
+    let .Some(q) = takes(token, .End(ok)) else { return false }
+    let .Some(task) = get(q, "on") else { return false }
+    if ok { WebSys.task_finish(task) } else { fail_task(task) }
+    true
+}
+
+priv fn fail_task(task: Id) needs { Rt, WindowSys, WebSys } { WebSys.task_fail(task, WebSys.error(WebSys.error_class(), nsstring("dominion"), 404, .None)) }
+
+pub fn web_refuse(token: u64) needs { Rt, WindowSys, WebSys } {
+    let .Some(q) = takes(token, .Refuse) else { return }
+    if get(q, "on") is .Some(task) { fail_task(task) }
+}
+
+pub fn web_reply(token: u64, json: str) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys, HttpSys } {
+    let .Some(q) = takes(token, .Reply) else { return }
+    // 4 also reads a bare string or number.
+    let v = WebSys.json_value(WebSys.json_class(), HttpSys.data(HttpSys.data_class(), std.bytes.of_str(json)), 4, .None)
+    if get(q, "on") is .Some(on) { if v is .Some(_) { call_two(on, v, .None) } else { call_two(on, .None, .Some(nsstring("Failed"))) } }
+}
+
+pub fn web_reject(token: u64, why: str) needs { WebCall, std.Unsafe, Rt, WindowSys } {
+    let .Some(q) = takes(token, .Reject) else { return }
+    if get(q, "on") is .Some(on) { call_two(on, .None, .Some(nsstring(why))) }
+}
+
+/// Answers all that a view still waits for.
+pub fn drop_questions(view: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+    let all = box_of(c"dm_web_asked")
+    let keys = WebSys.keys(all)
+    for i in 0..Rt.array_count(keys) {
+        let key = Rt.array_at(keys, i)
+        let .Some(q) = WindowSys.dict_get(all, key) else { continue }
+        if get_number(q, "view").to_u32() != view { continue }
+        let token = get_number(q, "token").to_u64()
+        match get_number(q, "kind").to_u32() {
+            4 => web_reject(token, "Document closed")
+            // stopLoading has told WebKit already.
+            5 => { let _ = takes(token, .Stopped) }
+            _ => web_allow(token, 0)
+        }
+    }
+}
+
+// Navigation.
+
+priv fn load_event(view: Id, phase: str, url: str, code: i64, reason: str) needs { Rt, WindowSys } {
+    let id = web_id(.Some(view))
+    if id != 0 { post("{\"type\":\"webview.load\",\"id\":$id,\"phase\":\"$phase\",\"url\":${js(url)},\"code\":$code,\"reason\":\"$reason\"}") }
+}
+
+/// A reload can overtake a load of the same address, so the object counts and not the address.
+priv fn is_current(view: Id, navigation: Option<Id>) -> bool needs { Rt, WindowSys } {
+    match (noted(view, c"dm_web_load"), navigation) { (.Some(a), .Some(b)) => a.raw == b.raw, _ => false }
+}
+
+@c_fn("dm_web_action")
+pub fn on_action(this: Id, cmd: Sel, web: Option<Id>, action: Option<Id>, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let .Some(a) = action else { call_number(h, 0); return }
+        let id = web_id(web)
+        if id == 0 { call_number(h, 0); return }
+        let main = match WebSys.target_frame(a) { .Some(f) => WebSys.is_main(f), .None => false }
+        let flags = WindowSys.modifiers(a)
+        // 1 << 20 is the command key, type 0 a clicked link.
+        let command = flags & 1048576 != 0 && WebSys.navigation_type(a) == 0
+        let url = url_text(WebSys.request(a))
+        let token = ask(.Action, id, h, .None)
+        post("{\"type\":\"webview.navigate\",\"id\":$id,\"token\":$token,\"url\":${js(url)},\"main\":$main,\"download\":${WebSys.wants_download(a)},\"command\":$command,\"flags\":$flags}")
+    } }
+}
+
+@c_fn("dm_web_response")
+pub fn on_response(this: Id, cmd: Sel, web: Option<Id>, answer: Option<Id>, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let (.Some(view), .Some(a)) = (web, answer) else { call_number(h, 0); return }
+        let id = web_id(web)
+        if id == 0 { call_number(h, 0); return }
+        let r = WebSys.response(a)
+        let main = WebSys.for_main(a)
+        if main && WebSys.is_a(r, WebSys.http_class()) { note_on(view, c"dm_web_status", .Some(WindowSys.number(WindowSys.number_class(), WebSys.status(r).to_f64()))) }
+        let token = ask(.Response, id, h, if main { web } else { Option<Id>.None })
+        post("{\"type\":\"webview.response\",\"id\":$id,\"token\":$token,\"url\":${js(url_text(r))},\"main\":$main,\"showable\":${WebSys.showable(a)}}")
+    } }
+}
+
+@c_fn("dm_web_started")
+pub fn on_started(this: Id, cmd: Sel, web: Option<Id>, navigation: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(view) = web else { return }
+        note_on(view, c"dm_web_load", navigation)
+        note_on(view, c"dm_web_status", .None)
+        load_event(view, "started", url_text(view), 0, "")
+    }
+}
+
+@c_fn("dm_web_redirected")
+pub fn on_redirected(this: Id, cmd: Sel, web: Option<Id>, navigation: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } { if web is .Some(view) { if is_current(view, navigation) { load_event(view, "redirected", url_text(view), 0, "") } } }
+}
+
+@c_fn("dm_web_committed")
+pub fn on_committed(this: Id, cmd: Sel, web: Option<Id>, navigation: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } { if web is .Some(view) { if is_current(view, navigation) { load_event(view, "committed", url_text(view), 0, "") } } }
+}
+
+@c_fn("dm_web_finished")
+pub fn on_finished(this: Id, cmd: Sel, web: Option<Id>, navigation: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(view) = web else { return }
+        // Spell checking is kept by the page's process, which exists only now.
+        note_on(view, c"dm_web_ready", .Some(WindowSys.number(WindowSys.number_class(), 1.0)))
+        if noted(view, c"dm_web_spelling") is .Some(n) { let _ = apply_spelling(view, WindowSys.number_of(n) != 0.0) }
+        if !is_current(view, navigation) { return }
+        note_on(view, c"dm_web_load", .None)
+        load_event(view, "finished", url_text(view), match noted(view, c"dm_web_status") { .Some(n) => WindowSys.number_of(n).to_i64(), .None => 0 }, "")
+    }
+}
+
+/// There is no public way to do this. False when this WebKit lacks the private one.
+pub fn apply_spelling(view: Id, on: bool) -> bool needs { Rt, WindowSys, WebSys } {
+    if !WindowSys.responds(view, Rt.sel(c"_setContinuousSpellCheckingEnabledForTesting:")) { return false }
+    WebSys.set_spelling(view, on)
+    true
+}
+
+priv fn was_cancelled(e: Id) -> bool needs { Rt, WebSys } { WebSys.code(e) == -999 && text_of(WebSys.domain(e)) == "NSURLErrorDomain" }
+
+@c_fn("dm_web_failed")
+pub fn on_failed(this: Id, cmd: Sel, web: Option<Id>, navigation: Option<Id>, error: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let (.Some(view), .Some(e)) = (web, error) else { return }
+        if !is_current(view, navigation) { return }
+        note_on(view, c"dm_web_load", .None)
+        let url = match WindowSys.dict_get(WebSys.info(e), nsstring("NSErrorFailingURLKey")) { .Some(u) => if WebSys.is_a(u, WebSys.url_class()) { text_of(WebSys.absolute(u)) } else { url_text(view) }, .None => url_text(view) }
+        let stopped = was_cancelled(e)
+        load_event(view, if stopped { "cancelled" } else { "failed" }, url, WebSys.code(e), if stopped { "cancelled" } else { "network" })
+    }
+}
+
+@c_fn("dm_web_gone")
+pub fn on_gone(this: Id, cmd: Sel, web: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(view) = web else { return }
+        note_on(view, c"dm_web_load", .None)
+        note_on(view, c"dm_web_ready", .None)
+        load_event(view, "renderer-gone", url_text(view), 0, "terminated")
+    }
+}
+
+// views:// and appdata://.
+
+@c_fn("dm_web_scheme")
+pub fn on_scheme(this: Id, cmd: Sel, web: Option<Id>, task: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(t) = task else { return }
+        let id = web_id(web)
+        let token = ask(.Task, id, t, .None)
+        if id == 0 { web_refuse(token); return }
+        let r = WebSys.request(t)
+        let url = url_text(r)
+        if url.starts_with("views:") || url.starts_with("appdata:") { post("{\"type\":\"webview.scheme\",\"id\":$id,\"token\":$token,\"url\":${js(url)}}"); return }
+        let method = match WebSys.method(r) { .Some(m) => text_of(m), .None => "GET" }
+        let headers = match WebSys.header_fields(r) { .Some(h) => to_json(h) ?? "{}", .None => "{}" }
+        let body = match WebSys.http_body(r) { .Some(d) => std.enc.base64_str(data_bytes(d), .Standard), .None => "" }
+        post("{\"type\":\"webview.scheme\",\"id\":$id,\"token\":$token,\"url\":${js(url)},\"method\":${js(method)},\"headers\":$headers,\"body\":\"$body\"}")
+    }
+}
+
+/// WebKit throws when a stopped task gets an answer, so core's comes to nothing.
+@c_fn("dm_web_scheme_stop")
+pub fn on_scheme_stop(this: Id, cmd: Sel, web: Option<Id>, task: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(t) = task else { return }
+        let all = box_of(c"dm_web_asked")
+        let keys = WebSys.keys(all)
+        for i in 0..Rt.array_count(keys) {
+            let key = Rt.array_at(keys, i)
+            let .Some(q) = WindowSys.dict_get(all, key) else { continue }
+            if get(q, "on") is .Some(o) { if o.raw == t.raw { let _ = takes(get_number(q, "token").to_u64(), .Stopped); return } }
+        }
+    }
+}
+
+// Messages from pages.
+
+@c_fn("dm_web_message")
+pub fn on_message(this: Id, cmd: Sel, controller: Option<Id>, message: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(m) = message else { return }
+        let id = web_id(WebSys.webview_of(m))
+        let body = WebSys.body(m)
+        if id == 0 || !WebSys.is_main(WebSys.frame_info(m)) || !WebSys.is_a(body, Rt.string_class()) { return }
+        let bridge = match text_of(WebSys.name(m)) { "eventBridge" => "event", "internalBridge" => "internal", "hostBridge" | "bunBridge" => "host", "dominionWorld" => "world", _ => return }
+        post("{\"type\":\"webview.message\",\"id\":$id,\"bridge\":\"$bridge\",\"text\":${js(text_of(body))}}")
+    }
+}
+
+/// `https://a.test`, with a port unless it is the usual one of https. Empty for a page without a host.
+priv fn origin_text(o: Id) -> str needs { Rt, WebSys } {
+    let scheme = text_of(WebSys.scheme(o))
+    let host = text_of(WebSys.host(o))
+    if scheme.is_empty() || host.is_empty() { return "" }
+    let port = WebSys.port(o)
+    if port == 0 || (scheme == "https" && port == 443) { "$scheme://$host" } else { "$scheme://$host:$port" }
+}
+
+pub fn data_bytes(d: Id) -> Vec<u8> needs { WebSys } {
+    let n = WebSys.data_len(d)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { WebSys.data_copy(d, mut out, n) }
+    out
+}
+
+/// A Foundation value as JSON, or None when it isn't one.
+pub fn to_json(v: Id) -> Option<str> needs { Rt, WebSys } {
+    if !WebSys.json_ok(WebSys.json_class(), v) { return .None }
+    match WebSys.json_data(WebSys.json_class(), v, 0, .None) { .Some(d) => .Some(std.text.from_utf8_lossy(data_bytes(d))), .None => .None }
+}
+
+@c_fn("dm_web_ask")
+pub fn on_ask(this: Id, cmd: Sel, controller: Option<Id>, message: Option<Id>, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let .Some(m) = message else { call_two(h, .None, .Some(nsstring("Denied"))); return }
+        let view = WebSys.webview_of(m)
+        let id = web_id(view)
+        let json = to_json(WebSys.body(m))
+        let (.Some(v), .Some(body)) = (view, json) else { call_two(h, .None, .Some(nsstring("Denied"))); return }
+        let hidden = match noted(v, c"dm_web_world") { .Some(w) => w.raw == WebSys.world(m).raw, .None => false }
+        let frame = WebSys.frame_info(m)
+        let token = ask(.Reply, id, h, .None)
+        post("{\"type\":\"webview.policy\",\"id\":$id,\"token\":$token,\"origin\":${js(origin_text(WebSys.origin(frame)))},\"main\":${WebSys.is_main(frame)},\"private\":$hidden,\"body\":$body}")
+    } }
+}
+
+// Panels, popups and permissions.
+
+@c_fn("dm_web_popup")
+pub fn on_popup(this: Id, cmd: Sel, web: Option<Id>, config: Option<Id>, action: Option<Id>, features: Option<Id>) -> Option<Id> {
+    provide { Rt, WindowSys, WebSys } {
+        let id = web_id(web)
+        let .Some(a) = action else { return .None }
+        let flags = WindowSys.modifiers(a)
+        if id != 0 { post("{\"type\":\"webview.popup\",\"id\":$id,\"url\":${js(url_text(WebSys.request(a)))},\"command\":${flags & 1048576 != 0},\"flags\":$flags}") }
+        // No page may make a view of its own.
+        .None
+    }
+}
+
+@c_fn("dm_web_choose")
+pub fn on_choose(this: Id, cmd: Sel, web: Option<Id>, params: Option<Id>, frame: Option<Id>, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let id = web_id(web)
+        if id == 0 { call_object(h, .None); return }
+        let token = ask(.Choose, id, h, params)
+        post("{\"type\":\"webview.choose\",\"id\":$id,\"token\":$token}")
+    } }
+}
+
+@c_fn("dm_web_media")
+pub fn on_media(this: Id, cmd: Sel, web: Option<Id>, origin: Option<Id>, frame: Option<Id>, kind: i64, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let id = web_id(web)
+        let (.Some(o), .Some(f)) = (origin, frame) else { call_number(h, 2); return }
+        if id == 0 { call_number(h, 2); return }
+        let names = match kind { 0 => "\"camera\"", 1 => "\"microphone\"", _ => "\"camera\",\"microphone\"" }
+        let token = ask(.Grant, id, h, .None)
+        post("{\"type\":\"webview.grant\",\"id\":$id,\"token\":$token,\"origin\":${js(origin_text(o))},\"main\":${WebSys.is_main(f)},\"names\":[$names]}")
+    } }
+}
+
+// Downloads. WebKit needs a file that doesn't exist, so it writes into a private folder beside the target. The move at the
+// end never replaces a file.
+
+pub fn download_of(n: u32) -> Option<Id> needs { Rt, WindowSys } { web_kept("download.$n") }
+
+priv fn js_of(d: Id, key: str) -> str needs { Rt, WindowSys } { match get(d, key) { .Some(s) => js(text_of(s)), .None => "\"\"" } }
+
+priv fn download_event(d: Id, phase: str, message: str) needs { Rt, WindowSys } {
+    post("{\"type\":\"webview.download\",\"id\":${get_number(d, "view").to_u32()},\"download\":${get_number(d, "n").to_u32()},\"phase\":\"$phase\",\"url\":${js_of(d, "url")},\"filename\":${js_of(d, "filename")},\"path\":${js_of(d, "target")},\"received\":${get_number(d, "received").to_i64()},\"total\":${get_number(d, "total").to_i64()},\"message\":${js(message)}}")
+}
+
+@c_fn("dm_web_became_download")
+pub fn on_became_download(this: Id, cmd: Sel, web: Option<Id>, from_: Option<Id>, download: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(dl) = download else { return }
+        let id = web_id(web)
+        if id == 0 { WebSys.cancel(dl, .None); return }
+        set_web_id(dl, id)
+        WebSys.set_download_delegate(dl, .Some(this))
+    }
+}
+
+@c_fn("dm_web_download_ask")
+pub fn on_download_ask(this: Id, cmd: Sel, download: Option<Id>, answer: Option<Id>, name: Option<Id>, handler: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(h) = handler else { return }
+        let id = web_id(download)
+        let (.Some(dl), .Some(r)) = (download, answer) else { call_object(h, .None); return }
+        if webview(id) is .None { call_object(h, .None); return }
+        let n = next_number("downloads")
+        let d = Rt.new_of(WindowSys.dictionary_class())
+        put_number(d, "n", n.to_f64())
+        put_number(d, "view", id.to_f64())
+        put_number(d, "total", WebSys.expected(r).to_f64())
+        put(d, "download", dl)
+        let kept = WebSys.copy(h)
+        put(d, "decide", kept)
+        Rt.release(kept)
+        let url = url_text(r)
+        put(d, "url", nsstring(if url.is_empty() { match WebSys.original_request(dl) { .Some(q) => url_text(q), .None => "" } } else { url }))
+        if name is .Some(s) { put(d, "filename", s) }
+        web_keep("download.$n", .Some(d))
+        set_download_number(dl, n)
+        download_event(d, "requested", "")
+        // Nobody may keep a server waiting forever.
+        WindowSys.later(this, Rt.sel(c"dmDownloadExpire:"), .Some(d), 30.0)
+        Rt.release(d)
+    } }
+}
+
+priv fn set_download_number(dl: Id, n: u64) needs { Rt, WindowSys } { note_on(dl, c"dm_web_download", .Some(WindowSys.number(WindowSys.number_class(), n.to_f64()))) }
+priv fn record_of(download: Option<Id>) -> Option<Id> needs { Rt, WindowSys } {
+    let dl = download ?? return .None
+    match noted(dl, c"dm_web_download") { .Some(n) => download_of(WindowSys.number_of(n).to_u32()), .None => .None }
+}
+/// A finished one is no longer kept.
+priv fn is_open(d: Id) -> bool needs { Rt, WindowSys } { match download_of(get_number(d, "n").to_u32()) { .Some(o) => o.raw == d.raw, .None => false } }
+
+/// Starts a requested download into `path`. False when the folder can't be written.
+pub fn start_download(d: Id, path: str) -> bool needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys, std.sys.Random } {
+    let .Some(decide) = get(d, "decide") else { return false }
+    put(d, "target", nsstring(path))
+    let stage = "${std.path.parent(path) ?? ""}/.dominion-${random_id()}"
+    let made = provide { std.mem.Arena } { WebSys.mkdir(std.ffi.CStr.from_str(stage) ?? c"", 448) == 0 }
+    if !made { end_download(d, "failed", "destination unavailable"); return false }
+    put(d, "stage", nsstring(stage))
+    let held = WindowSys.autorelease(Rt.retain(decide))
+    WindowSys.dict_remove(d, nsstring("decide"))
+    call_object(held, .Some(WebSys.file_url(WebSys.url_class(), nsstring("$stage/download"), false)))
+    if is_open(d) {
+        download_event(d, "started", "")
+        WindowSys.later(web_delegate(), Rt.sel(c"dmDownloadTick:"), .Some(d), 0.25)
+    }
+    true
+}
+
+priv fn clean_stage(stage: str) needs { WebSys } {
+    provide { std.mem.Arena } {
+        let _ = WebSys.unlink(std.ffi.CStr.from_str("$stage/download") ?? c"")
+        let _ = WebSys.rmdir(std.ffi.CStr.from_str(stage) ?? c"")
+    }
+}
+
+pub fn end_download(d: Id, phase: str, message: str) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+    if !is_open(d) { return }
+    let held = WindowSys.autorelease(Rt.retain(d))
+    web_keep("download.${get_number(d, "n").to_u32()}", .None)
+    if get(held, "download") is .Some(dl) {
+        WebSys.set_download_delegate(dl, .None)
+        if get(held, "decide") is .Some(decide) { call_object(decide, .None) }
+        else if phase == "cancelled" { WebSys.cancel(dl, .None) }
+    }
+    if get(held, "stage") is .Some(s) {
+        clean_stage(text_of(s))
+        // WebKit may still be opening the file.
+        WindowSys.later(web_delegate(), Rt.sel(c"dmDownloadClean:"), .Some(s), 1.0)
+    }
+    download_event(held, phase, message)
+}
+
+@c_fn("dm_web_clean")
+pub fn on_clean(this: Id, cmd: Sel, stage: Option<Id>) { provide { Rt, WebSys } { if stage is .Some(s) { clean_stage(text_of(s)) } } }
+
+@c_fn("dm_web_download_tick")
+pub fn on_download_tick(this: Id, cmd: Sel, record: Option<Id>) {
+    provide { Rt, WindowSys, WebSys } {
+        let .Some(d) = record else { return }
+        if !is_open(d) { return }
+        let .Some(dl) = get(d, "download") else { return }
+        let p = WebSys.progress(dl)
+        let done = WebSys.completed(p).to_f64()
+        if get_number(d, "total") <= 0.0 && WebSys.total(p) > 0 { put_number(d, "total", WebSys.total(p).to_f64()) }
+        if done > get_number(d, "received") { put_number(d, "received", done); download_event(d, "progress", "") }
+        WindowSys.later(this, Rt.sel(c"dmDownloadTick:"), record, 0.25)
+    }
+}
+
+@c_fn("dm_web_download_expire")
+pub fn on_download_expire(this: Id, cmd: Sel, record: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } { if record is .Some(d) { if get(d, "decide") is .Some(_) { end_download(d, "cancelled", "timeout") } } } }
+}
+
+@c_fn("dm_web_download_done")
+pub fn on_download_done(this: Id, cmd: Sel, download: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let .Some(d) = record_of(download) else { return }
+        let (.Some(stage), .Some(target)) = (get(d, "stage"), get(d, "target")) else { return }
+        let moved = provide { std.mem.Arena } { WebSys.rename_new(std.ffi.CStr.from_str("${text_of(stage)}/download") ?? c"", std.ffi.CStr.from_str(text_of(target)) ?? c"", 4) == 0 }
+        if download is .Some(dl) { put_number(d, "received", WebSys.completed(WebSys.progress(dl)).to_f64()) }
+        if moved { end_download(d, "completed", "") } else { end_download(d, "failed", "cannot install destination") }
+    } }
+}
+
+@c_fn("dm_web_download_failed")
+pub fn on_download_failed(this: Id, cmd: Sel, download: Option<Id>, error: Option<Id>, resume: Option<Id>) {
+    provide { std.Unsafe } { provide { Rt, WindowSys, WebSys, WebCall } {
+        let (.Some(d), .Some(e)) = (record_of(download), error) else { return }
+        if was_cancelled(e) { end_download(d, "cancelled", "") } else { end_download(d, "failed", "download failed") }
+    } }
+}
+
+@c_fn("dm_web_printed")
+pub fn on_printed(this: Id, cmd: Sel, operation: Option<Id>, ok: bool, token: u64) {
+    provide { Rt } { post("{\"type\":\"webview.output\",\"token\":$token,\"status\":\"${if ok { "ok" } else { "failed" }}\"}") }
+}
+
+// Clicks.
+
+priv fn hole(list: Id, i: u64) -> f64 needs { Rt, WindowSys } { WindowSys.number_of(Rt.array_at(list, i)) }
+
+/// The click goes to what lies below when the view lets clicks through or has a hole there.
+@c_fn("dm_web_hit")
+pub fn on_hit(this: Id, cmd: Sel, x: f64, y: f64) -> Option<Id> {
+    provide { Rt, WindowSys, WebSys } {
+        if noted(this, c"dm_web_through") is .Some(_) { return .None }
+        if noted(this, c"dm_web_holes") is .Some(list) {
+            let f = WindowSys.frame(this)
+            let (px, py) = (x - f.origin.x, y - f.origin.y)
+            for n in 0..Rt.array_count(list) / 5 {
+                let i = n * 5
+                if px >= hole(list, i) && py >= hole(list, i + 1) && px < hole(list, i) + hole(list, i + 2) && py < hole(list, i + 1) + hole(list, i + 3) { return .None }
+            }
+        }
+        WebSys.super_hit(this, webview_subclass(), objc.CgPoint.new(x, y))
+    }
+}
+
+pub fn webview_subclass() -> Class needs { Rt, WebSys } {
+    if Rt.class_named(c"DmWebView") is .Some(c) { return c }
+    let c = Rt.allocate(WebSys.webview_class(), c"DmWebView", std.ffi.CSize.from_u64(0)) ?? WebSys.webview_class()
+    let _ = WebSys.add_hit(c, Rt.sel(c"hitTest:"), WebSys.hit_ptr(), c"@@:{CGPoint=dd}")
+    Rt.register(c)
+    c
+}
+
+/// The one delegate. It lives as long as the process.
+pub fn web_delegate() -> Id needs { Rt, WindowSys, WebSys } {
+    if web_kept("delegate") is .Some(d) { return d }
+    let c = match Rt.class_named(c"DmWebDelegate") { .Some(c) => c, .None => new_delegate_class() }
+    let d = Rt.new_of(c)
+    web_keep("delegate", .Some(d))
+    Rt.release(d)
+    d
+}
+
+priv fn new_delegate_class() -> Class needs { Rt, WebSys } {
+    let c = Rt.allocate(Rt.object_class(), c"DmWebDelegate", std.ffi.CSize.from_u64(0)) ?? return Rt.object_class()
+    let two = c"v@:@@"
+    let three = c"v@:@@@"
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:decidePolicyForNavigationAction:decisionHandler:"), WebSys.action_ptr(), c"v@:@@@?")
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:decidePolicyForNavigationResponse:decisionHandler:"), WebSys.response_ptr(), c"v@:@@@?")
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:didStartProvisionalNavigation:"), WebSys.started_ptr(), two)
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:didReceiveServerRedirectForProvisionalNavigation:"), WebSys.redirected_ptr(), two)
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:didCommitNavigation:"), WebSys.committed_ptr(), two)
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:didFinishNavigation:"), WebSys.finished_ptr(), two)
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:didFailNavigation:withError:"), WebSys.failed_ptr(), three)
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:didFailProvisionalNavigation:withError:"), WebSys.failed_ptr(), three)
+    let _ = Rt.add_method(c, Rt.sel(c"webViewWebContentProcessDidTerminate:"), WebSys.gone_ptr(), c"v@:@")
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:startURLSchemeTask:"), WebSys.scheme_ptr(), two)
+    let _ = WebSys.add_v2(c, Rt.sel(c"webView:stopURLSchemeTask:"), WebSys.scheme_stop_ptr(), two)
+    let _ = WebSys.add_v2(c, Rt.sel(c"userContentController:didReceiveScriptMessage:"), WebSys.message_ptr(), two)
+    let _ = WebSys.add_v3(c, Rt.sel(c"userContentController:didReceiveScriptMessage:replyHandler:"), WebSys.ask_ptr(), c"v@:@@@?")
+    let _ = WebSys.add_popup(c, Rt.sel(c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"), WebSys.popup_ptr(), c"@@:@@@@")
+    let _ = WebSys.add_v4(c, Rt.sel(c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"), WebSys.choose_ptr(), c"v@:@@@@?")
+    let _ = WebSys.add_media(c, Rt.sel(c"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:"), WebSys.media_ptr(), c"v@:@@@q@?")
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:navigationAction:didBecomeDownload:"), WebSys.became_download_ptr(), three)
+    let _ = WebSys.add_v3(c, Rt.sel(c"webView:navigationResponse:didBecomeDownload:"), WebSys.became_download_ptr(), three)
+    let _ = WebSys.add_v4(c, Rt.sel(c"download:decideDestinationUsingResponse:suggestedFilename:completionHandler:"), WebSys.download_ask_ptr(), c"v@:@@@@?")
+    let _ = Rt.add_method(c, Rt.sel(c"downloadDidFinish:"), WebSys.download_done_ptr(), c"v@:@")
+    let _ = WebSys.add_v3(c, Rt.sel(c"download:didFailWithError:resumeData:"), WebSys.download_failed_ptr(), three)
+    let _ = Rt.add_method(c, Rt.sel(c"dmDownloadTick:"), WebSys.download_tick_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmDownloadExpire:"), WebSys.download_expire_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmDownloadClean:"), WebSys.clean_ptr(), c"v@:@")
+    let _ = WebSys.add_printed(c, Rt.sel(c"dmPrinted:success:contextInfo:"), WebSys.printed_ptr(), c"v@:@B^v")
+    Rt.register(c)
+    c
+}

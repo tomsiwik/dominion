@@ -1,0 +1,47 @@
+namespace core
+
+test "registerGlobalShortcut, isGlobalShortcutRegistered and unregisterGlobalShortcut" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let k = "{\"accelerator\":\"Command+Shift+K\"}"
+    assert fake_call(m, mut c, "registerGlobalShortcut", k) == "false"
+    assert fake_call(m, mut c, "setGlobalShortcutCallback", "{\"enabled\":true}") == "null"
+    assert fake_call(m, mut c, "registerGlobalShortcut", k) == "true"
+    assert m.desktop.shortcuts.with { s => s.held[0].clone() } == "40 768"
+    assert fake_call(m, mut c, "registerGlobalShortcut", k) == "false"
+    // Another spelling of the same keys.
+    assert fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"Shift+Cmd+k\"}") == "false"
+    for bad in ["", "Cmd+Nope", "Cmd+"] { assert fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"$bad\"}") == "false" }
+    assert fake_call(m, mut c, "isGlobalShortcutRegistered", k) == "true"
+    assert fake_call(m, mut c, "isGlobalShortcutRegistered", "{\"accelerator\":\"Shift+Cmd+k\"}") == "false"
+    fake_push(m, mut c, "{\"type\":\"hot-key\",\"id\":1}")
+    assert fake_next(m, mut c) == "{\"type\":\"global-shortcut\",\"accelerator\":\"Command+Shift+K\"}"
+    m.desktop.shortcuts.with { mut s => s.stuck = true }
+    assert fake_call(m, mut c, "unregisterGlobalShortcut", k) == "false"
+    assert fake_call(m, mut c, "isGlobalShortcutRegistered", k) == "true"
+    m.desktop.shortcuts.with { mut s => s.stuck = false }
+    assert fake_call(m, mut c, "unregisterGlobalShortcut", k) == "true"
+    assert fake_call(m, mut c, "unregisterGlobalShortcut", k) == "false"
+    fake_push(m, mut c, "{\"type\":\"hot-key\",\"id\":1}")
+    assert fake_next(m, mut c) == "none"
+    m.drop()
+}
+
+test "unregisterAllGlobalShortcuts and setGlobalShortcutCallback clear the list, and a taken shortcut isn't registered" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "setGlobalShortcutCallback", "{\"enabled\":true}")
+    let _ = fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"F5\"}")
+    let _ = fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"Ctrl+Alt+Space\"}")
+    assert m.desktop.shortcuts.with { s => s.held.len() == 2 && s.held[0] == "96 0" && s.held[1] == "49 6144" }
+    assert fake_call(m, mut c, "unregisterAllGlobalShortcuts", "{}") == "null"
+    assert m.desktop.shortcuts.with { s => s.held.len() } == 0
+    m.desktop.shortcuts.with { mut s => s.refuse = true }
+    assert fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"F5\"}") == "false"
+    assert fake_call(m, mut c, "isGlobalShortcutRegistered", "{\"accelerator\":\"F5\"}") == "false"
+    m.desktop.shortcuts.with { mut s => s.refuse = false }
+    let _ = fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"F5\"}")
+    assert fake_call(m, mut c, "setGlobalShortcutCallback", "{\"enabled\":false}") == "null"
+    assert m.desktop.shortcuts.with { s => s.held.len() } == 0
+    m.drop()
+}

@@ -1,0 +1,493 @@
+namespace quickjs.regexp
+
+pub const LRE_RET_MEMORY_ERROR: i32 = -1
+pub const LRE_RET_TIMEOUT: i32 = -2
+/// A capture that did not take part in the match.
+pub const NIL: u32 = 0xffff_ffff
+
+/// Steps between two checks of the time limit.
+const INTERRUPT_COUNTER_INIT: u32 = 10000
+
+const CP_LS: u32 = 0x2028
+const CP_PS: u32 = 0x2029
+
+/// The state of the executor. Reuse it: it keeps its buffers.
+pub struct ReExec {
+    /// The start and end of each capture, in code units, then the registers.
+    pub capture: Vec<u32> = []
+    /// Saved states: pc, position, and the previous `bp` with the kind of state. After each, the
+    /// captures to restore: index and old value.
+    stack: Vec<u32> = []
+    interrupt_counter: u32 = INTERRUPT_COUNTER_INIT
+}
+
+const RE_EXEC_STATE_SPLIT: u32 = 0
+const RE_EXEC_STATE_LOOKAHEAD: u32 = 1
+const RE_EXEC_STATE_NEGATIVE_LOOKAHEAD: u32 = 2
+
+/// Kinds of input: 8-bit units, 16-bit units, UTF-16.
+const CBUF_8: u32 = 0
+const CBUF_16: u32 = 1
+const CBUF_UTF16: u32 = 2
+
+@inline(always)
+fn is_line_terminator(c: u32) -> bool { c == '\n' || c == '\r' || c == CP_LS || c == CP_PS }
+
+@inline(always)
+fn unit16(b: [u8], i: u32) -> u32 {
+    let p = i.to_u64() * 2
+    b[p].to_u32() | (b[p + 1].to_u32() << 8)
+}
+
+/// The character at `cp`, which moves after it.
+@inline(always)
+fn get_char(b: [u8], mut cp: u32, end: u32, kind: u32) -> u32 {
+    if kind == CBUF_8 {
+        let c = b[cp].to_u32()
+        cp += 1
+        return c
+    }
+    let c = unit16(b, cp)
+    cp += 1
+    if kind == CBUF_UTF16 && quickjs.unicode.is_hi_surrogate(c) && cp < end {
+        let d = unit16(b, cp)
+        if quickjs.unicode.is_lo_surrogate(d) {
+            cp += 1
+            return quickjs.unicode.from_surrogate(c, d)
+        }
+    }
+    c
+}
+/// The character before `cp`, which moves before it.
+@inline(always)
+fn get_prev_char(b: [u8], mut cp: u32, kind: u32) -> u32 {
+    cp -= 1
+    if kind == CBUF_8 { return b[cp].to_u32() }
+    let c = unit16(b, cp)
+    if kind == CBUF_UTF16 && quickjs.unicode.is_lo_surrogate(c) && cp > 0 {
+        let d = unit16(b, cp - 1)
+        if quickjs.unicode.is_hi_surrogate(d) {
+            cp -= 1
+            return quickjs.unicode.from_surrogate(d, c)
+        }
+    }
+    c
+}
+
+@inline(never)
+fn stack_grow(mut st: Vec<u32>, n: u64, max: u64) -> bool {
+    let size = st.len() * 3 / 2
+    if size < n { size = n }
+    if size < 96 { size = 96 }
+    if size > max { size = max }
+    if size < n { return false }
+    st.reserve(size - st.len())
+    while st.len() < size { st.push(0) }
+    true
+}
+
+/// Sets a register; its old value is saved unless it is already since the last state.
+@inline(always)
+fn save_capture_check(mut st: Vec<u32>, mut cap: Vec<u32>, mut sp: u32, bp: u32, idx: u32, value: u32) {
+    let sp1 = sp
+    let saved = false
+    while sp1 > bp {
+        if st[sp1 - 2] == idx {
+            saved = true
+            break
+        }
+        sp1 -= 2
+    }
+    if !saved {
+        st[sp] = idx
+        st[sp + 1] = cap[idx]
+        sp += 2
+    }
+    cap[idx] = value
+}
+
+/// Is `c` in the sorted 16-bit ranges at `pc`? A last 0xffff is infinity.
+@inline(always)
+fn in_range16(bc: [u8], pc: u32, n: u32, c: u32) -> bool {
+    if c < get_u16(bc, pc) { return false }
+    let high = get_u16(bc, pc + (n - 1) * 4 + 2)
+    if c >= 0xffff && high == 0xffff { return true }
+    if c > high { return false }
+    let lo: u32 = 0
+    let hi = n
+    while lo < hi {
+        let idx = (lo + hi) / 2
+        if c < get_u16(bc, pc + idx * 4) {
+            hi = idx
+        } else if c > get_u16(bc, pc + idx * 4 + 2) {
+            lo = idx + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+@inline(always)
+fn in_range32(bc: [u8], pc: u32, n: u32, c: u32) -> bool {
+    let lo: u32 = 0
+    let hi = n
+    while lo < hi {
+        let idx = (lo + hi) / 2
+        if c < get_u32(bc, pc + idx * 8) {
+            hi = idx
+        } else if c > get_u32(bc, pc + idx * 8 + 4) {
+            lo = idx + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn is_word_char(c: u32, ignore_case: bool) -> bool {
+    if c < 256 { return quickjs.unicode.lre_is_word_byte(c) }
+    ignore_case && (c == 0x017f || c == 0x212a)
+}
+
+/// Matches the capture `start..end` again at `cp`, which moves.
+fn match_back_reference(b: [u8], mut cp: u32, cend: u32, kind: u32, start: u32, end: u32, backward: bool, ignore_case: bool, is_unicode: bool) -> bool {
+    let p = if backward { end } else { start }
+    while if backward { p > start } else { p < end } {
+        if if backward { cp == 0 } else { cp >= cend } { return false }
+        let c1 = if backward { get_prev_char(b, mut p, kind) } else { get_char(b, mut p, end, kind) }
+        let c2 = if backward { get_prev_char(b, mut cp, kind) } else { get_char(b, mut cp, cend, kind) }
+        if ignore_case {
+            c1 = quickjs.unicode.lre_canonicalize(c1, is_unicode)
+            c2 = quickjs.unicode.lre_canonicalize(c2, is_unicode)
+        }
+        if c1 != c2 { return false }
+    }
+    true
+}
+
+/// Runs bytecode on `s` from index `cindex`. 1: match, 0: no match, or `LRE_RET_*`. `deadline` is
+/// in the clock of `Host.now_ns` (0: none) and `max_mem` is in bytes (0: none).
+pub fn lre_exec(mut x: ReExec, bc: [u8], s: quickjs.SV, cindex: u32, deadline: u64, max_mem: u64) -> i32 needs { quickjs.Host } {
+    let re_flags = lre_get_flags(bc)
+    let is_unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0
+    let b = s.b
+    let end = s.len().to_u32()
+    let kind = if !s.wide { CBUF_8 } else if is_unicode { CBUF_UTF16 } else { CBUF_16 }
+    let n = lre_get_alloc_count(bc).to_u64()
+    x.capture.clear()
+    while x.capture.len() < n { x.capture.push(NIL) }
+    let cp = cindex
+    if 0 < cp && cp < end && kind == CBUF_UTF16 && quickjs.unicode.is_lo_surrogate(unit16(b, cp)) && quickjs.unicode.is_hi_surrogate(unit16(b, cp - 1)) {
+        cp -= 1
+    }
+    // A state holds a stack index in 30 bits.
+    let max: u64 = 1 << 30
+    if max_mem != 0 && max_mem / 4 < max { max = max_mem / 4 }
+    let r = lre_exec_backtrack(mut x.stack, mut x.capture, mut x.interrupt_counter, bc, b, cp, end, kind, is_unicode, deadline, max)
+    // Do not keep a large stack.
+    if x.stack.len() > 65536 { x.stack = [] }
+    r
+}
+
+fn lre_exec_backtrack(mut st: Vec<u32>, mut cap: Vec<u32>, mut counter: u32, bc: [u8], b: [u8], cindex: u32, end: u32, kind: u32, is_unicode: bool, deadline: u64, max: u64) -> i32 needs { quickjs.Host } {
+    let regs = lre_get_capture_count(bc) * 2
+    let pc: u32 = RE_HEADER_LEN.to_u32()
+    let cp = cindex
+    let sp: u32 = 0
+    let bp: u32 = 0
+    while true {
+        // Room for one state or two saved values; REOP_save_reset makes its own.
+        if sp.to_u64() + 4 > st.len() {
+            if !stack_grow(mut st, sp.to_u64() + 4, max) { return LRE_RET_MEMORY_ERROR }
+        }
+        let op = bc[pc]
+        pc += 1
+        let ok = true
+        let poll = false
+        match op {
+            REOP_match => { return 1 },
+            REOP_char => {
+                if cp >= end || get_char(b, mut cp, end, kind) != get_u16(bc, pc) { ok = false }
+                pc += 2
+            },
+            REOP_char_i => {
+                if cp >= end || quickjs.unicode.lre_canonicalize(get_char(b, mut cp, end, kind), is_unicode) != get_u16(bc, pc) { ok = false }
+                pc += 2
+            },
+            REOP_char32 => {
+                if cp >= end || get_char(b, mut cp, end, kind) != get_u32(bc, pc) { ok = false }
+                pc += 4
+            },
+            REOP_char32_i => {
+                if cp >= end || quickjs.unicode.lre_canonicalize(get_char(b, mut cp, end, kind), is_unicode) != get_u32(bc, pc) { ok = false }
+                pc += 4
+            },
+            REOP_split_goto_first | REOP_split_next_first => {
+                let next = pc + 4
+                let target = wadd(next, get_u32(bc, pc))
+                st[sp + 1] = cp
+                st[sp + 2] = (bp << 2) | RE_EXEC_STATE_SPLIT
+                if op == REOP_split_next_first {
+                    st[sp] = target
+                    pc = next
+                } else {
+                    st[sp] = next
+                    pc = target
+                }
+                sp += 3
+                bp = sp
+            },
+            REOP_goto => {
+                pc = wadd(pc + 4, get_u32(bc, pc))
+                poll = true
+            },
+            REOP_any => {
+                if cp == end { ok = false } else { let _ = get_char(b, mut cp, end, kind) }
+            },
+            REOP_dot => {
+                if cp == end || is_line_terminator(get_char(b, mut cp, end, kind)) { ok = false }
+            },
+            REOP_space => {
+                if cp == end || !quickjs.unicode.lre_is_space(get_char(b, mut cp, end, kind)) { ok = false }
+            },
+            REOP_not_space => {
+                if cp == end || quickjs.unicode.lre_is_space(get_char(b, mut cp, end, kind)) { ok = false }
+            },
+            REOP_range | REOP_range_i => {
+                let n = get_u16(bc, pc)
+                pc += 2
+                if cp >= end {
+                    ok = false
+                } else {
+                    let c = get_char(b, mut cp, end, kind)
+                    if op == REOP_range_i { c = quickjs.unicode.lre_canonicalize(c, is_unicode) }
+                    ok = in_range16(bc, pc, n, c)
+                    pc += 4 * n
+                }
+            },
+            REOP_range32 | REOP_range32_i => {
+                let n = get_u16(bc, pc)
+                pc += 2
+                if cp >= end {
+                    ok = false
+                } else {
+                    let c = get_char(b, mut cp, end, kind)
+                    if op == REOP_range32_i { c = quickjs.unicode.lre_canonicalize(c, is_unicode) }
+                    ok = in_range32(bc, pc, n, c)
+                    pc += 8 * n
+                }
+            },
+            REOP_save_start | REOP_save_end => {
+                let idx = 2 * bc[pc].to_u32() + (op - REOP_save_start).to_u32()
+                pc += 1
+                st[sp] = idx
+                st[sp + 1] = cap[idx]
+                sp += 2
+                cap[idx] = cp
+            },
+            REOP_save_reset => {
+                let idx = 2 * bc[pc].to_u32()
+                let last = 2 * bc[pc + 1].to_u32() + 1
+                pc += 2
+                let need = sp.to_u64() + 2 * (last - idx + 1).to_u64()
+                if need > st.len() {
+                    if !stack_grow(mut st, need, max) { return LRE_RET_MEMORY_ERROR }
+                }
+                while idx <= last {
+                    st[sp] = idx
+                    st[sp + 1] = cap[idx]
+                    sp += 2
+                    cap[idx] = NIL
+                    idx += 1
+                }
+            },
+            REOP_set_i32 => {
+                save_capture_check(mut st, mut cap, mut sp, bp, regs + bc[pc].to_u32(), get_u32(bc, pc + 1))
+                pc += 5
+            },
+            REOP_set_char_pos => {
+                save_capture_check(mut st, mut cap, mut sp, bp, regs + bc[pc].to_u32(), cp)
+                pc += 1
+            },
+            REOP_check_advance => {
+                if cap[regs + bc[pc].to_u32()] == cp { ok = false }
+                pc += 1
+            },
+            REOP_loop => {
+                let idx = regs + bc[pc].to_u32()
+                let val2 = wsub(cap[idx], 1)
+                save_capture_check(mut st, mut cap, mut sp, bp, idx, val2)
+                let offset = get_u32(bc, pc + 1)
+                pc += 5
+                if val2 != 0 {
+                    pc = wadd(pc, offset)
+                    poll = true
+                }
+            },
+            REOP_loop_split_goto_first | REOP_loop_split_next_first | REOP_loop_check_adv_split_goto_first | REOP_loop_check_adv_split_next_first => {
+                let idx = regs + bc[pc].to_u32()
+                let limit = get_u32(bc, pc + 1)
+                let offset = get_u32(bc, pc + 5)
+                pc += 9
+                // Decrement the counter.
+                let val2 = wsub(cap[idx], 1)
+                save_capture_check(mut st, mut cap, mut sp, bp, idx, val2)
+                if val2 > limit {
+                    // A normal loop.
+                    pc = wadd(pc, offset)
+                    poll = true
+                } else if (op == REOP_loop_check_adv_split_goto_first || op == REOP_loop_check_adv_split_next_first)
+                    && cap[idx + 1] == cp && val2 != limit {
+                    ok = false
+                } else if val2 != 0 {
+                    // The register may have used the room.
+                    if sp.to_u64() + 3 > st.len() {
+                        if !stack_grow(mut st, sp.to_u64() + 3, max) { return LRE_RET_MEMORY_ERROR }
+                    }
+                    let target = wadd(pc, offset)
+                    st[sp + 1] = cp
+                    st[sp + 2] = (bp << 2) | RE_EXEC_STATE_SPLIT
+                    if op == REOP_loop_split_next_first || op == REOP_loop_check_adv_split_next_first {
+                        st[sp] = target
+                    } else {
+                        st[sp] = pc
+                        pc = target
+                    }
+                    sp += 3
+                    bp = sp
+                }
+            },
+            REOP_lookahead | REOP_negative_lookahead => {
+                let next = pc + 4
+                st[sp] = wadd(next, get_u32(bc, pc))
+                st[sp + 1] = cp
+                st[sp + 2] = (bp << 2) | if op == REOP_lookahead { RE_EXEC_STATE_LOOKAHEAD } else { RE_EXEC_STATE_NEGATIVE_LOOKAHEAD }
+                sp += 3
+                bp = sp
+                pc = next
+            },
+            REOP_lookahead_match => {
+                // Pop the states up to the start of the lookahead. Keep the captures, the
+                // registers and what restores them.
+                let sp_top = sp
+                while true {
+                    let sp1 = sp
+                    sp = bp
+                    pc = st[sp - 3]
+                    cp = st[sp - 2]
+                    let v = st[sp - 1]
+                    bp = v >> 2
+                    // The next state, for the copy.
+                    st[sp - 1] = sp1
+                    sp -= 3
+                    if (v & 3) == RE_EXEC_STATE_LOOKAHEAD { break }
+                }
+                if sp != 0 {
+                    let sp1 = sp
+                    while sp1 < sp_top {
+                        let next_sp = st[sp1 + 2]
+                        sp1 += 3
+                        while sp1 < next_sp {
+                            st[sp] = st[sp1]
+                            sp += 1
+                            sp1 += 1
+                        }
+                    }
+                }
+            },
+            REOP_negative_lookahead_match => {
+                // Pop the states up to the start of the negative lookahead.
+                while true {
+                    while sp > bp {
+                        cap[st[sp - 2]] = st[sp - 1]
+                        sp -= 2
+                    }
+                    let v = st[sp - 1]
+                    bp = v >> 2
+                    sp -= 3
+                    if (v & 3) == RE_EXEC_STATE_NEGATIVE_LOOKAHEAD { break }
+                }
+                ok = false
+            },
+            REOP_line_start => {
+                if cp != 0 { ok = false }
+            },
+            REOP_line_start_m => {
+                let p = cp
+                if cp != 0 && !is_line_terminator(get_prev_char(b, mut p, kind)) { ok = false }
+            },
+            REOP_line_end => {
+                if cp != end { ok = false }
+            },
+            REOP_line_end_m => {
+                let p = cp
+                if cp != end && !is_line_terminator(get_char(b, mut p, end, kind)) { ok = false }
+            },
+            REOP_line_end_z => {
+                if cp != end {
+                    let p = cp
+                    let c = get_char(b, mut p, end, kind)
+                    // "\r\n" is allowed at the end.
+                    ok = is_line_terminator(c) && (p == end || (c == '\r' && p + 1 == end && get_char(b, mut p, end, kind) == '\n'))
+                }
+            },
+            REOP_word_boundary | REOP_word_boundary_i | REOP_not_word_boundary | REOP_not_word_boundary_i => {
+                let ignore_case = op == REOP_word_boundary_i || op == REOP_not_word_boundary_i
+                let is_boundary = op == REOP_word_boundary || op == REOP_word_boundary_i
+                let p = cp
+                let v1 = cp != 0 && is_word_char(get_prev_char(b, mut p, kind), ignore_case)
+                p = cp
+                let v2 = cp < end && is_word_char(get_char(b, mut p, end, kind), ignore_case)
+                ok = (v1 != v2) == is_boundary
+            },
+            REOP_back_reference | REOP_back_reference_i | REOP_backward_back_reference | REOP_backward_back_reference_i => {
+                let n = bc[pc].to_u32()
+                pc += 1
+                for i in 0..n {
+                    let val = 2 * bc[pc + i].to_u32()
+                    if val >= regs {
+                        ok = false
+                        break
+                    }
+                    // Test the first capture that is set.
+                    if cap[val] != NIL && cap[val + 1] != NIL {
+                        ok = match_back_reference(b, mut cp, end, kind, cap[val], cap[val + 1],
+                            op == REOP_backward_back_reference || op == REOP_backward_back_reference_i,
+                            op == REOP_back_reference_i || op == REOP_backward_back_reference_i, is_unicode)
+                        break
+                    }
+                }
+                pc += n
+            },
+            _ => {
+                // REOP_prev
+                if cp == 0 { ok = false } else { let _ = get_prev_char(b, mut cp, kind) }
+            },
+        }
+        if !ok {
+            // Go back to the last state that has another way.
+            while true {
+                if bp == 0 { return 0 }
+                while sp > bp {
+                    cap[st[sp - 2]] = st[sp - 1]
+                    sp -= 2
+                }
+                pc = st[sp - 3]
+                cp = st[sp - 2]
+                let v = st[sp - 1]
+                bp = v >> 2
+                sp -= 3
+                if (v & 3) != RE_EXEC_STATE_LOOKAHEAD { break }
+            }
+            poll = true
+        }
+        if poll {
+            counter -= 1
+            if counter == 0 {
+                counter = INTERRUPT_COUNTER_INIT
+                if (deadline != 0 && quickjs.Host.now_ns() >= deadline) || quickjs.Host.interrupted() { return LRE_RET_TIMEOUT }
+            }
+        }
+    }
+    0
+}

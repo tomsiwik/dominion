@@ -1,0 +1,141 @@
+/// Paths: rounded boxes and SVG's path language.
+namespace ui_mac
+
+/// r: x, y, w, h, then the horizontal and vertical radius of each corner from the top left, clockwise.
+fn rounded(p: platform_mac.Id, r: [f64]) needs { Cg } {
+    let x = r[0]
+    let y = r[1]
+    let w = r[2]
+    let h = r[3]
+    let q = r[4..12]
+    let k = 1.0 - 0.5522847498
+    Cg.p_move(p, 0, x + q[0], y)
+    Cg.p_line(p, 0, x + w - q[2], y)
+    if q[2] > 0.0 { Cg.p_curve(p, 0, x + w - q[2] * k, y, x + w, y + q[3] * k, x + w, y + q[3]) }
+    Cg.p_line(p, 0, x + w, y + h - q[5])
+    if q[4] > 0.0 { Cg.p_curve(p, 0, x + w, y + h - q[5] * k, x + w - q[4] * k, y + h, x + w - q[4], y + h) }
+    Cg.p_line(p, 0, x + q[6], y + h)
+    if q[6] > 0.0 { Cg.p_curve(p, 0, x + q[6] * k, y + h, x, y + h - q[7] * k, x, y + h - q[7]) }
+    Cg.p_line(p, 0, x, y + q[1])
+    if q[0] > 0.0 { Cg.p_curve(p, 0, x, y + q[1] * k, x + q[0] * k, y, x + q[0], y) }
+    Cg.p_close(p)
+}
+
+/// An elliptical arc from the current point, as SVG's A command has it. n: rx ry turn large sweep.
+priv fn arc(p: platform_mac.Id, x0: f64, y0: f64, n: [f64], x: f64, y: f64) needs { Cg } {
+    let rx = std.f64.abs(n[0])
+    let ry = std.f64.abs(n[1])
+    if rx == 0.0 || ry == 0.0 { Cg.p_line(p, 0, x, y); return }
+    let large = n[3] != 0.0
+    let sweep = n[4] != 0.0
+    let f = n[2] * std.f64.PI / 180.0
+    let c = std.f64.cos(f)
+    let s = std.f64.sin(f)
+    let dx = (x0 - x) / 2.0
+    let dy = (y0 - y) / 2.0
+    let u = c * dx + s * dy
+    let v = c * dy - s * dx
+    let big = u * u / (rx * rx) + v * v / (ry * ry)
+    if big > 1.0 { rx = rx * std.f64.sqrt(big); ry = ry * std.f64.sqrt(big) }
+    let q = (rx * rx * ry * ry - rx * rx * v * v - ry * ry * u * u) / (rx * rx * v * v + ry * ry * u * u)
+    let k = (if large == sweep { -1.0 } else { 1.0 }) * std.f64.sqrt(std.f64.max(q, 0.0))
+    let cu = k * rx * v / ry
+    let cv = -k * ry * u / rx
+    let from = std.f64.atan2((v - cv) / ry, (u - cu) / rx)
+    let to = std.f64.atan2((-v - cv) / ry, (-u - cu) / rx)
+    if sweep && to < from { to = to + 2.0 * std.f64.PI }
+    if !sweep && to > from { to = to - 2.0 * std.f64.PI }
+    let m = Affine { a: c * rx, b: s * rx, c: -s * ry, d: c * ry, tx: c * cu - s * cv + (x0 + x) / 2.0, ty: s * cu + c * cv + (y0 + y) / 2.0 }
+    Cg.p_arc(p, m, 0.0, 0.0, 1.0, from, to - from)
+}
+
+priv fn blank(b: u8) -> bool { b == 32u8 || b >= 9u8 && b <= 13u8 }
+priv fn digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn letter(b: u8) -> bool { let l = b | 32u8; l >= 97u8 && l <= 122u8 }
+/// How many numbers a command takes.
+priv fn takes(upper: u8) -> Option<u64> {
+    match upper {
+        77u8 | 76u8 | 84u8 => .Some(2) // M L T
+        72u8 | 86u8 => .Some(1) // H V
+        67u8 => .Some(6) // C
+        83u8 | 81u8 => .Some(4) // S Q
+        65u8 => .Some(7) // A
+        90u8 => .Some(0) // Z
+        _ => .None
+    }
+}
+
+/// Reads an SVG path. Stops at the first mistake, as SVG asks.
+fn svg_path(p: platform_mac.Id, s: [u8]) needs { Cg } {
+    let at: u64 = 0
+    let end = s.len()
+    let x = 0.0
+    let y = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let qx = 0.0
+    let qy = 0.0
+    let n: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cmd: u8 = 0
+    let last: u8 = 0
+    while true {
+        while at < end && (blank(s[at]) || s[at] == 44u8) { at += 1 }
+        if at >= end { return }
+        if letter(s[at]) { cmd = s[at]; at += 1 } else if cmd == 0u8 || cmd | 32u8 == 122u8 { return }
+        let small = cmd & 32u8 != 0u8
+        let kind = cmd & 223u8
+        let .Some(need) = takes(kind) else { return }
+        if last == 0u8 && kind != 77u8 { return }
+        for i in 0..need {
+            while at < end && (blank(s[at]) || s[at] == 44u8) { at += 1 }
+            if at >= end { return }
+            // An arc's flags may stand together with what follows.
+            if kind == 65u8 && (i == 3 || i == 4) { n[i] = if s[at] == 49u8 { 1.0 } else { 0.0 }; at += 1; continue }
+            let from = at
+            let dot = false
+            let e = false
+            while at < end && at - from < 47 {
+                let q = s[at]
+                if digit(q) {} else if q == 46u8 && !dot && !e { dot = true } else if q | 32u8 == 101u8 && at > from && !e { e = true }
+                else if !((q == 45u8 || q == 43u8) && (at == from || s[at - 1] | 32u8 == 101u8)) { break }
+                at += 1
+            }
+            if at == from { return }
+            n[i] = provide { std.mem.Arena } { Cg.strtod(std.ffi.CStr.from_bytes(s[from..at]) ?? c"", 0) }
+        }
+        let ox = if small { x } else { 0.0 }
+        let oy = if small { y } else { 0.0 }
+        let was = last
+        last = kind
+        match kind {
+            77u8 => { x = ox + n[0]; y = oy + n[1]; sx = x; sy = y; Cg.p_move(p, 0, x, y); cmd = if small { 108u8 } else { 76u8 } }
+            76u8 => { x = ox + n[0]; y = oy + n[1]; Cg.p_line(p, 0, x, y) }
+            72u8 => { x = ox + n[0]; Cg.p_line(p, 0, x, y) }
+            86u8 => { y = oy + n[0]; Cg.p_line(p, 0, x, y) }
+            67u8 | 83u8 => {
+                let smooth = kind == 83u8
+                let after = was == 67u8 || was == 83u8
+                let ax = if !smooth { ox + n[0] } else if after { 2.0 * x - qx } else { x }
+                let ay = if !smooth { oy + n[1] } else if after { 2.0 * y - qy } else { y }
+                let r: u64 = if smooth { 0 } else { 2 }
+                qx = ox + n[r]
+                qy = oy + n[r + 1]
+                x = ox + n[r + 2]
+                y = oy + n[r + 3]
+                Cg.p_curve(p, 0, ax, ay, qx, qy, x, y)
+            }
+            81u8 | 84u8 => {
+                let smooth = kind == 84u8
+                let after = was == 81u8 || was == 84u8
+                qx = if !smooth { ox + n[0] } else if after { 2.0 * x - qx } else { x }
+                qy = if !smooth { oy + n[1] } else if after { 2.0 * y - qy } else { y }
+                let r: u64 = if smooth { 0 } else { 2 }
+                x = ox + n[r]
+                y = oy + n[r + 1]
+                Cg.p_quad(p, 0, qx, qy, x, y)
+            }
+            65u8 => { let tx = ox + n[5]; let ty = oy + n[6]; arc(p, x, y, n, tx, ty); x = tx; y = ty }
+            _ => { Cg.p_close(p); x = sx; y = sy }
+        }
+    }
+}

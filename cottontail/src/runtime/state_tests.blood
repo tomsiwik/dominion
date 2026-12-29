@@ -1,0 +1,96 @@
+namespace cottontail
+
+fn moment_at(n: u64) -> Moment { match n { 0 => .Start, 1 => .TimerDue, 2 => .TimerOver, 3 => .OutOfWork, _ => .Exit(4) } }
+fn life_at(n: u64) -> Life { match n { 0 => .Running, 1 => .InTimer, 2 => .Ended, _ => .Exited(9) } }
+
+test "a program goes from one named state to the next, and nowhere else" {
+    assert Life.Running.after(.TimerDue) == Life.InTimer && Life.InTimer.after(.TimerOver) == Life.Running
+    assert Life.Running.after(.OutOfWork) == Life.Ended && Life.Ended.after(.Start) == Life.Running
+    assert Life.Running.after(.Exit(3)) == Life.Exited(3) && Life.InTimer.after(.Exit(3)) == Life.Exited(3) && Life.Ended.after(.Exit(3)) == Life.Exited(3)
+    // Every other pair changes nothing: of these 20 pairs, 7 are legal.
+    let legal: u64 = 0
+    for l in 0u64..4 { for m in 0u64..5 { if life_at(l).after(moment_at(m)) != life_at(l) { legal += 1 } } }
+    assert legal == 7
+    // The first exit keeps its code, and its timer's return does not bring the program back.
+    assert Life.Running.after(.Exit(3)).after(.Exit(5)) == Life.Exited(3)
+    assert Life.InTimer.after(.Exit(3)).after(.TimerOver) == Life.Exited(3)
+    assert Life.Exited(3).after(.Start) == Life.Exited(3) && Life.Exited(3).after(.OutOfWork) == Life.Exited(3)
+    // A timer callback does not end the program under itself.
+    assert Life.InTimer.after(.OutOfWork) == Life.InTimer && Life.Ended.after(.TimerDue) == Life.Ended
+}
+
+fn callback_at(n: u32) -> engine.Callback { engine.Callback { a: n, b: 0 } }
+test "a timer fires once or again, as it says itself" {
+    let s = State {}
+    let once = s.add_timer(callback_at(1), 5.0, false, 1000)
+    let every = s.add_timer(callback_at(2), 2.0, true, 1000)
+    assert s.timers[0].repeat == Repeat.Once && s.timers[1].repeat == Repeat.Every(2_000_000)
+    assert s.due_timer(1000).is_none()
+    // The interval comes first and stays, with its next time counted from now.
+    let first = s.due_timer(2_001_000) ?? (callback_at(0), true)
+    assert first.0.a == 2 && !first.1 && s.timers.len() == 2 && s.next_deadline() == .Some(4_001_000)
+    let second = s.due_timer(5_001_000) ?? (callback_at(0), false)
+    assert second.0.a == 2 && !second.1
+    let third = s.due_timer(5_001_000) ?? (callback_at(0), false)
+    assert third.0.a == 1 && third.1 && s.timers.len() == 1
+    s.clear_timer(every)
+    s.clear_timer(once)
+    assert s.timers.is_empty() && s.due_timer(std.u64.MAX - 1).is_none()
+}
+test "a timer set from a timer callback keeps 1 ms, and one set elsewhere fires on the next turn" {
+    let s = State {}
+    let _ = s.add_timer(callback_at(1), 0.0, false, 1000)
+    s.life = s.life.after(.TimerDue)
+    let _ = s.add_timer(callback_at(2), 0.0, false, 1000)
+    s.life = s.life.after(.TimerOver)
+    let _ = s.add_timer(callback_at(3), 0.0, false, 1000)
+    assert s.timers[0].deadline == 1000 && s.timers[1].deadline == 1_001_000 && s.timers[2].deadline == 1000
+}
+
+test "a promise is settled once, and a number that nobody was given settles nothing" {
+    let s = State {}
+    let op = s.new_op()
+    assert s.has_work()
+    s.settle(op, .Ok(.Null))
+    s.settle(op, .Ok(.Undefined))
+    s.settle(op + 7, .Ok(.Null))
+    assert s.settled.len() == 1 && s.settled[0].op == op && s.settled[0].result is .Ok(.Null)
+}
+
+fn answer_at(n: u64) -> Answer { match n { 0 => .Settle, 1 => .Deliver, _ => .Withdraw } }
+test "a promise goes from one named state to the next, and nowhere else" {
+    assert Promised.Open.after(.Settle) == .Some(Promised.Due) && Promised.Due.after(.Deliver) == .None && Promised.Open.after(.Withdraw) == .None
+    // Every other pair changes nothing: of these 6 pairs, 3 are legal.
+    let legal: u64 = 0
+    for a in 0u64..3 { if Promised.Open.after(answer_at(a)) != .Some(Promised.Open) { legal += 1 }; if Promised.Due.after(answer_at(a)) != .Some(Promised.Due) { legal += 1 } }
+    assert legal == 3
+    assert Promised.Open.after(.Deliver) == .Some(Promised.Open) && Promised.Due.after(.Settle) == .Some(Promised.Due) && Promised.Due.after(.Withdraw) == .Some(Promised.Due)
+}
+test "the program has work as long as JavaScript has not got a promise's result" {
+    let s = State {}
+    let op = s.new_op()
+    assert !s.step_op(op, .Deliver) && s.has_work()
+    s.settle(op, .Ok(.Null))
+    assert s.has_work() && !s.step_op(op, .Withdraw)
+    assert s.step_op(op, .Deliver) && !s.has_work() && !s.step_op(op, .Deliver)
+    // One that was never given out is taken back, and a result for it goes nowhere.
+    let other = s.new_op()
+    assert s.step_op(other, .Withdraw) && !s.has_work()
+    s.settle(other, .Ok(.Null))
+    assert s.settled.len() == 1
+    // A number that is still in use is not given out again when the numbers have gone round.
+    let kept = s.new_op()
+    s.next_op = kept
+    assert s.new_op() == kept + 1
+}
+fn job_at(op: u32) -> Job { Job { op, work: .Read(-1) } }
+test "a job waits for a free place, and a place is free when a result is back" {
+    let p = Pool {}
+    for i in 0u32..18 { p.waiting.push(job_at(i + 1)) }
+    for i in 0u32..16 { assert (p.start() ?? job_at(0)).op == i + 1 }
+    assert p.start().is_none() && p.at_work == 16 && p.waiting.len() == 2
+    p.back()
+    assert (p.start() ?? job_at(0)).op == 17 && p.start().is_none()
+    for _ in 0u64..20 { p.back() }
+    assert p.at_work == 0 && (p.start() ?? job_at(0)).op == 18 && p.start().is_none() && p.at_work == 1
+}

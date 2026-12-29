@@ -1,0 +1,10 @@
+namespace platform_fake
+
+pub struct MenusState { pub application: Vec<platform.MenuItem> = [], pub context: Vec<platform.MenuItem> = [], pub calls: u64 = 0, pub menu: u64 = 0, pub place: platform.MenuPlace = platform.MenuPlace {} }
+
+pub layer Menus(st: view std.sync.Mutex<MenusState>): platform.Menus {
+    fn set_application(items: Vec<platform.MenuItem>) { st.with { mut s => s.application = items.clone(); s.calls = s.calls + 1 } }
+    fn show_context(items: Vec<platform.MenuItem>, menu: u64, place: platform.MenuPlace) {
+        st.with { mut s => s.context = items.clone(); s.calls = s.calls + 1; s.menu = menu; s.place = place.clone() }
+    }
+}

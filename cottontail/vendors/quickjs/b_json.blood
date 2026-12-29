@@ -1,0 +1,542 @@
+namespace quickjs
+
+// Nested values. `JSON_LEVELS` of them use about as much native stack as one nested call, and
+// count as one in `cx.depth`.
+const JSON_LEVELS: u32 = 3
+
+/// Entry to nesting level `level`; the caller sets `cx.depth` back when the outermost one is done.
+@inline(always)
+fn json_enter(mut cx: Rt, level: u32) fails { Throw } {
+    if level % JSON_LEVELS == 0 {
+        if cx.depth >= cx.max_depth { fail cx.stack_overflow() }
+        cx.depth += 1
+    }
+}
+@inline(always)
+fn json_leave(mut cx: Rt, level: u32) {
+    if level % JSON_LEVELS == 0 { cx.depth -= 1 }
+}
+
+fn json_parse_expect(mut cx: Rt, mut s: Parser, tok: i32, msg: str) needs { Host } fails { Throw } {
+    if s.token.val != tok { fail js_parse_error(mut cx, mut s, msg) }
+    json_next_token(mut cx, mut s)?
+}
+
+/// What a value was parsed from. Index 0 of the list of records stands for no record.
+struct JSONParseRecord {
+    value: Val = UNDEFINED
+    /// The key, for the value of a property.
+    atom: u32 = 0
+    /// Primitives: the range of the source text.
+    source_pos: u32 = 0
+    source_len: u32 = 0
+    /// Arrays and objects: the records of the elements or properties.
+    entries: Vec<u32> = []
+    /// Objects with many properties: index in `JSONRecords.maps`, or 0.
+    map: u32 = 0
+}
+struct JSONRecords {
+    list: Vec<JSONParseRecord> = []
+    /// The last record for each key.
+    maps: Vec<Map<u32, u32>> = []
+    /// Elements of the arrays that are not complete.
+    els: Vec<Val> = []
+}
+/// A new entry of record `pr`; 0 when that is 0.
+fn json_parse_record_add(mut rs: JSONRecords, pr: u32, key: u32) -> u32 {
+    if pr == 0 { return 0 }
+    let i = rs.list.len().to_u32()
+    rs.list.push(JSONParseRecord { atom: key })
+    rs.list[pr].entries.push(i)
+    i
+}
+fn json_parse_record_find(mut rs: JSONRecords, pr: u32, key: u32) -> u32 {
+    let n = rs.list[pr].entries.len()
+    if n <= 8 {
+        for i in 0..n {
+            let e = rs.list[pr].entries[i]
+            if rs.list[e].atom == key { return e }
+        }
+        return 0
+    }
+    if rs.list[pr].map == 0 {
+        let m = Map.new<u32, u32>()
+        for i in 0..n {
+            let e = rs.list[pr].entries[i]
+            m.insert(rs.list[e].atom, e)
+        }
+        if rs.maps.len() == 0 { rs.maps.push(Map.new<u32, u32>()) }
+        rs.list[pr].map = rs.maps.len().to_u32()
+        rs.maps.push(move m)
+    }
+    rs.maps[rs.list[pr].map].lookup(key) ?? 0
+}
+fn json_parse_record_init_primitive(mut rs: JSONRecords, pr: u32, val: Val, s: Parser) {
+    if pr == 0 { return }
+    rs.list[pr].value = val
+    rs.list[pr].source_pos = s.token.ptr
+    rs.list[pr].source_len = s.at - s.token.ptr
+}
+
+/// Parsing never collects garbage: this is where it stops when there is too much of it.
+@inline(always)
+fn json_check_memory(mut cx: Rt) fails { Throw } {
+    if cx.mem_limit != 0 && cx.live_bytes + cx.alloc > cx.mem_limit { fail cx.out_of_memory() }
+}
+
+/// The value at the current token. Fills in record `pr` unless it is 0.
+fn json_parse_value(mut cx: Rt, mut s: Parser, mut rs: JSONRecords, pr: u32, level: u32) -> Val needs { Host } fails { Throw } {
+    match s.token.val {
+        '{' => {
+            json_enter(mut cx, level)?
+            json_next_token(mut cx, mut s)?
+            let val = js_new_object(mut cx)
+            if pr != 0 { rs.list[pr].value = val }
+            let m = cx.mark()
+            if s.token.val != '}' {
+                while true {
+                    let prop_name: u32 = 0
+                    if s.token.val == TOK_STRING {
+                        prop_name = cx.atom_of(s.token.v)
+                    } else if s.ext_json && s.token.val == TOK_IDENT {
+                        prop_name = s.token.atom
+                    } else {
+                        fail js_parse_error(mut cx, mut s, "expecting property name")
+                    }
+                    json_next_token(mut cx, mut s)?
+                    json_parse_expect(mut cx, mut s, ':', "expecting ':'")?
+                    let pr1 = json_parse_record_add(mut rs, pr, prop_name)
+                    let prop_val = json_parse_value(mut cx, mut s, mut rs, pr1, level + 1)?
+                    js_init_property(mut cx, val, prop_name, prop_val, PF_C_W_E)
+                    if s.token.val != ',' { break }
+                    json_next_token(mut cx, mut s)?
+                    // Nothing is collected before the end, so the next token is safe.
+                    cx.release(m)
+                    json_check_memory(mut cx)?
+                    if s.ext_json && s.token.val == '}' { break }
+                }
+            }
+            json_parse_expect(mut cx, mut s, '}', "expecting '}'")?
+            json_leave(mut cx, level)
+            val
+        },
+        '[' => {
+            json_enter(mut cx, level)?
+            json_next_token(mut cx, mut s)?
+            let val = js_new_array(mut cx)
+            if pr != 0 { rs.list[pr].value = val }
+            let m = cx.mark()
+            let from = rs.els.len()
+            if s.token.val != ']' {
+                while true {
+                    let pr1 = json_parse_record_add(mut rs, pr, 0)
+                    let el = json_parse_value(mut cx, mut s, mut rs, pr1, level + 1)?
+                    rs.els.push(el)
+                    if s.token.val != ',' { break }
+                    json_next_token(mut cx, mut s)?
+                    cx.release(m)
+                    cx.alloc += 8
+                    json_check_memory(mut cx)?
+                    if s.ext_json && s.token.val == ']' { break }
+                }
+            }
+            let h = val.payload()
+            let n = rs.els.len() - from
+            set_prop_value(mut cx, h, 0, mk_i64(n.to_i64()))
+            let els = Vec.with_capacity<Val>(n)
+            for i in from..from + n { els.push(rs.els[i]) }
+            rs.els.truncate(from)
+            cx.objs[h].vals = move els
+            json_parse_expect(mut cx, mut s, ']', "expecting ']'")?
+            json_leave(mut cx, level)
+            val
+        },
+        TOK_STRING | TOK_NUMBER => {
+            let val = s.token.v
+            json_parse_record_init_primitive(mut rs, pr, val, s)
+            json_next_token(mut cx, mut s)?
+            val
+        },
+        _ => {
+            let val = UNINIT
+            if s.token.val == TOK_IDENT {
+                match s.token.atom {
+                    A_false => val = FALSE
+                    A_true => val = TRUE
+                    A_null => val = NULL
+                    // Note: json5 identifier handling is ambiguous e.g. is '{ NaN: 1 }' a valid
+                    // JSON5 production?
+                    A_NaN => if s.ext_json { val = mk_f64(0.0 / 0.0) }
+                    A_Infinity => if s.ext_json { val = mk_f64(1.0 / 0.0) }
+                    _ => {}
+                }
+            }
+            if val.is_uninit() {
+                if s.token.val == TOK_EOF { fail js_parse_error(mut cx, mut s, "Unexpected end of JSON input") }
+                let t = std.text.from_utf8_slice(s.src[s.token.ptr..s.at]) ?? "\u{fffd}"
+                fail js_parse_error(mut cx, mut s, "unexpected token: '${until_nul(t)}'")
+            }
+            if !val.is_number() { json_parse_record_init_primitive(mut rs, pr, val, s) }
+            json_next_token(mut cx, mut s)?
+            val
+        },
+    }
+}
+
+/// Parses JSON text; `ext`: JSON5. Record 1 of `rs`, if there is one, describes the result.
+fn js_parse_json3(mut cx: Rt, src: [u8], filename: str, ext: bool, mut rs: JSONRecords) -> Val needs { Host } fails { Throw } {
+    js_parse_json5(mut cx, js_parse_init(mut cx, src, filename), ext, mut rs)?
+}
+fn js_parse_json5(mut cx: Rt, move s: Parser, ext: bool, mut rs: JSONRecords) -> Val needs { Host } fails { Throw } {
+    let depth = cx.depth
+    s.ext_json = ext
+    let r = try js_parse_json4(mut cx, mut s, mut rs)
+    cx.depth = depth
+    let Parser { src, .. } = move s
+    long_give(mut cx, std.bytes.Bytes.from_vec(move src))
+    r?
+}
+fn js_parse_json4(mut cx: Rt, mut s: Parser, mut rs: JSONRecords) -> Val needs { Host } fails { Throw } {
+    json_next_token(mut cx, mut s)?
+    let val = json_parse_value(mut cx, mut s, mut rs, if rs.list.len() > 1 { 1 } else { 0 }, 0)?
+    if s.token.val != TOK_EOF { fail js_parse_error(mut cx, mut s, "unexpected data at the end") }
+    cx.keep(val)
+}
+pub fn js_parse_json2(mut cx: Rt, src: str, filename: str, ext: bool) -> Val needs { Host } fails { Throw } {
+    let rs = JSONRecords {}
+    js_parse_json3(mut cx, std.bytes.of_str(src), filename, ext, mut rs)?
+}
+pub fn js_parse_json(mut cx: Rt, src: str, filename: str) -> Val needs { Host } fails { Throw } {
+    js_parse_json2(mut cx, src, filename, false)?
+}
+
+/// Calls the reviver for property `name` of `holder` and everything in it. `pr1` is the record
+/// of the holder, or 0.
+fn internalize_json_property(mut cx: Rt, holder: Val, name: u32, reviver: Val, text: [u8], mut rs: JSONRecords, pr1: u32, level: u32) -> Val needs { Host } fails { Throw } {
+    json_enter(mut cx, level)?
+    let pr = pr1
+    let val = js_get_property(mut cx, holder, name)?
+    if pr != 0 {
+        if cx.class_of(rs.list[pr].value) == CL_ARRAY {
+            if atom_is_int(name) {
+                let idx = atom_to_u32(name).to_u64()
+                pr = if idx < rs.list[pr].entries.len() { rs.list[pr].entries[idx] } else { 0 }
+            }
+        } else {
+            pr = json_parse_record_find(mut rs, pr, name)
+        }
+        if pr != 0 && !js_same_value(mut cx, rs.list[pr].value, val) { pr = 0 }
+    }
+    let context = js_new_object(mut cx)
+    if val.is_obj() {
+        let is_array = js_is_array(mut cx, val)?
+        let atoms: Vec<PropEnum> = []
+        let len: u32 = 0
+        if is_array {
+            len = js_get_length32(mut cx, val)?
+        } else {
+            atoms = js_get_own_property_names_internal(mut cx, val.payload(), GPN_ENUM_ONLY | GPN_STRING_MASK)?
+            len = atoms.len().to_u32()
+        }
+        let m = cx.mark()
+        for i in 0..len {
+            let prop = if is_array { cx.keep_atom(cx.atom_u32(i)) } else { atoms[i].atom }
+            let new_el = internalize_json_property(mut cx, val, prop, reviver, text, mut rs, pr, level + 1)?
+            if new_el.is_undef() {
+                let _ = js_delete_property(mut cx, val, prop, 0)?
+            } else {
+                let _ = js_define_property_value(mut cx, val, prop, new_el, PF_C_W_E)?
+            }
+            cx.release(m)
+            js_poll_native(mut cx, 0)?
+        }
+    } else if pr != 0 {
+        let b = StrBuf {}
+        let from = rs.list[pr].source_pos
+        put_cesu8(mut b, text[from..from + rs.list[pr].source_len])
+        let source = b.end(mut cx)
+        js_init_property(mut cx, context, A_source, source, PF_C_W_E)
+    }
+    let name_val = cx.atom_value(name)
+    let r = js_call(mut cx, reviver, holder, [name_val, val, context])?
+    json_leave(mut cx, level)
+    r
+}
+/// Appends text in UTF-8 that can have surrogates in it.
+fn put_cesu8(mut b: StrBuf, t: [u8]) {
+    let i: u32 = 0
+    while i.to_u64() < t.len() {
+        let (c, q) = src_char(t, i)
+        b.putc(if c < 0 { 0xfffd } else { c.to_u32() })
+        i = if q > i { q } else { i + 1 }
+    }
+}
+
+/// The text as UTF-8, with room for the parser's 0 at the end.
+fn json_source(mut cx: Rt, text: Val) -> std.bytes.Bytes {
+    let n = cx.sv(text).b.len()
+    if n < LONG_MIN || cx.sv(text).wide { return sv_to_utf8(cx.sv(text), false) }
+    let b = long_take(mut cx, n * 2 + 1)
+    sv_put_utf8(mut b, cx.sv(text), false)
+    b
+}
+fn js_json_parse(mut cx: Rt, text1: Val, reviver: Val) -> Val needs { Host } fails { Throw } {
+    let text = js_to_string(mut cx, text1)?
+    // Objects take some times the memory of their text.
+    gc_before(mut cx, cx.str_len(text).to_u64() * 5)
+    let src = json_source(mut cx, text)
+    // Make room while collecting is still possible.
+    if cx.mem_limit != 0 && cx.alloc > 0 && js_mem_left(cx) / 32 < src.len() { js_run_gc(mut cx) }
+    let rs = JSONRecords {}
+    if !js_is_function(cx, reviver) {
+        let s = js_parse_init_owned(mut cx, std.bytes.Bytes.into_vec(move src), "<input>")
+        return js_parse_json5(mut cx, move s, false, mut rs)?
+    }
+    let root = js_new_object(mut cx)
+    rs.list.push(JSONParseRecord {})
+    rs.list.push(JSONParseRecord { atom: A_empty_string })
+    let obj = js_parse_json3(mut cx, src, "<input>", false, mut rs)?
+    let pr = rs.list.len().to_u32()
+    rs.list.push(JSONParseRecord { value: root, entries: [1] })
+    js_init_property(mut cx, root, A_empty_string, obj, PF_C_W_E)
+    // The reviver can remove values: the records keep them.
+    for i in 1..pr {
+        let _ = cx.keep(rs.list[i].value)
+        let _ = cx.keep_atom(rs.list[i].atom)
+    }
+    let depth = cx.depth
+    let r = try internalize_json_property(mut cx, root, A_empty_string, reviver, src, mut rs, pr, 0)
+    cx.depth = depth
+    r?
+}
+
+fn is_valid_raw_json_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '"'
+}
+fn js_json_raw_json(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    let s = js_to_string(mut cx, v)?
+    let n = cx.str_len(s).to_u64()
+    let ok = n != 0 && is_valid_raw_json_char(cx.sv(s).at(0)) && is_valid_raw_json_char(cx.sv(s).at(n - 1))
+    if ok {
+        ok = (try js_json_parse(mut cx, s, UNDEFINED)).is_ok()
+        if !ok { let _ = cx.take_exc() }
+    }
+    if !ok { fail cx.syntax_error("invalid rawJSON string") }
+    let obj = js_new_object_proto_class(mut cx, 0, CL_RAWJSON)
+    js_init_property(mut cx, obj, A_rawJSON, s, PF_ENUMERABLE)
+    cx.objs[obj.payload()].flags &= ~OF_EXTENSIBLE
+    obj
+}
+
+struct JSONStringifyContext {
+    replacer_func: Val = UNDEFINED
+    /// The objects being written, for the check for cycles.
+    stack: Vec<u32> = []
+    has_property_list: bool = false
+    property_list: Vec<u32> = []
+    /// Indentation of one level.
+    gap: Val = UNDEFINED
+    b: StrBuf = StrBuf {}
+}
+/// The name of a property as a string: atom `key`, or index `i` when that is 0.
+fn json_key(mut cx: Rt, key: u32, i: i64) -> Val { if key != 0 { cx.atom_str(key) } else { cx.str("$i") } }
+
+/// Applies `toJSON` and the replacer. Undefined: a value that JSON does not have.
+fn js_json_check(mut cx: Rt, jsc: JSONStringifyContext, holder: Val, val1: Val, key: u32, i: i64) -> Val needs { Host } fails { Throw } {
+    let val = val1
+    // ECMA specifies this is done only for Object and BigInt.
+    if val.is_obj() || val.is_bigint() {
+        let f = js_get_property(mut cx, val, A_toJSON)?
+        if js_is_function(cx, f) {
+            let k = json_key(mut cx, key, i)
+            val = js_call(mut cx, f, val, [k])?
+        }
+    }
+    if !jsc.replacer_func.is_undef() {
+        let k = json_key(mut cx, key, i)
+        val = js_call(mut cx, jsc.replacer_func, holder, [k, val])?
+    }
+    if val.is_symbol() || (val.is_obj() && js_is_function(cx, val)) { return UNDEFINED }
+    val
+}
+
+/// A line break and `level` times the gap.
+fn json_new_line(mut cx: Rt, mut jsc: JSONStringifyContext, level: u32) needs { Host } fails { Throw } {
+    let n = cx.str_len(jsc.gap)
+    if n == 0 { return }
+    jsc.b.put16('\n')
+    for _ in 0..level { jsc.b.put_sv(cx.sv(jsc.gap), 0, n.to_u64()) }
+}
+
+fn js_json_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val1: Val, level: u32) needs { Host } fails { Throw } {
+    let val = val1
+    if val.is_obj() {
+        match cx.class_of(val) {
+            CL_STRING => val = js_to_string(mut cx, val)?
+            CL_NUMBER => val = js_to_number(mut cx, val)?
+            CL_BOOLEAN | CL_BIG_INT => val = cx.keep(js_object_data(cx, val.payload()))
+            CL_RAWJSON => {
+                let raw = js_get_property(mut cx, val, A_rawJSON)?
+                jsc.b.put_val(mut cx, raw)?
+                return
+            }
+            _ => {
+                json_enter(mut cx, level)?
+                js_json_object_to_str(mut cx, mut jsc, val, level)?
+                json_leave(mut cx, level)
+                return
+            }
+        }
+    }
+    if val.is_str() {
+        js_to_quoted_string(mut cx, mut jsc.b, val)?
+    } else if val.is_f64() {
+        let d = val.as_f64()
+        if d - d == 0.0 { jsc.b.put_val(mut cx, val)? } else { jsc.b.put("null") }
+    } else if val.is_int() {
+        jsc.b.put_int(val.as_int())
+    } else if val.is_bool() || val.is_null() {
+        jsc.b.put(if val.is_null() { "null" } else if val == TRUE { "true" } else { "false" })
+    } else if val.is_bigint() {
+        // Reject big numbers: use toJSON method to override.
+        fail cx.type_error("Do not know how to serialize a BigInt")
+    }
+}
+fn js_json_object_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val: Val, level: u32) needs { Host } fails { Throw } {
+    let p = val.payload()
+    if jsc.stack.contains(p) { fail cx.type_error("circular reference") }
+    jsc.stack.push(p)
+    let has_gap = cx.str_len(jsc.gap) != 0
+    if js_is_array(mut cx, val)? {
+        let len = js_get_length64(mut cx, val)?
+        jsc.b.put16('[')
+        let i: i64 = 0
+        let m = cx.mark()
+        while i < len {
+            if i > 0 { jsc.b.put16(',') }
+            json_new_line(mut cx, mut jsc, level + 1)?
+            let v = js_get_property_int64(mut cx, val, i)?
+            v = js_json_check(mut cx, jsc, val, v, 0, i)?
+            js_json_to_str(mut cx, mut jsc, if v.is_undef() { NULL } else { v }, level + 1)?
+            i += 1
+            cx.release(m)
+            long_room(mut cx, mut jsc.b)
+            js_poll_strbuf(mut cx, jsc.b)?
+        }
+        if len > 0 { json_new_line(mut cx, mut jsc, level)? }
+        jsc.b.put16(']')
+    } else {
+        let keys: Vec<u32> = []
+        if jsc.has_property_list {
+            keys = jsc.property_list.clone()
+        } else {
+            let exotic = (cx.objs[p].flags & OF_EXOTIC) != 0
+            for e in js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK)? {
+                if !exotic {
+                    if e.is_enumerable { keys.push(e.atom) }
+                    continue
+                }
+                // A proxy can run code here.
+                if js_get_own_property_internal(mut cx, p, e.atom)? is .Some(d) {
+                    if (d.flags & PF_ENUMERABLE) != 0 { keys.push(e.atom) }
+                }
+            }
+        }
+        jsc.b.put16('{')
+        let has_content = false
+        let m = cx.mark()
+        for key in keys {
+            let v = js_get_property(mut cx, val, key)?
+            v = js_json_check(mut cx, jsc, val, v, key, 0)?
+            if !v.is_undef() {
+                if has_content { jsc.b.put16(',') }
+                json_new_line(mut cx, mut jsc, level + 1)?
+                let k = json_key(mut cx, key, 0)
+                js_to_quoted_string(mut cx, mut jsc.b, k)?
+                jsc.b.put16(':')
+                if has_gap { jsc.b.put16(' ') }
+                js_json_to_str(mut cx, mut jsc, v, level + 1)?
+                has_content = true
+            }
+            cx.release(m)
+            long_room(mut cx, mut jsc.b)
+            js_poll_strbuf(mut cx, jsc.b)?
+        }
+        if has_content { json_new_line(mut cx, mut jsc, level)? }
+        jsc.b.put16('}')
+    }
+    let _ = jsc.stack.try_pop()
+}
+
+/// The JSON text of `obj`, or undefined.
+pub fn js_json_stringify(mut cx: Rt, obj: Val, replacer: Val, space0: Val) -> Val needs { Host } fails { Throw } {
+    let jsc = JSONStringifyContext { gap: cx.empty() }
+    if js_is_function(cx, replacer) {
+        jsc.replacer_func = replacer
+    } else if js_is_array(mut cx, replacer)? {
+        jsc.has_property_list = true
+        let seen = Set.new<u32>()
+        let n = js_get_length64(mut cx, replacer)?
+        let i: i64 = 0
+        while i < n {
+            let m = cx.mark()
+            let v = js_get_property_int64(mut cx, replacer, i)?
+            i += 1
+            let c = cx.class_of(v)
+            let atom: u32 = 0
+            if c == CL_STRING || c == CL_NUMBER || v.is_number() || v.is_str() {
+                v = js_to_string(mut cx, v)?
+                atom = cx.atom_of(v)
+            }
+            cx.release(m)
+            if atom != 0 && seen.insert(atom) { jsc.property_list.push(cx.keep_atom(atom)) }
+            js_poll_native(mut cx, 0)?
+        }
+    }
+    let space = space0
+    let c = cx.class_of(space)
+    if c == CL_NUMBER { space = js_to_number(mut cx, space)? } else if c == CL_STRING { space = js_to_string(mut cx, space)? }
+    if space.is_number() {
+        let n = js_to_int32_clamp(mut cx, space, 0, 10, 0)?
+        jsc.gap = cx.str("          "[0..n.to_u64()])
+    } else if space.is_str() {
+        let n = cx.str_len(space)
+        jsc.gap = js_sub_string(mut cx, space, 0, if n < 10 { n } else { 10 })
+    }
+    let wrapper = js_new_object(mut cx)
+    js_init_property(mut cx, wrapper, A_empty_string, obj, PF_C_W_E)
+    let val = js_json_check(mut cx, jsc, wrapper, obj, A_empty_string, 0)?
+    if val.is_undef() { return UNDEFINED }
+    let depth = cx.depth
+    let r = try js_json_to_str(mut cx, mut jsc, val, 0)
+    cx.depth = depth
+    r?
+    js_poll_strbuf(mut cx, jsc.b)?
+    std.mem.replace(mut jsc.b, StrBuf {}).end(mut cx)
+}
+
+const M_JSON: u32 = MOD_JSON << 16
+const JSON_FUNCS: [Def; 5] = [
+    Def { name: "isRawJSON", len: 1, id: M_JSON | 0 },
+    Def { name: "parse", len: 2, id: M_JSON | 1 },
+    Def { name: "rawJSON", len: 1, id: M_JSON | 2 },
+    Def { name: "stringify", len: 3, id: M_JSON | 3 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "JSON" },
+]
+
+pub fn b_json_init(mut cx: Rt) {
+    let p = cx.class_proto(CL_OBJECT)
+    let o = js_new_object_proto_list(mut cx, p, JSON_FUNCS)
+    let a = cx.atom("JSON")
+    js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, o, PF_WRITABLE | PF_CONFIGURABLE)
+}
+pub fn b_json_call(mut cx: Rt, i: u32, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = cx.arg(args, 0)
+    match i {
+        0 => mk_bool(cx.class_of(a) == CL_RAWJSON),
+        1 => js_json_parse(mut cx, a, cx.arg(args, 1))?,
+        2 => js_json_raw_json(mut cx, a)?,
+        3 => js_json_stringify(mut cx, a, cx.arg(args, 1), cx.arg(args, 2))?,
+        _ => UNDEFINED,
+    }
+}

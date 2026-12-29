@@ -1,0 +1,78 @@
+namespace quickjs
+
+/// Property names, attributes, and function lengths and names of the C engine.
+priv const PROPS: str = r#"Number length:c name:c parseInt:wc2parseInt parseFloat:wc1parseFloat isNaN:wc1isNaN isFinite:wc1isFinite isInteger:wc1isInteger isSafeInteger:wc1isSafeInteger MAX_VALUE: MIN_VALUE: NaN: NEGATIVE_INFINITY: POSITIVE_INFINITY: EPSILON: MAX_SAFE_INTEGER: MIN_SAFE_INTEGER: prototype:
+Number.prototype toExponential:wc1toExponential toFixed:wc1toFixed toPrecision:wc1toPrecision toString:wc1toString toLocaleString:wc0toLocaleString valueOf:wc0valueOf constructor:wc1Number
+Boolean length:c name:c prototype:
+Boolean.prototype toString:wc0toString valueOf:wc0valueOf constructor:wc1Boolean
+String length:c name:c fromCharCode:wc1fromCharCode fromCodePoint:wc1fromCodePoint raw:wc1raw prototype:
+String.prototype length:c at:wc1at charCodeAt:wc1charCodeAt charAt:wc1charAt concat:wc1concat codePointAt:wc1codePointAt isWellFormed:wc0isWellFormed toWellFormed:wc0toWellFormed indexOf:wc1indexOf lastIndexOf:wc1lastIndexOf includes:wc1includes endsWith:wc1endsWith startsWith:wc1startsWith match:wc1match matchAll:wc1matchAll search:wc1search split:wc2split substring:wc2substring substr:wc2substr slice:wc2slice repeat:wc1repeat replace:wc2replace replaceAll:wc2replaceAll padEnd:wc1padEnd padStart:wc1padStart trim:wc0trim trimEnd:wc0trimEnd trimRight:wc0trimEnd trimStart:wc0trimStart trimLeft:wc0trimStart toString:wc0toString valueOf:wc0valueOf toLowerCase:wc0toLowerCase toUpperCase:wc0toUpperCase toLocaleLowerCase:wc0toLocaleLowerCase toLocaleUpperCase:wc0toLocaleUpperCase anchor:wc1anchor big:wc0big blink:wc0blink bold:wc0bold fixed:wc0fixed fontcolor:wc1fontcolor fontsize:wc1fontsize italics:wc0italics link:wc1link small:wc0small strike:wc0strike sub:wc0sub sup:wc0sup constructor:wc1String normalize:wc0normalize localeCompare:wc1localeCompare Symbol(Symbol.iterator):wc0[Symbol.iterator]
+Math min:wc2min max:wc2max abs:wc1abs floor:wc1floor ceil:wc1ceil round:wc1round sqrt:wc1sqrt acos:wc1acos asin:wc1asin atan:wc1atan atan2:wc2atan2 cos:wc1cos exp:wc1exp log:wc1log pow:wc2pow sin:wc1sin tan:wc1tan trunc:wc1trunc sign:wc1sign cosh:wc1cosh sinh:wc1sinh tanh:wc1tanh acosh:wc1acosh asinh:wc1asinh atanh:wc1atanh expm1:wc1expm1 log1p:wc1log1p log2:wc1log2 log10:wc1log10 cbrt:wc1cbrt hypot:wc2hypot random:wc0random f16round:wc1f16round fround:wc1fround imul:wc2imul clz32:wc1clz32 sumPrecise:wc1sumPrecise E: LN10: LN2: LOG2E: LOG10E: PI: SQRT1_2: SQRT2: Symbol(Symbol.toStringTag):c
+BigInt length:c name:c asUintN:wc2asUintN asIntN:wc2asIntN prototype:
+BigInt.prototype toString:wc0toString toLocaleString:wc0toLocaleString valueOf:wc0valueOf constructor:wc1BigInt Symbol(Symbol.toStringTag):c
+global parseInt:wc2parseInt
+global parseFloat:wc1parseFloat
+global isNaN:wc1isNaN
+global isFinite:wc1isFinite
+global decodeURI:wc1decodeURI
+global decodeURIComponent:wc1decodeURIComponent
+global encodeURI:wc1encodeURI
+global encodeURIComponent:wc1encodeURIComponent
+global escape:wc1escape
+global unescape:wc1unescape
+global Infinity:
+global NaN:
+global undefined:
+global eval:wc1eval
+global Math:wc
+alias truetruetrue"#
+
+fn prop_text(mut cx: Rt, o: Val, atom: u32) -> str needs { Host } fails { Throw } {
+    let v = js_get_property(mut cx, o, atom)?
+    let i = find_own_property(cx, o.payload(), atom)
+    let f = prop_flags(cx, o.payload(), i)
+    let out = if cx.atom_is_symbol(atom) { "Symbol(${cx.atom_text(atom)})" } else { cx.atom_text(atom) }
+    out.push(":")
+    if (f & PF_WRITABLE) != 0 { out.push("w") }
+    if (f & PF_ENUMERABLE) != 0 { out.push("e") }
+    if (f & PF_CONFIGURABLE) != 0 { out.push("c") }
+    if js_is_function(cx, v) {
+        let n = js_to_string(mut cx, js_get_property(mut cx, v, A_length)?)?
+        out.push(cx.text(n))
+        let s = js_to_string(mut cx, js_get_property(mut cx, v, A_name)?)?
+        out.push(cx.text(s))
+    }
+    out
+}
+test "built-in properties match the C engine" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let g = cx.realms[cx.realm].global_obj
+        for line in PROPS.lines() {
+            let w = line.split(" ")
+            let first = w[0].clone()
+            if first == "alias" { continue }
+            if first == "global" {
+                let a = cx.atom(w[1].split(":")[0])
+                assert prop_text(mut cx, g, a)? == w[1]
+                continue
+            }
+            let o = g
+            for name in first.split(".") {
+                let a = cx.atom(name)
+                o = js_get_property(mut cx, o, a)?
+            }
+            let atoms: Vec<u32> = []
+            let s = cx.objs[o.payload()].shape
+            for i in 0..cx.shapes[s].props.len() { if cx.shapes[s].props[i].atom != 0 { atoms.push(cx.shapes[s].props[i].atom) } }
+            let got = first.clone()
+            // Symbols come last.
+            for symbols in [false, true] {
+                for a in atoms {
+                    if cx.atom_is_symbol(a) == symbols { got.push(" ${prop_text(mut cx, o, a)?}") }
+                }
+            }
+            assert got == line
+        }
+    }
+}

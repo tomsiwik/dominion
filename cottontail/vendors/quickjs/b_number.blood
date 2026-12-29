@@ -1,0 +1,158 @@
+namespace quickjs
+
+const NUMBER_ID: u32 = MOD_NUMBER << 16
+
+fn js_number_constructor(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = mk_int(0)
+    if args.n > 0 {
+        v = js_to_numeric(mut cx, cx.arg(args, 0))?
+        if v.is_bigint() { v = mk_num(js_bigint_to_float64(cx, v)) }
+    }
+    if this.is_undef() { return v }
+    let obj = js_create_from_constructor(mut cx, this, CL_NUMBER)?
+    js_set_object_data(mut cx, obj, v)?
+    obj
+}
+
+fn js_number_is_nan(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    mk_bool(v.is_number() && v.num() != v.num())
+}
+fn js_number_is_finite(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    mk_bool(v.is_number() && std.f64.is_finite(v.num()))
+}
+fn js_number_is_safe_integer(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    mk_bool(v.is_number() && is_safe_integer(v.num()))
+}
+
+priv const JS_NUMBER_FUNCS: [Def; 14] = [
+    Def { name: "parseInt", kind: DEF_ALIAS, s: "parseInt", base: ALIAS_GLOBAL },
+    Def { name: "parseFloat", kind: DEF_ALIAS, s: "parseFloat", base: ALIAS_GLOBAL },
+    Def { name: "isNaN", id: NUMBER_ID + 2, len: 1 },
+    Def { name: "isFinite", id: NUMBER_ID + 3, len: 1 },
+    Def { name: "isInteger", id: NUMBER_ID + 4, len: 1 },
+    Def { name: "isSafeInteger", id: NUMBER_ID + 5, len: 1 },
+    Def { name: "MAX_VALUE", kind: DEF_NUM, flags: 0, num: 1.7976931348623157e308 },
+    Def { name: "MIN_VALUE", kind: DEF_NUM, flags: 0, num: 5e-324 },
+    Def { name: "NaN", kind: DEF_NUM, flags: 0, num: std.f64.NAN },
+    Def { name: "NEGATIVE_INFINITY", kind: DEF_NUM, flags: 0, num: -std.f64.INFINITY },
+    Def { name: "POSITIVE_INFINITY", kind: DEF_NUM, flags: 0, num: std.f64.INFINITY },
+    Def { name: "EPSILON", kind: DEF_NUM, flags: 0, num: 2.220446049250313e-16 },
+    Def { name: "MAX_SAFE_INTEGER", kind: DEF_NUM, flags: 0, num: 9007199254740991.0 },
+    Def { name: "MIN_SAFE_INTEGER", kind: DEF_NUM, flags: 0, num: -9007199254740991.0 },
+]
+
+/// The primitive a wrapper object of `class` holds, or `v` itself.
+fn this_data(cx: Rt, v: Val, class: u16) -> Val {
+    if cx.class_of(v) == class && cx.objs[v.payload()].vals.len() > 0 { cx.objs[v.payload()].vals[0] } else { v }
+}
+pub fn js_this_number_value(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let v = this_data(cx, this, CL_NUMBER)
+    if !v.is_number() { fail cx.type_error("not a number") }
+    v
+}
+fn js_get_radix(mut cx: Rt, v: Val) -> i32 needs { Host } fails { Throw } {
+    let radix = js_to_int32_sat(mut cx, v)?
+    if radix < 2 || radix > 36 { fail cx.range_error("radix must be between 2 and 36") }
+    radix
+}
+/// The magic number is 1 for toLocaleString.
+fn js_number_to_string(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_this_number_value(mut cx, this)?
+    let base: i32 = 10
+    if args.magic == 0 && !cx.arg(args, 0).is_undef() { base = js_get_radix(mut cx, cx.arg(args, 0))? }
+    if v.is_int() {
+        let i = v.as_int().to_i64()
+        let b = std.bytes.Bytes.new()
+        if i < 0 { b.push_byte('-') }
+        u64toa_radix(mut b, (if i < 0 { -i } else { i }).to_u64(), base.to_u32())
+        return cx.str8(std.bytes.Bytes.into_vec(move b))
+    }
+    js_dtoa2(mut cx, v.num(), base, 0, if base != 10 { JS_DTOA_FORMAT_FREE | JS_DTOA_EXP_DISABLED } else { JS_DTOA_FORMAT_FREE })
+}
+fn js_number_to_fixed(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let d = js_this_number_value(mut cx, this)?.num()
+    let f = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    if f < 0 || f > 100 { fail cx.range_error("invalid number of digits") }
+    js_dtoa2(mut cx, d, 10, f, if d.abs() >= 1e21 { JS_DTOA_FORMAT_FREE } else { JS_DTOA_FORMAT_FRAC })
+}
+fn js_number_to_exponential(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_this_number_value(mut cx, this)?
+    let d = v.num()
+    let f = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    if !std.f64.is_finite(d) { return js_to_string(mut cx, v)? }
+    if cx.arg(args, 0).is_undef() { return js_dtoa2(mut cx, d, 10, 0, JS_DTOA_FORMAT_FREE | JS_DTOA_EXP_ENABLED) }
+    if f < 0 || f > 100 { fail cx.range_error("invalid number of digits") }
+    js_dtoa2(mut cx, d, 10, f + 1, JS_DTOA_FORMAT_FIXED | JS_DTOA_EXP_ENABLED)
+}
+fn js_number_to_precision(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_this_number_value(mut cx, this)?
+    if cx.arg(args, 0).is_undef() { return js_to_string(mut cx, v)? }
+    let p = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    if !std.f64.is_finite(v.num()) { return js_to_string(mut cx, v)? }
+    if p < 1 || p > 100 { fail cx.range_error("invalid number of digits") }
+    js_dtoa2(mut cx, v.num(), 10, p, JS_DTOA_FORMAT_FIXED)
+}
+
+priv const JS_NUMBER_PROTO_FUNCS: [Def; 6] = [
+    Def { name: "toExponential", id: NUMBER_ID + 6, len: 1 },
+    Def { name: "toFixed", id: NUMBER_ID + 7, len: 1 },
+    Def { name: "toPrecision", id: NUMBER_ID + 8, len: 1 },
+    Def { name: "toString", id: NUMBER_ID + 9, len: 1 },
+    Def { name: "toLocaleString", id: NUMBER_ID + 10, magic: 1 },
+    Def { name: "valueOf", id: NUMBER_ID + 11 },
+]
+
+fn js_boolean_constructor(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = mk_bool(js_to_bool(cx, cx.arg(args, 0)))
+    if this.is_undef() { return v }
+    let obj = js_create_from_constructor(mut cx, this, CL_BOOLEAN)?
+    js_set_object_data(mut cx, obj, v)?
+    obj
+}
+fn js_this_boolean_value(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let v = this_data(cx, this, CL_BOOLEAN)
+    if !v.is_bool() { fail cx.type_error("not a boolean") }
+    v
+}
+fn js_boolean_to_string(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_this_boolean_value(mut cx, this)?
+    cx.atom_str(if v == TRUE { A_true } else { A_false })
+}
+
+priv const JS_BOOLEAN_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "toString", id: NUMBER_ID + 12 },
+    Def { name: "valueOf", id: NUMBER_ID + 13 },
+]
+
+/// Functions of Number and Boolean.
+pub fn b_number_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_number_constructor(mut cx, this, args)?,
+        1 => js_boolean_constructor(mut cx, this, args)?,
+        2 => js_number_is_nan(mut cx, this, args)?,
+        3 => js_number_is_finite(mut cx, this, args)?,
+        4 => mk_bool(js_number_is_integer(cx.arg(args, 0))),
+        5 => js_number_is_safe_integer(mut cx, this, args)?,
+        6 => js_number_to_exponential(mut cx, this, args)?,
+        7 => js_number_to_fixed(mut cx, this, args)?,
+        8 => js_number_to_precision(mut cx, this, args)?,
+        9 | 10 => js_number_to_string(mut cx, this, args)?,
+        11 => js_this_number_value(mut cx, this)?,
+        12 => js_boolean_to_string(mut cx, this, args)?,
+        13 => js_this_boolean_value(mut cx, this)?,
+        _ => { fail cx.internal_error("unknown native function") },
+    }
+}
+
+/// Number and Boolean.
+pub fn b_number_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_NUMBER, "Number", NUMBER_ID, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED,
+        JS_NUMBER_FUNCS, JS_NUMBER_PROTO_FUNCS, NEW_CTOR_PROTO_CLASS)
+    cx.objs[cx.class_proto(CL_NUMBER).payload()].vals = [mk_int(0)]
+    let _ = js_new_cconstructor(mut cx, CL_BOOLEAN, "Boolean", NUMBER_ID + 1, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED,
+        [], JS_BOOLEAN_PROTO_FUNCS, NEW_CTOR_PROTO_CLASS)
+    cx.objs[cx.class_proto(CL_BOOLEAN).payload()].vals = [FALSE]
+}

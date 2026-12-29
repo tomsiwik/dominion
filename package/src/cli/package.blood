@@ -1,0 +1,11 @@
+/// The `dominion` command and the installer program.
+Package {
+    name: "cli"
+    deps: [Dep { name: "extractor" }]
+    // The tests ask the reader of the installer's record itself.
+    test_deps: [Dep { name: "platform_mac", allow_ffi: true }]
+    test_caps: [.Fs, .Env, .Process, .Clock, .Random, .Stdio]
+    caps: [.Fs, .Env, .Process, .Clock, .Random, .Stdio]
+    // Waiting for another process to end is macOS's own call.
+    ffi: Ffi { symbols: ["kqueue", "kevent64"] }
+}

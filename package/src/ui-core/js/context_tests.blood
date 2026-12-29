@@ -1,0 +1,200 @@
+/// The real JavaScriptCore, with threads. No windows and no network.
+namespace ui_js
+
+@c_fn("dm_js_test_layout") pub fn dm_js_test_layout(ctx: u64, ops: u32, json: u64, n: u64, out: u64, cap: u64) -> u64 {
+    provide { std.Unsafe } {
+        if ops == 1 { return 0 }
+        let b = std.bytes.Bytes.new()
+        for i in 0..n { b.push_byte(std.ffi.Ptr<u8>.from_raw(json + i).read()) }
+        let said = b.into_str_lossy()
+        let answer = std.bytes.of_str("$ctx $said ${std.text.repeat("x", 9000)}")
+        if out != 0 && answer.len() <= cap { for i in 0..answer.len() { std.ffi.MutPtr<u8>.from_raw(out + i).write(answer[i]) } }
+        answer.len()
+    }
+}
+extern service TestJs { @c_symbol("dm_js_test_layout") fn layout() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64> }
+
+/// Runs `code` as a file of the app in `dir`.
+fn run_code(dir: str, ctx: u64, name: str, code: str) -> Eval needs { Js, std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/$name", code)?
+    eval(ctx, "$dir/$name")
+}
+fn info_of(dir: str) -> str { "{\"appPath\":\"$dir\",\"name\":\"t\"}" }
+/// What the contexts sent, for up to `ms`, or until one says `done`.
+fn heard(ms: f64) -> Vec<str> needs { Js, std.Unsafe } {
+    let out: Vec<str> = []
+    let end = now() + ms
+    while now() < end {
+        if next() is .Some(m) {
+            out.push("${m.ctx}${if m.ops { " ops" } else { "" }} ${m.text}")
+            if m.text == "done" { break }
+        } else { let _ = Sys.nap(500) }
+    }
+    out
+}
+fn said(want: Vec<str>) -> bool needs { Js, std.Unsafe } {
+    let got = heard(3000.0)
+    if got == want { return true }
+    dbg(got)
+    false
+}
+
+test "contexts, their queue and what they are told" {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime, TestJs } {
+        let dir = std.r#test.TempDir.with_prefix("dm-js")?
+        let went = try try_contexts(dir.path())
+        dir.close()?
+        went?
+    } } } }
+}
+fn try_contexts(d: str) needs { Js, TestJs, objc.BlockSys, objc.BlockRuntime, std.Unsafe, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    assert open(0, info_of(d))
+    assert !open(0, "{}")
+    assert !open(9, "{")
+    assert open(1, info_of(d))
+    assert !open(preload(2), info_of(d)) // no page
+    assert open(preload(1), info_of(d))
+    let show = "const D = __dominion; D.send(JSON.stringify([D.ctx, D.world ?? 'page', D.info.name, Object.keys(D).sort().join()]));"
+    assert run_code(d, 0, "a.js", show)? == .Ran
+    assert run_code(d, 1, "a.js", show)? == .Ran
+    assert run_code(d, preload(1), "a.js", "$show D.send('done')")? == .Ran
+    assert said([
+        "0 [0,\"page\",\"t\",\"asset,ctx,fetch,info,now,onmessage,random,send,socket,worker\"]"
+        "1 [1,\"page\",\"t\",\"asset,cross,ctx,fetch,info,now,oncross,onmessage,random,send,socket,sync,worker\"]"
+        "${preload(1)} [1,\"preload\",\"t\",\"asset,cross,ctx,fetch,info,now,oncross,onmessage,random,send,socket,world\"]"
+        "${preload(1)} done"
+    ])
+    assert eval(1, "$d/none.js") == .Unreadable
+    assert run_code(d, 1, "b.js", "throw new Error('expected in this test')")? == .Threw
+
+    // Messages
+    assert !listens(1) && !send(1, "x")
+    assert run_code(d, 1, "c.js", "__dominion.onmessage = j => { __dominion.send('got ' + j); return j === 'yes' }")? == .Ran
+    assert listens(1) && send(1, "héé") && send_input(1, "yes") && !send_input(1, "no")
+    assert run_code(d, 1, "e.js", "__dominion.send(JSON.stringify({ k: 'ops', o: [['r', 'ü']] })); __dominion.send('ü'.repeat(3)); __dominion.send('done')")? == .Ran
+    assert said(["1 got héé", "1 got yes", "1 got no", "1 ops [[\"r\",\"ü\"]]", "1 üüü", "1 done"])
+
+    // Layout at once
+    assert run_code(d, 1, "f.js", "try { __dominion.sync('a') } catch (e) { __dominion.send(e.message) }")? == .Ran
+    set_sync(TestJs.layout().raw())
+    assert run_code(d, 1, "g.js", "const p = __dominion; p.send('keep'); p.send('{\"k\":\"ops\",\"o\":[]}'); const v = p.sync('a'); p.send(v.slice(0, 4) + v.length); p.send('done')")? == .Ran
+    assert said(["1 There is no layout to ask", "1 keep", "1 1 a 9004", "1 done"])
+
+    // Files of the app
+    std.sys.write_text("$d/file.txt", "héllo")?
+    assert run_code(d, 1, "h.js", "const f = p => { const b = __dominion.asset(p); return b && new Uint8Array(b).length }; __dominion.send(JSON.stringify([f('file.txt'), f('../x'), f('/etc/hosts'), f('../../../../../../etc/hosts'), f('none'), f(''), f('.'), f('file.txt\\0x'), f(1)])); __dominion.send('done')")? == .Ran
+    assert said(["1 [6,null,null,null,null,null,null,null,null]", "1 done"])
+    std.os.symlink("/etc/hosts", "$d/link") catch { _ => assert false }
+    assert run_code(d, 1, "i.js", "__dominion.send(String(__dominion.asset('link'))); __dominion.send(String(/^[0-9a-f]{32}$/.test(__dominion.random(16)))); try { __dominion.random(65537) } catch (e) { __dominion.send(e.message) } __dominion.send('done')")? == .Ran
+    assert said(["1 null", "1 true", "1 random takes 0 to 65536 bytes", "1 done"])
+
+    // Between a page and its preload script
+    assert run_code(d, preload(1), "j.js", "__dominion.oncross = s => s === 'throw' ? (() => { throw new Error('secret') })() : s === 'object' ? {} : s + '!'")? == .Ran
+    assert run_code(d, 1, "k.js", "const c = __dominion.cross; __dominion.send(JSON.stringify([c('hé'), c('throw'), c('object')])); try { c({}) } catch (e) { __dominion.send(e.message) } __dominion.send('done')")? == .Ran
+    assert said(["1 [\"hé!\",null,null]", "1 cross takes a string", "1 done"])
+
+    // Closing keeps what was sent; dropping forgets it.
+    assert run_code(d, 1, "l.js", "__dominion.send('late')")? == .Ran
+    assert run_code(d, 0, "m.js", "__dominion.send('done')")? == .Ran
+    close(preload(1))
+    close(1)
+    assert context(1) == 0 && context(0) != 0
+    assert said(["1 late", "0 done"])
+    assert run_code(d, 0, "l.js", "__dominion.send('late')")? == .Ran
+    drop_queued(0)
+    assert next().is_none()
+    close(0)
+}
+
+test "only main and its workers keep the environment they are opened with" {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("dm-js")?
+        let went = try try_environment(dir.path())
+        dir.close()?
+        went?
+    } } } }
+}
+fn try_environment(d: str) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let r = root()
+    r.shared({ h => { h.app = ""; h.runtime = "" } })
+    // Pages are given one here too, to see that it is taken away.
+    let info = "{\"appPath\":\"$d\",\"env\":{\"MADE_UP\":\"value\"}}"
+    assert open(0, info) && open(1, info) && open(preload(1), info)
+    assert run_code(d, 0, "runtime.js", "globalThis.ready = 1")? == .Ran
+    let show = "__dominion.send(JSON.stringify(__dominion.info.env));"
+    std.sys.write_text("$d/w.js", show)?
+    assert run_code(d, 0, "a.js", show)? == .Ran
+    assert run_code(d, 1, "a.js", show)? == .Ran
+    assert run_code(d, preload(1), "a.js", "$show __dominion.send('done')")? == .Ran
+    assert said(["0 {\"MADE_UP\":\"value\"}", "1 {}", "${preload(1)} {}", "${preload(1)} done"])
+    let start = "globalThis.w = __dominion.worker('w.js', t => { __dominion.send('worker ' + t); __dominion.send('done') }, t => { __dominion.send(t); __dominion.send('done') })"
+    assert run_code(d, 0, "b.js", start)? == .Ran
+    assert said(["0 worker {\"MADE_UP\":\"value\"}", "0 done"])
+    assert run_code(d, 1, "b.js", start)? == .Ran
+    assert said(["1 worker {}", "1 done"])
+    close(preload(1))
+    close(1)
+    close(0)
+    for _ in 0..400 { if busy(r) > 0 { let _ = next(); let _ = Sys.nap(5000) } }
+}
+
+/// Workers that still run or have mail. The objects of a closed window go when the collector takes them, so only threads and mail must let go.
+fn busy(r: Root) -> u64 needs { Sys } {
+    r.shared({ h => { let n: u64 = 0; h.workers.for_each() { _, w => { if !w.closed || w.refs > 1 { n += 1 } } }; n } })
+}
+
+test "workers" {
+    provide { std.sys.Host } { provide { std.os.Libc } { provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("dm-js")?
+        let went = try try_workers(dir.path())
+        dir.close()?
+        went?
+    } } } }
+}
+fn try_workers(d: str) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let r = root()
+    // The app's directory is remembered from the first context of the process.
+    r.shared({ h => { h.app = ""; h.runtime = "" } })
+    assert open(0, info_of(d)) && open(1, info_of(d))
+    assert run_code(d, 0, "runtime.js", "globalThis.ready = 1")? == .Ran
+    std.sys.write_text("$d/w.js", "const D = __dominion, t = (id, ms) => D.send(JSON.stringify({ k: 'timer', id, ms })); D.send(JSON.stringify([ready, D.info.name, D.ctx === undefined, typeof D.fetch, typeof D.worker])); D.onmessage = j => { if (j === 'throw') throw new Error('bad'); if (j === 'time') { t(1, 30); t(2, 10); t(3, 20); D.send(JSON.stringify({ k: 'untimer', id: 3 })) } else D.send('echo ' + j) }")?
+    assert run_code(d, 1, "p.js", "const D = __dominion, w = D.worker('w.js', t => D.send(t), t => D.send('E ' + t.split('\\n')[0])); w.post('ü'); w.post('throw'); w.post('time');")? == .Ran
+    let got = heard(400.0)
+    assert got == ["1 [1,\"t\",true,\"function\",\"undefined\"]", "1 echo ü", "1 E Error: bad", "1 echo {\"k\":\"timer\",\"id\":2}", "1 echo {\"k\":\"timer\",\"id\":1}"]
+    // Failures, and the end
+    assert run_code(d, 1, "r.js", "__dominion.worker('none.js', () => {}, t => { __dominion.send(t); __dominion.send('done') }); try { __dominion.worker('x') } catch (e) { __dominion.send(e.message) }")? == .Ran
+    assert said(["1 worker takes a path and two functions", "1 Cannot read none.js", "1 done"])
+    assert run_code(d, 1, "s.js", "const v = __dominion.worker('w.js', t => __dominion.send('v ' + t), () => {}); v.terminate(); v.post('a'); v.terminate()")? == .Ran
+    assert heard(100.0).is_empty()
+    // Many at once, whose window closes while they talk
+    std.sys.write_text("$d/busy.js", "__dominion.onmessage = j => { for (let i = 0; i < 50; i++) __dominion.send(j + i) }")?
+    for _ in 0..5 {
+        assert open(2, info_of(d))
+        assert run_code(d, 2, "t.js", "for (let i = 0; i < 8; i++) { const w = __dominion.worker('busy.js', t => __dominion.send(t), () => {}); for (let k = 0; k < 20; k++) w.post('x') }")? == .Ran
+        for _ in 0..500 { let _ = next() }
+        close(2)
+        drop_queued(2)
+    }
+    close(1)
+    close(0)
+    for _ in 0..400 { if busy(r) > 0 { let _ = next(); let _ = Sys.nap(5000) } }
+    assert busy(r) == 0
+}
+
+priv fn stage(s: Stage) -> str { match s { .Asking => "asking", .Preflight => "preflight", .Open => "open", .Closing(code, open) => "closing $code $open", .Done => "done" } }
+/// Where each stage goes: asking, preflight, open, closing before and after it was open, done.
+priv fn stages(e: Staged) -> str {
+    let out = ""
+    for s in [Stage.Asking, Stage.Preflight, Stage.Open, Stage.Closing(3000, false), Stage.Closing(3000, true), Stage.Done] { out = "$out${stage(s.after(e))}, " }
+    out
+}
+
+test "a request goes from one named stage to the next, and nowhere else" {
+    assert stages(.Preflight) == "preflight, preflight, open, closing 3000 false, closing 3000 true, done, "
+    assert stages(.Send) == "asking, asking, open, closing 3000 false, closing 3000 true, done, "
+    // A socket that JavaScript closed during the handshake still opens, and keeps the code.
+    assert stages(.Opened) == "open, preflight, open, closing 3000 true, closing 3000 true, done, "
+    // The first close counts, and a preflight has no socket to close.
+    assert stages(.Close(1000)) == "closing 1000 false, preflight, closing 1000 true, closing 3000 false, closing 3000 true, done, "
+    assert stages(.Last) == "done, done, done, done, done, done, "
+}

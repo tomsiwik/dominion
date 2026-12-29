@@ -1,0 +1,206 @@
+/// The .app folder: what goes where, Info.plist, and the code signature.
+///
+///     Contents/MacOS/launcher
+///     Contents/MacOS/dominion-helper        prepares updates and swaps them in, and watches over sidecars
+///     Contents/Info.plist
+///     Contents/Resources/version.json       what the app is, for the updater
+///     Contents/Resources/build.json         runtime settings, for BuildConfig
+///     Contents/Resources/app/main/index.js  the main process
+///     Contents/Resources/app/views/NAME/    the pages
+///     Contents/Resources/sidecars/          helper programs, and what the app may do with them
+namespace cli
+
+fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+fn plist_value(v: std.json.Value) -> str {
+    if v.as_bool() is .Some(b) { return if b { "<true/>" } else { "<false/>" } }
+    if v.as_str() is .Some(s) { return "<string>${xml(s)}</string>" }
+    if v.as_i64() is .Some(n) { return "<integer>$n</integer>" }
+    if v.as_f64() is .Some(n) { return "<real>$n</real>" }
+    if v is .Object { keys, values } {
+        let body = ""
+        for i in 0u64..keys.len() { body = "$body<key>${xml(keys[i])}</key>${plist_value(values[i])}" }
+        return "<dict>$body</dict>"
+    }
+    let list: Vec<str> = []
+    while v.at_view(list.len()) is .Some(x) { list.push(plist_value(x)) }
+    "<array>${std.text.join(list, "")}</array>"
+}
+
+fn plist(entries: Vec<(str, str)>) -> str {
+    let body = std.text.join(entries.map { e => "\t<key>${xml(e.0)}</key>\n\t${e.1}\n" }, "")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n$body</dict>\n</plist>\n"
+}
+
+fn text_entry(key: str, value: str) -> (str, str) { (key.clone(), "<string>${xml(value)}</string>") }
+
+fn strings(list: Vec<str>) -> str { "<array>${std.text.join(list.map { s => "<string>${xml(s)}</string>" }, "")}</array>" }
+
+/// Every channel but stable has its own name and identifier, so the builds can be installed side by side.
+pub fn app_name(c: Config, channel: str) -> str { if channel == "stable" { c.app.name.clone() } else { "${c.app.name}-$channel" } }
+
+pub fn info_plist(c: Config, channel: str) -> str {
+    let id = c.app.identifier
+    // Info.plist only takes up to three numbers. The full version is in version.json.
+    let short = c.app.version.split("+")[0].split("-")[0].clone()
+    let out: Vec<(str, str)> = [
+        text_entry("CFBundleExecutable", "launcher"), text_entry("CFBundleIdentifier", id), text_entry("CFBundleName", app_name(c, channel))
+        text_entry("CFBundleDisplayName", app_name(c, channel)), text_entry("CFBundlePackageType", "APPL"), text_entry("CFBundleInfoDictionaryVersion", "6.0")
+        text_entry("CFBundleShortVersionString", short), text_entry("CFBundleVersion", short), text_entry("LSMinimumSystemVersion", c.build.mac.minimum)
+        ("NSHighResolutionCapable", "<true/>")
+    ]
+    if c.app.description != "" { out.push(text_entry("CFBundleGetInfoString", c.app.description)) }
+    if c.build.mac.icon != "" { out.push(text_entry("CFBundleIconFile", "AppIcon")) }
+    if c.app.url_schemes.len() > 0 {
+        out.push(("CFBundleURLTypes", "<array><dict><key>CFBundleURLName</key><string>$id</string><key>CFBundleURLSchemes</key>${strings(c.app.url_schemes)}</dict></array>"))
+    }
+    if c.app.files.len() > 0 {
+        let types = c.app.files.map { f =>
+            let kind = if f.uti == "" { "<key>CFBundleTypeExtensions</key>${strings(f.ext)}" } else { "<key>LSItemContentTypes</key>${strings([f.uti.clone()])}" }
+            let icon = if f.icon == "" { "" } else { "<key>CFBundleTypeIconFile</key><string>${xml(base(f.icon))}</string>" }
+            "<dict><key>CFBundleTypeName</key><string>${xml(f.name)}</string><key>CFBundleTypeRole</key><string>${f.role}</string><key>LSHandlerRank</key><string>${if f.role == "None" { "None" } else { "Alternate" }}</string>$kind$icon</dict>"
+        }
+        out.push(("CFBundleDocumentTypes", "<array>${std.text.join(types, "")}</array>"))
+    }
+    for (key, value) in c.build.mac.info.entries() {
+        if !out.any({ e => e.0 == key }) { out.push((key.clone(), plist_value(value))) }
+    }
+    plist(out)
+}
+
+/// The rights the app is signed with. Only JavaScriptCore writes machine code while it runs.
+pub fn entitlements(c: Config) -> str {
+    let out: Vec<(str, str)> = []
+    if c.build.engine == "javascriptcore" { out.push(("com.apple.security.cs.allow-jit", "<true/>")) }
+    for (key, value) in c.build.mac.entitlements.entries() { if key != "com.apple.security.cs.allow-jit" { out.push((key.clone(), plist_value(value))) } }
+    plist(out)
+}
+
+/// `hash` is empty while the build's own hash is computed.
+pub fn version_json(c: Config, channel: str, hash: str) -> str {
+    let insights = match c.insights { .Some(i) => ",\"insights\":${std.json.encode(i)}", .None => "" }
+    let authority = if channel == "dev" || c.release.base_url == "" { "none" } else { "direct" }
+    "{\"identifier\":${std.json.encode(c.app.identifier)},\"channel\":\"$channel\",\"version\":${std.json.encode(c.app.version)},\"hash\":\"$hash\",\"name\":${std.json.encode(app_name(c, channel))},\"baseUrl\":${std.json.encode(c.release.base_url)},\"updateAuthority\":\"$authority\",\"updatePublicKey\":\"${c.release.public_key}\",\"executable\":\"launcher\"$insights}"
+}
+
+fn sidecars_json(c: Config, programs: Map<str, str>) -> str {
+    let list: Vec<str> = []
+    for (name, s) in c.build.sidecars.entries() {
+        list.push("\"$name\":{\"runtime\":\"binary\",\"executable\":${std.json.encode(programs.lookup(name) ?? "")},\"launch\":{\"allowArgs\":${s.allow_args},\"env\":${std.json.encode(s.env)}}}")
+    }
+    "{\"schemaVersion\":1,\"target\":\"macos-arm64\",\"sidecars\":{${std.text.join(list, ",")}}}"
+}
+
+/// Builds main and views into build/CHANNEL/app.
+pub fn build_app(p: Place, c: Config) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    make_folder(p.output())?
+    let job = "{\"project\":${std.json.encode(p.project)},\"out\":${std.json.encode("${p.output()}/app")},\"sdk\":${std.json.encode(p.sdk)},\"main\":${std.json.encode(c.build.main)},\"views\":${std.json.encode(c.build.views)},\"mode\":\"${p.channel}\"}"
+    let _ = run_tool("node", ["${p.sdk}/config/build.mjs", job], p.project, p.channel)?
+    if !exists("${p.output()}/app/main/index.js") { fail Trouble { text: "Vite made no main/index.js" } }
+    for (from, to) in c.build.copy.entries() {
+        let target = "${p.output()}/app/$to"
+        make_folder(std.path.parent(target) ?? p.output())?
+        copy_tree("${p.project}/$from", target)?
+    }
+}
+
+/// Puts the built app into a signed .app and returns its path.
+pub fn bundle_app(p: Place, c: Config, identity: Identity) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if !exists(p.launcher) { fail Trouble { text: "The launcher program is missing at ${p.launcher}. Pass --launcher PATH" } }
+    let app = "${p.output()}/${app_name(c, p.channel)}.app"
+    clear(app)?
+    // Made in a folder beside it and moved at the end, so the app is there whole and signed or not at all, and `start`
+    // never runs half of one.
+    let making = "${p.output()}/.bundling"
+    clear(making)?
+    let made = try {
+        fill_app(p, c, identity, "$making/${base(app)}")?
+        io(try std.sys.Fs.rename("$making/${base(app)}", app), "make $app")?
+    }
+    let _ = try clear(making)
+    if made is .Err(e) { fail e }
+    app
+}
+
+/// Everything of the app, into the folder `app`.
+priv fn fill_app(p: Place, c: Config, identity: Identity, app: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let res = "$app/Contents/Resources"
+    make_folder("$app/Contents/MacOS")?
+    make_folder(res)?
+    copy_tree(p.launcher, "$app/Contents/MacOS/launcher")?
+    let _ = run_tool("/bin/chmod", ["755", "$app/Contents/MacOS/launcher"], "", "")?
+    if p.helper != "" {
+        if !exists(p.helper) { fail Trouble { text: "The update helper is missing at ${p.helper}" } }
+        copy_tree(p.helper, "$app/Contents/MacOS/dominion-helper")?
+        let _ = run_tool("/bin/chmod", ["755", "$app/Contents/MacOS/dominion-helper"], "", "")?
+    }
+    copy_tree("${p.output()}/app", "$res/app")?
+    write_file("$app/Contents/Info.plist", info_plist(c, p.channel))?
+    write_file("$res/build.json", "{\"engine\":\"${c.build.engine}\",\"channel\":\"${p.channel}\",\"runtime\":{\"exitOnLastWindowClosed\":${c.runtime.exit_on_last}}}")?
+    let icon = c.build.mac.icon
+    if icon.ends_with(".icns") { copy_tree("${p.project}/$icon", "$res/AppIcon.icns")? }
+    if icon.ends_with(".iconset") { let _ = run_tool("/usr/bin/iconutil", ["-c", "icns", "-o", "$res/AppIcon.icns", "${p.project}/$icon"], "", "")? }
+    for f in c.app.files { if f.icon != "" { copy_tree("${p.project}/${f.icon}", "$res/${base(f.icon)}")? } }
+    let programs: Map<str, str> = Map.new()
+    if c.build.sidecars.len() > 0 {
+        for (name, s) in c.build.sidecars.entries() {
+            let from = "${p.project}/${s.source}"
+            let file = if is_folder(from) { s.executable.clone() } else { base(from) }
+            if file == "" { fail bad("build.sidecars.$name.executable is missing") }
+            make_folder("$res/sidecars/$name")?
+            copy_tree(from, if is_folder(from) { "$res/sidecars/$name" } else { "$res/sidecars/$name/$file" })?
+            if !exists("$res/sidecars/$name/$file") { fail bad("build.sidecars.$name has no $file") }
+            programs.insert(name.clone(), "$name/$file")
+        }
+        write_file("$res/sidecars/sidecars.json", sidecars_json(c, programs))?
+    }
+    // The hash names this build. It covers everything but itself and the signature, which come after it.
+    write_file("$res/version.json", version_json(c, p.channel, ""))?
+    write_file("$res/version.json", version_json(c, p.channel, std.enc.hex_32(std.crypto.sha256(packed(app)?))))?
+    let rights = "${p.output()}/entitlements.plist"
+    write_file(rights, entitlements(c))?
+    for (_, file) in programs.entries() { if is_program("$res/sidecars/$file")? { sign_code("$res/sidecars/$file", identity, "")? } }
+    if p.helper != "" { sign_code("$app/Contents/MacOS/dominion-helper", identity, "")? }
+    sign_code(app, identity, rights)?
+}
+
+fn packed(app: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    try { extractor.pack(app, base(app))? } catch { _ => fail Trouble { text: "Could not pack $app. It may have files that an update can't carry" } }
+}
+
+/// Whether macOS can sign the file itself. A script's signature would be lost in an archive, and the app's own covers it.
+fn is_program(path: str) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let head = load(path)?
+    if head.len() < 4 { return false }
+    let four = std.enc.hex_str(head.view_of()[0..4])
+    four == "cffaedfe" || four == "cafebabe" || four == "cafebabf"
+}
+
+/// "-" is an ad hoc signature: enough for this Mac, not for other people's.
+pub struct Identity { pub name: str = "-", pub keychain: str = "" }
+
+/// The hardened runtime is always on. Apple's timestamp is only for a real identity, so an ad hoc signature needs no network.
+pub fn codesign_args(path: str, who: Identity, rights: str) -> Vec<str> {
+    let out: Vec<str> = ["--force", "--options", "runtime", "--sign", who.name.clone(), if who.name == "-" { "--timestamp=none" } else { "--timestamp" }]
+    if who.keychain != "" { out.push("--keychain"); out.push(who.keychain.clone()) }
+    if rights != "" { out.push("--entitlements"); out.push(rights.clone()) }
+    out.push(path.clone())
+    out
+}
+
+pub fn sign_code(path: str, who: Identity, rights: str) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let _ = run_tool("/usr/bin/codesign", codesign_args(path, who, rights), "", "")?
+}
+
+pub fn verify_code(path: str) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let _ = run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", path.clone()], "", "")?
+}
+
+/// Apple's check, with a password that `notarytool store-credentials` put under `profile`. Then the ticket goes into the app.
+pub fn notary_steps(app: str, zip: str, profile: str) -> Vec<(str, Vec<str>)> {
+    [
+        ("/usr/bin/ditto", ["-c", "-k", "--keepParent", app.clone(), zip.clone()])
+        ("/usr/bin/xcrun", ["notarytool", "submit", zip.clone(), "--keychain-profile", profile.clone(), "--wait"])
+        ("/usr/bin/xcrun", ["stapler", "staple", app.clone()])
+    ]
+}

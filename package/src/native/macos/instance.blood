@@ -1,0 +1,240 @@
+/// platform.Instance: a lock and a socket in a private directory, after Electrobun's single_instance_unix.zig (MIT).
+///
+/// The first process holds the lock until it ends, however it ends. Another process sends its frame, closes its side, and
+/// reads four bytes: the status. The first process waits for both without a thread or a timer.
+namespace platform_mac
+
+const MAX_FRAME: u64 = 286720
+/// How long the second process waits for an answer.
+const ANSWER_NS: u64 = 5000000000
+
+pub extern service InstanceSys {
+    @objc_class("NSFileHandle") fn handle_class() -> Class
+    @objc_class("NSNotificationCenter") fn center_class() -> Class
+    @objc_class("NSDictionary") fn dictionary_class() -> Class
+    @objc("alloc") fn alloc(c: Class) -> Id
+    @objc("initWithFileDescriptor:closeOnDealloc:") fn handle(h: Id, fd: i32, close: bool) -> Id
+    @objc("fileDescriptor") fn descriptor(h: Id) -> i32
+    @objc("closeAndReturnError:") fn close(h: Id, error: Option<Id>) -> bool
+    @objc("acceptConnectionInBackgroundAndNotify") fn accept(h: Id)
+    @objc("readToEndOfFileInBackgroundAndNotify") fn read_all(h: Id)
+    @objc("writeData:error:") fn write(h: Id, d: Id, error: Option<Id>) -> bool
+    @objc("defaultCenter") fn center(c: Class) -> Id
+    @objc("addObserver:selector:name:object:") fn observe(c: Id, who: Id, what: Sel, name: Id, from: Option<Id>)
+    @objc("removeObserver:name:object:") fn forget(c: Id, who: Id, name: Id, from: Option<Id>)
+    @objc("object") fn object_of(n: Id) -> Id
+    @objc("userInfo") fn info(n: Id) -> Option<Id>
+    @objc("objectForKey:") fn value(d: Id, key: Id) -> Option<Id>
+    @objc_class("NSData") fn data_class() -> Class
+    @objc("dataWithBytes:length:") fn data(c: Class, bytes: [u8]) -> Id
+    @objc("length") fn length(d: Id) -> u64
+    @objc("getBytes:length:") fn copy_bytes(d: Id, mut into: [u8])
+    @objc_class("NSFileManager") fn files_class() -> Class
+    @objc("defaultManager") fn files(c: Class) -> Id
+    @objc("attributesOfItemAtPath:error:") fn attributes(f: Id, path: Id, error: Option<Id>) -> Option<Id>
+    @objc("longLongValue") fn integer(n: Id) -> i64
+    @c_symbol("dm_instance_accepted") fn accepted_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_instance_read") fn read_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+}
+
+const ACCEPTED: str = "NSFileHandleConnectionAcceptedNotification"
+const READ: str = "NSFileHandleReadToEndOfFileCompletionNotification"
+
+priv fn kept(key: std.ffi.CStr) -> Option<Id> needs { Rt } { Rt.associated(Rt.object_class(), Rt.sel(key)) }
+priv fn keep(key: std.ffi.CStr, o: Option<Id>) needs { Rt } { Rt.set_associated(Rt.object_class(), Rt.sel(key), o, 1) }
+
+/// Finished frames: a connection, then its data, then the next connection.
+priv fn arrived() -> Id needs { Rt } {
+    match kept(c"dm_instance_arrived") { .Some(a) => a, .None => { let a = Rt.new_of(Rt.array_class()); keep(c"dm_instance_arrived", .Some(a)); Rt.release(a); a } }
+}
+
+/// Connections still sending. Nothing else keeps them.
+priv fn sending() -> Id needs { Rt } {
+    match kept(c"dm_instance_sending") { .Some(a) => a, .None => { let a = Rt.new_of(Rt.array_class()); keep(c"dm_instance_sending", .Some(a)); Rt.release(a); a } }
+}
+
+@c_fn("dm_instance_accepted")
+pub fn on_accepted(this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, InstanceSys } {
+        let Option.Some(note) = n else { return }
+        let Option.Some(info) = InstanceSys.info(note) else { return }
+        if InstanceSys.value(info, nsstring("NSFileHandleNotificationFileHandleItem")) is .Some(c) {
+            Rt.array_add(sending(), c)
+            InstanceSys.observe(InstanceSys.center(InstanceSys.center_class()), this, Rt.sel(c"read:"), nsstring(READ), .Some(c))
+            InstanceSys.read_all(c)
+        }
+        InstanceSys.accept(InstanceSys.object_of(note))
+    }
+}
+
+@c_fn("dm_instance_read")
+pub fn on_read(this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, InstanceSys } {
+        let Option.Some(note) = n else { return }
+        let c = InstanceSys.object_of(note)
+        InstanceSys.forget(InstanceSys.center(InstanceSys.center_class()), this, nsstring(READ), .Some(c))
+        let Option.Some(info) = InstanceSys.info(note) else { return }
+        let Option.Some(d) = InstanceSys.value(info, nsstring("NSFileHandleNotificationDataItem")) else { return }
+        Rt.array_add(arrived(), c)
+        Rt.array_add(arrived(), d)
+        let s = sending()
+        for i in 0..Rt.array_count(s) { if InstanceSys.descriptor(Rt.array_at(s, i)) == InstanceSys.descriptor(c) { Rt.array_remove(s, i); break } }
+        post("{\"type\":\"instance\"}")
+    }
+}
+
+priv fn listener_object() -> Id needs { Rt, InstanceSys } {
+    if kept(c"dm_instance_observer") is .Some(o) { return o }
+    let c = Rt.allocate(Rt.object_class(), c"DmInstanceObserver", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"accepted:"), InstanceSys.accepted_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"read:"), InstanceSys.read_ptr(), c"v@:@")
+    Rt.register(c)
+    let o = Rt.new_of(c)
+    keep(c"dm_instance_observer", .Some(o))
+    Rt.release(o)
+    o
+}
+
+/// The handle closes the descriptor.
+priv fn keep_fd(key: std.ffi.CStr, move fd: std.os.Fd) -> Id needs { Rt, InstanceSys } {
+    let h = InstanceSys.handle(InstanceSys.alloc(InstanceSys.handle_class()), std.os.into_raw(move fd), true)
+    keep(key, .Some(h))
+    Rt.release(h)
+    h
+}
+
+/// A directory of this user that nobody else may enter. /tmp is sticky, so nobody else can replace it either.
+priv fn private_directory(name: str) -> str needs { Rt, InstanceSys, std.sys.Fs, InstanceUser } fails { std.sys.IoError } {
+    let dir = "/tmp/eb-${InstanceUser.uid()}-$name"
+    try { std.sys.Fs.create_dir_mode(dir, 448)? } catch { std.sys.IoError { kind: .Exists, .. } => (), _ => ? }
+    // Does not follow a link.
+    let about = InstanceSys.attributes(InstanceSys.files(InstanceSys.files_class()), nsstring(dir), .None)
+    let ours = match about {
+        .Some(a) => number_in(a, "NSFileOwnerAccountID") == InstanceUser.uid().to_i64() && number_in(a, "NSFilePosixPermissions") & 63 == 0
+            && (match InstanceSys.value(a, nsstring("NSFileType")) { .Some(t) => Rt.utf8(t) == .Some("NSFileTypeDirectory"), .None => false })
+        .None => false
+    }
+    if !ours { fail std.sys.IoError { kind: .Denied, path: dir } }
+    dir
+}
+
+priv fn number_in(d: Id, key: str) -> i64 needs { Rt, InstanceSys } { match InstanceSys.value(d, nsstring(key)) { .Some(n) => InstanceSys.integer(n), .None => -1 } }
+
+pub extern service InstanceUser { fn uid() -> u32 = "geteuid" }
+
+/// True when this process now serves the name.
+priv fn serve(dir: str) -> bool needs { Rt, InstanceSys, std.sys.Fs, std.sys.Unix } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$dir/lock", .ReadWriteCreateNoFollow)?
+    let mine = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !mine { std.sys.Fs.close(move lock)?; return false }
+    let _ = keep_fd(c"dm_instance_lock", move lock)
+    let path = "$dir/open"
+    // Left by a process that crashed: nobody else can hold the lock.
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    let fd = std.sys.Unix.listen_with_mode(path, 16, 384)?
+    let h = keep_fd(c"dm_instance_socket", move fd)
+    keep(c"dm_instance_path", .Some(nsstring(path)))
+    InstanceSys.observe(InstanceSys.center(InstanceSys.center_class()), listener_object(), Rt.sel(c"accepted:"), nsstring(ACCEPTED), .Some(h))
+    InstanceSys.accept(h)
+    true
+}
+
+/// Waits until `fd` is ready. False when `end` came first.
+priv fn ready(fd: std.os.Fd, flag: std.sys.InterestFlag, end: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return false }
+        if std.sys.Poll.wait(mut p, mut events, .Some(end - now))? > 0 { return true }
+    }
+}
+
+/// Hands a frame to the process that serves `dir`. A process that hangs doesn't read, so this has an end too.
+priv fn send_frame(dir: str, frame: Vec<u8>, end: u64) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect("$dir/open")?
+    errdefer { let _ = try std.sys.Net.close(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(frame)
+    let at: u64 = 0
+    while at < tx.len() {
+        if !ready(fd, .Writable, end)? { fail std.sys.IoError { kind: .TimedOut, path: dir.clone() } }
+        at += try { std.sys.Net.send_from(fd, tx, at)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+    }
+    std.sys.Net.shutdown_write(fd)?
+    fd
+}
+
+/// None when no answer came in time.
+priv fn read_answer(move fd: std.os.Fd, end: u64) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    try {
+        while got.len() < 4 {
+            if !ready(fd, .Readable, end)? { break }
+            if std.sys.Net.recv_upto(fd, mut got, 4 - got.len())? == 0 { break }
+        }
+    } catch { std.sys.IoError { .. } => () }
+    let _ = try std.sys.Net.close(move fd)
+    if got.len() == 4 { .Some(std.bytes.load_u32_le(got.view_of(), 0)) } else { .None }
+}
+
+pub layer Instance: platform.Instance needs { Rt, InstanceSys, InstanceUser, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    fn elect(name: str, frame: Vec<u8>) -> platform.Election {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            let dir = private_directory(name)?
+            // The other process may be starting or ending.
+            for _ in 0..40 {
+                if serve(dir)? { return .Primary }
+                let end = std.sys.Clock.now() + ANSWER_NS
+                let sent = try { Option<std.os.Fd>.Some(send_frame(dir, frame, end)?) } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => return .Secondary { answer: .None }
+                    std.sys.IoError { .. } => .None
+                }
+                if move sent is .Some(fd) { return .Secondary { answer: read_answer(move fd, end) } }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            .Secondary { answer: .None }
+        } catch { std.sys.IoError { .. } => { release_instance(); .Failed } }
+    }
+    fn next() -> Option<(u64, Vec<u8>)> {
+        let a = arrived()
+        if Rt.array_count(a) < 2 { return .None }
+        let d = Rt.array_at(a, 1)
+        // The number is the descriptor, which stays open until the answer.
+        let to = InstanceSys.descriptor(Rt.array_at(a, 0)).to_u64()
+        keep(c"dm_instance_answering", .Some(Rt.array_at(a, 0)))
+        let n = InstanceSys.length(d)
+        // Core refuses an empty frame.
+        let out: Vec<u8> = Vec.filled(if n > MAX_FRAME { 0 } else { n }, 0)
+        if out.len() > 0 { InstanceSys.copy_bytes(d, mut out) }
+        Rt.array_remove(a, 1)
+        Rt.array_remove(a, 0)
+        .Some((to, out))
+    }
+    fn answer(to: u64, status: u32) {
+        let Option.Some(h) = kept(c"dm_instance_answering") else { return }
+        if InstanceSys.descriptor(h).to_u64() != to { return }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(status)
+        let _ = InstanceSys.write(h, InstanceSys.data(InstanceSys.data_class(), b.view_of()), .None)
+        let _ = InstanceSys.close(h, .None)
+        keep(c"dm_instance_answering", .None)
+    }
+    fn stop() { release_instance() }
+}
+
+/// The lock goes last, so that a new process finds nothing of ours.
+priv fn release_instance() needs { Rt, InstanceSys, std.sys.Fs } {
+    if kept(c"dm_instance_socket") is .Some(h) {
+        InstanceSys.forget(InstanceSys.center(InstanceSys.center_class()), listener_object(), nsstring(ACCEPTED), .Some(h))
+        let _ = InstanceSys.close(h, .None)
+    }
+    if kept(c"dm_instance_path") is .Some(p) { if Rt.utf8(p) is .Some(path) { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () } } }
+    for k in [c"dm_instance_socket", c"dm_instance_path", c"dm_instance_arrived", c"dm_instance_sending", c"dm_instance_answering"] { keep(k, .None) }
+    if kept(c"dm_instance_lock") is .Some(l) { let _ = InstanceSys.close(l, .None) }
+    keep(c"dm_instance_lock", .None)
+}

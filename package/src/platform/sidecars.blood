@@ -1,0 +1,28 @@
+namespace platform
+
+pub enum Pipe { Pending, Closed, Data(Vec<u8>) }
+
+@derive(Eq, Copy, Show)
+pub enum SidecarEnd { Exited { code: u64 }, Signal { number: u64 }, Unknown }
+
+/// Child programs of the app. An id is never used twice.
+pub service Sidecars {
+    /// Contents/Resources/sidecars/sidecars.json.
+    fn manifest(resources: str) -> Option<str>
+    /// Whether `path` is a regular file with no link in any folder below `root`.
+    fn regular(root: str, path: str) -> bool
+    /// The child gets exactly the variables in `vars` (`NAME=value`) and nothing of the app's own.
+    fn start(program: str, args: Vec<str>, vars: Vec<str>, folder: str) -> Option<u64>
+    /// `output` is 1 for stdout and 2 for stderr. Never waits.
+    fn read(id: u64, output: u64, max: u64) -> Pipe
+    /// How many bytes were taken, which may be none. None means the pipe is closed. Never waits.
+    fn write(id: u64, data: [u8]) -> Option<u64>
+    /// Whether a stream can take or give data, or has closed: 0 for the child's input, 1 for stdout, 2 for stderr. Waits at most `timeout_ms`.
+    fn ready(id: u64, stream: u64, timeout_ms: u64) -> bool
+    fn close_input(id: u64)
+    /// Waits at most `timeout_ms`.
+    fn ended(id: u64, timeout_ms: u64) -> Option<SidecarEnd>
+    fn kill(id: u64)
+    /// Ends the child if it still runs, and forgets it.
+    fn release(id: u64)
+}

@@ -1,0 +1,372 @@
+/// The app's state and the messages that change it. Everything runs on the main thread.
+namespace ui_host
+
+/// Everything the host calls.
+pub bundle Os = {
+    ui_js.Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe, ui_view.Native, Desk,
+    platform.Windows, platform.Events, platform.SystemAppearance, platform.Dock, platform.Shell, platform.Notifications,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock
+}
+
+/// dominion.json
+@derive(std.Json)
+pub struct Manifest {
+    pub name: str
+    pub version: str
+    pub r#main: str
+    pub runtime: str
+    pub pages: Map<str, str>
+}
+
+/// How far a window is, as one value. The native window opens at the end of the turn in which the app asked for it, the page is put
+/// into it at the end of the turn in which it was loaded, and the app hears of the first frame once.
+@derive(Copy) pub enum Life {
+    /// Asked for: no native window and no page yet.
+    Asked,
+    /// The page is loaded, and waits for the native window. True when it has drawn something.
+    Paged(bool),
+    /// The native window exists, without a page.
+    Bare,
+    /// Both exist, and the page is not in the window yet. True when it has drawn something.
+    Apart(bool),
+    /// The page is in the window, and has drawn nothing.
+    Mounted,
+    /// It has drawn something, and the app has yet to hear of it.
+    Drawn,
+    /// That is on screen, or ready to be when the window is hidden.
+    Presented,
+}
+
+/// What happens to a window: a page is loaded for it, its native window opens, the page is put in, draws, and the app is told.
+@derive(Copy) pub enum Lived { Load, Open, Mount, Draw, Present }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Life.after(l: Life, e: Lived) -> Life {
+    match (l, e) {
+        (.Asked, .Load) => .Paged(false),
+        (.Asked, .Open) => .Bare,
+        (.Paged(_), .Draw) => .Paged(true),
+        (.Paged(drew), .Open) => .Apart(drew),
+        (.Bare, .Load) => .Apart(false),
+        (.Apart(_), .Draw) => .Apart(true),
+        (.Apart(drew), .Mount) => if drew { .Drawn } else { .Mounted },
+        (.Mounted, .Draw) => .Drawn,
+        (.Drawn, .Present) => .Presented,
+        (same, _) => same,
+    }
+}
+/// The native window exists.
+pub fn Life.opened(l: Life) -> bool { !(l is .Asked || l is .Paged(_)) }
+/// A page was loaded for it.
+pub fn Life.loaded(l: Life) -> bool { !(l is .Asked || l is .Bare) }
+
+/// A window the app asked for. The native one opens at the end of the turn, with its content.
+pub struct Win {
+    pub id: u64
+    pub title: str
+    /// The size of the content, in points, and the pixels in one.
+    pub w: f64, pub h: f64, pub scale: f64 = 2.0
+    pub focused: bool = false
+    pub min: platform.Point = platform.Point {}
+    pub origin: Option<platform.Point> = .None
+    pub visible: bool = true
+    pub frame: bool = true
+    pub on_top: bool = false
+    /// It appears without taking the keyboard.
+    pub quiet: bool = false
+    pub zoom: f64 = 1.0
+    pub background: u32
+    pub prevent_close: bool = false
+    pub life: Life = .Asked
+    /// When the core last sent the page a click, pointerdown or keydown.
+    pub touched: Option<u64> = .None
+}
+
+/// Ordered so that the heap's largest item is the timer due first.
+@derive(Copy, Eq)
+pub struct Timer { due: u64, seq: u64, ctx: u64, id: u64 }
+impl std.Ord for Timer {
+    fn unordered(_v: Timer) -> bool { false }
+    fn cmp(a: Timer, b: Timer) -> std.Ordering {
+        if a.due == b.due { b.seq.cmp(a.seq) } else { b.due.cmp(a.due) }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TimerKey { ctx: u64, id: u64 }
+
+pub struct Core {
+    pub dir: str
+    pub app: Manifest
+    /// The members of `Info` that are the same in every context.
+    pub info: str
+    /// Added to a window's id for `platform.Windows`, so that others in the program can have windows too.
+    pub first: u32 = 0
+    pub user_data: str
+    pub dark: bool
+    pub wins: Vec<Win> = []
+    /// What the system reported, as JSON, handled in the next turn.
+    pub inbox: Vec<str> = []
+    /// Notifications that wait for the user's permission, and how many there were.
+    pub asked: Vec<platform.Notification> = []
+    pub notes: u64 = 0
+    pub timers: std.BinaryHeap<Timer>
+    /// Timers not fired or cleared yet. The heap can still hold cleared ones.
+    pub live: Map<TimerKey, u64> = Map.new()
+    pub timer_seq: u64 = 0
+    /// The window whose click or key press is being handled.
+    pub gesture: Option<u64> = .None
+    /// Windows whose page heard about a copy, cut or paste. The rest of it comes after the page's messages.
+    pub later: Vec<u64> = []
+    pub exit: Option<u8> = .None
+    pub trace: bool = false
+}
+
+pub fn Core.find(c: Core, id: u64) -> Option<u64> { c.wins.find_index { w => w.id == id } }
+
+/// The number of a window for `platform.Windows` and `Desk`.
+pub fn Core.native(c: Core, id: u64) -> u32 { c.first + id.to_u32() }
+
+pub fn Core.trace_line(c: Core, name: str) needs { Desk, std.sys.Stdio } {
+    if !c.trace { return }
+    let us = Desk.age_us()
+    std.sys.Stdio.eprintln("trace $name ${us.to_f64() / 1000.0}")
+}
+
+/// Creates a context and runs the runtime in it. `extra` holds more members for `Info`.
+pub fn Core.open_context(mut c: Core, id: u64, extra: str) -> bool needs { Os } {
+    // The environment can hold secrets, so only main gets it.
+    let own = if id == 0 { ",${environment()}" } else { "" }
+    if !ui_js.open(id, "{${c.info},\"dark\":${c.dark},$extra$own}") { return false }
+    // Native calls can do anything the user can, so pages and workers never get them. An isolated preload script has no page to draw or measure.
+    if id != 0 && !ui_js.is_preload(id) { ui_view.answer_pages() }
+    if !ui_js.is_preload(id) { Desk.install(id, ui_js.context(id)) }
+    c.run(id, c.app.runtime)
+}
+
+/// Destroys a window's contexts, what they sent and nobody has read yet, their timers, and what the page draws with.
+pub fn Core.close_context(mut c: Core, id: u64) needs { Os } {
+    Desk.uninstall(id)
+    for ctx in [id, ui_js.preload(id)] {
+        ui_js.close(ctx)
+        ui_js.drop_queued(ctx)
+        c.drop_timers(ctx)
+    }
+}
+
+/// Forgets the timers a context set. Left alone, they would keep the app running, and the window's next page would hear them.
+pub fn Core.drop_timers(mut c: Core, ctx: u64) {
+    let gone: Vec<TimerKey> = []
+    for (key, _) in c.live.entries() { if key.ctx == ctx { gone.push(key) } }
+    for key in gone { let _ = c.live.remove(key) }
+}
+
+/// Shows what changed in every page. True when a page's JS heard of it, which can lead to more.
+pub fn Core.show_pages(c: Core) -> bool needs { Os } {
+    let told = false
+    for w in c.wins { for json in ui_view.frame(w.id) { told = true; let _ = ui_js.send(w.id, json) } }
+    told
+}
+
+/// Gives JS what the user did, and does the rest unless it says no.
+priv fn Core.on_input(mut c: Core, win: u64, sends: Vec<ui_view.Send>) needs { Os } {
+    for s in sends {
+        c.gesture = if s.gesture { .Some(win) } else { .None }
+        if s.user && c.find(win) is .Some(i) { c.wins[i].touched = .Some(std.sys.Clock.now()) }
+        let stopped = !s.json.is_empty() && ui_js.send_input(win, s.json)
+        let waits = s.act is .Wait(_)
+        if !stopped || s.act is .Click(_) { c.on_input(win, ui_view.follow(win, s.act)) }
+        // `gesture` is still this event's for what the page sends now.
+        if waits { if !stopped { c.later.push(win) }; return }
+    }
+}
+
+/// Runs a script of the app. False when the file is missing or main itself failed.
+pub fn Core.run(c: Core, id: u64, file: str) -> bool needs { Os } {
+    let path = std.path.join(c.dir, file)
+    match ui_js.eval(id, path) {
+        .Ran => true
+        .Threw => id != 0
+        .Unreadable => {
+            std.sys.Stdio.eprintln("dominion: cannot read $path")
+            false
+        }
+    }
+}
+
+/// Sends a core event to main, and to the window it is about. `d` is a JSON object.
+pub fn Core.event(_c: Core, name: str, win: u64, d: str) needs { ui_js.Js, std.Unsafe } {
+    let text = "{\"k\":\"ev\",\"n\":\"$name\",\"w\":$win,\"d\":$d}"
+    let _ = ui_js.send(0, text)
+    if win != 0 { let _ = ui_js.send(win, text) }
+}
+
+/// Closes a window the way the user would, or without asking.
+pub fn Core.close(mut c: Core, id: u64, force: bool) needs { Os } {
+    let .Some(i) = c.find(id) else { return }
+    if c.wins[i].prevent_close && !force {
+        c.event("window:close", id, "{}")
+        return
+    }
+    let opened = c.wins[i].life.opened()
+    let _ = c.wins.try_remove(i)
+    c.close_context(id)
+    ui_view.close(id)
+    if opened { platform.Windows.close(c.native(id)) }
+    c.event("window:closed", id, "{}")
+    // The electron package decides whether this ends the app.
+    if c.wins.is_empty() { c.event("app:window-all-closed", 0, "{}") }
+}
+
+/// The page's size and the pixels in a CSS pixel, as JSON members. A zoom makes the page smaller and its pixels larger.
+fn Win.measures(w: Win) -> str {
+    "\"width\":${w.w / w.zoom},\"height\":${w.h / w.zoom},\"scale\":${w.scale * w.zoom}"
+}
+
+/// Handles one message a context sent.
+pub fn Core.on_js(mut c: Core, m: ui_js.Message) needs { Os } {
+    if m.ops {
+        if !ui_js.is_preload(m.ctx) { c.apply(m.ctx, m.text) }
+        return
+    }
+    try { c.on_message(m.ctx, std.json.Cursor.new(m.text))? } catch {
+        std.json.Bad { .. } => std.sys.Stdio.eprintln("dominion: bad message from context ${m.ctx}: ${m.text}")
+    }
+}
+
+priv fn Core.on_message(mut c: Core, from: u64, m: std.json.Cursor) needs { Os } fails { std.json.Bad } {
+    // Which window it is, for the page and its isolated preload script alike.
+    let win = ui_js.window_of(from)
+    match m.field("k")?.as_str()? {
+        "ops" | "raf" if win != from => {}
+        "ops" => {
+            let array = std.bytes.to_str(m.field("o")?.raw()?) ?? "[]"
+            c.apply(from, array)
+        }
+        "timer" => {
+            let id = m.field("id")?.as_u64()?
+            let ms = m.f64_or("ms", 0.0)?
+            let wait: u64 = if ms > 0.0 { (ms * 1000000.0).to_u64() } else { 0 }
+            c.timer_seq += 1
+            c.live.insert(TimerKey { ctx: from, id }, c.timer_seq)
+            c.timers.push(Timer { due: std.sys.Clock.now() + wait, seq: c.timer_seq, ctx: from, id })
+        }
+        "raf" => ui_view.want_refresh(from)
+        "untimer" => { let _ = c.live.remove(TimerKey { ctx: from, id: m.field("id")?.as_u64()? }) }
+        "post" => {
+            let to = m.field("to")?.as_u64()?
+            if from != 0 && to != 0 {
+                std.sys.Stdio.eprintln("dominion: window $win may not post to context $to")
+                return
+            }
+            if c.gesture == .Some(to) { c.gesture = .None }
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"k\":\"post\",\"from\":$win,")
+            if win != from { b.push_str("\"world\":\"preload\",") }
+            // From the core's own record. Main opens links and reads the clipboard on the strength of it.
+            if c.find(win) is .Some(i) && c.wins[i].touched is .Some(at) && std.sys.Clock.now() - at < 5000000000 { b.push_str("\"user\":true,") }
+            b.push_str("\"d\":")
+            match m.get_field("d")? {
+                .Some(d) => b.push_bytes(d.raw()?)
+                .None => b.push_str("null")
+            }
+            b.push_byte('}')
+            let _ = ui_js.send(if from == 0 && m.str_or("world", "")? == "preload" { ui_js.preload(to) } else { to }, b.into_str_lossy())
+        }
+        "log" => std.sys.Stdio.eprintln("[ctx $win${if win != from { " preload" } else { "" }}] ${m.str_or("level", "info")?}: ${m.str_or("text", "")?}")
+        "call" => {
+            let id = m.field("id")?.as_u64()?
+            let value = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"k\":\"reply\",\"id\":$id,\"ok\":")
+            try {
+                call(mut c, win, m.field("m")?.as_str()?, m.field("a")?, mut value)?
+                b.push_str("true,\"v\":")
+                if value.is_empty() { b.push_str("null") } else { b.push_bytes(value.view_of()) }
+            } catch {
+                Refused { code, message } => push_error(mut b, code, message)
+                std.json.Bad { .. } => push_error(mut b, "ERR_INVALID_ARG_VALUE", "Missing or invalid argument")
+            }
+            b.push_byte('}')
+            let _ = ui_js.send(from, b.into_str_lossy())
+        }
+        k => std.sys.Stdio.eprintln("dominion: unknown message kind $k from context $from")
+    }
+}
+
+priv fn push_error(mut b: std.bytes.Bytes, code: str, message: str) {
+    b.push_str("false,\"e\":{\"code\":")
+    std.json.push_str(mut b, code)
+    b.push_str(",\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_byte('}')
+}
+
+/// Changes a page. `show_pages` draws it.
+priv fn Core.apply(mut c: Core, win: u64, array: str) needs { Os } {
+    let .Some(i) = c.find(win) else { return }
+    try { ui_view.apply(win, array)? } catch {
+        ui_view.Bad { at, why } => std.sys.Stdio.eprintln("dominion: window $win: bad op at $at: $why")
+    }
+    c.wins[i].life = c.wins[i].life.after(.Draw)
+    if c.trace {
+        c.trace_line("ops:$win:${count(array)}")
+        Desk.trace_shown(c.native(win), win)
+    }
+}
+
+/// Number of items in a JSON array. Only for the trace.
+priv fn count(array: str) -> u64 {
+    let c = std.json.Cursor.new(array)
+    let n: u64 = 0
+    while (c.next_elem() ?? .None) is .Some(_) { n += 1 }
+    n
+}
+
+/// Takes a timer that is due.
+priv fn Core.due(mut c: Core, now: u64) -> Option<Timer> {
+    while c.timers.peek_view() is .Some(t) && t.due <= now {
+        let .Some(t) = c.timers.pop() else { break }
+        let key = TimerKey { ctx: t.ctx, id: t.id }
+        if c.live.lookup(key) == .Some(t.seq) {
+            let _ = c.live.remove(key)
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Runs messages and due timers for up to 8 ms, so that input and drawing get their turn. A `setTimeout(0)` set by a
+/// timer runs in the same turn. A window's first frame can wait longer, so that it opens with its content.
+/// Returns when it is needed again, 0 for at once.
+pub fn Core.work(mut c: Core) -> Option<u64> needs { Os } {
+    let now = std.sys.Clock.now()
+    let start = now
+    // Asked again each time, since a window can be created in this turn.
+    while c.exit is .None && now - start < (if c.wins.any({ w => !w.life.opened() }) { 200000000 } else { 8000000 }) {
+        if ui_js.next() is .Some(m) {
+            c.on_js(m)
+        } else if c.later.try_remove(0) is .Some(win) {
+            c.gesture = .None
+            c.on_input(win, ui_view.resume(win))
+        } else if c.inbox.try_remove(0) is .Some(e) {
+            // Only once the queue is empty, so that every message until it is empty again comes from this input.
+            c.gesture = .None
+            c.on_system(e)
+        } else if ui_view.next_input() is .Some((win, sends)) {
+            c.on_input(win, sends)
+        } else if c.due(now) is .Some(t) {
+            c.gesture = .None
+            let _ = ui_js.send(t.ctx, "{\"k\":\"timer\",\"id\":${t.id}}")
+        } else {
+            // The page has done all it does right away with what the user did.
+            c.gesture = .None
+            // Nothing is left that could ever run code in main or open a window.
+            if c.wins.is_empty() && c.live.is_empty() && !ui_js.listens(0) { c.exit = .Some(0) }
+            let .Some(t) = c.timers.peek_view() else { return .None }
+            if t.due > now { return .Some(t.due) }
+        }
+        now = std.sys.Clock.now()
+    }
+    .Some(0)
+}

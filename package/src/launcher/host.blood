@@ -1,0 +1,284 @@
+/// Core as Cottontail's `dominion:core`, for both programs.
+namespace launcher.host
+
+/// Where to find JavaScript for TypeScript files: `root/a/b.ts` was compiled to `out/a/b.ts.js`. Only for development and
+/// tests; a built app has no TypeScript.
+pub struct Compiled { pub root: str = "", pub out: str = "" }
+
+/// `q` is empty and unused until the native renderer runs beside core. A child script has the same layer with `child`, which answers
+/// nothing: a layer of its own would put a second copy of the JavaScript engine in the program.
+pub layer Core(child: bool, st: view std.sync.Mutex<core.State>, js: Compiled, q: view std.sync.Mutex<Passed>, pages: view std.sync.Mutex<launcher.pages.Pages>): cottontail.Extension needs { platform.System, std.sys.Fs, ui_view.Native, launcher.pages.Place } {
+    fn call(name: str, args: str) -> str { if child { return "null" }; match page_call(pages, name, args) { .Some(a) => a, .None => provide { ForCore(q) } { ask(st, name, args) } } }
+    fn bytes(name: str, args: str, data: [u8]) -> Vec<u8> { if child { return [] }; provide { ForCore(q) } { ask_bytes(st, name, args, data) } }
+    fn next_event() -> Option<str> { if child { return .None }; match provide { ForCore(q) } { event_for_js(st) } { .Some(e) => .Some(e), .None => page_event(pages) } }
+    fn compiled(path: str) -> Option<str> { if child { .None } else { compiled(js, path) } }
+}
+
+priv fn ask(st: view std.sync.Mutex<core.State>, name: str, args: str) -> str needs { platform.System } { st.with { mut s => core.call(mut s, name, args) } }
+priv fn ask_bytes(st: view std.sync.Mutex<core.State>, name: str, args: str, data: [u8]) -> Vec<u8> needs { platform.System } { st.with { mut s => core.bytes(mut s, name, args, data) } }
+fn page_call(pages: view std.sync.Mutex<launcher.pages.Pages>, name: str, args: str) -> Option<str> needs { ui_view.Native, launcher.pages.Place } { pages.with { mut p => launcher.pages.call(mut p, name, args) } }
+fn page_event(pages: view std.sync.Mutex<launcher.pages.Pages>) -> Option<str> needs { launcher.pages.Place } { pages.with { mut p => launcher.pages.event(mut p) } }
+priv fn event_for_js(st: view std.sync.Mutex<core.State>) -> Option<str> needs { platform.System } { st.with { mut s => core.next_event(mut s) } }
+
+/// What core still has to hear. The native renderer takes events from the same queue, so while it runs the launcher sorts them.
+pub struct Passed {
+    /// Whether the renderer runs.
+    pub shared: bool = false
+    pub waiting: Vec<str> = []
+    /// Core asked itself something since the launcher last set this to false.
+    pub fresh: bool = false
+}
+
+/// Core's events.
+pub layer ForCore(q: view std.sync.Mutex<Passed>): platform.Events needs { platform.Events } {
+    fn push(json: str) {
+        let kept = q.with { mut p => if p.shared { p.waiting.push(json.clone()); p.fresh = true }; p.shared }
+        if !kept { platform.Events.push(json) }
+    }
+    fn next() -> Option<str> {
+        let (first, shared) = q.with { mut p => ((try p.waiting.remove(0)).ok(), p.shared) }
+        if first is .Some(_) || shared { first } else { platform.Events.next() }
+    }
+}
+
+/// Gives the renderer every event, and core those that aren't about the renderer's windows. Core hears of a request to quit only
+/// when the renderer has ended, so that either can refuse: true when there was one, which `Run` then keeps.
+/// `tell` gives one to the renderer, and answers whether it is about one of its windows.
+pub fn sort_events(q: view std.sync.Mutex<Passed>, tell: (str) -> bool) -> bool needs { platform.Events } {
+    let asked = false
+    while platform.Events.next() is .Some(e) {
+        let mine = tell(e)
+        if core.event_type(e) == "quitRequested" { asked = true } else if !mine { q.with { mut p => p.waiting.push(e.clone()) } }
+    }
+    asked
+}
+
+/// The renderer has ended, and core reads the system's events itself again.
+pub fn unshare(q: view std.sync.Mutex<Passed>) { q.with { mut p => p.shared = false } }
+
+/// Where a request to quit is. It goes to the renderer first, and to core when the renderer has ended with it.
+pub enum Quit {
+    /// Nobody has one.
+    Nobody,
+    /// The renderer has heard one, and hasn't answered.
+    Renderer,
+    /// One was sent on. After the script's next turn core reads what nobody took, so that it decides when nobody listens.
+    Core,
+    /// The renderer has one, and the next was sent on.
+    Each,
+}
+
+/// How far the program is that runs a script, with or without the renderer beside it. It is one value: the loop asks it what
+/// still runs, who has a request to quit, and the code to end with.
+pub enum Run {
+    /// The script and the renderer run.
+    Both(Quit),
+    /// The script runs alone: there was no renderer, or it has ended. Whether a request to quit was sent on.
+    Script(bool),
+    /// The script ran out of work, and only the renderer keeps the program open.
+    Renderer(Quit),
+    /// Neither has anything left to do. The code to end with unless core names one, and whether a request was sent on.
+    Empty(u8, bool),
+    /// The end, with the program's code.
+    Over(u8),
+}
+
+/// What a turn of the loop can bring.
+pub enum Came {
+    /// The renderer was told of a request to quit.
+    Asked,
+    /// The renderer has done all it does right away, and still runs. So it has refused what it was asked.
+    Rests,
+    /// The renderer has ended, with its code.
+    RendererEnded(u8),
+    /// A signal asked to quit, and the request was sent on.
+    Signal,
+    /// The script had its turn, and core has read what nobody took.
+    Turned,
+    /// The script has nothing left to do, with its code. True when it or core wants the program to end.
+    ScriptDone(u8, bool),
+    /// Core has a code to end with.
+    CoreEnded(u8),
+    /// Everything was stopped. Core's code, if it has one by now.
+    Stopped(Option<u8>),
+}
+
+/// `renderer`: whether it started, when one was wanted. A renderer that can't start ends the program.
+pub fn Run.begin(renderer: Option<bool>) -> Run {
+    match renderer { .None => .Script(false), .Some(true) => .Both(.Nobody), .Some(false) => .Over(1) }
+}
+
+priv fn Quit.after(move q: Quit, move e: Came) -> Quit {
+    match (q, e) {
+        (.Nobody, .Asked) => .Renderer,
+        (.Core, .Asked) => .Each,
+        (.Renderer, .Rests) => .Nobody,
+        (.Each, .Rests) => .Core,
+        (.Nobody, .Signal) => .Core,
+        (.Renderer, .Signal) => .Each,
+        (.Core, .Turned) => .Nobody,
+        (.Each, .Turned) => .Renderer,
+        (same, _) => same,
+    }
+}
+
+priv fn Quit.heard(q: Quit) -> bool { match q { .Renderer => true, .Each => true, _ => false } }
+priv fn Quit.sent(q: Quit) -> bool { match q { .Core => true, .Each => true, _ => false } }
+
+/// Every way from one state to the next. A pair that is not here doesn't happen, and changes nothing.
+pub fn Run.after(move s: Run, move e: Came) -> Run {
+    match (s, e) {
+        // A script that ended well leaves the code to core.
+        (.Empty(0, _), .Stopped(.Some(c))) => .Over(c),
+        (.Over(0), .Stopped(.Some(c))) => .Over(c),
+        (.Empty(c, _), .Stopped(_)) => .Over(c),
+        (.Over(c), _) => .Over(c),
+        (_, .CoreEnded(c)) => .Over(c),
+        // The renderer's end alone only takes its windows away. A request that it had, or that is on its way, is core's now.
+        (.Both(q), .RendererEnded(_)) => .Script(q.heard() || q.sent()),
+        // Only a script that ran out of work leaves the rest to the renderer.
+        (.Both(q), .ScriptDone(0, false)) => .Renderer(q),
+        (.Both(_), .ScriptDone(c, _)) => .Over(c),
+        (.Both(q), e) => .Both(q.after(e)),
+        (.Script(_), .Signal) => .Script(true),
+        (.Script(_), .Turned) => .Script(false),
+        (.Script(on), .ScriptDone(0, false)) => .Empty(0, on),
+        (.Script(_), .ScriptDone(c, _)) => .Over(c),
+        // The script's code has the say, unless it had nothing left to do.
+        (.Renderer(q), .RendererEnded(c)) => .Empty(c, q.heard() || q.sent()),
+        (.Renderer(q), e) => .Renderer(q.after(e)),
+        (.Empty(c, _), .Turned) => .Empty(c, false),
+        (same, _) => same,
+    }
+}
+
+/// Whether the script still gets turns.
+pub fn Run.script(s: Run) -> bool { match s { .Both(_) => true, .Script(_) => true, _ => false } }
+
+/// Whether the renderer runs.
+pub fn Run.renderer(s: Run) -> bool { match s { .Both(_) => true, .Renderer(_) => true, _ => false } }
+
+/// Whether the renderer has a request to quit, which goes on to core when the renderer ends.
+pub fn Run.passes(s: Run) -> bool { match s { .Both(q) => q.heard(), .Renderer(q) => q.heard(), _ => false } }
+
+/// Whether a request was sent on, so that core has to read its events after the script's turn.
+pub fn Run.sent(s: Run) -> bool { match s { .Both(q) => q.sent(), .Renderer(q) => q.sent(), .Script(on) => on, .Empty(_, on) => on, .Over(_) => false } }
+
+/// The code to end with, once nothing is left to do.
+pub fn Run.code(s: Run) -> Option<u8> { match s { .Empty(c, _) => .Some(c), .Over(c) => .Some(c), _ => .None } }
+
+/// The first argument of a program that runs a script of the app beside it: `CHILD BOOT MODULE args..`. BOOT is Dominion's own script,
+/// which loads MODULE. A child has neither core nor NSApplication, and so no window and no Dock icon.
+pub const CHILD: str = "--dominion-child"
+
+/// A child's scripts, without symlinks, and their arguments. None when one of them is missing or not in `folder`, the app's own.
+/// Without a folder, during development, any script will do.
+pub fn child_args(folder: Option<str>, args: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if args.len() < 3 { return .None }
+    try {
+        let out: Vec<str> = [std.path.resolve(args[1])?, std.path.resolve(args[2])?]
+        if folder is .Some(f) {
+            let inside = "${std.path.resolve(f)?}/"
+            for p in out { if !p.starts_with(inside) { return .None } }
+        }
+        for p in out { if !there(p) { return .None } }
+        for a in args.slice(3, args.len()) { out.push(a.clone()) }
+        .Some(out)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Runs a child to its end.
+pub fn run_child(program: str, folder: Option<str>, given: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Threads, cottontail.Sys, objc.BlockRuntime, cottontail.Extension } {
+    let .Some(scripts) = child_args(folder, given) else {
+        std.sys.Stdio.eprintln("dominion: a child only runs scripts of its own app")
+        return 1
+    }
+    let args: Vec<str> = [program.clone()]
+    for a in scripts { args.push(a.clone()) }
+    let code: u8 = 0
+    cottontail.ignore_sigpipe()
+    let rt = cottontail.Runtime.new(cottontail.Options { args: move args })
+    rt.start_file(scripts[0])
+    loop { match rt.turn() { .Done => { break }, .Wait(until) => { rt.wait(until) } } }
+    code = rt.exit_code()
+    // Threads may still block, and the system frees the rest.
+    cottontail.quit(code)
+    rt.close()
+    code
+}
+
+/// What an app's folder has: a script for Cottontail, an app for the native renderer, or both.
+pub struct App { pub script: Option<str> = .None, pub ui: bool = false }
+
+pub fn app_in(dir: str) -> App needs { std.sys.Fs } {
+    let script = "$dir/main/index.js"
+    App { script: if there(script) { .Some(script) } else { .None }, ui: there("$dir/dominion.json") }
+}
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// The JavaScript for one TypeScript file.
+pub fn compiled(js: Compiled, path: str) -> Option<str> needs { std.sys.Fs } {
+    if js.root.is_empty() || !path.starts_with("${js.root}/") { return .None }
+    try { .Some(std.sys.Fs.read_text("${js.out}/${path[js.root.len() + 1..path.len()]}.js")?) } catch { _ => .None }
+}
+
+/// The options before the script, and what is left: the script and its arguments.
+pub struct Command { pub compiled: Compiled = Compiled {}, pub background: bool = false, pub rest: Vec<str> = [] }
+
+/// `[--background] [--compiled ROOT OUT] script args..`
+pub fn parse(args: Vec<str>) -> Command {
+    let c = Command {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--background" { c.background = true; i += 1 }
+        else if args[i] == "--compiled" && args.len() >= i + 3 { c.compiled = Compiled { root: args[i + 1].clone(), out: args[i + 2].clone() }; i += 3 }
+        else { break }
+    }
+    c.rest = args.slice(i, args.len())
+    c
+}
+
+/// What the program was started to do. It is decided once, from the folder it is in and from what it was given.
+pub enum Start {
+    /// A release without an app in it.
+    Empty,
+    /// Nothing to run was given.
+    Usage,
+    /// A script of the app beside it: no core, no window, no Dock icon.
+    Child,
+    /// A script, and beside it the native renderer when a folder with an app for it is named.
+    Script(Command, Option<str>),
+    /// The native renderer alone, for the app in this folder. The command's first argument is empty.
+    Renderer(Command, str),
+}
+
+/// `own`: the program is an app's own. `given`: the script or folder it was asked to run, when it is nobody's.
+pub struct Launch { pub own: bool = false, pub given: str = "", pub start: Start = .Usage }
+
+/// `folder` is where an app's files are when the program belongs to one. A `released` program runs nothing else.
+pub fn start(released: bool, folder: str, args: Vec<str>) -> Launch needs { std.sys.Fs } {
+    let found = app_in(folder)
+    let own = found.script is .Some(_) || found.ui
+    if !own && released { return Launch { own, start: .Empty } }
+    // A child gets the same layers as an app, so that the JavaScript engine is compiled once, but no NSApplication.
+    if !args.is_empty() && args[0] == CHILD { return Launch { own, start: .Child } }
+    let command = if own { bundled(found.script ?? "", args) } else { parse(args) }
+    if command.rest.is_empty() { return Launch { own } }
+    let given = command.rest[0].clone()
+    let ui: Option<str> = if found.ui { .Some(folder.clone()) } else { .None }
+    if !own {
+        // A folder with an app, instead of a script.
+        let there = app_in(given)
+        if there.script is .Some(s) { command.rest[0] = s.clone() } else if there.ui { command.rest[0] = "" }
+        if there.ui { ui = .Some(given.clone()) }
+    }
+    if !command.rest[0].is_empty() { return Launch { own, given, start: .Script(move command, move ui) } }
+    match ui { .Some(f) => Launch { own, given, start: .Renderer(move command, f.clone()) }, .None => Launch { own, given } }
+}
+
+/// In an app, every argument is the app's. `script` is empty when only the native renderer runs.
+pub fn bundled(script: str, args: Vec<str>) -> Command {
+    let rest: Vec<str> = [script.clone()]
+    for a in args { rest.push(a.clone()) }
+    Command { rest }
+}

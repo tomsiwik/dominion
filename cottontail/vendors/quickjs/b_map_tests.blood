@@ -1,0 +1,75 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "map 1" {
+    same_as_c("var m = new Map([[1, \"a\"], [\"1\", \"b\"], [NaN, \"n\"], [-0, \"z\"], [1n, \"big\"], [12345678901234567890n, \"huge\"], [null, \"nl\"], [undefined, \"u\"], [true, \"t\"]]); log(m.size, m.get(1), m.get(\"1\"), m.get(NaN), m.get(0), m.get(1.0), m.get(1n), m.get(12345678901234567890n), m.get(null), m.get(), m.get(true), m.has(false), Object.is([...m.keys()][3], 0)); log(m.delete(NaN), m.delete(NaN), m.size, m.set(5, 6) === m);",
+        "9 a b n z a big huge nl u t false true\ntrue false 8 true")
+}
+test "map 2" {
+    same_as_c("var m = new Map(); for (var i = 0; i < 40; i++) { m.set(i, i) } var o = []; for (var e of m) { o.push(e[0]); for (var j = 0; j < 3; j++) { m.delete(e[0] - j); m.delete(e[0] + 2 * j + 1) } if (e[0] < 60) { m.set(e[0] + 41, 1) } } log(o.join(), m.size);",
+        "0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,45,47,49,51,53,55,57,59,61,63,65,67,69,71,73,75,77,79,86,88,90,92,94,96,98,100 0")
+}
+test "map 3" {
+    same_as_c("var s = new Set(); for (var i = 0; i < 20; i++) { s.add(\"k\" + i) } var a = s.values(), b = s.values(), o = []; a.next(); for (var i = 0; i < 12; i++) { b.next() } for (var i = 0; i < 15; i++) { s.delete(\"k\" + i) } o.push(a.next().value, b.next().value); s.clear(); s.add(\"new\"); o.push(a.next().value, b.next().value, a.next().done, b.next().done); s.add(\"late\"); o.push(a.next().done); log(o.join());",
+        "k15,k15,new,new,true,true,true")
+}
+test "map 4" {
+    same_as_c("var s = new Set([1, 2, 3]), n = 0; s.forEach(function(v, k, t) { log(v, k, t === s, this.q); s.delete(v); if (n++ < 12) { s.add(v) } }, { q: 1 }); log([...s]); var m = new Map([[1, 2]]); m.forEach((v, k) => { log(v, k); m.clear(); m.set(k, v); if (n++ > 20) { m.clear() } }); log(tr(() => m.forEach(1)), tr(() => new Map([[1, 1]]).forEach(() => { throw new Error(\"x\") })));",
+        "1 1 true 1\n2 2 true 1\n3 3 true 1\n1 1 true 1\n2 2 true 1\n3 3 true 1\n1 1 true 1\n2 2 true 1\n3 3 true 1\n1 1 true 1\n2 2 true 1\n3 3 true 1\n1 1 true 1\n2 2 true 1\n3 3 true 1\n\n2 1\n2 1\n2 1\n2 1\n2 1\n2 1\n2 1\nTypeError: not a function Error: x")
+}
+test "map 5" {
+    same_as_c("log(tr(() => new Map([1])), tr(() => new Map(5)), tr(() => Map()), tr(() => new Map(it(2, \"a\"))), tr(() => new Set(it(2, \"b\")).size)); var add = Set.prototype.add; Set.prototype.add = function(v) { log(\"add\", v); if (v == 2) { throw new Error(\"no\") } return add.call(this, v) }; log(tr(() => new Set([1, 2, 3]))); Set.prototype.add = 5; log(tr(() => new Set([1]))); Set.prototype.add = add; log(tr(() => Map.prototype.get.call(new Set(), 1)), tr(() => Set.prototype.size), tr(() => new Map().entries().next.call(new Set().values())));",
+        "a next 0\na next 1\na next 2\nb next 0\nb next 1\nb next 2\nTypeError: not an object TypeError: value is not iterable TypeError: must be called with new [object Map] 2\nadd 1\nadd 2\nError: no\nTypeError: set/add is not a function\nTypeError: Map object expected TypeError: Set object expected TypeError: Map Iterator object expected")
+}
+test "map 6" {
+    same_as_c("var m = new Map(); log(m.getOrInsert(\"a\", 1), m.getOrInsert(\"a\", 2), m.getOrInsertComputed(\"b\", k => { m.set(\"b\", 7); return k + \"!\" }), m.size, J([...m]), m.getOrInsertComputed(\"b\", () => 9), tr(() => m.getOrInsertComputed(\"b\", 1)), tr(() => m.getOrInsertComputed(\"c\", () => { throw new Error(\"c\") })), m.has(\"c\"), m.getOrInsertComputed(-0, k => Object.is(k, 0)));",
+        "1 1 b! 2 [[\"a\",1],[\"b\",\"b!\"]] b! TypeError: not a function Error: c false true")
+}
+test "map 7" {
+    same_as_c("var A = new Set([1, 2, 3, 4]), B = new Set([3, 4, 5]); for (var k of [\"union\", \"intersection\", \"difference\", \"symmetricDifference\"]) { log(k, [...A[k](B)], [...B[k](A)], [...A[k](new Map([[1, 0], [9, 0]]))]) } log(A.isSubsetOf(B), new Set([3]).isSubsetOf(B), A.isSupersetOf(new Set([1])), A.isDisjointFrom(B), new Set([8]).isDisjointFrom(A)); var like = { size: 2, has(x) { log(\"has\", x); return x == 2 }, keys() { log(\"keys\"); return it(2, \"k\") } }; for (var k of [\"union\", \"intersection\", \"difference\", \"symmetricDifference\", \"isSubsetOf\", \"isSupersetOf\", \"isDisjointFrom\"]) { var r = A[k](like); log(k, typeof r == \"boolean\" ? r : r.size) }",
+        "union 1,2,3,4,5 3,4,5,1,2 1,2,3,4,9\nintersection 3,4 3,4 1\ndifference 1,2 5 2,3,4\nsymmetricDifference 1,2,5 5,1,2 2,3,4,9\nfalse true true false true\nkeys\nk next 0\nk next 1\nk next 2\nunion 6\nkeys\nk next 0\nk next 1\nk next 2\nintersection 0\nkeys\nk next 0\nk next 1\nk next 2\ndifference 4\nkeys\nk next 0\nk next 1\nk next 2\nsymmetricDifference 6\nisSubsetOf false\nkeys\nk next 0\nk return\nisSupersetOf false\nkeys\nk next 0\nk next 1\nk next 2\nisDisjointFrom true")
+}
+test "map 8" {
+    same_as_c("var A = new Set([1]); for (var x of [undefined, 1, {}, { size: \"x\" }, { size: -1 }, { size: -0.5 }, { size: 1, has: 1 }, { size: 1, has() {} }, { size: 1, has() {}, keys: 1 }, { size: 1n, has() {}, keys() {} }, { size: Infinity, has() { return 1 }, keys() { return 5 } }]) { log(tr(() => A.union(x)), \"/\", tr(() => A.isSubsetOf(x))) }",
+        "TypeError: cannot read property 'size' of undefined / TypeError: cannot read property 'size' of undefined\nTypeError: .size is not a number / TypeError: .size is not a number\nTypeError: .size is not a number / TypeError: .size is not a number\nTypeError: .size is not a number / TypeError: .size is not a number\nRangeError: .size must be positive / RangeError: .size must be positive\nTypeError: .has is undefined / TypeError: .has is undefined\nTypeError: .has is not a function / TypeError: .has is not a function\nTypeError: .keys is undefined / TypeError: .keys is undefined\nTypeError: .keys is not a function / TypeError: .keys is not a function\nTypeError: cannot convert bigint to number / TypeError: cannot convert bigint to number\nTypeError: not a function / true")
+}
+test "map 9" {
+    same_as_c("var A = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]); var ev = { size: 99, has(x) { if (x == 1) { for (var i = 1; i < 11; i++) { A.delete(i) } A.add(50) } return true }, keys() { return [1, 2, 20][Symbol.iterator]() } }; log([...A.intersection(ev)]); log([...new Set([1, 2, 3]).symmetricDifference({ size: 1, has() {}, keys: function*() { yield 2; yield 9; yield 9; yield 2 } })]);",
+        "1,11,12,50\n1,3,9")
+}
+test "map 10" {
+    same_as_c("var g = Map.groupBy([1, 2, 3, 4], x => x % 2 ? \"odd\" : -0); log(J([...g]), Object.is([...g.keys()][1], 0)); var o = Object.groupBy(it(3, \"g\"), (v, i) => \"k\" + (i & 1)); log(J(o), Object.getPrototypeOf(o)); log(tr(() => Map.groupBy([1], 5)), tr(() => Object.groupBy(5, x => x)), tr(() => Object.groupBy(it(2, \"h\"), () => { throw new Error(\"cb\") })), tr(() => Object.groupBy(it(2, \"i\"), () => ({ toString() { throw new Error(\"key\") } }))));",
+        "[[\"odd\",[1,3]],[0,[2,4]]] true\ng next 0\ng next 1\ng next 2\ng next 3\n{\"k0\":[{\"i\":0},{\"i\":2}],\"k1\":[{\"i\":1}]} null\nh next 0\nh return\ni next 0\ni return\nTypeError: not a function TypeError: value is not iterable Error: cb Error: key")
+}
+test "map 11" {
+    same_as_c("var w = new WeakMap(), k = {}, y = Symbol(\"y\"); w.set(k, 1).set(y, 2); log(w.get(k), w.get(y), w.has({}), w.delete(k), w.has(k), w.get(1), w.delete(1), tr(() => w.set(1, 1)), tr(() => w.set(Symbol.for(\"r\"), 1)), w.set(Symbol.iterator, 5).get(Symbol.iterator)); var ws = new WeakSet([k]); log(ws.has(k), tr(() => ws.add(\"s\")), tr(() => new WeakSet([1])), tr(() => new WeakMap([[1, 2]])), w.getOrInsert(k, 5), w.getOrInsertComputed(k, 5 ? () => 1 : 0), tr(() => w.getOrInsert(1, 1)));",
+        "1 2 false true false undefined false TypeError: invalid value used as WeakMap key TypeError: invalid value used as WeakMap key 5\ntrue TypeError: invalid value used as WeakSet key TypeError: invalid value used as WeakSet key TypeError: invalid value used as WeakMap key 5 5 TypeError: invalid value used as WeakMap key")
+}
+test "map 12" {
+    same_as_c("var m = new Map(), t = 0; for (var i = 0; i < 3000; i++) { m.set(\"key\" + i, i); m.set(i / 2, i); if (i % 3 == 0) { m.delete(\"key\" + (i >> 1)) } } for (var e of m) { t = (t * 31 + e[1]) % 1000003 } log(m.size, t, m.get(\"key2999\"), m.get(700.5), m.get(\"key100\")); var big = new Set(); for (var i = 0n; i < 100n; i++) { big.add(i * 10n ** 25n) } log(big.size, big.has(5n * 10n ** 25n), big.has(6n)); log(Object.getOwnPropertyNames(Map.prototype).join(), Object.getOwnPropertyNames(Set.prototype).join(), Map.prototype.entries === Map.prototype[Symbol.iterator], Set.prototype.keys === Set.prototype.values, Map[Symbol.species] === Map, J(Object.getOwnPropertyNames(WeakMap.prototype)));",
+        "5000 279884 2999 1401 undefined\n100 true false\nset,get,getOrInsert,getOrInsertComputed,has,delete,clear,size,forEach,values,keys,entries,constructor add,has,delete,clear,size,forEach,isDisjointFrom,isSubsetOf,isSupersetOf,intersection,difference,symmetricDifference,union,values,keys,entries,constructor true true true [\"set\",\"get\",\"getOrInsert\",\"getOrInsertComputed\",\"has\",\"delete\",\"constructor\"]")
+}
+test "map 13" {
+    same_as_c("class M extends Map { set(k, v) { return super.set(k, v * 2) } } var m = new M([[1, 2]]); log(m.get(1), m instanceof M, Object.prototype.toString.call(m), Object.prototype.toString.call(m.entries()), Object.prototype.toString.call(new Set().values())); var r = \"ab\"; r = r + r + \"cd\"; var s = new Set([r]); log(s.has(\"ababcd\"), s.has(\"aba\" + \"bcd\"), new Set([\"\\u0100a\".slice(1)]).has(\"a\"));",
+        "4 true [object Map] [object Map Iterator] [object Set Iterator]\ntrue true true")
+}
+
+test "weak map: a value lives as long as its key" {
+    let r = run_with_gc(["var m = new WeakMap(), k = {}, y = Symbol('y'); var w = [new WeakRef({}), 0, 0, 0]; (function() { var v = {}, u = {}, self = {}, q = {}; w[1] = new WeakRef(v); w[2] = new WeakRef(self); w[3] = new WeakRef(u); w[4] = new WeakRef(q); m.set(k, v); m.set(self, { self }); m.set(y, u); m.set(v, q) })(); 0",
+        "log(w.map(x => typeof x.deref()), m.get(k) === w[1].deref(), m.get(m.get(k)) === w[4].deref()); k = null; 0",
+        "log(w.map(x => typeof x.deref()), m.get(y) === w[3].deref()); m = null; 0",
+        "log(w.map(x => typeof x.deref())); 0"])
+    assert r == "undefined,object,undefined,object,object true true; undefined,undefined,undefined,object,undefined true; undefined,undefined,undefined,undefined,undefined"
+}
+test "weak map: long chains of keys, in both orders" {
+    let r = run_with_gc(["var m = new WeakMap(), n = new WeakMap(), a = {}, b = Symbol(); (function() { var ks = [a]; for (var i = 0; i < 100000; i++) { ks.push(i % 3 ? {} : Symbol()) } for (var i = 0; i < 100000; i++) { m.set(ks[i], ks[i + 1]) } ks[0] = b; for (var i = 100000; i-- > 0;) { n.set(ks[i], ks[i + 1]) } })(); 0",
+        "var c = 0, k = a; while (k = m.get(k)) { c++ } var d = 0; k = b; while (k = n.get(k)) { d++ } log(c, d); 0"])
+    assert r == "100000 100000"
+}
+test "map: places of dead iterators and maps are used again" {
+    let r = run_with_gc(["var m = new Map([[1, 2], [3, 4]]); for (var i = 0; i < 100; i++) { m.keys().next(); new Set([i]).values().next() } var it1 = m.values(); it1.next(); 0",
+        "var s = new Set([5]); for (var i = 0; i < 100; i++) { m.keys() } log(it1.next().value, it1.next().done, [...s]); 0",
+        "log([...m.keys()], [...s]); 0"])
+    assert r == "4 true 5; 1,3 5"
+}

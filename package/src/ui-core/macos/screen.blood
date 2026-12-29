@@ -1,0 +1,141 @@
+/// A page's layers and its view, as ui_view asks for them.
+namespace ui_mac
+
+pub extern service Look {
+    fn wait(mode: platform_mac.Id, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    @objc_class("NSAppearance") fn appearance_class() -> platform_mac.Class
+    @objc("appearanceNamed:") fn appearance(c: platform_mac.Class, name: platform_mac.Id) -> platform_mac.Id
+    @objc("performAsCurrentDrawingAppearance:") fn perform(a: platform_mac.Id, b: objc.ObjcBlock<fn() -> ()>)
+    @objc_block("repeatable") fn block(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc("isKeyWindow") fn is_key(w: platform_mac.Id) -> bool
+    @objc("selectedTextBackgroundColor") fn selected(c: platform_mac.Class) -> platform_mac.Id
+    @objc("unemphasizedSelectedTextBackgroundColor") fn faint(c: platform_mac.Class) -> platform_mac.Id
+    @objc_class("NSColorSpace") fn space_class() -> platform_mac.Class
+    @objc("sRGBColorSpace") fn srgb(c: platform_mac.Class) -> platform_mac.Id
+    @objc("colorUsingColorSpace:") fn in_space(c: platform_mac.Id, s: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("redComponent") fn red(c: platform_mac.Id) -> f64
+    @objc("greenComponent") fn green(c: platform_mac.Id) -> f64
+    @objc("blueComponent") fn blue(c: platform_mac.Id) -> f64
+    @objc("alphaComponent") fn alpha(c: platform_mac.Id) -> f64
+    @objc_class("NSScroller") fn scroller_class() -> platform_mac.Class
+    @objc("preferredScrollerStyle") fn scroller_style(c: platform_mac.Class) -> i64
+    @objc_class("NSCursor") fn cursor_class() -> platform_mac.Class
+    @objc("arrowCursor") fn arrow(c: platform_mac.Class) -> platform_mac.Id
+    @objc("pointingHandCursor") fn hand(c: platform_mac.Class) -> platform_mac.Id
+    @objc("IBeamCursor") fn beam(c: platform_mac.Class) -> platform_mac.Id
+    @objc("IBeamCursorForVerticalLayout") fn flat_beam(c: platform_mac.Class) -> platform_mac.Id
+    @objc("crosshairCursor") fn cross(c: platform_mac.Class) -> platform_mac.Id
+    @objc("openHandCursor") fn open_hand(c: platform_mac.Class) -> platform_mac.Id
+    @objc("closedHandCursor") fn closed_hand(c: platform_mac.Class) -> platform_mac.Id
+    @objc("operationNotAllowedCursor") fn no(c: platform_mac.Class) -> platform_mac.Id
+    @objc("dragCopyCursor") fn copy(c: platform_mac.Class) -> platform_mac.Id
+    @objc("dragLinkCursor") fn link(c: platform_mac.Class) -> platform_mac.Id
+    @objc("contextualMenuCursor") fn menu(c: platform_mac.Class) -> platform_mac.Id
+    @objc("resizeLeftRightCursor") fn sideways(c: platform_mac.Class) -> platform_mac.Id
+    @objc("resizeUpDownCursor") fn upright(c: platform_mac.Class) -> platform_mac.Id
+    @objc("initWithSize:") fn image(o: platform_mac.Id, move z: objc.CgSize) -> platform_mac.Id
+    @objc("initWithImage:hotSpot:") fn cursor(o: platform_mac.Id, image: platform_mac.Id, move at: objc.CgPoint) -> platform_mac.Id
+    @objc("set") fn set(c: platform_mac.Id)
+}
+
+pub layer MacScreen(r: view Rig): ui_view.Screen needs { Mac, objc.BlockRuntime, std.Unsafe } {
+    /// Creates the page of a window: a root layer, and a view once there is one. `held` is its Blood side.
+    fn open(win: u64, scale: f64, held: u64) {
+        let root = platform_mac.Rt.retain(Ca.layer(Ca.layer_class()))
+        Ca.flipped(root, true)
+        Ca.clips(root, true)
+        let sheet = Sheet {
+            view: .None, root, layers: [.Some(platform_mac.Rt.retain(root))], scale, zoom: 1.0, held
+            canvases: Map.new(), late: [], field: .None, asked: false, heard: false, joined: false
+        }
+        std.hot.with_box_mut<Sheets, ()>(r.sheets) { mut s => s.all.insert(win, std.hot.box_new<Sheet>(move sheet)) }
+    }
+    /// From the next commit on, a CSS pixel is this many points of the view.
+    fn zoom(win: u64, zoom: f64) { let h = sheet_of(r, win); if h != 0 { std.hot.with_box_mut<Sheet, ()>(h) { mut s => s.zoom = zoom } } }
+    fn held(win: u64) -> u64 { let h = sheet_of(r, win); if h == 0 { 0 } else { std.hot.with_box<Sheet, u64>(h) { s => s.held } } }
+    fn close(win: u64) {
+        let h = sheet_of(r, win)
+        if h == 0 { return }
+        blur_field(r, win)
+        let _ = std.hot.with_box_mut<Sheets, bool>(r.sheets) { mut s => s.all.remove(win) is .Some(_) }
+        let s = std.hot.box_into_inner<Sheet>(h)
+        if r.gfx != 0 { for id in s.canvases.values_view() { Gfx.attach(r.gfx, id, .None) } }
+        for l in s.layers { if l is .Some(l) { Ca.delegate(l, .None); platform_mac.Rt.release(l) } }
+        for x in s.late { platform_mac.Rt.release(x.layer) }
+        if s.view is .Some(v) { Ev.remove(v); platform_mac.Rt.release(v) }
+        platform_mac.Rt.release(s.root)
+    }
+    /// Gives the page the keyboard once its view is in a window. Returns 0 while it isn't, and 2 the first time.
+    fn attach(win: u64) -> i32 {
+        let .Some(v) = view_of(r, win) else { return 0 }
+        let .Some(w) = Window.of(v) else { return 0 }
+        let h = sheet_of(r, win)
+        let first = std.hot.with_box_mut<Sheet, bool>(h) { mut s => { let was = s.joined; s.joined = true; !was } }
+        if !first { return 1 }
+        Ev.moves(w, true)
+        let _ = Window.focus(w, .Some(v))
+        let early = std.hot.with_box_mut<Sheets, bool>(r.sheets) { mut s => s.early.remove(win) }
+        if early { want_refresh(r, win) }
+        2
+    }
+    fn commit(win: u64, w: f64, h: f64, cmds: [f64], text: [u8]) { ui_mac.commit(r, win, w, h, cmds, text) }
+    fn png(win: u64, path: [u8]) -> i32 { page_png(r, win, path) }
+    /// The launcher gives `sync_address` to ui_js instead.
+    fn context() {}
+    fn raf(win: u64) { want_refresh(r, win) }
+    /// The color behind selected text, for a page with a dark or light color scheme.
+    fn tint(win: u64, dark: u32) -> u32 {
+        let front = match view_of(r, win) { .Some(v) => match Window.of(v) { .Some(w) => Look.is_key(w), .None => false }, .None => false }
+        let look = Look.appearance(Look.appearance_class(), constant(if dark != 0u32 { c"NSAppearanceNameDarkAqua" } else { c"NSAppearanceNameAqua" }))
+        // A block can't change what is around it, so the color goes into an array.
+        let out = ns_array()
+        let b = Look.block() { => {
+            let c = TextDraw.color_class()
+            if Look.in_space(if front { Look.selected(c) } else { Look.faint(c) }, Look.srgb(Look.space_class())) is .Some(k) { Ns.add(out, k) }
+        } }
+        Look.perform(look, b)
+        objc.block_release(move b)
+        if Ns.count(out) == 0 { return 0u32 }
+        let k = Ns.nth(out, 0)
+        let n: u32 = 0
+        for x in [Look.red(k), Look.green(k), Look.blue(k), Look.alpha(k)] { n = n << 8 | std.f64.round(std.f64.min(std.f64.max(x, 0.0), 1.0) * 255.0).to_u32() }
+        n
+    }
+    fn classic() -> u32 { if Look.scroller_style(Look.scroller_class()) == 0 { 1u32 } else { 0u32 } }
+    fn clock() -> f64 { Ca.now() }
+    fn cursor(name: [u8]) {
+        let c = Look.cursor_class()
+        Look.set(match std.text.from_utf8_lossy(name) {
+            "none" => Ns.autorelease(Look.cursor(Ns.alloc(c), Ns.autorelease(Look.image(Ns.alloc(Img.image_class()), objc.CgSize.new(1.0, 1.0))), objc.CgPoint.zero()))
+            "pointer" => Look.hand(c)
+            "text" => Look.beam(c)
+            "vertical-text" => Look.flat_beam(c)
+            "crosshair" => Look.cross(c)
+            "grab" => Look.open_hand(c)
+            "grabbing" => Look.closed_hand(c)
+            "not-allowed" | "no-drop" => Look.no(c)
+            "copy" => Look.copy(c)
+            "alias" => Look.link(c)
+            "context-menu" => Look.menu(c)
+            "col-resize" | "ew-resize" | "e-resize" | "w-resize" => Look.sideways(c)
+            "row-resize" | "ns-resize" | "n-resize" | "s-resize" => Look.upright(c)
+            _ => Look.arrow(c)
+        })
+    }
+}
+
+/// Answers Bridge.sync. ui_js calls it by this address, so that neither package needs the other.
+@c_fn("dm_sync") pub fn dm_sync(win: u64, ops: u32, json: std.ffi.Ptr<u8>, n: u64, out: Option<std.ffi.MutPtr<u8>>, cap: u64) -> u64 {
+    provide { std.Unsafe } { provide { Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let .Some(r) = rig() else { return 0 }
+        let ask: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { ask.push(json.read_at(i)) }
+        let answer: Vec<u8> = Vec.filled(cap, 0)
+        let got: u64 = 0
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } { got = ui_view.dm_view_sync(win, ops, ask.view_of(), mut answer.view_of_mut()) }
+        if out is .Some(p) { if got <= cap { for i in 0..got { p.write_at(i, answer[i]) } } }
+        got
+    } }
+}
+pub extern service Own { @c_symbol("dm_sync") fn sync() -> std.ffi.CFn<fn(u64, u32, std.ffi.Ptr<u8>, u64, Option<std.ffi.MutPtr<u8>>, u64) -> u64> }
+pub fn sync_address() -> u64 needs { Own } { Own.sync().raw() }

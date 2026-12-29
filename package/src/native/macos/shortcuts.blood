@@ -1,0 +1,52 @@
+/// Shortcuts for every app with Carbon, which needs no permission. After Electrobun's native/macos/global_shortcuts.h.
+/// Copyright Blackboard Technologies Inc., MIT license; see NOTICE.md. Main thread only.
+namespace platform_mac
+
+/// EventHotKeyID. The signature tells our keys from those of other code in the process.
+@repr(C) @derive(Copy) pub struct HotKey { pub signature: u32, pub id: u32 }
+@repr(C) @derive(Copy) pub struct EventKind { pub class: u32, pub kind: u32 }
+
+/// "EBGN", as in Electrobun.
+const HOT_KEYS: u32 = 0x4542474e
+
+pub extern service HotKeySys {
+    @c_symbol("dm_hot_key") fn pressed_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    fn target() -> u64 = "GetApplicationEventTarget"
+    fn install(target: u64, f: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u64, kinds: EventKind, context: u64, mut out: u64) -> i32 = "InstallEventHandler"
+    fn register(key: u32, modifiers: u32, move id: HotKey, target: u64, options: u32, mut out: u64) -> i32 = "RegisterEventHotKey"
+    fn unregister(key: u64) -> i32 = "UnregisterEventHotKey"
+    fn parameter(event: u64, name: u32, kind: u32, actual: u64, size: u64, actual_size: u64, mut out: HotKey) -> i32 = "GetEventParameter"
+}
+
+@c_fn("dm_hot_key")
+pub fn on_hot_key(_call: u64, event: u64, _context: u64) -> i32 {
+    provide { Rt, HotKeySys } {
+        let k = HotKey { signature: 0, id: 0 }
+        // "----" and "hkid". Anything else is for another handler, which is what -9874 says.
+        if HotKeySys.parameter(event, 0x2d2d2d2d, 0x686b6964, 0, 8, 0, mut k) != 0 || k.signature != HOT_KEYS { return -9874 }
+        post("{\"type\":\"hot-key\",\"id\":${k.id}}")
+        0
+    }
+}
+
+pub layer Shortcuts: platform.Shortcuts needs { Rt, DeskSys, HotKeySys } {
+    fn register(id: u32, key: u32, modifiers: u32) -> bool {
+        if kept_object(c"dm_hot_key_handler") is .None {
+            // "keyb", and 5 is a pressed hot key.
+            let h = 0u64
+            if HotKeySys.install(HotKeySys.target(), HotKeySys.pressed_ptr(), 1, EventKind { class: 0x6b657962, kind: 5 }, 0, mut h) != 0 { return false }
+            keep_object(c"dm_hot_key_handler", .Some(DeskSys.whole(DeskSys.number_class(), h)))
+        }
+        let held = 0u64
+        // 1 is exclusive: refuse a combination that another app has.
+        if HotKeySys.register(key, modifiers, HotKey { signature: HOT_KEYS, id }, HotKeySys.target(), 1, mut held) != 0 { return false }
+        set_numbered("hot_key", id.to_u64(), .Some(DeskSys.whole(DeskSys.number_class(), held)))
+        true
+    }
+    fn unregister(id: u32) -> bool {
+        let .Some(n) = numbered("hot_key", id.to_u64()) else { return false }
+        if HotKeySys.unregister(DeskSys.as_whole(n)) != 0 { return false }
+        set_numbered("hot_key", id.to_u64(), .None)
+        true
+    }
+}

@@ -1,0 +1,4 @@
+namespace platform
+
+/// Everything core may ask of the system. Add your service here once, its fake to platform_fake.Machine and its layer to the launcher.
+pub bundle System = { Dock, Events, Windows, Displays, App, Instance, Updates, Records, Telemetry, Sidecars, Webviews, WebviewHost, Menus, Tray, Images, Clipboard, Power, SystemAppearance, Secrets, AppIdentity, LoginItem, Shortcuts, Notifications, Shell, Dialogs, FileDrag, GpuViews, Canvases }

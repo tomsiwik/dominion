@@ -1,0 +1,877 @@
+namespace quickjs
+
+pub const JS_STACK_SIZE_MAX: i32 = 65534
+
+const PC2LINE_BASE: i32 = -1
+const PC2LINE_RANGE: i32 = 5
+const PC2LINE_OP_FIRST: i32 = 1
+const PC2LINE_DIFF_PC_MAX: i32 = 50
+
+fn put_leb128(mut b: Vec<u8>, v: u32) {
+    let x = v
+    while x >= 128 {
+        b.push((x & 0x7f).to_u8() | 0x80)
+        x = x >> 7
+    }
+    b.push(x.to_u8())
+}
+@overflow(wrap)
+fn put_sleb128(mut b: Vec<u8>, v: i32) {
+    let x = v.to_u32()
+    put_leb128(mut b, (x << 1) ^ (0 - (x >> 31)))
+}
+
+/// Where the code after final position `pc` comes from in the source.
+fn add_pc2line_info(mut s: Parser, fd: u64, pc: u64, source_pos: i32) {
+    let p = pc.to_u32()
+    let at = source_pos.to_u32()
+    if p >= s.fds[fd].line_last_pc && at != s.fds[fd].line_last {
+        s.fds[fd].lines.push(LineNumberSlot { pc: p, source_pos: at })
+        s.fds[fd].line_last_pc = p
+        s.fds[fd].line_last = at
+    }
+}
+
+fn compute_pc2line_info(mut s: Parser, fd: u64) {
+    let out: Vec<u8> = []
+    let (l0, c0) = get_line_col_cached(mut s, s.fds[fd].source_pos)
+    let last_line = l0.to_i32()
+    let last_col = c0.to_i32()
+    let last_pc: i32 = 0
+    // line and column number minus 1
+    put_leb128(mut out, l0)
+    put_leb128(mut out, c0)
+    for i in 0..s.fds[fd].lines.len() {
+        let e = s.fds[fd].lines[i]
+        let diff_pc = e.pc.to_i32() - last_pc
+        if diff_pc < 0 { continue }
+        let (l, c) = get_line_col_cached(mut s, e.source_pos)
+        let diff_line = l.to_i32() - last_line
+        let diff_col = c.to_i32() - last_col
+        if diff_line == 0 && diff_col == 0 { continue }
+        if diff_line >= PC2LINE_BASE && diff_line < PC2LINE_BASE + PC2LINE_RANGE && diff_pc <= PC2LINE_DIFF_PC_MAX {
+            out.push(((diff_line - PC2LINE_BASE) + diff_pc * PC2LINE_RANGE + PC2LINE_OP_FIRST).to_u8())
+        } else {
+            // longer encoding
+            out.push(0)
+            put_leb128(mut out, diff_pc.to_u32())
+            put_sleb128(mut out, diff_line)
+        }
+        put_sleb128(mut out, diff_col)
+        last_pc = e.pc.to_i32()
+        last_line = l.to_i32()
+        last_col = c.to_i32()
+    }
+    s.fds[fd].pc2line = move out
+}
+
+/// `label` is what the code at `from` starts with, or what it jumps to.
+fn code_has_label(bc_buf: Vec<u8>, from: u64, label: i32) -> bool {
+    let pos = from
+    while pos < bc_buf.len() {
+        let op = bc_buf[pos]
+        if op == OP_line_num {
+            pos += 5
+        } else if op == OP_label {
+            if bc_u32(bc_buf, pos + 1).to_i32() == label { return true }
+            pos += 5
+        } else {
+            return op == OP_goto && bc_u32(bc_buf, pos + 1).to_i32() == label
+        }
+    }
+    false
+}
+
+/// Follows the jumps from `label0`: the final label, which takes over the reference, and the first
+/// opcode there.
+fn find_jump_target(mut s: Parser, fd: u64, bc_buf: Vec<u8>, label0: i32) -> (i32, u8) {
+    let label = label0
+    let op: u8 = 0
+    let found = false
+    let _ = update_label(mut s, fd, label, -1)
+    for _ in 0..10 {
+        let pos = s.fds[fd].labels[label.to_u64()].pos2.to_u64()
+        while bc_buf[pos] == OP_line_num || bc_buf[pos] == OP_label { pos += 5 }
+        op = bc_buf[pos]
+        if op == OP_goto {
+            label = bc_u32(bc_buf, pos + 1).to_i32()
+            continue
+        }
+        if op == OP_drop {
+            // ignore drop opcodes if followed by OP_return_undef
+            pos += 1
+            while bc_buf[pos] == OP_drop { pos += 1 }
+            if bc_buf[pos] == OP_return_undef { op = OP_return_undef }
+        }
+        found = true
+        break
+    }
+    // cycle: keep the target
+    if !found { label = label0 }
+    let _ = update_label(mut s, fd, label, 1)
+    (label, op)
+}
+
+fn push_short_int(mut bc: Vec<u8>, val: i32) {
+    if val >= -1 && val <= 7 {
+        bc.push((OP_push_0.to_i32() + val).to_u8())
+    } else if val >= -128 && val <= 127 {
+        bc.push(OP_push_i8)
+        bc.push(val.to_u8())
+    } else if val >= -32768 && val <= 32767 {
+        put_op_u16(mut bc, OP_push_i16, val)
+    } else {
+        put_op_u32(mut bc, OP_push_i32, val.to_u32())
+    }
+}
+
+/// The opcode of an access to a captured local variable or argument.
+fn ref_op(op: u8) -> u8 {
+    match op {
+        OP_get_loc => OP_get_loc_ref,
+        OP_put_loc => OP_put_loc_ref,
+        OP_set_loc => OP_set_loc_ref,
+        OP_get_arg => OP_get_arg_ref,
+        OP_put_arg => OP_put_arg_ref,
+        OP_set_arg => OP_set_arg_ref,
+        OP_set_loc_uninitialized => OP_set_loc_uninitialized_ref,
+        OP_get_loc_check => OP_get_loc_check_ref,
+        OP_put_loc_check => OP_put_loc_check_ref,
+        OP_set_loc_check => OP_set_loc_check_ref,
+        OP_put_loc_check_init => OP_put_loc_check_init_ref,
+        OP_get_loc_checkthis => OP_get_loc_checkthis_ref,
+        _ => op,
+    }
+}
+
+/// Emits an opcode with a 16 bit index, in its shortest form. Every access to a local variable or
+/// argument of the final code goes through here: captured ones get the `_ref` opcodes.
+fn put_short_code(s: Parser, fd: u64, mut bc: Vec<u8>, op: u8, idx: i32) {
+    let f = OPI_FMT[op]
+    if (f == FMT_loc && s.fds[fd].vars[idx.to_u64()].is_captured) || (f == FMT_arg && s.fds[fd].args[idx.to_u64()].is_captured) {
+        put_op_u16(mut bc, ref_op(op), idx)
+        return
+    }
+    if idx < 4 {
+        let base: u8 = match op {
+            OP_get_loc => OP_get_loc0,
+            OP_put_loc => OP_put_loc0,
+            OP_set_loc => OP_set_loc0,
+            OP_get_arg => OP_get_arg0,
+            OP_get_var_ref => OP_get_var_ref0,
+            OP_put_var_ref => OP_put_var_ref0,
+            OP_call => OP_call0,
+            _ => 0,
+        }
+        if base != 0 {
+            bc.push(base + idx.to_u8())
+            return
+        }
+    }
+    if idx < 256 {
+        let base: u8 = match op {
+            OP_get_loc => OP_get_loc8,
+            OP_put_loc => OP_put_loc8,
+            OP_set_loc => OP_set_loc8,
+            _ => 0,
+        }
+        if base != 0 {
+            bc.push(base)
+            bc.push(idx.to_u8())
+            return
+        }
+    }
+    put_op_u16(mut bc, op, idx)
+}
+
+fn put_special_object(s: Parser, fd: u64, mut bc: Vec<u8>, kind: u8, var_idx: i32) {
+    if var_idx < 0 { return }
+    bc.push(OP_special_object)
+    bc.push(kind)
+    put_short_code(s, fd, mut bc, OP_put_loc, var_idx)
+}
+
+/// Initializes the pseudo variables, at the start of the final code.
+fn put_prologue(mut s: Parser, fd: u64, mut bc: Vec<u8>) {
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_HOME_OBJECT, s.fds[fd].home_object_var_idx)
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_THIS_FUNC, s.fds[fd].this_active_func_var_idx)
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_NEW_TARGET, s.fds[fd].new_target_var_idx)
+    // in a derived class constructor, 'this' is initially uninitialized
+    let this_idx = s.fds[fd].this_var_idx
+    if this_idx >= 0 {
+        if s.fds[fd].is_derived_class_constructor {
+            put_short_code(s, fd, mut bc, OP_set_loc_uninitialized, this_idx)
+        } else {
+            bc.push(OP_push_this)
+            put_short_code(s, fd, mut bc, OP_put_loc, this_idx)
+        }
+    }
+    let args_idx = s.fds[fd].arguments_var_idx
+    if args_idx >= 0 {
+        bc.push(OP_special_object)
+        if s.fds[fd].strict || !s.fds[fd].has_simple_parameter_list {
+            bc.push(OP_SPECIAL_OBJECT_ARGUMENTS)
+        } else {
+            bc.push(OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS)
+            // the 'arguments' object holds references to the arguments
+            for i in 0..s.fds[fd].args.len() { capture_arg(mut s, fd, i.to_i32()) }
+        }
+        if s.fds[fd].arguments_arg_idx >= 0 { put_short_code(s, fd, mut bc, OP_set_loc, s.fds[fd].arguments_arg_idx) }
+        put_short_code(s, fd, mut bc, OP_put_loc, args_idx)
+    }
+    // a reference to the current function
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_THIS_FUNC, s.fds[fd].func_var_idx)
+    // the variable environment objects
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_VAR_OBJECT, s.fds[fd].var_object_idx)
+    put_special_object(s, fd, mut bc, OP_SPECIAL_OBJECT_VAR_OBJECT, s.fds[fd].arg_var_object_idx)
+}
+
+/// Emits a jump to `label`. `pos`: of the jump in the phase 2 code.
+fn put_jump(mut s: Parser, fd: u64, mut bc: Vec<u8>, op: u8, label: i32, pos: u64) {
+    let addr = s.fds[fd].labels[label.to_u64()].addr.to_i64()
+    let at = bc.len().to_i64() + 1
+    let is_short = op == OP_if_false || op == OP_if_true || op == OP_goto
+    // an unresolved label is at most as far as in the phase 2 code
+    let diff = if addr == -1 { s.fds[fd].labels[label.to_u64()].pos2.to_i64() - pos.to_i64() - 1 } else { addr - at }
+    let size: u8 = 4
+    let o = op
+    if diff >= -128 && diff < 128 && is_short {
+        size = 1
+        o = OP_if_false8 + (op - OP_if_false)
+    } else if diff >= -32768 && diff < 32768 && op == OP_goto {
+        size = 2
+        o = OP_goto16
+    }
+    s.fds[fd].jumps.push(JumpSlot { op: o, size, pos: at.to_i32(), label })
+    bc.push(o)
+    let d = if addr == -1 { 0i64 } else { diff }
+    if size == 1 {
+        bc.push(d.to_u8())
+    } else if size == 2 {
+        bc.push_u16_le(d.to_u16())
+    } else {
+        bc.push_u32_le(d.to_u32())
+    }
+    if addr == -1 { s.fds[fd].labels[label.to_u64()].relocs.push(Reloc { addr: at.to_u32(), size }) }
+}
+
+fn patch_jump(mut bc: Vec<u8>, at: u64, size: u8, diff: i32) {
+    if size == 1 {
+        assert diff >= -128 && diff < 128
+        bc[at] = diff.to_u8()
+    } else if size == 2 {
+        assert diff >= -32768 && diff < 32768
+        bc.put_u16_le(at, diff.to_u16())
+    } else {
+        bc.put_u32_le(at, diff.to_u32())
+    }
+}
+
+/// What is left to do for an instruction of `resolve_labels`.
+const DONE: u8 = 0
+const COPY: u8 = 1
+/// A test of a constant: `cc` holds the matched `if_false` or `if_true`.
+const CONST_TEST: u8 = 2
+const GOTO: u8 = 3
+const JUMP: u8 = 4
+
+@inline(always)
+fn set_line(mut line_num: i32, line: i32) { if line >= 0 { line_num = line } }
+
+/// Peephole optimizations; resolves jumps and labels; picks the final opcodes.
+fn resolve_labels(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    let bc_buf = std.mem.take(mut s.fds[fd].code)
+    let bc_len = bc_buf.len()
+    let bc = Vec.with_capacity_u8(bc_len + 32)
+    let cc = CodeContext {}
+    let line_num = s.fds[fd].source_pos.to_i32()
+    s.fds[fd].line_last = s.fds[fd].source_pos
+    s.fds[fd].line_last_pc = 0
+
+    put_prologue(mut s, fd, mut bc)
+
+    let pos: u64 = 0
+    while pos < bc_len {
+        let op = bc_buf[pos]
+        let len = TOPI_SIZE[op].to_u64()
+        let pos_next = pos + len
+        let act = COPY
+        let label: i32 = 0
+        // the constant of a CONST_TEST
+        let val = false
+        match op {
+            OP_line_num => {
+                // goes to a separate compressed table
+                line_num = bc_u32(bc_buf, pos + 1).to_i32()
+                act = DONE
+            },
+            OP_label => {
+                label = bc_u32(bc_buf, pos + 1).to_i32()
+                assert s.fds[fd].labels[label.to_u64()].addr == -1
+                let addr = bc.len().to_i32()
+                s.fds[fd].labels[label.to_u64()].addr = addr
+                for i in 0..s.fds[fd].labels[label.to_u64()].relocs.len() {
+                    let r = s.fds[fd].labels[label.to_u64()].relocs[i]
+                    patch_jump(mut bc, r.addr.to_u64(), r.size, addr - r.addr.to_i32())
+                }
+                s.fds[fd].labels[label.to_u64()].relocs.clear()
+                act = DONE
+            },
+            OP_call | OP_call_method => {
+                let argc = bc_u16(bc_buf, pos + 1).to_i32()
+                act = DONE
+                // tail calls
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_return)]) {
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    put_short_code(s, fd, mut bc, op + 1, argc)
+                    pos_next = skip_dead_code(mut s, fd, bc_buf, cc.pos, mut line_num)
+                } else {
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    put_short_code(s, fd, mut bc, op, argc)
+                }
+            },
+            OP_return | OP_return_undef | OP_return_async | OP_throw | OP_throw_error => {
+                pos_next = skip_dead_code(mut s, fd, bc_buf, pos_next, mut line_num)
+            },
+            OP_goto => {
+                label = bc_u32(bc_buf, pos + 1).to_i32()
+                act = GOTO
+            },
+            OP_gosub | OP_catch => {
+                label = bc_u32(bc_buf, pos + 1).to_i32()
+                act = JUMP
+            },
+            OP_if_true | OP_if_false => {
+                label = find_jump_target(mut s, fd, bc_buf, bc_u32(bc_buf, pos + 1).to_i32()).0
+                act = JUMP
+                if code_has_label(bc_buf, pos_next, label) {
+                    // if_false/if_true(l1) label(l1) -> drop label(l1)
+                    let _ = update_label(mut s, fd, label, -1)
+                    bc.push(OP_drop)
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_goto)]) && code_has_label(bc_buf, cc.pos, label) {
+                    // if_false(l1) goto(l2) label(l1) -> if_true(l2) label(l1)
+                    set_line(mut line_num, cc.line_num)
+                    pos_next = cc.pos
+                    let _ = update_label(mut s, fd, label, -1)
+                    label = cc.label
+                    op = op ^ OP_if_true ^ OP_if_false
+                }
+            },
+            OP_with_get_var | OP_with_put_var | OP_with_delete_var | OP_with_make_ref | OP_with_get_ref => {
+                label = find_jump_target(mut s, fd, bc_buf, bc_u32(bc_buf, pos + 5).to_i32()).0
+                let addr = s.fds[fd].labels[label.to_u64()].addr
+                add_pc2line_info(mut s, fd, bc.len(), line_num)
+                put_op_u32(mut bc, op, bc_u32(bc_buf, pos + 1))
+                let at = bc.len().to_i32()
+                s.fds[fd].jumps.push(JumpSlot { op, size: 4, pos: at, label })
+                bc.push_u32_le(if addr == -1 { 0 } else { (addr - at).to_u32() })
+                if addr == -1 { s.fds[fd].labels[label.to_u64()].relocs.push(Reloc { addr: at.to_u32(), size: 4 }) }
+                bc.push(bc_buf[pos + 9])
+                act = DONE
+            },
+            OP_drop => {
+                // remove useless drops before return
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_return_undef)]) {
+                    set_line(mut line_num, cc.line_num)
+                    act = DONE
+                }
+            },
+            OP_null | OP_push_false | OP_push_true => {
+                if op == OP_null && code_match(mut cc, bc_buf, pos_next, [m1(OP_strict_eq)]) {
+                    // null strict_eq -> is_null
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_is_null)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if op == OP_null && code_match(mut cc, bc_buf, pos_next, [m1(OP_strict_neq), m2(OP_if_false, OP_if_true)]) {
+                    // null strict_neq if_false/if_true -> is_null if_true/if_false
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_is_null)
+                    pos_next = cc.pos
+                    label = cc.label
+                    op = cc.op ^ OP_if_false ^ OP_if_true
+                    act = JUMP
+                } else if code_match(mut cc, bc_buf, pos_next, [m2(OP_if_false, OP_if_true)]) {
+                    val = op == OP_push_true
+                    act = CONST_TEST
+                }
+            },
+            OP_push_i32 => {
+                let v = bc_u32(bc_buf, pos + 1).to_i32()
+                act = DONE
+                if v != std.i32.MIN && v != 0 && code_match(mut cc, bc_buf, pos_next, [m1(OP_neg)]) {
+                    // i32(val) neg -> i32(-val)
+                    set_line(mut line_num, cc.line_num)
+                    if code_match(mut cc, bc_buf, cc.pos, [m1(OP_drop)]) {
+                        set_line(mut line_num, cc.line_num)
+                    } else {
+                        add_pc2line_info(mut s, fd, bc.len(), line_num)
+                        push_short_int(mut bc, -v)
+                    }
+                    pos_next = cc.pos
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_drop)]) {
+                    // push/drop pairs generated by the parser
+                    set_line(mut line_num, cc.line_num)
+                    pos_next = cc.pos
+                } else if code_match(mut cc, bc_buf, pos_next, [m2(OP_if_false, OP_if_true)]) {
+                    // constant tests: `if (0)`, `if (1)`, `if (!0)`...
+                    val = v != 0
+                    act = CONST_TEST
+                } else {
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    push_short_int(mut bc, v)
+                }
+            },
+            OP_push_bigint_i32 => {
+                let v = bc_u32(bc_buf, pos + 1).to_i32()
+                if v != std.i32.MIN && code_match(mut cc, bc_buf, pos_next, [m1(OP_neg)]) {
+                    // i32(val) neg -> i32(-val)
+                    set_line(mut line_num, cc.line_num)
+                    if code_match(mut cc, bc_buf, cc.pos, [m1(OP_drop)]) {
+                        set_line(mut line_num, cc.line_num)
+                    } else {
+                        add_pc2line_info(mut s, fd, bc.len(), line_num)
+                        put_op_u32(mut bc, OP_push_bigint_i32, (-v).to_u32())
+                    }
+                    pos_next = cc.pos
+                    act = DONE
+                }
+            },
+            OP_push_const | OP_fclosure => {
+                let idx = bc_u32(bc_buf, pos + 1)
+                if idx < 256 {
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_push_const8 + (op - OP_push_const))
+                    bc.push(idx.to_u8())
+                    act = DONE
+                }
+            },
+            OP_get_field => {
+                if bc_u32(bc_buf, pos + 1) == A_length {
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_get_length)
+                    act = DONE
+                }
+            },
+            OP_push_atom_value => {
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_drop)]) {
+                    // push/drop pairs generated by the parser
+                    set_line(mut line_num, cc.line_num)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if bc_u32(bc_buf, pos + 1) == A_empty_string {
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_push_empty_string)
+                    act = DONE
+                }
+            },
+            OP_to_propkey => {
+                // redundant when storing simple data
+                if code_match(mut cc, bc_buf, pos_next, [m3(OP_get_loc, OP_get_arg, OP_get_var_ref), ANY, m1(OP_put_array_el)]) || code_match(mut cc, bc_buf, pos_next, [m3(OP_push_i32, OP_push_const, OP_push_atom_value), m1(OP_put_array_el)]) || code_match(mut cc, bc_buf, pos_next, [m4(OP_undefined, OP_null, OP_push_true, OP_push_false), m1(OP_put_array_el)]) {
+                    act = DONE
+                }
+            },
+            OP_undefined => {
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_drop)]) {
+                    // push/drop pairs generated by the parser
+                    set_line(mut line_num, cc.line_num)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_return)]) {
+                    // undefined return -> return_undef
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_return_undef)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m2(OP_if_false, OP_if_true)]) {
+                    // undefined if_true(l1)/if_false(l1) -> nop/goto(l1)
+                    act = CONST_TEST
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_strict_eq)]) {
+                    // undefined strict_eq -> is_undefined
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_is_undefined)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_strict_neq), m2(OP_if_false, OP_if_true)]) {
+                    // undefined strict_neq if_false/if_true -> is_undefined if_true/if_false
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(OP_is_undefined)
+                    pos_next = cc.pos
+                    label = cc.label
+                    op = cc.op ^ OP_if_false ^ OP_if_true
+                    act = JUMP
+                }
+            },
+            OP_insert2 => {
+                // insert2 put_field(a) drop -> put_field(a)
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_put_field), m1(OP_drop)]) {
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    put_op_u32(mut bc, OP_put_field, cc.atom)
+                    pos_next = cc.pos
+                    act = DONE
+                }
+            },
+            OP_dup => {
+                // dup put_x(n) drop -> put_x(n); dup put_x(n) -> set_x(n)
+                if code_match(mut cc, bc_buf, pos_next, [m4(OP_put_loc, OP_put_loc_check, OP_put_arg, OP_put_var_ref), ANY]) {
+                    let line2: i32 = -1
+                    set_line(mut line_num, cc.line_num)
+                    // put_x -> set_x
+                    let op1 = cc.op + 1
+                    pos_next = cc.pos
+                    if code_match(mut cc, bc_buf, cc.pos, [m1(OP_drop)]) {
+                        set_line(mut line_num, cc.line_num)
+                        // set_x drop -> put_x
+                        op1 -= 1
+                        pos_next = cc.pos
+                        if code_match(mut cc, bc_buf, cc.pos, [m1(op1 - 1), cc.idx.to_u32()]) {
+                            // delay line number update
+                            line2 = cc.line_num
+                            // put_x(n) get_x(n) -> set_x(n)
+                            op1 += 1
+                            pos_next = cc.pos
+                        }
+                    }
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    put_short_code(s, fd, mut bc, op1, cc.idx)
+                    set_line(mut line_num, line2)
+                    act = DONE
+                }
+            },
+            OP_get_loc => {
+                act = DONE
+                pos_next = put_get_loc(mut s, fd, mut bc, bc_buf, mut cc, bc_u16(bc_buf, pos + 1), pos_next, mut line_num)
+            },
+            OP_get_arg | OP_get_var_ref => {
+                add_pc2line_info(mut s, fd, bc.len(), line_num)
+                put_short_code(s, fd, mut bc, op, bc_u16(bc_buf, pos + 1).to_i32())
+                act = DONE
+            },
+            OP_put_loc | OP_put_loc_check | OP_put_arg | OP_put_var_ref => {
+                // put_x(n) get_x(n) -> set_x(n)
+                let idx = bc_u16(bc_buf, pos + 1)
+                let o = op
+                if code_match(mut cc, bc_buf, pos_next, [m1(op - 1), idx]) {
+                    set_line(mut line_num, cc.line_num)
+                    o = op + 1
+                    pos_next = cc.pos
+                }
+                add_pc2line_info(mut s, fd, bc.len(), line_num)
+                put_short_code(s, fd, mut bc, o, idx.to_i32())
+                act = DONE
+            },
+            OP_post_inc | OP_post_dec => {
+                let o = OP_dec + (op - OP_post_dec)
+                if code_match(mut cc, bc_buf, pos_next, [m3(OP_put_loc, OP_put_arg, OP_put_var_ref), ANY, m1(OP_drop)]) {
+                    // post_inc put_x drop -> inc put_x
+                    set_line(mut line_num, cc.line_num)
+                    let op1 = cc.op
+                    let idx = cc.idx
+                    pos_next = cc.pos
+                    if code_match(mut cc, bc_buf, cc.pos, [m1(op1 - 1), idx.to_u32()]) {
+                        set_line(mut line_num, cc.line_num)
+                        // put_x(n) get_x(n) -> set_x(n)
+                        op1 += 1
+                        pos_next = cc.pos
+                    }
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(o)
+                    put_short_code(s, fd, mut bc, op1, idx)
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_perm3), m1(OP_put_field), m1(OP_drop)]) {
+                    // post_inc perm3 put_field drop -> inc put_field
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(o)
+                    put_op_u32(mut bc, OP_put_field, cc.atom)
+                    pos_next = cc.pos
+                    act = DONE
+                } else if code_match(mut cc, bc_buf, pos_next, [m1(OP_perm4), m1(OP_put_array_el), m1(OP_drop)]) {
+                    // post_inc perm4 put_array_el drop -> inc put_array_el
+                    set_line(mut line_num, cc.line_num)
+                    add_pc2line_info(mut s, fd, bc.len(), line_num)
+                    bc.push(o)
+                    bc.push(OP_put_array_el)
+                    pos_next = cc.pos
+                    act = DONE
+                }
+            },
+            OP_typeof => {
+                // typeof(s) == "<type>" -> is_<type>
+                if code_match(mut cc, bc_buf, pos_next, [m1(OP_push_atom_value), m4(OP_strict_eq, OP_strict_neq, OP_eq, OP_neq)]) {
+                    set_line(mut line_num, cc.line_num)
+                    let is_eq = cc.op == OP_strict_eq || cc.op == OP_eq
+                    let op2: u8 = if cc.atom == A_undefined { OP_typeof_is_undefined } else if cc.atom == A_function { OP_typeof_is_function } else { 0 }
+                    if op2 != 0 {
+                        if is_eq {
+                            add_pc2line_info(mut s, fd, bc.len(), line_num)
+                            bc.push(op2)
+                            pos_next = cc.pos
+                            act = DONE
+                        } else if code_match(mut cc, bc_buf, cc.pos, [m1(OP_if_false)]) {
+                            // typeof(s) != "<type>" if_false -> is_<type> if_true
+                            set_line(mut line_num, cc.line_num)
+                            add_pc2line_info(mut s, fd, bc.len(), line_num)
+                            bc.push(op2)
+                            pos_next = cc.pos
+                            label = cc.label
+                            op = OP_if_true
+                            act = JUMP
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if act == CONST_TEST {
+            set_line(mut line_num, cc.line_num)
+            pos_next = cc.pos
+            if val == (cc.op == OP_if_true) {
+                // null if_false(l1), false if_false(l1), true if_true(l1) -> goto l1
+                op = OP_goto
+                label = cc.label
+                act = GOTO
+            } else {
+                // null if_true(l1), false if_true(l1), true if_false(l1) -> nop
+                let _ = update_label(mut s, fd, cc.label, -1)
+                act = DONE
+            }
+        }
+        if act == GOTO {
+            let (target, op1) = find_jump_target(mut s, fd, bc_buf, label)
+            label = target
+            act = JUMP
+            if code_has_label(bc_buf, pos_next, label) {
+                // jump to next instruction
+                let _ = update_label(mut s, fd, label, -1)
+                act = DONE
+            } else if op1 == OP_return || op1 == OP_return_undef || op1 == OP_throw {
+                // jump to return/throw: append return/throw
+                let _ = update_label(mut s, fd, label, -1)
+                add_pc2line_info(mut s, fd, bc.len(), line_num)
+                bc.push(op1)
+                pos_next = skip_dead_code(mut s, fd, bc_buf, pos_next, mut line_num)
+                act = DONE
+            }
+        }
+        if act == JUMP {
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            if op == OP_goto { pos_next = skip_dead_code(mut s, fd, bc_buf, pos_next, mut line_num) }
+            put_jump(mut s, fd, mut bc, op, label, pos)
+        } else if act == COPY {
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            let f = TOPI_FMT[op]
+            if f == FMT_loc || f == FMT_arg {
+                // close_loc and make_*_ref have no other form
+                put_short_code(s, fd, mut bc, op, bc_u16(bc_buf, pos + 1).to_i32())
+            } else {
+                push_slice(mut bc, bc_buf.view_range(pos, pos + len))
+            }
+        }
+        pos = pos_next
+    }
+
+    // there must be no missing labels
+    for i in 0..s.fds[fd].labels.len() { assert s.fds[fd].labels[i].relocs.len() == 0 }
+    shorten_jumps(mut s, fd, mut bc)
+    s.fds[fd].jumps.clear()
+    s.fds[fd].labels.clear()
+    compute_pc2line_info(mut s, fd)
+    s.fds[fd].lines.clear()
+    s.fds[fd].code = move bc
+    s.fds[fd].use_short_opcodes = true
+}
+
+/// `get_loc(idx)`: increments and additions to an uncaptured variable become one opcode.
+fn put_get_loc(mut s: Parser, fd: u64, mut bc: Vec<u8>, bc_buf: Vec<u8>, mut cc: CodeContext, idx: u32, pos_next: u64, mut line_num: i32) -> u64 {
+    if idx < 256 && !s.fds[fd].vars[idx].is_captured {
+        // get_loc(n) post_inc put_loc(n) drop -> inc_loc(n)
+        // get_loc(n) inc dup put_loc(n) drop -> inc_loc(n)
+        if code_match(mut cc, bc_buf, pos_next, [m2(OP_post_dec, OP_post_inc), m1(OP_put_loc), idx, m1(OP_drop)]) || code_match(mut cc, bc_buf, pos_next, [m2(OP_dec, OP_inc), m1(OP_dup), m1(OP_put_loc), idx, m1(OP_drop)]) {
+            set_line(mut line_num, cc.line_num)
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            bc.push(if cc.op == OP_inc || cc.op == OP_post_inc { OP_inc_loc } else { OP_dec_loc })
+            bc.push(idx.to_u8())
+            return cc.pos
+        }
+        // get_loc(n) push_atom_value(x) add dup put_loc(n) drop -> push_atom_value(x) add_loc(n)
+        if code_match(mut cc, bc_buf, pos_next, [m1(OP_push_atom_value), m1(OP_add), m1(OP_dup), m1(OP_put_loc), idx, m1(OP_drop)]) {
+            set_line(mut line_num, cc.line_num)
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            if cc.atom == A_empty_string { bc.push(OP_push_empty_string) } else { put_op_u32(mut bc, OP_push_atom_value, cc.atom) }
+            bc.push(OP_add_loc)
+            bc.push(idx.to_u8())
+            return cc.pos
+        }
+        // get_loc(n) push_i32(x) add dup put_loc(n) drop -> push_i32(x) add_loc(n)
+        if code_match(mut cc, bc_buf, pos_next, [m1(OP_push_i32), m1(OP_add), m1(OP_dup), m1(OP_put_loc), idx, m1(OP_drop)]) {
+            set_line(mut line_num, cc.line_num)
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            push_short_int(mut bc, cc.label)
+            bc.push(OP_add_loc)
+            bc.push(idx.to_u8())
+            return cc.pos
+        }
+        // get_loc(n) get_x(m) add dup put_loc(n) drop -> get_x(m) add_loc(n)
+        if code_match(mut cc, bc_buf, pos_next, [m3(OP_get_loc, OP_get_arg, OP_get_var_ref), ANY, m1(OP_add), m1(OP_dup), m1(OP_put_loc), idx, m1(OP_drop)]) {
+            set_line(mut line_num, cc.line_num)
+            add_pc2line_info(mut s, fd, bc.len(), line_num)
+            put_short_code(s, fd, mut bc, cc.op, cc.idx)
+            bc.push(OP_add_loc)
+            bc.push(idx.to_u8())
+            return cc.pos
+        }
+    }
+    add_pc2line_info(mut s, fd, bc.len(), line_num)
+    put_short_code(s, fd, mut bc, OP_get_loc, idx.to_i32())
+    pos_next
+}
+
+/// Replaces jumps by shorter ones where the final distance allows it.
+fn shorten_jumps(mut s: Parser, fd: u64, mut bc: Vec<u8>) {
+    let changed = false
+    let n = s.fds[fd].jumps.len()
+    for i in 0..n {
+        let j = s.fds[fd].jumps[i]
+        if j.op != OP_goto16 && j.op != OP_if_false && j.op != OP_if_true && j.op != OP_goto { continue }
+        let delta: i32 = if j.op == OP_goto16 { 1 } else { 3 }
+        let diff = s.fds[fd].labels[j.label.to_u64()].addr - j.pos
+        if diff >= -128 && diff <= 127 + delta {
+            j.size = 1
+            j.op = if j.op == OP_goto16 { OP_goto8 } else { OP_if_false8 + (j.op - OP_if_false) }
+        } else if diff >= -32768 && diff <= 32767 && j.op == OP_goto {
+            j.size = 2
+            delta = 2
+            j.op = OP_goto16
+        } else {
+            continue
+        }
+        changed = true
+        s.fds[fd].jumps[i] = j
+        let at = j.pos.to_u64()
+        bc[at - 1] = j.op
+        let to = at + j.size.to_u64()
+        let from = to + delta.to_u64()
+        let rest = bc.len() - from
+        bc.copy_within(to, from, rest)
+        bc.truncate(to + rest)
+        for k in 0..s.fds[fd].labels.len() {
+            if s.fds[fd].labels[k].addr > j.pos { s.fds[fd].labels[k].addr -= delta }
+        }
+        for k in i + 1..n {
+            if s.fds[fd].jumps[k].pos > j.pos { s.fds[fd].jumps[k].pos -= delta }
+        }
+        for k in 0..s.fds[fd].lines.len() {
+            if s.fds[fd].lines[k].pc.to_i32() > j.pos { s.fds[fd].lines[k].pc -= delta.to_u32() }
+        }
+    }
+    if !changed { return }
+    for i in 0..n {
+        let j = s.fds[fd].jumps[i]
+        patch_jump(mut bc, j.pos.to_u64(), j.size, s.fds[fd].labels[j.label.to_u64()].addr - j.pos)
+    }
+}
+
+/// State of `compute_stack_size`. `levels` is 0xffff where the code was not reached.
+struct StackSizeState {
+    max: i32 = 0
+    levels: Vec<u16> = []
+    catch_pos: Vec<i32> = []
+    todo: Vec<u32> = []
+}
+
+fn ss_check(mut cx: Rt, mut s: StackSizeState, pos: i64, op: u8, stack_len: i32, catch_pos: i32) needs { Host } fails { Throw } {
+    if pos < 0 || pos >= s.levels.len().to_i64() { fail cx.internal_error("bytecode buffer overflow (op=$op, pc=$pos)") }
+    if stack_len > s.max {
+        s.max = stack_len
+        if stack_len > JS_STACK_SIZE_MAX { fail cx.internal_error("stack overflow (op=$op, pc=$pos)") }
+    }
+    let p = pos.to_u64()
+    let level = s.levels[p]
+    if level != 0xffff {
+        // already explored: check that the stack size is consistent
+        if level.to_i32() != stack_len { fail cx.internal_error("inconsistent stack size: $level $stack_len (pc=$pos)") }
+        if s.catch_pos[p] != catch_pos { fail cx.internal_error("inconsistent catch position: ${s.catch_pos[p]} $catch_pos (pc=$pos)") }
+        return
+    }
+    s.levels[p] = stack_len.to_u16()
+    s.catch_pos[p] = catch_pos
+    s.todo.push(p.to_u32())
+}
+
+/// The stack level before the catch offset of the innermost handler was pushed.
+fn ss_catch_level(s: StackSizeState, code: Vec<u8>, catch_pos: i32) -> i32 {
+    // for for_of_start and for_await_of_start the catch offset counts as the first stack entry
+    // instead of the third
+    s.levels[catch_pos.to_u64()].to_i32() + (if code[catch_pos.to_u64()] != OP_catch { 1 } else { 0 })
+}
+
+/// The maximum stack size needed by the final code.
+fn compute_stack_size(mut cx: Rt, code: Vec<u8>) -> i32 needs { Host } fails { Throw } {
+    let bc_len = code.len()
+    let s = StackSizeState { levels: Vec.filled<u16>(bc_len, 0xffff), catch_pos: Vec.filled<i32>(bc_len, -1) }
+    ss_check(mut cx, mut s, 0, OP_invalid, 0, -1)?
+    while s.todo.try_pop() is .Some(at) {
+        let pos = at.to_u64()
+        let stack_len = s.levels[pos].to_i32()
+        let catch_pos = s.catch_pos[pos]
+        let op = code[pos]
+        if op == 0 || op.to_u64() >= OP_COUNT { fail cx.internal_error("invalid opcode (op=$op, pc=$pos)") }
+        let pos_next = pos.to_i64() + OPI_SIZE[op].to_i64()
+        if pos_next > bc_len.to_i64() { fail cx.internal_error("bytecode buffer overflow (op=$op, pc=$pos)") }
+        let n_pop = OPI_POP[op].to_i32()
+        let fmt = OPI_FMT[op]
+        // call pops a variable number of arguments
+        if fmt == FMT_npop || fmt == FMT_npop_u16 {
+            n_pop += bc_u16(code, pos + 1).to_i32()
+        } else if fmt == FMT_npopx {
+            n_pop += (op - OP_call0).to_i32()
+        }
+        if stack_len < n_pop { fail cx.internal_error("stack underflow (op=$op, pc=$pos)") }
+        stack_len += OPI_PUSH[op].to_i32() - n_pop
+        if stack_len > s.max {
+            s.max = stack_len
+            if stack_len > JS_STACK_SIZE_MAX { fail cx.internal_error("stack overflow (op=$op, pc=$pos)") }
+        }
+        // what an instruction that removes a catch offset leaves on the stack
+        let catch_level: i32 = -1
+        match op {
+            OP_tail_call | OP_tail_call_method | OP_return | OP_return_undef | OP_return_async | OP_throw | OP_throw_error | OP_ret => { continue },
+            OP_goto => { pos_next = pos.to_i64() + 1 + bc_u32(code, pos + 1).to_i32().to_i64() },
+            OP_goto16 => { pos_next = pos.to_i64() + 1 + bc_u16(code, pos + 1).to_i16().to_i64() },
+            OP_goto8 => { pos_next = pos.to_i64() + 1 + code[pos + 1].to_i8().to_i64() },
+            OP_if_true8 | OP_if_false8 => { ss_check(mut cx, mut s, pos.to_i64() + 1 + code[pos + 1].to_i8().to_i64(), op, stack_len, catch_pos)? },
+            OP_if_true | OP_if_false => { ss_check(mut cx, mut s, pos.to_i64() + 1 + bc_u32(code, pos + 1).to_i32().to_i64(), op, stack_len, catch_pos)? },
+            OP_gosub => { ss_check(mut cx, mut s, pos.to_i64() + 1 + bc_u32(code, pos + 1).to_i32().to_i64(), op, stack_len + 1, catch_pos)? },
+            OP_with_get_var | OP_with_delete_var => { ss_check(mut cx, mut s, pos.to_i64() + 5 + bc_u32(code, pos + 5).to_i32().to_i64(), op, stack_len + 1, catch_pos)? },
+            OP_with_make_ref | OP_with_get_ref => { ss_check(mut cx, mut s, pos.to_i64() + 5 + bc_u32(code, pos + 5).to_i32().to_i64(), op, stack_len + 2, catch_pos)? },
+            OP_with_put_var => { ss_check(mut cx, mut s, pos.to_i64() + 5 + bc_u32(code, pos + 5).to_i32().to_i64(), op, stack_len - 1, catch_pos)? },
+            OP_catch => {
+                ss_check(mut cx, mut s, pos.to_i64() + 1 + bc_u32(code, pos + 1).to_i32().to_i64(), op, stack_len, catch_pos)?
+                catch_pos = pos.to_i32()
+            },
+            OP_for_of_start | OP_for_await_of_start => { catch_pos = pos.to_i32() },
+            // the catch offset is assumed to be removed only by some opcodes
+            OP_drop => { catch_level = stack_len },
+            OP_nip | OP_nip1 => { catch_level = stack_len - 1 },
+            OP_iterator_close => { catch_level = stack_len + 2 },
+            OP_nip_catch => {
+                if catch_pos < 0 { fail cx.internal_error("nip_catch: no catch op (pc=$pos)") }
+                stack_len = ss_catch_level(s, code, catch_pos) + 1
+                catch_pos = s.catch_pos[catch_pos.to_u64()]
+            },
+            _ => {},
+        }
+        if catch_level >= 0 && catch_pos >= 0 && catch_level == ss_catch_level(s, code, catch_pos) { catch_pos = s.catch_pos[catch_pos.to_u64()] }
+        ss_check(mut cx, mut s, pos_next, op, stack_len, catch_pos)?
+    }
+    s.max
+}

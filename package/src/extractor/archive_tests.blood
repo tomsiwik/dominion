@@ -1,0 +1,89 @@
+namespace extractor
+
+fn drop_temp(move t: std.r#test.TempDir) needs { std.sys.Fs } { try { t.close()? } catch { std.sys.IoError { .. } => {} } }
+
+fn tar_of(items: Vec<(str, u8, str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in items { push_entry(mut out, i.0, i.1, 493, i.2, std.bytes.of_str(i.3)) }
+    for _ in 0u64..1024 { out.push_byte(0) }
+    out.into_vec()
+}
+
+fn refusal(items: Vec<(str, u8, str, str)>) -> Option<ArchiveError> {
+    match try entries(tar_of(items), "A.app") { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "an app packs to the same bytes after unpacking" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-archive")?
+        let raw = t.path().clone()
+        defer drop_temp(move t)
+        let d = std.sys.Fs.resolve(raw)?
+        let long = "a-rather-long-folder-name-that-repeats/a-rather-long-folder-name-that-repeats/a-rather-long-folder-name-that-repeats"
+        std.sys.Fs.make_dir_all("$d/in/A.app/Contents/$long")?
+        std.sys.write_text("$d/in/A.app/Contents/$long/deep.txt", "deep")?
+        std.sys.write_text("$d/in/A.app/Contents/empty", "")?
+        write_new("$d/in/A.app/Contents/run", true, b"#!")?
+        std.sys.Fs.symlink("Contents/empty", "$d/in/A.app/link")?
+        let tar = pack("$d/in/A.app", "A.app")?
+        std.sys.Fs.make_dir_all("$d/out")?
+        let top = unpack(tar, "$d/out", "A.app")?
+        assert pack(top, "A.app")? == tar
+        assert std.sys.Fs.read_link("$top/link")? == "Contents/empty"
+        assert std.sys.Fs.stat("$top/Contents/run")?.mode.to_u64() & 64 != 0
+        assert std.sys.Fs.stat("$top/Contents/empty")?.mode.to_u64() & 73 == 0
+        let again: Option<str> = try unpack(tar, "$d/out", "A.app")
+        assert again is .None
+        // Apple's tar reads it too, so an archive can be inspected with ordinary tools.
+        std.sys.Fs.write("$d/a.tar", tar.clone())?
+        let c = std.sys.command("/usr/bin/tar")
+        c.args = ["-tf", "$d/a.tar"]
+        let listed = std.sys.Process.run(c)?
+        assert listed.stdout.contains("$long/deep.txt")
+    }
+}
+
+test "hostile archives are refused before anything is written" {
+    let root = ("A.app/", 53u8, "", "")
+    assert refusal([root.clone(), ("A.app/../../evil", 48, "", "x")]) == .Some(.UnsafePath)
+    assert refusal([root.clone(), ("/etc/evil", 48, "", "x")]) == .Some(.UnsafePath)
+    assert refusal([root.clone(), ("A.app//x", 48, "", "x")]) == .Some(.UnsafePath)
+    assert refusal([root.clone(), ("B.app/x", 48, "", "x")]) == .Some(.WrongRoot)
+    assert refusal([("A.app", 50, "/tmp", "")]) == .Some(.WrongRoot)
+    assert refusal([root.clone(), ("A.app/l", 50, "/etc/passwd", "")]) == .Some(.UnsafeLink)
+    assert refusal([root.clone(), ("A.app/l", 50, "../../x", "")]) == .Some(.UnsafeLink)
+    assert refusal([root.clone(), ("A.app/l", 50, "..", "")]) == .Some(.UnsafeLink)
+    // Writing through a link, by exact name and by a name that differs in case.
+    assert refusal([root.clone(), ("A.app/l", 50, "Contents", ""), ("A.app/l/x", 48, "", "x")]) == .Some(.UnsafePath)
+    assert refusal([root.clone(), ("A.app/l", 50, "Contents", ""), ("A.app/L", 48, "", "x")]) == .Some(.Duplicate)
+    assert refusal([root.clone(), ("A.app/missing/x", 48, "", "x")]) == .Some(.UnsafePath)
+    assert refusal([root.clone(), ("A.app/hard", 49, "/etc/passwd", "")]) == .Some(.Unsupported)
+    assert refusal([root.clone(), ("A.app/dev", 51, "", "")]) == .Some(.Unsupported)
+    assert refusal([root.clone(), ("A.app/ok", 48, "", "x")]) is .None
+}
+
+test "a chain of links that leaves the root is removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-links")?
+        let raw = t.path().clone()
+        defer drop_temp(move t)
+        let d = std.sys.Fs.resolve(raw)?
+        // `deep` stays inside, and `out` looks as if it did, but through `deep` it ends above the root.
+        let tar = tar_of([("A.app/", 53, "", ""), ("A.app/a/", 53, "", ""), ("A.app/a/b/", 53, "", ""), ("A.app/a/b/deep", 50, "../..", ""),
+            ("A.app/a/b/out", 50, "deep/../..", "")])
+        let got: Option<str> = try unpack(tar, d, "A.app")
+        assert got is .None
+        assert !std.sys.Fs.exists("$d/A.app")?
+    }
+}
+
+test "damaged archives are refused" {
+    let tar = tar_of([("A.app/", 53, "", ""), ("A.app/f", 48, "", "hello")])
+    assert (try entries(tar[0..700], "A.app")).is_err()
+    let flipped = tar.clone()
+    flipped[2] = 66
+    assert match try entries(flipped, "A.app") { .Err(e) => e == .BadChecksum, _ => false }
+    let trailing = tar.clone()
+    trailing[tar.len() - 1] = 1
+    assert (try entries(trailing, "A.app")).is_err()
+}

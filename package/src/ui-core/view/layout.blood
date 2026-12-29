@@ -1,0 +1,701 @@
+/// Gives every node its border box, after the CSS specs: this file has sizes, blocks and absolute boxes.
+/// w is always decided by whoever lays a node out. NaN is an undecided height.
+namespace ui_view
+
+const NAN: f64 = std.f64.NAN
+
+/// Padding and border together, and the borders alone.
+@derive(Copy)
+struct Edge { t: f64, r: f64, b: f64, l: f64, bt: f64, br: f64, bb: f64, bl: f64 }
+
+fn Style.edge(s: Style, cw: f64) -> Edge {
+    let (bt, br, bb, bl) = (s.bw[0], s.bw[1], s.bw[2], s.bw[3])
+    Edge { t: s.len(s.pad[0], cw) + bt, r: s.len(s.pad[1], cw) + br, b: s.len(s.pad[2], cw) + bb, l: s.len(s.pad[3], cw) + bl, bt, br, bb, bl }
+}
+/// A margin, 0 when auto.
+fn Style.mar(s: Style, side: u64, cw: f64) -> f64 { if s.margin[side].k == .Len { s.len(s.margin[side].len, cw) } else { 0.0 } }
+
+fn none(x: f64) -> bool { std.f64.is_nan(x) }
+fn or(x: f64, other: f64) -> f64 { if none(x) { other } else { x } }
+fn same(a: f64, b: f64) -> bool { a == b || none(a) && none(b) }
+fn at_least(x: f64, low: f64) -> f64 { if x < low { low } else { x } }
+
+fn style_of(t: Tree, ss: Vec<Style>, n: u64) -> view Style from { ss } { ss[t.nodes[n].style.to_u64()] }
+
+fn picture(k: Kind) -> bool { k == .Image || k == .Svg || k == .Canvas }
+/// The width of a field's content when nothing sets it: so many letters, as Chromium counts them. Its text area leaves space for a classic bar.
+priv fn field_width(s: Style, area: bool, cols: f64, bar: f64) -> f64 needs { Native } {
+    let x = std.bytes.of_str("x")
+    let one = Text.width(s.font, 0.0, x.view_of())
+    one = std.f64.max(one, std.f64.round(one))
+    if area { std.f64.ceil(one * cols) + if (s.oy == .Auto || s.oy == .Scroll) && Screen.classic() != 0u32 { bar } else { 0.0 } } else { std.f64.ceil(one * cols + at_least(s.asc - one, 0.0)) }
+}
+
+/// Text areas scroll their text. Other replaced elements have nothing to scroll.
+fn no_scroll(k: Kind) -> bool { replaced(k) && k != .Area }
+fn replaced(k: Kind) -> bool { match k { .Image | .Svg | .Canvas | .Input | .Area => true, _ => false } }
+
+/// Lays the page out in its window.
+pub fn Page.layout(mut p: Page) needs { Native } {
+    if !p.t.has_root { return }
+    p.ink.classic = Screen.classic() != 0u32
+    p.t.point = 1.0 / p.zoom
+    p.lay_all()
+    // Bars take space, which can make more of them necessary.
+    let round: u64 = 0
+    while p.fit_bars(round == 0) && round < 4 { p.lay_all(); round += 1 }
+}
+
+priv fn Page.lay_all(mut p: Page) needs { Native } {
+    let r = p.t.root.to_u64()
+    if p.t.changed { find_body(mut p.t, p.styles, r) }
+    p.t.quick = false
+    p.t.tops.clear()
+    lay(mut p.t, p.styles, r, p.w, NAN, p.w, p.h)
+    if p.t.nodes[r].h < p.h { lay(mut p.t, p.styles, r, p.w, p.h, p.w, p.h) }
+    let part = p.t.quick && !p.t.wide && !p.t.odd && !p.t.shape && p.t.outs.is_empty()
+    p.t.wide = false
+    if part && measure_part(mut p.t, p.styles) { p.t.changed = false; p.t.cool(); return }
+    if p.t.changed {
+        p.t.changed = false
+        p.t.shape = false
+        let outs: Vec<u32> = []
+        let order: Vec<u32> = [p.t.root]
+        find_outs(p.t, p.styles, r, mut outs, mut order)
+        p.t.outs = move outs
+        p.t.order = move order
+    }
+    for i in 0..p.t.outs.len() { lay_out(mut p.t, p.styles, p.t.outs[i].to_u64(), p.w - if p.t.nodes[r].bar_y { bar_width(p.t, p.styles, r) } else { 0.0 }, p.h - if p.t.nodes[r].bar_x { bar_width(p.t, p.styles, r) } else { 0.0 }) }
+    let order = p.t.order.clone()
+    p.t.odd = measure(mut p.t, p.styles, order)
+    p.t.cool()
+}
+
+/// Forgets the marks of changes. Not before absolute boxes are laid out, which look for them too.
+priv fn Tree.cool(mut t: Tree) {
+    for i in 0..t.hot.len() { t.nodes[t.hot[i].to_u64()].hot = false }
+    t.hot.clear()
+}
+
+/// Overflow on the body scrolls the window when the root has none.
+priv fn find_body(mut t: Tree, ss: Vec<Style>, r: u64) {
+    t.body = 0xffffffffffffffffu64
+    if style_of(t, ss, r).clips() { return }
+    let i = t.nodes[r].kids.find_index({ k => t.nodes[k.to_u64()].kind == .View && style_of(t, ss, k.to_u64()).disp != .None })
+    if i is .Some(i) { t.body = t.nodes[r].kids[i].to_u64() }
+}
+
+priv fn find_outs(t: Tree, ss: Vec<Style>, n: u64, mut outs: Vec<u32>, mut order: Vec<u32>) {
+    for k in t.nodes[n].kids {
+        let k = k.to_u64()
+        if t.nodes[k].kind == .Text { if !t.nodes[k].frags.is_empty() { order.push(k.to_u32()) }; continue }
+        let s: view Style = style_of(t, ss, k)
+        if s.disp == .None || t.nodes[k].kind == .Missing { continue }
+        if s.is_abs() { outs.push(k.to_u32()) }
+        if s.disp != .Contents { order.push(k.to_u32()) }
+        find_outs(t, ss, k, mut outs, mut order)
+    }
+}
+
+/// A size property as a border box. `sum` is padding and border along the axis. NaN when it is auto or none, or when its percentage has nothing to refer to.
+fn fixed_size(s: Style, x: Extent, sum: f64, base: f64) -> f64 {
+    if x.k != .Len || none(base) && s.has_pct(x.len) { return NAN }
+    let v = at_least(s.len(x.len, base), 0.0)
+    if s.border_box { at_least(v, sum) } else { v + sum }
+}
+
+/// The same for a width, which can also ask for the content's.
+fn width_of(mut t: Tree, ss: Vec<Style>, n: u64, x: Extent, e: Edge, cw: f64, avail: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    match x.k {
+        .Auto | .Content => NAN
+        .Len => fixed_size(s, x, e.l + e.r, cw)
+        .Stretch => avail
+        .Min => intrinsic(mut t, ss, n).0
+        .Max => intrinsic(mut t, ss, n).1
+        .Fit => { let (lo, hi) = intrinsic(mut t, ss, n); std.f64.min(hi, at_least(avail, lo)) }
+    }
+}
+
+fn clamp_w(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge, w: f64, cw: f64, avail: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let v = w
+    let hi = width_of(mut t, ss, n, s.max_w, e, cw, avail)
+    if !none(hi) && v > hi { v = hi }
+    let lo = width_of(mut t, ss, n, s.min_w, e, cw, avail)
+    if !none(lo) && v < lo { v = lo }
+    at_least(v, e.l + e.r)
+}
+
+fn clamp_h(s: Style, e: Edge, h: f64, ch: f64) -> f64 {
+    let v = h
+    let hi = fixed_size(s, s.max_h, e.t + e.b, ch)
+    if !none(hi) && v > hi { v = hi }
+    let lo = fixed_size(s, s.min_h, e.t + e.b, ch)
+    if !none(lo) && v < lo { v = lo }
+    at_least(v, e.t + e.b)
+}
+
+/// Height over width from aspect-ratio, moved from the content box to the border box as box-sizing says.
+fn Style.ratio_h(s: Style, e: Edge, w: f64) -> f64 { if s.border_box { w / s.ratio } else { (w - e.l - e.r) / s.ratio + e.t + e.b } }
+fn Style.ratio_w(s: Style, e: Edge, h: f64) -> f64 { if s.border_box { h * s.ratio } else { (h - e.t - e.b) * s.ratio + e.l + e.r } }
+
+/// The width of an item that fills its place. Unlike in a block, a field or picture does so too. An svg's natural size mostly comes from
+/// its width and height attributes, which count as set by CSS.
+fn stretched_w(mut t: Tree, ss: Vec<Style>, n: u64, cw: f64, ch: f64, avail: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    if replaced(t.nodes[n].kind) && t.nodes[n].kind != .Svg && s.w.k == .Auto && s.ratio == 0.0 { clamp_w(mut t, ss, n, s.edge(or(cw, 0.0)), avail, cw, avail) } else { used_w(mut t, ss, n, cw, ch, avail, false) }
+}
+
+/// The border box width in a container of width cw, where `avail` is left after margins. A box that shrinks takes its content's width.
+fn used_w(mut t: Tree, ss: Vec<Style>, n: u64, cw: f64, ch: f64, avail: f64, shrink: bool) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let grid = has_rows(t, ss, n)
+    if grid { arrange_table(mut t, ss, n) }
+    let e = own_edge(t, ss, n, or(cw, 0.0))
+    if replaced(t.nodes[n].kind) { return replaced_size(mut t, ss, n, cw, ch, avail).0 }
+    let w = width_of(mut t, ss, n, s.w, e, cw, avail)
+    if none(w) && s.ratio > 0.0 {
+        let h = fixed_size(s, s.h, e.t + e.b, ch)
+        if !none(h) { w = s.ratio_w(e, h) }
+    }
+    if none(w) {
+        w = if !shrink { avail } else {
+            let (lo, hi) = intrinsic(mut t, ss, n)
+            std.f64.min(hi, at_least(avail, lo))
+        }
+    }
+    w = clamp_w(mut t, ss, n, e, w, cw, avail)
+    // A table is never narrower than its content.
+    if grid { at_least(w, intrinsic(mut t, ss, n).0) } else { w }
+}
+
+/// Border box of an image, canvas, svg or field.
+fn replaced_size(mut t: Tree, ss: Vec<Style>, n: u64, cw: f64, ch: f64, avail: f64) -> (f64, f64) needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let e = s.edge(or(cw, 0.0))
+    let (sx, sy) = (e.l + e.r, e.t + e.b)
+    let w = width_of(mut t, ss, n, s.w, e, cw, avail)
+    let h = fixed_size(s, s.h, sy, ch)
+    let (nw, nh) = (t.nodes[n].nat_w, t.nodes[n].nat_h)
+    let field = t.nodes[n].kind == .Input || t.nodes[n].kind == .Area
+    let ratio = if s.ratio > 0.0 { s.ratio } else if nw > 0.0 && nh > 0.0 && !field { nw / nh } else { 0.0 }
+    if none(w) {
+        w = if !none(h) && ratio > 0.0 { (h - sy) * ratio + sx }
+            else if nw > 0.0 { nw + sx }
+            else if field { field_width(s, t.nodes[n].kind == .Area, t.nodes[n].cols, bar_width(t, ss, n)) + sx }
+            else if t.nodes[n].kind == .Image { sx } else { 300.0 + sx }
+    }
+    let free = none(h)
+    w = clamp_w(mut t, ss, n, e, w, cw, avail)
+    if free {
+        h = if ratio > 0.0 { (w - sx) / ratio + sy }
+            else if nh > 0.0 { nh + sy }
+            else if t.nodes[n].kind == .Input { s.line_height() + sy } else if t.nodes[n].kind == .Area { t.nodes[n].rows * s.line_height() + sy }
+            else if t.nodes[n].kind == .Image { sy } else { 150.0 + sy }
+    }
+    let high = clamp_h(s, e, h, ch)
+    if free && high != h && ratio > 0.0 && s.w.k == .Auto { w = clamp_w(mut t, ss, n, e, (high - sy) * ratio + sx, cw, avail) }
+    (w, high)
+}
+
+fn Style.line_height(s: Style) -> f64 { if none(s.lh) { s.asc + s.desc + std.f64.round(s.gap) } else { std.f64.floor(s.lh * 64.0) / 64.0 } }
+
+/// Its own block formatting context: margins of what is inside stay inside.
+fn isolates(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    let s: view Style = style_of(t, ss, n)
+    match s.disp { .Block | .Inline => {}, _ => return true }
+    if s.is_abs() || s.scrolls() && n != t.body || s.float != 0u8 || t.nodes[n].parent == 0u32 { return true }
+    let up: view Style = style_of(t, ss, t.nodes[n].parent.to_u64() - 1)
+    match up.disp { .Flex | .InlineFlex | .Grid | .InlineGrid => true, _ => false }
+}
+
+/// Puts a node's border box at x, y in `holder`, moved by `position: relative`.
+fn place(mut t: Tree, ss: Vec<Style>, n: u64, holder: u64, x: f64, y: f64, cw: f64, ch: f64) {
+    let s: view Style = style_of(t, ss, n)
+    let (dx, dy) = (0.0f64, 0.0f64)
+    if s.pos == .Relative {
+        if s.inset[3].k == .Len { dx = s.len(s.inset[3].len, cw) } else if s.inset[1].k == .Len { dx = -s.len(s.inset[1].len, cw) }
+        let base = or(ch, 0.0)
+        if s.inset[0].k == .Len { dy = s.len(s.inset[0].len, base) } else if s.inset[2].k == .Len { dy = -s.len(s.inset[2].len, base) }
+    }
+    t.nodes[n].holder = holder.to_u32()
+    t.nodes[n].x = x + dx
+    t.nodes[n].y = y + dy
+}
+
+/// Lays out node `n` with border box width w. h is its height when the parent decides it. cw and ch are what percentages refer to.
+fn lay(mut t: Tree, ss: Vec<Style>, n: u64, w: f64, h: f64, cw: f64, ch: f64) needs { Native } {
+    let ask = t.nodes[n].ask
+    let near = if t.floats.is_empty() || isolates(t, ss, n) { 0u64 } else { t.beside() }
+    if !t.nodes[n].dirty && same(ask.a, w) && same(ask.b, h) && same(ask.c, cw) && same(ask.d, ch) && near == t.nodes[n].near {
+        let (x, y) = (t.at_x, t.at_y)
+        for i in 0..t.nodes[n].drops.len() { let f = t.nodes[n].drops[i]; t.floats.push(Float { left: f.left, x0: f.x0 + x, y0: f.y0 + y, x1: f.x1 + x, y1: f.y1 + y }) }
+        return
+    }
+    if !t.nodes[n].whole && t.nodes[n].dirty && same(ask.a, w) && same(ask.b, h) && same(ask.c, cw) && same(ask.d, ch) && lay_changed(mut t, ss, n) {
+        t.nodes[n].dirty = false
+        t.quick = true
+        return
+    }
+    t.nodes[n].seats = 0
+    t.nodes[n].near = near
+    let before = t.floats.len()
+    let s: view Style = style_of(t, ss, n)
+    let grid = has_rows(t, ss, n)
+    if grid { arrange_table(mut t, ss, n) }
+    // A classic bar takes its space from the content box, whatever box-sizing says.
+    let (own, e) = (own_edge(t, ss, n, cw), edge_of(t, ss, n, cw))
+    let high = h
+    let cell = s.disp == .Cell && none(h) && t.nodes[n].kind == .View
+    if none(high) && !cell {
+        high = fixed_size(s, s.h, own.t + own.b, ch)
+        if none(high) && s.ratio > 0.0 && !replaced(t.nodes[n].kind) { high = s.ratio_h(own, w) }
+        if !none(high) { high = clamp_h(s, own, high, ch) }
+    }
+    let iw = at_least(w - e.l - e.r, 0.0)
+    let ih = if none(high) { NAN } else { at_least(high - e.t - e.b, 0.0) }
+    t.nodes[n].top = Margin.of(s.mar(0, cw))
+    t.nodes[n].bottom = Margin.of(s.mar(2, cw))
+    t.nodes[n].through = false
+    t.nodes[n].base = NAN
+    t.nodes[n].base_last = NAN
+    let content = 0.0
+    if grid {
+        high = lay_table(mut t, ss, n, w, if none(high) { clamp_h(s, own, 0.0, ch) } else { high }, h)
+    } else if replaced(t.nodes[n].kind) {
+        if none(high) { high = replaced_size(mut t, ss, n, cw, ch, w).1 }
+        for i in 0..t.nodes[n].kids.len() { let k = t.nodes[n].kids[i].to_u64(); t.nodes[k].holder = n.to_u32() }
+        if t.nodes[n].kind == .Input {
+            // The text sits in the middle.
+            let base = e.t + (high - e.t - e.b - s.asc - s.desc) / 2.0 + s.asc
+            t.nodes[n].base = base
+            t.nodes[n].base_last = base
+        }
+        if t.nodes[n].kind == .Area { t.nodes[n].tall = Text.text_height(s.font, s.line_height(), s.ls, iw, t.nodes[n].text.view_of()) }
+    } else {
+        content = match s.disp {
+            .Flex | .InlineFlex => lay_flex(mut t, ss, n, e, iw, ih)
+            .Grid | .InlineGrid => lay_grid(mut t, ss, n, e, iw, ih)
+            .Cell => { let low = e; low.t += t.nodes[n].cell.d; lay_block(mut t, ss, n, low, iw, ih) }
+            _ => lay_block(mut t, ss, n, e, iw, ih)
+        }
+    }
+    let end = if cell { content + e.t + e.b } else if none(high) { clamp_h(s, own, content + e.t + e.b, ch) } else { high }
+    // An aspect ratio doesn't make a box smaller than its content.
+    if none(h) && s.ratio > 0.0 && s.h.k == .Auto && s.min_h.k == .Auto && !s.scrolls() && !replaced(t.nodes[n].kind) { end = at_least(end, content + e.t + e.b) }
+    if t.nodes[n].through && end > 0.0 { t.nodes[n].through = false }
+    t.nodes[n].w = w
+    t.nodes[n].h = end
+    t.nodes[n].ask = Quad { a: w, b: h, c: cw, d: ch }
+    t.nodes[n].dirty = false
+    t.nodes[n].whole = false
+    t.quick = false
+    t.nodes[n].line = false
+    t.nodes[n].drops.clear()
+    for i in before..t.floats.len() { let f = t.floats[i]; t.nodes[n].drops.push(Float { left: f.left, x0: f.x0 - t.at_x, y0: f.y0 - t.at_y, x1: f.x1 - t.at_x, y1: f.y1 - t.at_y }) }
+}
+
+/// Lays out only the blocks in n that changed. Returns false when that isn't enough and n needs a whole layout: something else than an ordinary
+/// block changed, or a block changed in a way that others notice.
+priv fn lay_changed(mut t: Tree, ss: Vec<Style>, n: u64) -> bool needs { Native } {
+    // Past that many, looking for them costs more than it saves.
+    if t.floaty || t.nodes[n].seats == 0 || t.nodes[n].in_table || t.hot.len() > 64 { return false }
+    let tops = t.tops.len()
+    for i in 0..t.hot.len() {
+        let k = t.hot[i].to_u64()
+        if t.nodes[k].parent != n.to_u32() + 1u32 || !t.nodes[k].dirty { continue }
+        if t.nodes[k].seat != t.nodes[n].seats { t.tops.truncate(tops); return false }
+        let c: view Style = style_of(t, ss, k)
+        let (iw, ih) = (t.nodes[k].ask.c, t.nodes[k].ask.d)
+        let (w, high, top, bottom) = (t.nodes[k].w, t.nodes[k].h, t.nodes[k].top, t.nodes[k].bottom)
+        let (through, base, base_last) = (t.nodes[k].through, t.nodes[k].base, t.nodes[k].base_last)
+        let (q, rw, rh) = adds(t, ss, k)
+        let wide = used_w(mut t, ss, k, iw, ih, at_least(iw - c.mar(3, iw) - c.mar(1, iw), 0.0), c.is_table())
+        if wide != w { t.tops.truncate(tops); return false }
+        lay(mut t, ss, k, wide, NAN, iw, ih)
+        let m: view Node = t.nodes[k]
+        let kept = m.h == high && m.top.pos == top.pos && m.top.neg == top.neg && m.bottom.pos == bottom.pos && m.bottom.neg == bottom.neg
+        if !kept || m.through != through || !same(m.base, base) || !same(m.base_last, base_last) { t.tops.truncate(tops); return false }
+        if !t.quick { t.tops.push((k.to_u32(), q, rw, rh)) }
+    }
+    true
+}
+
+/// Measures only what `lay_changed` laid out. Returns false when the rest needs it too.
+priv fn measure_part(mut t: Tree, ss: Vec<Style>) -> bool {
+    for i in 0..t.tops.len() {
+        let (k, q, rw, rh) = t.tops[i]
+        let outs: Vec<u32> = []
+        let order: Vec<u32> = [k]
+        find_outs(t, ss, k.to_u64(), mut outs, mut order)
+        if !outs.is_empty() { return false }
+        // `order` has to stay right: the same nodes, and then one that isn't in k.
+        let .Some(at) = t.order.find_index({ x => x == k }) else { return false }
+        if at + order.len() > t.order.len() { return false }
+        for j in 0..order.len() { if t.order[at + j] != order[j] { return false } }
+        if at + order.len() < t.order.len() {
+            let up = t.order[at + order.len()] + 1u32
+            while up != 0u32 { if up == k + 1u32 { return false }; up = t.nodes[up.to_u64() - 1].parent }
+        }
+        if measure(mut t, ss, order) { return false }
+        let (q2, rw2, rh2) = adds(t, ss, k.to_u64())
+        if q.a != q2.a || q.b != q2.b || q.c != q2.c || q.d != q2.d || rw != rw2 || rh != rh2 { return false }
+    }
+    true
+}
+
+/// Lays out blocks and lines under each other. Returns the content's height.
+priv fn lay_block(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge, iw: f64, ih: f64) -> f64 needs { Native } {
+    prepare(mut t, ss, n)
+    t.nodes[n].frags.clear()
+    t.nodes[n].ink += 1u32
+    t.seats += 1
+    let seats = t.seats
+    t.nodes[n].seats = seats
+    let s: view Style = style_of(t, ss, n)
+    let apart = isolates(t, ss, n)
+    let open_top = !apart && e.t == 0.0
+    let y = e.t
+    let gap = Margin {}
+    let started = false
+    let lines_left = if s.clamp > 0 { s.clamp } else { 1000000000u64 }
+    let (ox, oy) = (t.at_x, t.at_y)
+    let outside: Vec<Float> = []
+    if apart {
+        // Floats of the surroundings don't reach in here.
+        if !t.floats.is_empty() { outside.append_copy(t.floats); t.floats.clear() }
+        t.at_x = 0.0
+        t.at_y = 0.0
+    }
+    for i in 0..t.nodes[n].flow.len() {
+        let f = t.nodes[n].flow[i]
+        if f.to > f.from {
+            if !started && open_top { t.nodes[n].top = t.nodes[n].top.with(gap) } else { y += gap.value() }
+            gap = Margin {}
+            started = true
+            y += lay_lines(mut t, ss, n, f.from.to_u64(), f.to.to_u64(), e, y, iw, ih, mut lines_left)
+            continue
+        }
+        let k = f.block.to_u64()
+        let c: view Style = style_of(t, ss, k)
+        if c.is_abs() {
+            t.nodes[k].holder = n.to_u32()
+            t.nodes[k].still_x = e.l
+            t.nodes[k].still_y = y + if started || !open_top { gap.value() } else { 0.0 }
+            continue
+        }
+        if c.float != 0u8 { put_float(mut t, ss, n, k, y + if started || !open_top { gap.value() } else { 0.0 }, e, iw, ih); continue }
+        if t.floaty {
+            let cleared = lay_beside(mut t, ss, k, e, iw, ih, y, gap, !started && open_top)
+            if cleared is .Some(top) {
+                // Below floats: its margin has nothing to collapse with.
+                y = top + t.nodes[k].h
+                gap = if t.nodes[k].through { t.nodes[k].bottom.with(t.nodes[k].top) } else { t.nodes[k].bottom }
+                t.nodes[k].holder = n.to_u32()
+                place(mut t, ss, k, n, t.nodes[k].x, top, iw, ih)
+                if !started || none(t.nodes[n].base) { t.nodes[n].base = top + t.nodes[k].base }
+                if !none(t.nodes[k].base_last) { t.nodes[n].base_last = top + t.nodes[k].base_last }
+                started = true
+                continue
+            }
+        }
+        let (ml, mr) = (c.mar(3, iw), c.mar(1, iw))
+        let x = t.nodes[k].x
+        if !t.floaty {
+            let w = used_w(mut t, ss, k, iw, ih, at_least(iw - ml - mr, 0.0), c.is_table())
+            x = e.l + ml + auto_space(c, iw - w - ml - mr)
+            lay(mut t, ss, k, w, NAN, iw, ih)
+            t.nodes[k].seat = if c.inline_level() { 0 } else { seats }
+        }
+        let above = t.nodes[k].top
+        if t.nodes[k].through {
+            gap = gap.with(above).with(t.nodes[k].bottom)
+            place(mut t, ss, k, n, x, y + if started || !open_top { gap.value() } else { 0.0 }, iw, ih)
+            continue
+        }
+        let joined = gap.with(above)
+        if !started && open_top { t.nodes[n].top = t.nodes[n].top.with(joined) } else { y += joined.value() }
+        place(mut t, ss, k, n, x, y, iw, ih)
+        if !started || none(t.nodes[n].base) { t.nodes[n].base = y + t.nodes[k].base }
+        if !none(t.nodes[k].base_last) { t.nodes[n].base_last = y + t.nodes[k].base_last }
+        started = true
+        y += t.nodes[k].h
+        gap = t.nodes[k].bottom
+    }
+    if !started && !apart && e.t + e.b == 0.0 && (none(ih) || ih == 0.0) {
+        t.nodes[n].through = true
+        t.nodes[n].top = t.nodes[n].top.with(gap)
+        return 0.0
+    }
+    if !apart && e.b == 0.0 && none(ih) { t.nodes[n].bottom = t.nodes[n].bottom.with(gap) } else { y += gap.value() }
+    if apart {
+        // It grows around its own floats.
+        for f in t.floats { y = at_least(y, f.y1) }
+        t.floats.clear()
+        t.floats.append_copy(outside)
+        t.at_x = ox
+        t.at_y = oy
+    }
+    y - e.t
+}
+
+priv fn auto_space(c: Style, free: f64) -> f64 { if free <= 0.0 || c.margin[3].k != .Auto { 0.0 } else if c.margin[1].k == .Auto { free / 2.0 } else { free } }
+
+/// Lays out block k of the current container where floats may be: y and `gap` say how far the container got, `first` that k's margin
+/// would go through its top. Leaves k's place in its x. Returns the top when floats keep it from where its margins alone would put it.
+priv fn lay_beside(mut t: Tree, ss: Vec<Style>, k: u64, e: Edge, iw: f64, ih: f64, y: f64, gap: Margin, first: bool) -> Option<f64> needs { Native } {
+    let c: view Style = style_of(t, ss, k)
+    let (ml, mr) = (c.mar(3, iw), c.mar(1, iw))
+    let (ox, oy, count) = (t.at_x, t.at_y, t.floats.len())
+    let (l, r) = (ox + e.l, ox + e.l + iw)
+    let margin = margin_ahead(mut t, ss, k, iw)
+    let solo = isolates(t, ss, k) || replaced(t.nodes[k].kind)
+    let round: u64 = 0
+    loop {
+        let top = if first { y } else { y + gap.with(margin).value() }
+        let low = t.cleared(c.clear) - oy
+        let moved = low > top
+        if moved { top = low }
+        let x = 0.0f64
+        if solo {
+            loop {
+                // It keeps clear of floats as a whole, beside them or below.
+                let (a, b) = t.room(oy + top, oy + top, l, r)
+                let (from, to) = (at_least(l + ml, a), std.f64.min(r - mr, b))
+                let w = used_w(mut t, ss, k, iw, ih, at_least(to - from, 0.0), c.is_table())
+                lay(mut t, ss, k, w, NAN, iw, ih)
+                x = from + auto_space(c, to - from - w) - ox
+                let (a2, b2) = t.room(oy + top, oy + top + t.nodes[k].h, l, r)
+                if a2 <= l && b2 >= r || w <= to - from + 0.01 && to > from && a2 <= a && b2 >= b { break }
+                let next = t.next_end(oy + top) - oy
+                if next <= top { break }
+                top = next
+                moved = true
+            }
+        } else {
+            let w = used_w(mut t, ss, k, iw, ih, at_least(iw - ml - mr, 0.0), c.is_table())
+            x = e.l + ml + auto_space(c, iw - w - ml - mr)
+            t.at_x = ox + x
+            t.at_y = oy + top
+            lay(mut t, ss, k, w, NAN, iw, ih)
+            t.at_x = ox
+            t.at_y = oy
+        }
+        t.nodes[k].x = x
+        if moved { return .Some(top) }
+        let real = t.nodes[k].top
+        if t.nodes[k].through { real = real.with(t.nodes[k].bottom) }
+        round += 1
+        if first || t.floats.is_empty() || round > 3 || std.f64.abs(gap.with(real).value() - gap.with(margin).value()) < 0.01 { return .None }
+        // Its margin turned out different, so the floats are elsewhere for it.
+        margin = real
+        t.floats.truncate(count)
+    }
+}
+
+/// Top left of a node's border box, from the root's. Scrolling and transforms don't count.
+fn origin(t: Tree, n: u64) -> (f64, f64) {
+    let (x, y, at) = (0.0f64, 0.0f64, n)
+    while at != t.root.to_u64() {
+        x += t.nodes[at].x
+        y += t.nodes[at].y
+        at = t.nodes[at].holder.to_u64()
+    }
+    (x, y)
+}
+
+/// Lays out an absolute or fixed node, once everything it refers to has its size.
+priv fn lay_out(mut t: Tree, ss: Vec<Style>, n: u64, page_w: f64, page_h: f64) needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let root = t.root.to_u64()
+    if t.nodes[n].parent == 0u32 { return }
+    let flow_parent = t.nodes[n].parent.to_u64() - 1
+    if t.nodes[flow_parent].kind == .Svg {
+        // A foreignObject: its place is in the svg's coordinates. Its content isn't scaled with them.
+        let c: view Style = style_of(t, ss, flow_parent)
+        let e = c.edge(0.0)
+        let m = fit_box(t.nodes[flow_parent].box, t.nodes[flow_parent].aspect, t.nodes[flow_parent].w - e.l - e.r, t.nodes[flow_parent].h - e.t - e.b)
+        lay(mut t, ss, n, or(fixed_size(s, s.w, 0.0, 0.0), 0.0) * m[0], or(fixed_size(s, s.h, 0.0, 0.0), 0.0) * m[3], 0.0, 0.0)
+        t.nodes[n].x = e.l + m[4] + s.len(s.inset[3].len, 0.0) * m[0]
+        t.nodes[n].y = e.t + m[5] + s.len(s.inset[0].len, 0.0) * m[3]
+        return
+    }
+    let cb = flow_parent
+    loop {
+        let c: view Style = style_of(t, ss, cb)
+        if cb == root || !c.tf.is_empty() || s.pos == .Absolute && c.pos != .Static { break }
+        cb = t.nodes[cb].parent.to_u64() - 1
+    }
+    let c: view Style = style_of(t, ss, cb)
+    // The root's containing block is the window.
+    let window = cb == root && (s.pos == .Fixed || c.pos == .Static)
+    let ce = edge_of(t, ss, cb, 0.0)
+    let bw = t.nodes[cb].w - ce.br - ce.bl
+    let bh = t.nodes[cb].h - ce.bt - ce.bb
+    let (bx, by) = (c.bw[3], c.bw[0])
+    if window { bw = page_w; bh = page_h; bx = 0.0; by = 0.0 }
+    let (sx, sy) = origin(t, t.nodes[n].holder.to_u64())
+    let (ox, oy) = origin(t, cb)
+    let (mt, mr, mb, ml) = (s.mar(0, bw), s.mar(1, bw), s.mar(2, bw), s.mar(3, bw))
+    let left = if s.inset[3].k == .Len { s.len(s.inset[3].len, bw) } else { NAN }
+    let right = if s.inset[1].k == .Len { s.len(s.inset[1].len, bw) } else { NAN }
+    let top = if s.inset[0].k == .Len { s.len(s.inset[0].len, bh) } else { NAN }
+    let bottom = if s.inset[2].k == .Len { s.len(s.inset[2].len, bh) } else { NAN }
+    let stay_x = sx + t.nodes[n].still_x - ox - bx
+    let stay_y = sy + t.nodes[n].still_y - oy - by
+    let room = bw - or(left, if none(right) { stay_x } else { 0.0 }) - or(right, 0.0) - ml - mr
+    let w = used_w(mut t, ss, n, bw, bh, at_least(room, 0.0), none(left) || none(right))
+    let e = s.edge(bw)
+    let h = NAN
+    if s.h.k == .Auto && s.ratio == 0.0 && !none(top) && !none(bottom) && !replaced(t.nodes[n].kind) { h = clamp_h(s, e, at_least(bh - top - bottom - mt - mb, 0.0), bh) }
+    lay(mut t, ss, n, w, h, bw, bh)
+    h = t.nodes[n].h
+    let up: view Style = style_of(t, ss, flow_parent)
+    let flex = up.disp == .Flex || up.disp == .InlineFlex
+    let x = if !none(left) {
+        let free = bw - left - or(right, 0.0) - w - ml - mr
+        left + ml + if none(right) || free <= 0.0 || s.margin[3].k != .Auto { 0.0 } else if s.margin[1].k == .Auto { free / 2.0 } else { free }
+    } else if !none(right) { bw - right - mr - w } else {
+        stay_x + ml + if flex { drift(if up.col { self_al(up, s) } else { up.jc }, t.nodes[flow_parent].w - edge_of(t, ss, flow_parent, 0.0).l - edge_of(t, ss, flow_parent, 0.0).r - w - ml - mr) } else { 0.0 }
+    }
+    let y = if !none(top) {
+        let free = bh - top - or(bottom, 0.0) - h - mt - mb
+        top + mt + if none(bottom) || free <= 0.0 || s.margin[0].k != .Auto { 0.0 } else if s.margin[2].k == .Auto { free / 2.0 } else { free }
+    } else if !none(bottom) { bh - bottom - mb - h } else {
+        stay_y + mt + if flex { drift(if up.col { up.jc } else { self_al(up, s) }, t.nodes[flow_parent].h - edge_of(t, ss, flow_parent, 0.0).t - edge_of(t, ss, flow_parent, 0.0).b - h - mt - mb) } else { 0.0 }
+    }
+    // Relative to the box it was met in, so that `still_x` keeps its meaning for the next layout.
+    t.nodes[n].x = x + bx + ox - sx
+    t.nodes[n].y = y + by + oy - sy
+}
+
+fn self_al(up: Style, s: Style) -> Al { if s.as_self == .Normal { up.ai } else { s.as_self } }
+priv fn drift(a: Al, free: f64) -> f64 { match a { .Center | .Around | .Evenly => free / 2.0, .End => free, _ => 0.0 } }
+
+/// Smallest and largest width the content asks for, as a border box and without margins.
+fn intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    if t.nodes[n].min >= 0.0 { return (t.nodes[n].min, t.nodes[n].max) }
+    let s: view Style = style_of(t, ss, n)
+    let grid = has_rows(t, ss, n)
+    if grid { arrange_table(mut t, ss, n) }
+    let e = own_edge(t, ss, n, 0.0)
+    let sum = e.l + e.r
+    let (lo, hi) = (0.0f64, 0.0f64)
+    // A cell's width is its column's business.
+    let set = if s.disp == .Cell { NAN } else { fixed_size(s, s.w, sum, NAN) }
+    let least = 0.0f64
+    if replaced(t.nodes[n].kind) {
+        hi = replaced_size(mut t, ss, n, NAN, NAN, std.f64.INFINITY).0
+        // One that may shrink with its container asks for nothing.
+        lo = if s.w.k == .Len && s.has_pct(s.w.len) || s.max_w.k == .Len && s.has_pct(s.max_w.len) { sum } else { hi }
+    } else if grid {
+        let (a, b) = table_intrinsic(mut t, ss, n)
+        least = a
+        lo = if none(set) { a } else { at_least(set, a) }
+        hi = if none(set) { b } else { lo }
+    } else if !none(set) {
+        lo = set
+        hi = set
+    } else {
+        let h = fixed_size(s, s.h, e.t + e.b, NAN)
+        if s.ratio > 0.0 && !none(h) {
+            lo = s.ratio_w(e, h)
+            hi = lo
+        } else {
+            let (a, b) = match s.disp {
+                .Flex | .InlineFlex => flex_intrinsic(mut t, ss, n)
+                .Grid | .InlineGrid => grid_intrinsic(mut t, ss, n)
+                _ => block_intrinsic(mut t, ss, n)
+            }
+            let bar = if t.nodes[n].bar_y { bar_width(t, ss, n) } else { 0.0 }
+            lo = a + sum + bar
+            hi = b + sum + bar
+        }
+        if s.w.k == .Min { hi = lo } else if s.w.k == .Max { lo = hi }
+    }
+    let cap = fixed_size(s, s.max_w, sum, NAN)
+    if !none(cap) { lo = std.f64.min(lo, cap); hi = std.f64.min(hi, cap) }
+    let floor = fixed_size(s, s.min_w, sum, NAN)
+    if !none(floor) { lo = at_least(lo, floor); hi = at_least(hi, floor) }
+    lo = at_least(lo, least)
+    t.nodes[n].min = lo
+    t.nodes[n].max = at_least(hi, lo)
+    (lo, t.nodes[n].max)
+}
+
+/// The same with margins.
+fn outer_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    let (lo, hi) = intrinsic(mut t, ss, n)
+    let s: view Style = style_of(t, ss, n)
+    let m = s.mar(1, 0.0) + s.mar(3, 0.0)
+    (at_least(lo + m, 0.0), at_least(hi + m, 0.0))
+}
+
+priv fn block_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    prepare(mut t, ss, n)
+    let floats = 0.0f64
+    let (lo, hi) = (0.0f64, 0.0f64)
+    for i in 0..t.nodes[n].flow.len() {
+        let f = t.nodes[n].flow[i]
+        if f.to == f.from && style_of(t, ss, f.block.to_u64()).is_abs() { continue }
+        if f.to == f.from && style_of(t, ss, f.block.to_u64()).float != 0u8 {
+            let (a, b) = outer_intrinsic(mut t, ss, f.block.to_u64())
+            if style_of(t, ss, f.block.to_u64()).clear != 0u8 { floats = 0.0 }
+            floats += b
+            lo = at_least(lo, a)
+            hi = at_least(hi, floats)
+            continue
+        }
+        let (a, b) = if f.to > f.from { line_intrinsic(mut t, ss, n, f.from.to_u64(), f.to.to_u64()) } else { outer_intrinsic(mut t, ss, f.block.to_u64()) }
+        // Lines and what keeps clear of floats go beside them.
+        let beside = f.to > f.from || floats > 0.0 && style_of(t, ss, f.block.to_u64()).clear == 0u8 && (isolates(t, ss, f.block.to_u64()) || replaced(t.nodes[f.block.to_u64()].kind))
+        lo = at_least(lo, a)
+        hi = at_least(hi, if beside { b + floats } else { b })
+        floats = 0.0
+    }
+    (lo, hi)
+}
+
+/// The children that take part in layout, with `display: contents` seen through.
+fn boxes(t: Tree, ss: Vec<Style>, n: u64, mut out: Vec<u32>) {
+    for k in t.nodes[n].kids {
+        if t.nodes[k.to_u64()].kind == .Missing { continue }
+        if t.nodes[k.to_u64()].kind != .Text {
+            let d = style_of(t, ss, k.to_u64()).disp
+            if d == .None { continue }
+            if d == .Contents { boxes(t, ss, k.to_u64(), mut out); continue }
+        }
+        out.push(k)
+    }
+}
+
+/// The smallest box around the pieces of an inline element or a text, relative to the container whose lines hold them, and that container.
+fn pieces(t: Tree, n: u64) -> Option<(u64, Quad)> {
+    let up = t.nodes[n].parent
+    while up != 0u32 {
+        let c = up.to_u64() - 1
+        let (x0, y0, x1, y1) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+        for f in t.nodes[c].frags {
+            if f.node.to_u64() != n { continue }
+            x0 = std.f64.min(x0, f.x); y0 = std.f64.min(y0, f.y); x1 = std.f64.max(x1, f.x + f.w); y1 = std.f64.max(y1, f.y + f.h)
+        }
+        if x1 >= x0 { return .Some((c, Quad { a: x0, b: y0, c: x1 - x0, d: y1 - y0 })) }
+        if !t.nodes[c].frags.is_empty() { return .None }
+        up = t.nodes[c].parent
+    }
+    .None
+}
+
+/// For tests: every node's box.
+pub fn Page.rects_json(mut p: Page) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123u8)
+    for i in 0..p.t.nodes.len() {
+        let r = p.bounds(i, true)
+        if i > 0 { b.push_byte(44u8) }
+        b.push_str("\"${p.t.nodes[i].id}\":[${r.a},${r.b},${r.c},${r.d}]")
+    }
+    b.push_byte(125u8)
+    b.into_str_lossy()
+}

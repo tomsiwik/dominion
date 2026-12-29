@@ -1,0 +1,37 @@
+/* Browser defaults. After a change run: node scripts/ua.ts */
+head, script, style, title, meta, link, base, template, noscript, datalist, dialog:not([open]), [hidden] { display: none }
+html, body, div, main, section, article, aside, header, footer, nav, address, search, hgroup, form, fieldset, legend, figure, figcaption,
+p, h1, h2, h3, h4, h5, h6, ul, ol, menu, dl, dt, dd, pre, blockquote, hr, details, summary, table, thead, tbody, tfoot, caption, dialog { display: block }
+body { margin: 8px }
+p, dl, blockquote, figure, pre, ul, ol, menu { margin: 1em 0 }
+blockquote, figure { margin-inline: 40px }
+dd { margin-left: 40px }
+h1 { font-size: 2em; margin: .67em 0 }
+h2 { font-size: 1.5em; margin: .83em 0 }
+h3 { font-size: 1.17em; margin: 1em 0 }
+h4 { margin: 1.33em 0 }
+h5 { font-size: .83em; margin: 1.67em 0 }
+h6 { font-size: .67em; margin: 2.33em 0 }
+h1, h2, h3, h4, h5, h6, strong, b, th { font-weight: bold }
+ul, ol, menu { padding-left: 40px; list-style-type: disc }
+ol { list-style-type: decimal }
+:is(ul, ol, menu) :is(ul, ol, menu) { margin-block: 0 }
+li { display: list-item }
+a[href] { color: #0000ee; text-decoration: underline; cursor: pointer }
+u, ins { text-decoration: underline }
+code, kbd, samp, tt, pre { font-family: monospace }
+pre { white-space: pre }
+small, sub, sup { font-size: smaller }
+hr { border: 1px solid gray; margin: .5em 0 }
+center { display: block; text-align: center }
+/* Tables are rows of equal columns */
+tr { display: flex }
+td, th { display: block; flex: 1; padding: 1px }
+th { text-align: center }
+img, svg, canvas, video, button, input, select, textarea, progress, meter { display: inline-block }
+button, input, select, textarea { font: 13.3333px system-ui; line-height: normal; letter-spacing: normal; text-align: left; color: black; box-sizing: border-box; text-transform: none; white-space: normal }
+input, textarea, select { background: white; border: 1px solid #767676; padding: 1px 2px }
+button, input:is([type=button], [type=submit], [type=reset]) { background: #efefef; border: 1px solid #767676; padding: 1px 6px; text-align: center }
+button:disabled, input:disabled, select:disabled, textarea:disabled { color: rgba(16, 16, 16, .3) }
+input[type=hidden] { display: none }
+mark { background: yellow; color: black }

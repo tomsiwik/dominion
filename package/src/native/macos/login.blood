@@ -1,0 +1,26 @@
+/// Opening the app at login, after Electrobun's native/macos/login_item.h. Copyright Blackboard Technologies Inc., MIT
+/// license; see NOTICE.md.
+namespace platform_mac
+
+pub extern service LoginSys {
+    @objc_class("SMAppService") fn service_class() -> Class
+    @objc("mainAppService") fn main_app(c: Class) -> Id
+    @objc("status") fn status(s: Id) -> i64
+    @objc("registerAndReturnError:") fn enable(s: Id, mut error: Option<Id>) -> bool
+    @objc("unregisterAndReturnError:") fn disable(s: Id, mut error: Option<Id>) -> bool
+    @objc("code") fn code(e: Id) -> i64
+}
+
+pub layer LoginItem: platform.LoginItem needs { Rt, DeskSys, LoginSys } {
+    fn supported() -> bool {
+        let b = DeskSys.main_bundle(DeskSys.bundle_class())
+        DeskSys.bundle_id(b) is .Some(_) && (Rt.utf8(DeskSys.bundle_path(b)) ?? "").lower().ends_with(".app")
+    }
+    fn state() -> u32 { let s = LoginSys.status(LoginSys.main_app(LoginSys.service_class())); if s >= 0 && s <= 3 { s.to_u32() } else { 99 } }
+    fn set(on: bool) -> i64 {
+        let s = LoginSys.main_app(LoginSys.service_class())
+        let error: Option<Id> = .None
+        if on { LoginSys.enable(s, mut error) } else { LoginSys.disable(s, mut error) }
+        match error { .Some(e) => LoginSys.code(e), .None => 0 }
+    }
+}

@@ -1,0 +1,468 @@
+namespace quickjs
+
+// Text of values for `print`, `console.log` and the REPL. It has no side effects: it calls no
+// JavaScript.
+
+pub struct PrintOptions {
+    /// Also show properties that are not enumerable.
+    pub show_hidden: bool = false
+    /// Nested objects shown; 0: as many as possible.
+    pub max_depth: u32 = 2
+    /// Characters shown of a string; 0: all.
+    pub max_string_length: u32 = 1000
+    /// Elements or properties shown of an object; 0: all.
+    pub max_item_count: u32 = 100
+}
+const PRINT_MAX_DEPTH: u32 = 8
+
+/// Class of the objects a host makes for open files. `Obj.a` is free for the host.
+pub const CL_HOST_FILE: u16 = 67
+pub const CL_HOST_WORKER: u16 = 69
+
+priv struct PrintState {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    opts: PrintOptions
+    /// The objects being printed.
+    stack: Vec<u32> = []
+}
+
+/// `val` as text, for people to read.
+pub fn js_print_value(mut cx: Rt, val: Val, options: PrintOptions) -> std.bytes.Bytes needs { Host } {
+    let o = options.clone()
+    if o.max_depth == 0 || o.max_depth > PRINT_MAX_DEPTH { o.max_depth = PRINT_MAX_DEPTH }
+    if o.max_string_length == 0 { o.max_string_length = std.u32.MAX }
+    if o.max_item_count == 0 { o.max_item_count = std.u32.MAX }
+    let s = PrintState { opts: o }
+    let m = cx.mark()
+    let _ = cx.keep(val)
+    print_value(mut cx, mut s, val)
+    cx.release(m)
+    let PrintState { out, .. } = move s
+    out
+}
+
+priv fn print_float64(mut s: PrintState, d: f64) {
+    s.out.push_bytes(js_dtoa(d, 10, 0, JS_DTOA_FORMAT_FREE | JS_DTOA_MINUS_ZERO))
+}
+
+/// The first `len` characters of `p`, with escapes.
+priv fn print_string1(mut out: std.bytes.Bytes, p: SV, len: u64, sep: u32) {
+    let i: u64 = 0
+    while i < len {
+        let c = p.at(i)
+        i += 1
+        let q: u32 = match c {
+            9 => 't'
+            13 => 'r'
+            10 => 'n'
+            8 => 'b'
+            12 => 'f'
+            92 => 92
+            _ => if c == sep { sep } else { 0 }
+        }
+        if q != 0 {
+            out.push_byte(92)
+            out.push_byte(q.to_u8())
+        } else if c >= 32 && c <= 126 {
+            out.push_byte(c.to_u8())
+        } else if c < 32 || (c >= 0x7f && c <= 0x9f) {
+            print_escape(mut out, c)
+        } else if c >= 0xd800 && c < 0xdc00 {
+            if i < len && p.at(i) >= 0xdc00 && p.at(i) < 0xe000 {
+                put_utf8(mut out, 0x10000 + ((c - 0xd800) << 10) + (p.at(i) - 0xdc00))
+                i += 1
+            } else {
+                print_escape(mut out, c)
+            }
+        } else if c >= 0xdc00 && c < 0xe000 {
+            print_escape(mut out, c)
+        } else {
+            put_utf8(mut out, c)
+        }
+    }
+}
+priv fn print_escape(mut out: std.bytes.Bytes, c: u32) {
+    out.push_str("\\u")
+    out.push_hex(c.to_u64(), 4, .Lower)
+}
+
+priv fn plural(n: u32) -> str { if n > 1 { "s" } else { "" } }
+
+priv fn print_string(mut cx: Rt, mut s: PrintState, val: Val) {
+    let len = cx.str_len(val)
+    let _ = cx.flat(val)
+    let n = std.num.min(len, s.opts.max_string_length)
+    s.out.push_byte('"')
+    print_string1(mut s.out, cx.sv(val), n.to_u64(), '"')
+    s.out.push_byte('"')
+    if n < len {
+        let more = len - n
+        s.out.push_str("... $more more character${plural(more)}")
+    }
+}
+
+priv fn is_ascii_ident(p: SV) -> bool {
+    if p.len() == 0 { return false }
+    for i in 0..p.len() {
+        let c = p.at(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || (c >= '0' && c <= '9' && i > 0)) { return false }
+    }
+    true
+}
+
+priv fn print_atom(mut cx: Rt, mut s: PrintState, atom: u32, is_property_name: bool) {
+    if atom_is_int(atom) {
+        s.out.push_u64(atom_to_u32(atom).to_u64())
+        return
+    }
+    if atom == 0 {
+        s.out.push_str("<null>")
+        return
+    }
+    let sym = cx.atom_is_symbol(atom)
+    if sym {
+        if is_property_name { s.out.push_byte('[') }
+        s.out.push_str("Symbol(\"")
+    }
+    // A symbol without a description has no text.
+    let v = if cx.atoms[atom].str == 0 { cx.empty() } else { mk_str(cx.atoms[atom].str) }
+    let _ = cx.flat(v)
+    let p = cx.sv(v)
+    if sym {
+        print_string1(mut s.out, p, p.len(), '"')
+        s.out.push_str("\")")
+        if is_property_name { s.out.push_byte(']') }
+    } else if is_ascii_ident(p) {
+        for i in 0..p.len() { s.out.push_byte(p.at(i).to_u8()) }
+    } else {
+        s.out.push_byte('"')
+        print_string1(mut s.out, p, p.len(), '"')
+        s.out.push_byte('"')
+    }
+}
+
+/// 0 for an invalid length.
+priv fn print_array_get_length(cx: Rt, o: u32) -> u32 {
+    let i = find_own_property(cx, o, A_length)
+    if i == NO_PROP || (prop_flags(cx, o, i) & PF_TMASK) != 0 { return 0 }
+    let v = prop_value(cx, o, i)
+    if v.is_int() { return v.as_int().to_u32() }
+    if v.is_f64() { v.as_f64().to_u32() } else { 0 }
+}
+
+/// Before the first item (0), after an item (1), or before the first property of an object
+/// that prints something before its properties (2).
+priv fn print_comma(mut s: PrintState, mut state: u8) {
+    if state == 1 { s.out.push_str(", ") }
+    if state == 2 { s.out.push_str(" { ") }
+    state = 1
+}
+priv fn print_more_items(mut s: PrintState, mut state: u8, n: u32) {
+    print_comma(mut s, mut state)
+    s.out.push_str("... $n more item${plural(n)}")
+}
+
+/// A string property of `o` or its prototype, without side effects.
+pub fn get_prop_string(mut cx: Rt, o: u32, atom: u32) -> Option<str> {
+    let h = o
+    let i = find_own_property(cx, h, atom)
+    if i == NO_PROP {
+        h = cx.proto(o)
+        if h == 0 { return .None }
+        i = find_own_property(cx, h, atom)
+        if i == NO_PROP { return .None }
+    }
+    if (prop_flags(cx, h, i) & PF_TMASK) != 0 { return .None }
+    let v = prop_value(cx, h, i)
+    if !v.is_str() { return .None }
+    .Some(cx.text(v))
+}
+
+/// `Name: message`, and the stack on the next lines.
+priv fn print_error(mut cx: Rt, mut s: PrintState, o: u32) {
+    s.out.push_str(get_prop_string(mut cx, o, A_name) ?? "Error")
+    let msg = get_prop_string(mut cx, o, A_message) ?? ""
+    if !msg.is_empty() {
+        s.out.push_str(": ")
+        s.out.push_str(msg)
+    }
+    if cx.objs[o].vals.len() > 0 && cx.objs[o].vals[0].is_str() {
+        let t = cx.text(cx.objs[o].vals[0])
+        s.out.push_byte('\n')
+        s.out.push_str_range(t, 0, if t.ends_with("\n") { t.len() - 1 } else { t.len() })
+    }
+}
+
+const REGEXP_FLAGS: str = "gimsuydv"
+
+/// `/pattern/flags`. The object is an initialized RegExp.
+priv fn print_regexp(cx: Rt, mut s: PrintState, o: u32) {
+    let p = cx.sv(cx.objs[o].vals[0])
+    let n = p.len()
+    let i: u64 = 0
+    let bra = false
+    s.out.push_byte('/')
+    if n == 0 { s.out.push_str("(?:)") }
+    while i < n {
+        let c = p.at(i)
+        let c2: u32 = 0
+        let two = false
+        i += 1
+        match c {
+            92 => {
+                if i < n {
+                    c2 = p.at(i)
+                    two = true
+                    i += 1
+                }
+            }
+            ']' => bra = false
+            '[' => {
+                if !bra {
+                    if i < n && p.at(i) == ']' {
+                        c2 = ']'
+                        two = true
+                        i += 1
+                    }
+                    bra = true
+                }
+            }
+            10 => {
+                c = 92
+                c2 = 'n'
+                two = true
+            }
+            13 => {
+                c = 92
+                c2 = 'r'
+                two = true
+            }
+            '/' => {
+                if !bra {
+                    c = 92
+                    c2 = '/'
+                    two = true
+                }
+            }
+            _ => {}
+        }
+        put_utf8(mut s.out, c)
+        if two { put_utf8(mut s.out, c2) }
+    }
+    s.out.push_byte('/')
+    let flags = quickjs.regexp.lre_get_flags(cx.sv(cx.objs[o].vals[1]).b)
+    for k in 0u64..REGEXP_FLAGS.len() {
+        if (flags >> k.to_u32()) & 1 != 0 { s.out.push_byte(REGEXP_FLAGS.byte(k)) }
+    }
+}
+
+priv fn print_class_name(mut cx: Rt, mut s: PrintState, class: u16) {
+    if class == CL_HOST_FILE || class == CL_HOST_WORKER {
+        s.out.push_str(if class == CL_HOST_FILE { "FILE" } else { "Worker" })
+        return
+    }
+    for i in 0..cx.ext.class_names.len() {
+        if cx.ext.class_names[i].0 == class {
+            let name = cx.ext.class_names[i].1.clone()
+            print_atom(mut cx, mut s, cx.atom(name), false)
+            return
+        }
+    }
+    print_atom(mut cx, mut s, if class == CL_PROXY { A_Object } else { js_class_name(class) }, false)
+}
+/// `YYYY-MM-DDTHH:mm:ss.sssZ` of a valid time value.
+priv fn print_date(mut s: PrintState, t: f64) {
+    // from a date 1000 eras of 400 years earlier, so that nothing is negative
+    let ms = t.to_i64() + 146_097_000 * 86_400_000
+    let r = ms % 86_400_000
+    // days since March 1 of year 0
+    let z = ms / 86_400_000 + 719_468
+    let era = z / 146_097 - 1000
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    if year < 0 || year > 9999 {
+        s.out.push_byte(if year < 0 { '-' } else { '+' })
+        print_padded(mut s, if year < 0 { 0 - year } else { year }, 6)
+    } else {
+        print_padded(mut s, year, 4)
+    }
+    s.out.push_byte('-')
+    print_padded(mut s, month, 2)
+    s.out.push_byte('-')
+    print_padded(mut s, day, 2)
+    s.out.push_byte('T')
+    print_padded(mut s, r / 3_600_000, 2)
+    s.out.push_byte(':')
+    print_padded(mut s, r / 60_000 % 60, 2)
+    s.out.push_byte(':')
+    print_padded(mut s, r / 1000 % 60, 2)
+    s.out.push_byte('.')
+    print_padded(mut s, r % 1000, 3)
+    s.out.push_byte('Z')
+}
+priv fn print_padded(mut s: PrintState, v: i64, width: u64) {
+    let t = "$v"
+    for _ in t.len()..width { s.out.push_byte('0') }
+    s.out.push_str(t)
+}
+/// The value of a Date object, when it is valid.
+priv fn valid_date(cx: Rt, o: u32) -> Option<f64> {
+    if cx.objs[o].vals.len() == 0 { return .None }
+    let v = cx.objs[o].vals[0]
+    let t: f64 = if v.is_int() { v.as_int().to_f64() } else if v.is_f64() { v.as_f64() } else { return .None }
+    if t >= -8.64e15 && t <= 8.64e15 { .Some(t) } else { .None }
+}
+
+priv fn print_object(mut cx: Rt, mut s: PrintState, o: u32) needs { Host } {
+    let state: u8 = 0
+    let class = cx.objs[o].class
+    let is_array = false
+    let max = s.opts.max_item_count
+    if class == CL_ARRAY {
+        is_array = true
+        s.out.push_str("[ ")
+        if (cx.objs[o].flags & OF_FAST_ARRAY) != 0 {
+            let len = print_array_get_length(cx, o)
+            let count = cx.objs[o].vals.len().to_u32()
+            let len1 = std.num.min(count, max)
+            for i in 0..len1 {
+                print_comma(mut s, mut state)
+                print_value(mut cx, mut s, cx.objs[o].vals[i])
+            }
+            if len1 < count { print_more_items(mut s, mut state, count - len1) }
+            if count < len {
+                let n = len - count
+                print_comma(mut s, mut state)
+                s.out.push_str("<$n empty item${plural(n)}>")
+            }
+        }
+    } else if class >= CL_UINT8C_ARRAY && class <= CL_FLOAT64_ARRAY {
+        is_array = true
+        let count = js_typed_array_count(cx, o)
+        print_class_name(mut cx, mut s, class)
+        s.out.push_str("($count) [ ")
+        let len1 = std.num.min(count, max)
+        for i in 0..len1 {
+            print_comma(mut s, mut state)
+            let v = js_typed_array_get(mut cx, o, i)
+            if v.is_bigint() {
+                let t = js_bigint_to_string(mut cx, v, 10)
+                s.out.push_str(cx.text(t))
+            } else {
+                print_value(mut cx, mut s, v)
+            }
+        }
+        if len1 < count { print_more_items(mut s, mut state, count - len1) }
+    } else if class != CL_PROXY && js_is_function(cx, mk_obj(o)) {
+        let name = get_prop_string(mut cx, o, A_name) ?? ""
+        s.out.push_str("[Function ")
+        s.out.push_str(if name.is_empty() { "(anonymous)" } else { name })
+        s.out.push_byte(']')
+        state = 2
+    } else if class == CL_MAP || class == CL_SET {
+        print_class_name(mut cx, mut s, class)
+        let m = cx.objs[o].a
+        let count = map_get_size(cx, m)
+        s.out.push_str("($count) { ")
+        let i: u32 = 0
+        for j in 0..cx.ext.map.states[m].records.len() {
+            let r = cx.ext.map.states[m].records[j]
+            if r.key.is_uninit() { continue }
+            print_comma(mut s, mut state)
+            print_value(mut cx, mut s, r.key)
+            if class == CL_MAP {
+                s.out.push_str(" => ")
+                print_value(mut cx, mut s, r.value)
+            }
+            i += 1
+            if i >= max { break }
+        }
+        if i < count { print_more_items(mut s, mut state, count - i) }
+    } else if class == CL_ERROR {
+        print_error(mut cx, mut s, o)
+        state = 2
+    } else if class == CL_DATE && valid_date(cx, o) is .Some(t) {
+        print_date(mut s, t)
+        state = 2
+    } else if class == CL_REGEXP {
+        if cx.objs[o].vals.len() == 2 { print_regexp(cx, mut s, o) } else { s.out.push_str("[uninitialized_regexp]") }
+        state = 2
+    } else {
+        if class != CL_OBJECT {
+            print_class_name(mut cx, mut s, class)
+            s.out.push_byte(' ')
+        }
+        s.out.push_str("{ ")
+    }
+
+    let j: u32 = 0
+    let i: u32 = 0
+    while i.to_u64() < cx.shapes[cx.objs[o].shape].props.len() {
+        let atom = cx.shapes[cx.objs[o].shape].props[i].atom
+        let flags = prop_flags(cx, o, i)
+        let k = i
+        i += 1
+        if atom == 0 { continue }
+        if (flags & PF_ENUMERABLE) == 0 && !s.opts.show_hidden { continue }
+        j += 1
+        if j > max { continue }
+        print_comma(mut s, mut state)
+        print_atom(mut cx, mut s, atom, true)
+        s.out.push_str(": ")
+        let v = prop_value(cx, o, k)
+        let t = flags & PF_TMASK
+        if t == PF_GETSET {
+            let g = cx.getsets[v.payload()]
+            s.out.push_str(if g.getter.is_obj() && g.setter.is_obj() { "[Getter/Setter]" } else if g.setter.is_obj() { "[Setter]" } else { "[Getter]" })
+        } else if t == PF_VARREF {
+            print_value(mut cx, mut s, cx.vrefs[v.payload()].v)
+        } else if t == PF_AUTOINIT {
+            s.out.push_str("[autoinit]")
+        } else {
+            print_value(mut cx, mut s, v)
+        }
+    }
+    if j > max { print_more_items(mut s, mut state, j - max) }
+    if is_array { s.out.push_str(" ]") } else if state != 2 { s.out.push_str(" }") }
+}
+
+priv fn print_value(mut cx: Rt, mut s: PrintState, val: Val) needs { Host } {
+    if val.is_int() { s.out.push_i64(val.as_int().to_i64()) }
+    else if val.is_f64() { print_float64(mut s, val.as_f64()) }
+    else if val == TRUE { s.out.push_str("true") }
+    else if val == FALSE { s.out.push_str("false") }
+    else if val.is_null() { s.out.push_str("null") }
+    else if val.is_undef() { s.out.push_str("undefined") }
+    else if val == UNINIT { s.out.push_str("uninitialized") }
+    else if val.is_bigint() {
+        let t = js_bigint_to_string(mut cx, val, 10)
+        s.out.push_str(cx.text(t))
+        s.out.push_byte('n')
+    }
+    else if val.is_str() { print_string(mut cx, mut s, val) }
+    else if val.is_symbol() { print_atom(mut cx, mut s, val.payload(), false) }
+    else if val.is_obj() {
+        let o = val.payload()
+        for i in 0..s.stack.len() {
+            if s.stack[i] == o {
+                s.out.push_str("[circular $i]")
+                return
+            }
+        }
+        if s.stack.len() < s.opts.max_depth.to_u64() {
+            s.stack.push(o)
+            print_object(mut cx, mut s, o)
+            let _ = s.stack.try_pop()
+        } else {
+            s.out.push_byte('[')
+            print_class_name(mut cx, mut s, cx.objs[o].class)
+            s.out.push_byte(']')
+        }
+    }
+    else { s.out.push_str("[internal]") }
+}

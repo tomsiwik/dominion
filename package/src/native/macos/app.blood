@@ -1,0 +1,121 @@
+/// platform.App with AppKit, after Electrobun's AppDelegate (nativeWrapper.mm, MIT).
+namespace platform_mac
+
+pub extern service AppSys {
+    @objc_class("NSApplication") fn app_class() -> Class
+    @objc_class("NSDate") fn date_class() -> Class
+    @objc_class("NSTask") fn task_class() -> Class
+    @objc_class("NSURL") fn url_class() -> Class
+    @objc_class("NSFileManager") fn files_class() -> Class
+    @objc("sharedApplication") fn shared(c: Class) -> Id
+    @objc("setDelegate:") fn set_delegate(app: Id, d: Id)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Id, on: bool)
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: Id, mask: u64, until: Id, mode: Id, take: bool) -> Option<Id>
+    @objc("sendEvent:") fn send_event(app: Id, e: Id)
+    @objc("dateWithTimeIntervalSinceNow:") fn from_now(c: Class, s: f64) -> Id
+    @objc("absoluteString") fn url_text(u: Id) -> Option<Id>
+    @objc("fileURLWithPath:") fn file_url(c: Class, path: Id) -> Id
+    @objc("setExecutableURL:") fn set_program(t: Id, u: Id)
+    @objc("setArguments:") fn set_arguments(t: Id, a: Id)
+    @objc("launchAndReturnError:") fn launch(t: Id, error: Option<Id>) -> bool
+    @objc("defaultManager") fn files(c: Class) -> Id
+    @objc("currentDirectoryPath") fn directory(f: Id) -> Id
+    fn exit_now(code: i32) = "_exit"
+    fn own_pid() -> i32 = "getpid"
+    fn add_u1(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_v2(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_b2(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, bool) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_app_should_terminate") fn should_terminate_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>
+    @c_symbol("dm_app_open_urls") fn open_urls_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, Option<Id>) -> ()>
+    @c_symbol("dm_app_reopen") fn reopen_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, bool) -> bool>
+    fn add_o1(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> Option<Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_app_dock_menu") fn dock_menu_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> Option<Id>>
+}
+
+@c_fn("dm_app_dock_menu")
+pub fn on_dock_menu(_this: Id, _cmd: Sel, _app: Option<Id>) -> Option<Id> { provide { Rt } { dock_menu() } }
+
+/// Never lets AppKit end the process: core decides, and the launcher ends it after core has stopped.
+@c_fn("dm_app_should_terminate")
+pub fn on_should_terminate(_this: Id, _cmd: Sel, _app: Option<Id>) -> u64 { provide { Rt } { post("{\"type\":\"quitRequested\"}"); 0 } }
+
+@c_fn("dm_app_open_urls")
+pub fn on_open_urls(_this: Id, _cmd: Sel, _app: Option<Id>, urls: Option<Id>) {
+    provide { Rt, AppSys } {
+        let Option.Some(list) = urls else { return }
+        for i in 0..Rt.array_count(list) {
+            if AppSys.url_text(Rt.array_at(list, i)) is .Some(s) {
+                if Rt.utf8(s) is .Some(text) { post("{\"type\":\"launchURL\",\"url\":${std.json.encode(text)}}") }
+            }
+        }
+    }
+}
+
+@c_fn("dm_app_reopen")
+pub fn on_reopen(_this: Id, _cmd: Sel, app: Option<Id>, _visible: bool) -> bool {
+    provide { Rt, AppSys } {
+        if app is .Some(a) { AppSys.activate(a, true) }
+        post("{\"type\":\"reopen\"}")
+        true
+    }
+}
+
+/// Makes the application object and starts listening to it. The launcher calls this first, so that a URL that started the
+/// app isn't missed.
+pub fn app_start() -> Id needs { Rt, AppSys } {
+    let app = AppSys.shared(AppSys.app_class())
+    let key = Rt.sel(c"dm_app_delegate")
+    if Rt.associated(Rt.object_class(), key) is .Some(_) { return app }
+    let c = Rt.allocate(Rt.object_class(), c"DmAppDelegate", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = AppSys.add_u1(c, Rt.sel(c"applicationShouldTerminate:"), AppSys.should_terminate_ptr(), c"Q@:@")
+    let _ = AppSys.add_v2(c, Rt.sel(c"application:openURLs:"), AppSys.open_urls_ptr(), c"v@:@@")
+    let _ = AppSys.add_b2(c, Rt.sel(c"applicationShouldHandleReopen:hasVisibleWindows:"), AppSys.reopen_ptr(), c"B@:@B")
+    let _ = AppSys.add_o1(c, Rt.sel(c"applicationDockMenu:"), AppSys.dock_menu_ptr(), c"@@:@")
+    Rt.register(c)
+    let d = Rt.new_of(c)
+    Rt.set_associated(Rt.object_class(), key, .Some(d), 1)
+    Rt.release(d)
+    AppSys.set_delegate(app, d)
+    app
+}
+
+/// Handles the system's events: waits up to `seconds` for the first, then takes all that are ready.
+pub fn app_turn(app: Id, seconds: f64) needs { Rt, AppSys } {
+    let mode = nsstring("kCFRunLoopDefaultMode")
+    let wait = seconds
+    while AppSys.next_event(app, 18446744073709551615, AppSys.from_now(AppSys.date_class(), wait), mode, true) is .Some(e) {
+        AppSys.send_event(app, e)
+        wait = 0.0
+    }
+}
+
+/// Starts `command` once process `pid` has ended. The shell in between is gone as soon as the new program runs.
+pub fn start_after(pid: i32, command: Vec<str>) -> bool needs { Rt, AppSys } {
+    if command.is_empty() { return false }
+    let t = Rt.new_of(AppSys.task_class())
+    AppSys.set_program(t, AppSys.file_url(AppSys.url_class(), nsstring("/bin/sh")))
+    let args = Rt.new_of(Rt.array_class())
+    // The command is passed as arguments, never as shell text.
+    for a in ["-c", "while kill -0 \"$$1\" 2>/dev/null; do sleep 0.05; done; shift; exec \"$$@\"", "sh", "$pid"] { Rt.array_add(args, nsstring(a)) }
+    for a in command { Rt.array_add(args, nsstring(a)) }
+    AppSys.set_arguments(t, args)
+    let ok = AppSys.launch(t, .None)
+    Rt.release(args)
+    Rt.release(t)
+    ok
+}
+
+/// `program` is what starts this program again, before the new arguments: its path, and the script in development.
+pub layer App(program: Vec<str>): platform.App needs { Rt, AppSys, std.sys.Clock, std.sys.Random } {
+    fn stop() { wake() }
+    fn exit(code: u8) { AppSys.exit_now(code.to_i32()) }
+    fn tick(ms: u64) { app_turn(AppSys.shared(AppSys.app_class()), ms.to_f64() / 1000.0) }
+    fn relaunch(args: Vec<str>) -> bool {
+        let all = program.clone()
+        for a in args { all.push(a.clone()) }
+        start_after(AppSys.own_pid(), all)
+    }
+    fn working_directory() -> str { Rt.utf8(AppSys.directory(AppSys.files(AppSys.files_class()))) ?? "/" }
+    fn now_ms() -> u64 { std.sys.Clock.now() / 1000000 }
+    fn random16() -> Vec<u8> { try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => [] } }
+}

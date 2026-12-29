@@ -1,0 +1,91 @@
+/// The state of the renderer on macOS. Blood has no globals, so the parts are heap boxes, and callbacks from the system find them through
+/// a number that belongs to the NSObject class object. Main thread only.
+namespace ui_mac
+
+@derive(Copy) pub struct Rig {
+    pub fonts: u64
+    pub pictures: u64
+    pub sheets: u64
+    pub events: u64
+    pub copied: u64
+    /// Bitmaps of small programs, by program and size.
+    pub drawn: platform_mac.Id
+    /// The delegate of layers that draw nothing.
+    pub still: platform_mac.Id
+    /// The C function `void (uint32_t canvas, CALayer *or_null)` of ui-core/gfx, 0 without canvases.
+    pub gfx: u64
+}
+
+/// What the page of one window has here.
+pub struct Sheet {
+    view: Option<platform_mac.Id>
+    root: platform_mac.Id
+    /// By the numbers that programs use. Each is retained.
+    layers: Vec<Option<platform_mac.Id>>
+    scale: f64
+    /// Points of the view in a CSS pixel.
+    zoom: f64
+    /// The handle of its Blood side.
+    held: u64
+    /// Canvases by layer.
+    canvases: Map<u64, u32>
+    /// Animations that wait for the window.
+    late: Vec<Late>
+    field: Option<platform_mac.Id>
+    /// Somebody wants a refresh event.
+    asked: bool
+    /// A screen reader looked since the last change.
+    heard: bool
+    /// The view is in a window and had the keyboard once.
+    joined: bool
+}
+pub struct Late { key: str, layer: platform_mac.Id, args: Vec<f64>, text: Vec<u8> }
+/// Boxes of `Sheet` by window. Nobody may hold one while AppKit runs, because AppKit may come back here.
+pub struct Sheets { all: Map<u64, u64>, early: Set<u64> }
+
+pub extern service Assoc {
+    fn put(o: platform_mac.Id, key: platform_mac.Sel, v: Option<platform_mac.Id>, policy: u64) = "objc_setAssociatedObject"
+    fn get(o: platform_mac.Id, key: platform_mac.Sel) -> Option<platform_mac.Id> = "objc_getAssociatedObject"
+    @objc("numberWithUnsignedLongLong:") fn number(c: platform_mac.Class, n: u64) -> platform_mac.Id
+    @objc("unsignedLongLongValue") fn value(n: platform_mac.Id) -> u64
+    @objc("class") fn as_object(c: platform_mac.Class) -> platform_mac.Id
+}
+
+/// Keeps `v` as long as `o` lives.
+fn attach(o: platform_mac.Id, key: std.ffi.CStr, v: Option<platform_mac.Id>) needs { platform_mac.Rt, Assoc } { Assoc.put(o, platform_mac.Rt.sel(key), v, 1) }
+fn attached(o: platform_mac.Id, key: std.ffi.CStr) -> Option<platform_mac.Id> needs { platform_mac.Rt, Assoc } { Assoc.get(o, platform_mac.Rt.sel(key)) }
+fn attach_u64(o: platform_mac.Id, key: std.ffi.CStr, n: u64) needs { platform_mac.Rt, Assoc, Ns } { attach(o, key, .Some(Assoc.number(Ns.number_class(), n))) }
+fn attached_u64(o: platform_mac.Id, key: std.ffi.CStr) -> u64 needs { platform_mac.Rt, Assoc } { match attached(o, key) { .Some(n) => Assoc.value(n), .None => 0 } }
+
+/// The rig that `rig_open` made. None before.
+pub fn rig() -> Option<Rig> needs { platform_mac.Rt, Assoc } {
+    let h = attached_u64(Assoc.as_object(platform_mac.Rt.object_class()), c"dm_rig")
+    if h == 0 { return .None }
+    .Some(std.hot.with_box<Rig, Rig>(h) { r => r })
+}
+/// Makes the rig, or returns the one there is.
+pub fn rig_open(gfx: u64) -> Rig needs { platform_mac.Rt, Assoc, Ns, Img, Classes, std.Unsafe } {
+    if rig() is .Some(r) { return r }
+    let drawn = Img.new(Img.cache_class())
+    Img.limit(drawn, 524288)
+    let r = Rig {
+        fonts: Fonts.new(), pictures: Pictures.new(), sheets: std.hot.box_new<Sheets>(Sheets { all: Map.new(), early: Set.new() }), events: Events.new(), copied: std.hot.box_new<Copied>(Copied { own: .None, text: [] }),
+        drawn, still: platform_mac.Rt.new_of(ink_class()), gfx
+    }
+    attach_u64(Assoc.as_object(platform_mac.Rt.object_class()), c"dm_rig", std.hot.box_new<Rig>(r))
+    r
+}
+
+/// The box of a window's sheet, 0 when it has none.
+fn sheet_of(r: Rig, win: u64) -> u64 { std.hot.with_box<Sheets, u64>(r.sheets) { s => s.all.lookup(win) ?? 0 } }
+fn view_of(r: Rig, win: u64) -> Option<platform_mac.Id> {
+    let h = sheet_of(r, win)
+    if h == 0 { return .None }
+    std.hot.with_box<Sheet, Option<platform_mac.Id>>(h) { s => s.view }
+}
+/// Points of the view in a CSS pixel.
+fn zoom_of(r: Rig, win: u64) -> f64 {
+    let h = sheet_of(r, win)
+    if h == 0 { return 1.0 }
+    std.hot.with_box<Sheet, f64>(h) { s => s.zoom }
+}

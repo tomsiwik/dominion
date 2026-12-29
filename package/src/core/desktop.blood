@@ -1,0 +1,133 @@
+/// Everything an app does outside its windows. The dispatcher calls these functions; each file here answers its names.
+namespace core
+
+pub struct Desktop {
+    pub trays: Trays = Trays {}
+    pub images: Images = Images {}
+    pub power: PowerWatch = PowerWatch {}
+    pub appearance: AppearanceWatch = AppearanceWatch {}
+    pub shortcuts: Shortcuts = Shortcuts {}
+    pub notifications: Notifications = Notifications {}
+    pub saves: SaveDialogs = SaveDialogs {}
+    pub drags: FileDrags = FileDrags {}
+}
+
+pub bundle DesktopSystem = {
+    platform.Dock, platform.Events, platform.Displays, platform.Menus, platform.Tray, platform.Images, platform.Clipboard, platform.Power,
+    platform.SystemAppearance, platform.Secrets, platform.AppIdentity, platform.LoginItem, platform.Shortcuts,
+    platform.Notifications, platform.Shell, platform.Dialogs, platform.FileDrag,
+}
+
+/// None when `name` belongs to somebody else.
+pub fn desktop(mut st: Desktop, name: str, args: std.json.Cursor) -> Option<str> needs { DesktopSystem } fails { std.json.Bad } {
+    if dock(st.images, name, args)? is .Some(a) { return .Some(a) }
+    if menus(st.images, name, args)? is .Some(a) { return .Some(a) }
+    if tray(mut st, name, args)? is .Some(a) { return .Some(a) }
+    if shell(name, args)? is .Some(a) { return .Some(a) }
+    if images(mut st.images, name, args)? is .Some(a) { return .Some(a) }
+    if clipboard(st.images, name, args)? is .Some(a) { return .Some(a) }
+    if power(mut st.power, name, args)? is .Some(a) { return .Some(a) }
+    if appearance(mut st.appearance, name, args)? is .Some(a) { return .Some(a) }
+    if shortcuts(mut st.shortcuts, name, args)? is .Some(a) { return .Some(a) }
+    if notifications(mut st.notifications, name, args)? is .Some(a) { return .Some(a) }
+    if save_as(mut st.saves, name, args)? is .Some(a) { return .Some(a) }
+    file_drag(mut st.drags, name, args)?
+}
+
+/// The first byte of an answer is Electrobun's status code, and the rest is the payload.
+pub fn desktop_bytes(mut st: Desktop, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { DesktopSystem } {
+    try {
+        if image_bytes(mut st.images, name, args, data)? is .Some(a) { return .Some(a) }
+        if clipboard_bytes(name, args, data)? is .Some(a) { return .Some(a) }
+        secret_bytes(name, args, data)?
+    } catch { std.json.Bad { .. } => .Some([5]) }
+}
+
+/// Core's own events are used up here, and the app gets the ones Electrobun would send.
+pub fn desktop_event(mut st: Desktop, json: str) -> Seen needs { DesktopSystem } {
+    try {
+        let e = std.json.Cursor.new(json)
+        let kind = e.str_or("type", "")?
+        match kind {
+            "tray-clicked" | "tray-press" | "tray-menu" => tray_event(mut st, kind, e)?
+            "menu-state" | "menu-done" => menu_event(kind, e)?
+            "app-active" => .Deliver("{\"type\":\"app-active-changed\",\"active\":${e.field("active")?.as_bool()?}}")
+            "power" => power_event(mut st.power, e)?
+            "appearance" => appearance_event(mut st.appearance)
+            "hot-key" => shortcut_event(st.shortcuts, e)?
+            "notification-allowed" | "notification-click" => notification_event(mut st.notifications, kind, e)?
+            "save-panel" => save_event(mut st.saves, e)?
+            "file-drop" | "file-drag" => drag_event(mut st.drags, kind, e)?
+            _ => .NotMine
+        }
+    } catch { std.json.Bad { .. } => .NotMine }
+}
+
+/// Call when a window is gone. Its save panel goes with it.
+pub fn desktop_window_closed(mut st: Desktop, window: u32) needs { platform.Dialogs } { drop_saves(mut st.saves, window) }
+
+/// The same, from a `windowClose` event.
+pub fn closed_window(mut st: Desktop, event: str) needs { platform.Dialogs } {
+    let id = try { std.json.Cursor.new(event).u64_or("id", 0)? } catch { std.json.Bad { .. } => 0 }
+    if id > 0 && id <= 4294967295 { desktop_window_closed(mut st, id.to_u32()) }
+}
+
+/// Call when a view is gone.
+pub fn desktop_view_closed(mut st: Desktop, view: u32) { st.drags.list.retain({ v => v.view != view }) }
+
+/// Call when views may be gone: one was removed with the views of its tags, or a window closed.
+pub fn desktop_views_closed(mut st: Desktop) needs { platform.FileDrag } {
+    let gone: Vec<u32> = []
+    for v in st.drags.list { if !platform.FileDrag.has_view(v.view) { gone.push(v.view) } }
+    for view in gone { desktop_view_closed(mut st, view) }
+}
+
+/// Call once, before the app quits.
+pub fn desktop_stop(mut st: Desktop) needs { DesktopSystem } {
+    stop_saves(mut st.saves)
+    stop_drags(mut st.drags)
+    stop_power(mut st.power)
+    let _ = watch_appearance(mut st.appearance, false)
+    clear_shortcuts(mut st.shortcuts)
+    st.notifications = Notifications { permit: Permit.Idle.after(.Stop) }
+    while st.trays.list.try_pop() is .Some(t) { if t.shown.visible() { platform.Tray.remove(t.id) } }
+}
+
+pub fn status_of(code: u32) -> Status {
+    match code {
+        1 => .Unavailable
+        2 => .Denied
+        3 => .Cancelled
+        5 => .InvalidArgument
+        6 => .InvalidHandle
+        7 => .BufferTooSmall
+        8 => .WouldBlock
+        9 => .Closed
+        _ => .Failed
+    }
+}
+
+/// The answer of a function that only has a status.
+pub fn reply(code: u32, name: str) -> str {
+    if code == 0 { "null" } else { failure(status_of(code), "$name: ${status_of(code).name()}") }
+}
+
+pub fn with_status(code: u32, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len + 1)
+    out.push(code.to_u8())
+    out.push_bytes(payload)
+    out
+}
+
+pub fn true_or_false(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// Tokens don't fit in a JavaScript number, so JSON carries them as strings.
+pub fn token_arg(args: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let text = args.field("token")?.as_str()?
+    std.text.parse_u64(text) ?? 0
+}
+
+pub fn narrow_id(args: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    let v = args.field(key)?.as_u64()?
+    if v > 4294967295 { .None } else { .Some(v.to_u32()) }
+}

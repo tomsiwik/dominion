@@ -1,0 +1,279 @@
+/// Window functions, with Electrobun's names and rules (core/main.zig and window_ownership.zig, MIT).
+namespace core
+
+/// What a window hangs on. The child holds this one value, and the parent holds nothing: its modal window is the open
+/// window that names it here. So a modal window that has closed makes room at once, before its event has been handled.
+@derive(Copy, Eq)
+pub enum Owner { None, Parent(u32), Modal(u32) }
+
+/// The window that owns, or 0.
+pub fn Owner.window(o: Owner) -> u32 { match o { .None => 0, .Parent(id) => id, .Modal(id) => id } }
+
+pub struct Window {
+    pub id: u32
+    /// Set by electrobunRollbackWindow: gone for every caller, and its close is not reported.
+    pub rolling_back: bool = false
+    pub owner: Owner = .None
+}
+
+pub struct Windows {
+    pub list: Vec<Window> = []
+    pub next_id: u32 = 1
+    pub exit_on_last_closed: bool = true
+    /// Open windows of the native renderer, which core doesn't have. While there are any, no window of core's is the last.
+    pub elsewhere: u64 = 0
+}
+
+priv fn window_at(st: Windows, id: u32) -> Option<u64> {
+    for i in 0..st.list.len() { if st.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether `id` is an open window. A window the user closed is gone at once, even before its event has been handled.
+pub fn window_live(st: Windows, id: u32) -> bool needs { platform.Windows } {
+    match window_at(st, id) { .Some(i) => !st.list[i].rolling_back && platform.Windows.exists(id), .None => false }
+}
+
+priv fn u32_of(args: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } {
+    let v = args.u64_or(key, 0)?
+    if v > 4294967295 { fail bad() }
+    v.to_u32()
+}
+
+/// A number, or `fallback` when it is missing or null, which is how JSON writes NaN.
+priv fn num(args: std.json.Cursor, key: str, fallback: f64) -> f64 fails { std.json.Bad } { args.opt_f64(key)? ?? fallback }
+
+priv fn point(args: std.json.Cursor, x: str, y: str) -> platform.Point fails { std.json.Bad } {
+    platform.Point { x: num(args, x, 0.0)?, y: num(args, y, 0.0)? }
+}
+
+priv fn missing(id: u32) -> str { failure(.InvalidHandle, "Window $id not found") }
+
+/// NSWindowStyleMask, from the names Electrobun gives its bits.
+priv fn style_mask(args: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let mask: u32 = 0
+    let bits: [(str, u32); 11] = [
+        ("Titled", 1), ("Closable", 2), ("Miniaturizable", 4), ("Resizable", 8), ("UtilityWindow", 16), ("DocModalWindow", 64),
+        ("NonactivatingPanel", 128), ("UnifiedTitleAndToolbar", 4096), ("HUDWindow", 8192), ("FullScreen", 16384), ("FullSizeContentView", 32768),
+    ]
+    for (name, bit) in bits { if args.bool_or(name, false)? { mask |= bit } }
+    mask
+}
+
+priv fn create_window(mut st: Windows, args: std.json.Cursor) -> str needs { platform.Windows } fails { std.json.Bad } {
+    let r = platform.Rect { x: num(args, "x", 100.0)?, y: num(args, "y", 100.0)?, width: num(args, "width", 800.0)?, height: num(args, "height", 600.0)? }
+    if r.width <= 0.0 { r.width = 800.0 }
+    if r.height <= 0.0 { r.height = 600.0 }
+    let spec = platform.WindowSpec {
+        rect: r
+        style: u32_of(args, "styleMask")?
+        title_bar_style: args.str_or("titleBarStyle", "default")?
+        transparent: args.bool_or("transparent", false)?
+        button_offset: point(args, "trafficLightOffsetX", "trafficLightOffsetY")?
+        ask_before_close: args.bool_or("shouldClose", false)?
+    }
+    let title = args.str_or("title", "")?
+    let hidden = args.bool_or("hidden", false)?
+    let activate = args.bool_or("activate", true)?
+    let centered = args.bool_or("centered", false)?
+    let id = st.next_id
+    while id == 0 || window_at(st, id) is .Some(_) { id = if id == 4294967295 { 1 } else { id + 1 } }
+    st.next_id = if id == 4294967295 { 1 } else { id + 1 }
+    if !platform.Windows.create(id, spec) { return failure(.Failed, "Failed to create window") }
+    st.list.push(Window { id })
+    platform.Windows.set_title(id, title)
+    if centered { platform.Windows.center(id) }
+    if !hidden { platform.Windows.show(id, activate) }
+    "$id"
+}
+
+priv fn attach(mut st: Windows, child: u32, owner: Owner) {
+    if window_at(st, child) is .Some(c) { st.list[c].owner = owner }
+}
+
+/// The open modal window of `parent`, or 0.
+priv fn modal_of(st: Windows, parent: u32) -> u32 needs { platform.Windows } {
+    for w in st.list { if w.owner == .Modal(parent) && window_live(st, w.id) { return w.id } }
+    0
+}
+
+priv fn set_parent(mut st: Windows, child: u32, parent: u32, modal: bool) -> str needs { platform.Windows } {
+    if !window_live(st, child) { return missing(child) }
+    if parent == 0 && modal { return failure(.InvalidArgument, "A modal window needs a parent") }
+    let at = parent
+    while at != 0 {
+        if at == child { return failure(.InvalidArgument, "Window $child cannot be its own ancestor") }
+        if !window_live(st, at) { return missing(at) }
+        at = match window_at(st, at) { .Some(i) => st.list[i].owner.window(), .None => 0 }
+    }
+    if modal {
+        let taken = modal_of(st, parent)
+        if taken != 0 && taken != child { return failure(.WouldBlock, "Window $parent already has a modal window") }
+    }
+    match platform.Windows.set_parent(child, parent, modal) {
+        .Ok => { attach(mut st, child, if parent == 0 { .None } else if modal { .Modal(parent) } else { .Parent(parent) }); "null" }
+        .Busy => failure(.WouldBlock, "Window $child is busy")
+        .Refused => failure(.Failed, "The system refused the parent")
+    }
+}
+
+priv fn set_limits(st: Windows, id: u32, args: std.json.Cursor) -> str needs { platform.Windows } fails { std.json.Bad } {
+    let v: [f64; 4] = [args.field("minWidth")?.as_f64()?, args.field("minHeight")?.as_f64()?, args.field("maxWidth")?.as_f64()?, args.field("maxHeight")?.as_f64()?]
+    for x in v { if !std.f64.is_finite(x) || x < 0.0 || x > 1000000.0 { return failure(.InvalidArgument, "Window limits must be between 0 and 1000000") } }
+    if v[2] != 0.0 && v[0] > v[2] || v[3] != 0.0 && v[1] > v[3] { return failure(.InvalidArgument, "A window minimum is above its maximum") }
+    if !window_live(st, id) { return missing(id) }
+    platform.Windows.set_limits(id, platform.Point { x: v[0], y: v[1] }, platform.Point { x: v[2], y: v[3] })
+    "null"
+}
+
+/// The flag a function name reads or changes, and the value it sets.
+priv fn flag_setter(name: str, args: std.json.Cursor) -> Option<(platform.WindowFlag, bool)> fails { std.json.Bad } {
+    match name {
+        "minimizeWindow" => .Some((.Minimized, true))
+        "restoreWindow" => .Some((.Minimized, false))
+        "maximizeWindow" => .Some((.Maximized, true))
+        "unmaximizeWindow" => .Some((.Maximized, false))
+        "setWindowFullScreen" => .Some((.FullScreen, args.field("fullScreen")?.as_bool()?))
+        "setWindowAlwaysOnTop" => .Some((.AlwaysOnTop, args.field("alwaysOnTop")?.as_bool()?))
+        "setWindowVisibleOnAllWorkspaces" => .Some((.AllWorkspaces, args.field("visibleOnAllWorkspaces")?.as_bool()?))
+        _ => .None
+    }
+}
+
+priv fn flag_getter(name: str) -> Option<platform.WindowFlag> {
+    match name {
+        "isWindowMinimized" => .Some(.Minimized)
+        "isWindowMaximized" => .Some(.Maximized)
+        "isWindowFullScreen" => .Some(.FullScreen)
+        "isWindowAlwaysOnTop" => .Some(.AlwaysOnTop)
+        "isWindowVisibleOnAllWorkspaces" => .Some(.AllWorkspaces)
+        "isWindowVisible" => .Some(.Visible)
+        _ => .None
+    }
+}
+
+/// Every function here takes `id`, except where noted.
+pub fn windows(mut st: Windows, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Windows } fails { std.json.Bad } {
+    match name {
+        "getWindowStyle" => return .Some("${style_mask(args)?}")
+        "createWindow" => return .Some(create_window(mut st, args)?)
+        "electrobunListWindowIds" => {
+            let ids: Vec<u32> = []
+            for w in st.list { if window_live(st, w.id) { ids.push(w.id) } }
+            ids.sort()
+            return .Some(std.json.encode(ids))
+        }
+        // Takes `child`, `parent` and `modal`.
+        "electrobunSetWindowParent" => return .Some(set_parent(mut st, u32_of(args, "child")?, u32_of(args, "parent")?, args.bool_or("modal", false)?))
+        // AppKit ends the drag itself, wherever the button is released.
+        "endWindowMove" => return .Some("null")
+        "setExitOnLastWindowClosed" => { st.exit_on_last_closed = args.field("enabled")?.as_bool()?; return .Some("null") }
+        _ => {}
+    }
+    // Before reading `id`, which other features use for text.
+    if !owns_window_call(name) && flag_getter(name) is .None { return .None }
+    let id = if args.get_field("id")? is .Some(_) { u32_of(args, "id")? } else { 0 }
+    // Probes answer false for a closed window. They are not errors.
+    if flag_getter(name) is .Some(f) { return .Some(if window_live(st, id) && platform.Windows.flag(id, f) { "true" } else { "false" }) }
+    // A window's handle is its id.
+    if name == "getWindowPointer" { return .Some(if window_live(st, id) { "$id" } else { "null" }) }
+    if name == "electrobunSetWindowContentLimits" { return .Some(set_limits(st, id, args)?) }
+    if name == "electrobunRollbackWindow" {
+        if window_live(st, id) {
+            if window_at(st, id) is .Some(i) { st.list[i].rolling_back = true }
+            platform.Windows.close(id)
+        }
+        return .Some("null")
+    }
+    if !window_live(st, id) { return .Some(missing(id)) }
+    if flag_setter(name, args)? is .Some((flag, on)) { platform.Windows.set_flag(id, flag, on); return .Some("null") }
+    match name {
+        "setWindowTitle" => platform.Windows.set_title(id, args.field("title")?.as_str()?)
+        "showWindow" => platform.Windows.show(id, args.bool_or("activate", true)?)
+        "activateWindow" => platform.Windows.activate(id)
+        "hideWindow" => platform.Windows.hide(id)
+        "closeWindow" => platform.Windows.close(id)
+        "requestWindowClose" => platform.Windows.request_close(id)
+        "centerWindow" => platform.Windows.center(id)
+        "setWindowPosition" => {
+            let r = platform.Windows.frame(id)
+            platform.Windows.set_frame(id, platform.Rect { x: args.field("x")?.as_f64()?, y: args.field("y")?.as_f64()?, ..r })
+        }
+        "setWindowSize" => {
+            let r = platform.Windows.frame(id)
+            platform.Windows.set_frame(id, platform.Rect { width: args.field("width")?.as_f64()?, height: args.field("height")?.as_f64()?, ..r })
+        }
+        "setWindowFrame" => platform.Windows.set_frame(id, platform.Rect {
+            x: args.field("x")?.as_f64()?, y: args.field("y")?.as_f64()?, width: args.field("width")?.as_f64()?, height: args.field("height")?.as_f64()?
+        })
+        "getWindowFrame" => return .Some(std.json.encode(platform.Windows.frame(id)))
+        "getWindowContentSize" => { let s = platform.Windows.content(id); return .Some("{\"width\":${std.json.encode(s.x)},\"height\":${std.json.encode(s.y)}}") }
+        // macOS frames start where the content starts, title bar included, as in Electrobun.
+        "getWindowContentOrigin" => { let r = platform.Windows.frame(id); return .Some(std.json.encode(platform.Point { x: r.x, y: r.y })) }
+        "setWindowButtonPosition" => platform.Windows.set_buttons(id, platform.Point { x: args.field("x")?.as_f64()?, y: args.field("y")?.as_f64()? })
+        "getWindowButtonPosition" => return .Some(std.json.encode(platform.Windows.buttons(id)))
+        "electrobunSetWindowResizable" => return .Some(match platform.Windows.set_resizable(id, args.field("enabled")?.as_bool()?) {
+            .Ok => "null"
+            .Busy => failure(.WouldBlock, "Window $id is changing to or from full screen")
+            .Refused => failure(.Failed, "The system refused")
+        })
+        // `mouseDownTimestamp` and `clickCount` name one press; without both, the current press.
+        "beginWindowMove" => {
+            let press = match (args.opt_f64("mouseDownTimestamp")?, args.opt_f64("clickCount")?) {
+                (.Some(t), .Some(n)) => if t > 0.0 && n >= 1.0 && n <= 1000.0 && n.to_u32().to_f64() == n { Option<(f64, u32)>.Some((t, n.to_u32())) } else { Option<(f64, u32)>.None }
+                _ => Option<(f64, u32)>.None
+            }
+            platform.Windows.begin_move(id, press)
+        }
+        _ => {}
+    }
+    .Some("null")
+}
+
+/// The functions that take one window, besides the ones that read a state.
+priv fn owns_window_call(name: str) -> bool {
+    let names: [str; 27] = [
+        "getWindowPointer", "electrobunSetWindowContentLimits",
+        "setWindowTitle", "showWindow", "activateWindow", "hideWindow", "closeWindow", "requestWindowClose", "centerWindow",
+        "setWindowPosition", "setWindowSize", "setWindowFrame", "getWindowFrame", "getWindowContentSize", "getWindowContentOrigin",
+        "setWindowButtonPosition", "getWindowButtonPosition", "electrobunSetWindowResizable", "beginWindowMove", "electrobunRollbackWindow",
+        "minimizeWindow", "restoreWindow", "maximizeWindow", "unmaximizeWindow", "setWindowFullScreen", "setWindowAlwaysOnTop", "setWindowVisibleOnAllWorkspaces",
+    ]
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// The id in a window event, when it is one.
+priv fn window_event(json: str) -> Option<(str, u32)> {
+    try {
+        let c = std.json.Cursor.new(json)
+        let kind = c.str_or("type", "")?
+        if kind.starts_with("window") { .Some((kind, u32_of(c, "id")?)) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Events of windows core has given up are dropped. When the last window has closed, asks to quit as Electrobun does.
+pub fn windows_event(mut st: Windows, quit_wanted: bool, json: str) -> Seen needs { platform.Events } {
+    let .Some((kind, id)) = window_event(json) else { return .NotMine }
+    // Not core's window: a developer tools window, for one.
+    let .Some(i) = window_at(st, id) else { return .Drop }
+    let quiet = st.list[i].rolling_back
+    if kind != "windowClose" { return if quiet { .Drop } else { .Deliver(json.clone()) } }
+    for w in mut st.list { if w.owner.window() == id { w.owner = .None } }
+    if window_at(st, id) is .Some(at) { let _ = st.list.remove(at) ?? Window { id } }
+    if quiet { return .Drop }
+    if quit_wanted { after_last_window(st) }
+    .Deliver(json.clone())
+}
+
+/// Asks to quit when there is no window left.
+priv fn after_last_window(st: Windows) needs { platform.Events } {
+    if st.elsewhere > 0 || !st.exit_on_last_closed || st.list.any({ w => !w.rolling_back }) { return }
+    platform.Events.push("{\"type\":\"quitRequested\"}")
+}
+
+/// The native renderer has ended, with its windows.
+pub fn renderer_ended(mut st: State) needs { platform.Events } {
+    st.windows.elsewhere = 0
+    if st.life.quit_handler { after_last_window(st.windows) }
+}

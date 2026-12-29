@@ -1,0 +1,102 @@
+namespace quickjs
+
+// Calls that the host gave up, such as those for a client that left. What such a call left for later doesn't run, except
+// what another call waits for: that goes on as part of the other one.
+
+/// The most jobs of stopped calls that are kept in case that another call waits for them later.
+const MAX_PARKED: u64 = 1000
+
+/// The code with this context (see [[js_set_context]]) is stopped: what it left for later doesn't run. The host calls
+/// [[js_sort_stopped]] before it looks for jobs.
+pub fn js_stop_context(mut cx: Rt, context: Val) {
+    if cx.ext.job.stopped.contains(context) { return }
+    if cx.ext.job.stopped.len() >= MAX_PARKED { let _ = try cx.ext.job.stopped.remove(0) }
+    cx.ext.job.stopped.push(context)
+    cx.ext.job.run_seen = 0
+    cx.ext.job.queue_seen = 0
+}
+
+/// `jobs` without those of stopped calls from `from` on, which are parked. The ones that stay move up, once each: a call
+/// can leave a million behind.
+priv fn sorted(mut cx: Rt, move jobs: Vec<Job>, from: u64) -> Vec<Job> {
+    let to = from
+    for at in from..jobs.len() {
+        let j = jobs[at]
+        if cx.ext.job.stopped.contains(j.context) {
+            if wanted_by(cx, j) is .Some(c) { j.context = c } else {
+                park(mut cx, j)
+                continue
+            }
+        }
+        jobs[to] = j
+        to += 1
+    }
+    jobs.truncate(to)
+    jobs
+}
+
+/// Takes the jobs of stopped calls out of the way, and gives those that another call waits for to that one.
+pub fn js_sort_stopped(mut cx: Rt) {
+    if cx.ext.job.stopped.len() == 0 { return }
+    let run = std.mem.take(mut cx.ext.job.run)
+    cx.ext.job.run = sorted(mut cx, move run, std.num.max(cx.ext.job.run_seen, cx.ext.job.head))
+    cx.ext.job.run_seen = cx.ext.job.run.len()
+    let queue = std.mem.take(mut cx.ext.job.queue)
+    cx.ext.job.queue = sorted(mut cx, move queue, cx.ext.job.queue_seen)
+    cx.ext.job.queue_seen = cx.ext.job.queue.len()
+    if cx.ext.job.parked_seen == cx.ext.job.waits { return }
+    cx.ext.job.parked_seen = cx.ext.job.waits
+    let at: u64 = 0
+    while at < cx.ext.job.parked.len() {
+        let j = cx.ext.job.parked[at]
+        if wanted_by(cx, j) is .Some(c) {
+            let _ = try cx.ext.job.parked.remove(at)
+            j.context = c
+            cx.ext.job.queue.push(j)
+            continue
+        }
+        at += 1
+    }
+}
+
+priv fn park(mut cx: Rt, j: Job) {
+    if cx.ext.job.parked.len() >= MAX_PARKED {
+        // The older half goes at once.
+        for i in MAX_PARKED / 2..MAX_PARKED { cx.ext.job.parked[i - MAX_PARKED / 2] = cx.ext.job.parked[i] }
+        cx.ext.job.parked.truncate(MAX_PARKED / 2)
+    }
+    cx.ext.job.parked.push(j.clone())
+}
+
+/// The context of a call that isn't stopped and waits, directly or through other promises, for what the job settles.
+priv fn wanted_by(cx: Rt, j: Job) -> Option<Val> {
+    let all: Vec<u32> = []
+    settles(cx, j.args[0], mut all)
+    settles(cx, j.args[2], mut all)
+    let i: u64 = 0
+    while i < all.len() {
+        let p = all[i]
+        i += 1
+        if cx.objs[p].class != CL_PROMISE || cx.objs[p].a.to_i32() != PROMISE_PENDING { continue }
+        let k: u64 = 1
+        while k + 4 < cx.objs[p].vals.len() {
+            let context = cx.objs[p].vals[k + 4]
+            if !cx.ext.job.stopped.contains(context) { return .Some(context) }
+            for v in [cx.objs[p].vals[k], cx.objs[p].vals[k + 2]] { settles(cx, v, mut all) }
+            k += 5
+        }
+    }
+    .None
+}
+
+/// Adds the promises that a call of the engine's own function `f` settles, in the end.
+priv fn settles(cx: Rt, f: Val, mut all: Vec<u32>) {
+    let class = cx.class_of(f)
+    if class == CL_PROMISE_RESOLVE_FUNCTION || class == CL_PROMISE_REJECT_FUNCTION {
+        let p = cx.objs[f.payload()].a
+        if !all.contains(p) { all.push(p) }
+    } else if class == CL_ASYNC_FUNCTION_RESOLVE || class == CL_ASYNC_FUNCTION_REJECT { settles(cx, cx.ext.gen.states[cx.objs[f.payload()].a].resolve, mut all) } else if class == CL_C_FUNCTION_DATA {
+        // Promise.all and the like keep them with their functions.
+        for v in cx.objs[f.payload()].vals { if cx.class_of(v) == CL_PROMISE_RESOLVE_FUNCTION { settles(cx, v, mut all) } }
+    }
+}

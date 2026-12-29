@@ -1,0 +1,368 @@
+/// Bridge.worker. Each worker is a thread with a JSContextGroup of its own, so it never waits for the window or the other way round.
+/// It does its own timers and logs. Everything else it sends goes to the context that started it.
+namespace ui_js
+
+/// What a worker's thread keeps for itself. Its callbacks find it through the thread.
+pub struct Self_ {
+    home: u64
+    path: str
+    /// By time.
+    timers: Vec<Due>
+}
+@derive(Copy) pub struct Due { at: f64, id: f64 }
+
+/// JSStaticFunction
+@repr(C) @derive(Copy) pub struct Static { name: u64, f: u64, attributes: u32 }
+
+pub extern service Wake {
+    @objc("postEvent:atStart:") fn post(app: platform_mac.Id, e: platform_mac.Id, first: bool)
+    @objc_class("NSEvent") fn event_class() -> platform_mac.Class
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:") fn event(
+        c: platform_mac.Class, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, win: i64, context: Option<platform_mac.Id>, sub: i16, a: i64, b: i64
+    ) -> Option<platform_mac.Id>
+}
+/// Ends the main loop's wait for input, from any thread.
+fn wake_main(r: Root) needs { Wake, Sys, std.Unsafe } {
+    if r.app == 0 { return }
+    let .Some(app) = std.ffi.Ptr<Option<platform_mac.Id>>.from_raw(r.app).read() else { return }
+    let pool = Sys.pool_push()
+    if Wake.event(Wake.event_class(), 15, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0, 0, 0) is .Some(e) { Wake.post(app, e, false) }
+    Sys.pool_pop(pool)
+}
+
+/// The class of what `worker` returns. Its private data is the worker's number.
+fn worker_kind() -> u64 needs { Jsc, Sys, Entries, std.Unsafe } {
+    // JavaScriptCore copies the table and the names.
+    let table = Sys.calloc(3, std.mem.size_of<Static>())
+    let p = std.ffi.MutPtr<Static>.from_raw(table)
+    p.write(Static { name: std.ffi.CStr.as_ptr(c"post"), f: Entries.post().raw(), attributes: 0 })
+    p.write_at(1, Static { name: std.ffi.CStr.as_ptr(c"terminate"), f: Entries.terminate().raw(), attributes: 0 })
+    let kind = Jsc.kind(KindDef.of(c"NativeWorker", table, 0, Entries.gone().raw()))
+    Sys.free(table)
+    kind.raw
+}
+fn KindDef.of(name: std.ffi.CStr, functions: u64, call: u64, finalize: u64) -> KindDef {
+    KindDef {
+        version: 0, attributes: 0, name: name.as_ptr(), parent: 0, values: 0, functions, initialize: 0, finalize
+        has: 0, get: 0, set: 0, delete: 0, names: 0, call, construct: 0, instance: 0, convert: 0
+    }
+}
+
+/// One user of the worker less. The last one frees it.
+fn unref(r: Root, home: u64) needs { Sys } {
+    let wake = r.shared({ h => {
+        let left: u64 = 1
+        let _ = h.workers.modify(home) { w => { w.refs -= 1; left = w.refs } }
+        if left == 0 { match h.workers.remove(home) { .Some(w) => w.wake, .None => 0 } } else { 0 }
+    } })
+    if wake != 0 { let _ = Sys.cond_destroy(wake); Sys.free(wake) }
+}
+/// Hands mail to the main thread.
+fn put_mail(r: Root, move m: Mail) needs { Sys, Wake, std.Unsafe } {
+    // A closure can't move `m`, but it can take it out of a list.
+    let one: Vec<Mail> = [move m]
+    let first = r.shared({ h => { let first = h.mail.is_empty(); if one.try_remove(0) is .Some(m) { h.mail.push_back(move m) }; first } })
+    if first { wake_main(r) }
+}
+/// Puts a task into a worker's inbox. False when it takes nothing more, or `listed` is asked for and its owner ended it.
+fn put_task(r: Root, home: u64, move t: Task, listed: bool) -> bool needs { Sys } {
+    let one: Vec<Task> = [move t]
+    let _ = Sys.lock(r.lock)
+    let wake = std.hot.with_box_mut<Hub, u64>(r.hub) { h => {
+        let wake: u64 = 0
+        let i = h.workers.index_of_opt(home)
+        if i is .Some(i) { h.workers.with_value_mut(i) { w => { if !w.closed && (w.listed || !listed) { if one.try_remove(0) is .Some(t) { w.inbox.push_back(move t) }; wake = w.wake } } } }
+        wake
+    } }
+    if wake != 0 { let _ = Sys.cond_signal(wake) }
+    let _ = Sys.unlock(r.lock)
+    wake != 0
+}
+
+/// Runs `f`, a C function `void (JSGlobalContextRef js, void *arg)`, on the thread of `home`, from any thread. `js` is NULL when that
+/// context is gone: then it only frees `arg`. Tasks for one home run in order. Afterwards the main loop handles what they sent.
+pub fn run_in(r: Root, home: u64, f: u64, arg: u64) needs { Sys, Wake, std.Unsafe } {
+    if home >= WORKER { if put_task(r, home, Task { json: "", run: f, arg }, true) { return } }
+    // A worker that is gone leaves the task to the main thread, which finds no context for it.
+    put_mail(r, Mail { worker: 0, text: "", bad: false, home, run: f, arg })
+}
+
+fn to_owner(r: Root, home: u64, move text: str, bad: bool) needs { Sys, Wake, std.Unsafe } {
+    let alive = r.shared({ h => {
+        let alive = false
+        let _ = h.workers.modify(home) { w => { if w.listed { w.refs += 1; alive = true } } }
+        alive
+    } })
+    if alive { put_mail(r, Mail { worker: home, text, bad, home: 0, run: 0, arg: 0 }) }
+}
+
+/// Reports an exception a callback threw: to stderr, or to onerror for a worker. Call it on the context's own thread.
+fn report_from(r: Root, home: u64, js: Ctx, e: Val) needs { Jsc, Sys, Wake, std.Unsafe } {
+    if home >= WORKER { to_owner(r, home, describe(js, e), true) } else { report(js, home, "uncaught", e) }
+}
+
+@c_fn("dm_js_tell") pub fn dm_js_tell(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { worker_send(root(), Args { js, n, at: args, e }) } }
+}
+priv fn worker_send(r: Root, a: Args) -> Val needs { Jsc, Sys, Wake, std.Unsafe } {
+    let js = a.js
+    let text = match a.get(0) { .Some(v) => text_of(js, v), .None => Option<str>.None }
+    let .Some(text) = text else { return a.refuse("send takes a string") }
+    let own = Sys.key_get(r.mine)
+    let done = Jsc.undefined(js)
+    let timer = text.starts_with("{\"k\":\"timer\"")
+    let log = text.starts_with("{\"k\":\"log\"")
+    if !timer && !log && !text.starts_with("{\"k\":\"untimer\"") {
+        to_owner(r, std.hot.with_box<Self_, u64>(own) { s => s.home }, text, false)
+        return done
+    }
+    let s = js_str(text)
+    let parsed = Jsc.parse(js, s)
+    Jsc.text_free(s)
+    let .Some(o) = parsed else { return a.refuse("send takes JSON") }
+    if log {
+        let level = match get(js, o, "level") { .Some(v) => text_of(js, v) ?? "info", .None => "info" }
+        let line = match get(js, o, "text") { .Some(v) => text_of(js, v) ?? "", .None => "" }
+        note("[worker ${std.hot.with_box<Self_, str>(own) { s => s.path.clone() }}] $level: $line")
+        return done
+    }
+    let id = match get(js, o, "id") { .Some(v) => number_of(js, v), .None => 0.0 }
+    let ms = match get(js, o, "ms") { .Some(v) => number_of(js, v), .None => 0.0 }
+    let at = r.now() + if ms > 0.0 { ms } else { 0.0 }
+    std.hot.with_box_mut<Self_, ()>(own) { s => {
+        s.timers.retain() { d => d.id != id }
+        if timer {
+            let i: u64 = 0
+            while i < s.timers.len() && s.timers[i].at <= at { i += 1 }
+            s.timers.insert(i, Due { at, id }) catch { _ => {} }
+        }
+    } }
+    done
+}
+
+/// Calls the worker's `onmessage`.
+priv fn receive(r: Root, home: u64, js: Ctx, bridge: Val, json: str) needs { Jsc, Sys, Wake, std.Unsafe } {
+    let .Some(f) = callable(js, get(js, bridge, "onmessage")) else { return }
+    let e: u64 = 0
+    let _ = Jsc.call(js, f, .Some(bridge), 1, [js_text(js, json)], mut e)
+    if e != 0 { to_owner(r, home, describe(js, Val { raw: e }), true) }
+}
+/// Runs the file that is open as `fd`, if it is.
+priv fn run_file(r: Root, home: u64, js: Ctx, fd: i32, size: u64, path: str) -> bool needs { Jsc, Sys, Wake, std.Unsafe } {
+    let src: u64 = if fd < 0 { 0 } else { read_all(fd, size) }
+    let e: u64 = 0
+    let ok = src != 0 && run_source(js, src, path, mut e)
+    Sys.free(src)
+    if e != 0 { to_owner(r, home, describe(js, Val { raw: e }), true) } else if !ok { to_owner(r, home, "Cannot read $path", true) }
+    ok
+}
+
+priv enum Step { End, Rest, Do(Task) }
+/// Waits for mail, a due timer or the end. The first timer is due at `at`.
+priv fn wait(r: Root, home: u64, at: Option<f64>) -> (bool, Option<Task>) needs { Sys } {
+    let _ = Sys.lock(r.lock)
+    let dead = false
+    let task = Option<Task>.None
+    loop {
+        let wake: u64 = 0
+        std.hot.with_box_mut<Hub, ()>(r.hub) { h => {
+            let _ = h.workers.modify(home) { w => { dead = !w.listed; task = w.inbox.pop_front(); wake = w.wake } }
+        } }
+        if dead || task.is_some() || wake == 0 { break }
+        if at is .Some(t) {
+            let ms = t - r.now()
+            if ms <= 0.0 { break }
+            let whole = std.f64.min(std.f64.floor(ms / 1000.0), 1000000000.0)
+            let _ = Sys.cond_wait_for(wake, r.lock, Span { seconds: whole.to_i64(), nanos: std.f64.min((ms - whole * 1000.0) * 1000000.0, 999999999.0).to_i64() })
+        } else { let _ = Sys.cond_wait(wake, r.lock) }
+    }
+    let _ = Sys.unlock(r.lock)
+    (dead, task)
+}
+
+priv fn work(r: Root, home: u64, js: Ctx, bridge: Val) needs { Jsc, Sys, Entries, Wake, std.Unsafe } {
+    let own = Sys.key_get(r.mine)
+    loop {
+        // Mail goes first, but never keeps a due timer waiting for more than one message.
+        let first = std.hot.with_box<Self_, Option<Due>>(own) { s => s.timers.get_cloned(0) }
+        let pool = Sys.pool_push()
+        let (dead, task) = wait(r, home, match first { .Some(d) => .Some(d.at), .None => Option<f64>.None })
+        if task is .Some(t) {
+            if t.run != 0 { Entries.task(t.run, if dead { 0 } else { js.raw }, t.arg) } else if !dead { receive(r, home, js, bridge, t.json) }
+        }
+        let now = r.now()
+        let due = if dead { Option<Due>.None } else { std.hot.with_box_mut<Self_, Option<Due>>(own) { s => {
+            if s.timers.len() > 0 && s.timers[0].at <= now { s.timers.try_remove(0) } else { Option<Due>.None }
+        } } }
+        if due is .Some(d) { receive(r, home, js, bridge, "{\"k\":\"timer\",\"id\":${whole(d.id)}}") }
+        Sys.pool_pop(pool)
+        if dead { return }
+    }
+}
+
+@c_fn("dm_js_thread") pub fn dm_js_thread(home: u64) -> u64 {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { live(root(), home) } }
+    0
+}
+/// A worker's life, on its own thread.
+priv fn live(r: Root, home: u64) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let _ = Sys.thread_name(c"dominion worker")
+    let (path, info, app, runtime) = r.shared({ h => {
+        let (path, info) = match h.workers.get_view(home) { .Some(w) => (w.path.clone(), w.info.clone()), .None => ("", "null") }
+        (path, info, h.app.clone(), h.runtime.clone())
+    } })
+    let own = std.hot.box_new<Self_>(Self_ { home, path: path.clone(), timers: [] })
+    let _ = Sys.key_set(r.mine, own)
+    let group = Jsc.group()
+    let js = Jsc.create(group, 0)
+    let bridge = Jsc.object(js, 0, 0)
+    Jsc.protect(js, bridge)
+    let s = js_str(info)
+    set(js, bridge, "info", Jsc.parse(js, s) ?? Jsc.null(js))
+    Jsc.text_free(s)
+    method(js, bridge, "send", Call { raw: Entries.tell().raw() })
+    add_common(r, home, js, bridge)
+
+    let fd = if runtime.is_empty() { -1 } else { open_file(runtime, 0) }
+    let size = if fd < 0 { 0 } else { size_of(fd, false) ?? 0 }
+    if run_file(r, home, js, fd, size, runtime) {
+        let ran = match app_open(app, path) {
+            .Some((fd, real, size)) => run_file(r, home, js, fd, size, real)
+            .None => run_file(r, home, js, -1, 0, path)
+        }
+        if ran { work(r, home, js, bridge) }
+    }
+    net_drop(r, home, js)
+    let left = r.shared({ h => {
+        let left: Vec<Task> = []
+        let _ = h.workers.modify(home) { w => { w.closed = true; while w.inbox.pop_front() is .Some(t) { left.push(t) } } }
+        left
+    } })
+    for t in left { if t.run != 0 { Entries.task(t.run, 0, t.arg) } }
+    Jsc.unprotect(js, bridge)
+    Jsc.release(js)
+    Jsc.group_release(group)
+    std.hot.box_drop<Self_>(own)
+    let _ = Sys.key_set(r.mine, 0)
+    unref(r, home)
+}
+
+/// Takes it out of the list and lets go of the owner's functions. A script that never returns keeps its thread: only a
+/// private call of JavaScriptCore could stop it. `owner` is the context of its owner, if that is still there.
+priv fn end(r: Root, home: u64, owner: Option<Ctx>) needs { Jsc, Sys } {
+    let _ = Sys.lock(r.lock)
+    let found = std.hot.with_box_mut<Hub, Option<(Val, Val, u64)>>(r.hub) { h => {
+        let found = Option<(Val, Val, u64)>.None
+        let _ = h.workers.modify(home) { w => { if w.listed { w.listed = false; found = .Some((w.on_message, w.on_error, w.wake)) } } }
+        found
+    } }
+    if found is .Some((_, _, wake)) { let _ = Sys.cond_signal(wake) }
+    let _ = Sys.unlock(r.lock)
+    let .Some((a, b, _)) = found else { return }
+    if owner is .Some(js) { Jsc.unprotect(js, a); Jsc.unprotect(js, b) }
+    unref(r, home)
+}
+/// Ends the workers of a context that is about to go.
+fn end_workers(r: Root, owner: Page) needs { Jsc, Sys } {
+    let all = r.shared({ h => {
+        let all: Vec<u64> = []
+        h.workers.for_each() { home, w => { if w.owner == owner.id && w.listed { all.push(home) } } }
+        all
+    } })
+    for home in all { end(r, home, .Some(owner.js)) }
+}
+
+/// Hands mail to the owners until one of them has sent the core something, for a few milliseconds at most.
+fn deliver(r: Root) needs { Jsc, Sys, Entries, Wake, std.Unsafe } {
+    let start = r.now()
+    loop {
+        let got = r.shared({ h => {
+            let m = h.mail.pop_front()
+            let to = Option<(u64, Val)>.None
+            if m is .Some(m) { if m.worker != 0 { if h.workers.get_view(m.worker) is .Some(w) { if w.listed { to = .Some((w.owner, if m.bad { w.on_error } else { w.on_message })) } } } }
+            (m, to)
+        } })
+        let (mail, to) = move got
+        let .Some(m) = mail else { return }
+        let page = if m.worker == 0 { r.page(m.home) } else if to is .Some((owner, _)) { r.page(owner) } else { Option<Page>.None }
+        // The call may lead to closing the context.
+        if page is .Some(p) { let _ = Jsc.retain(p.js) }
+        if m.run != 0 { Entries.task(m.run, match page { .Some(p) => p.js.raw, .None => 0 }, m.arg) } else if page is .Some(p) { if to is .Some((_, f)) {
+            let e: u64 = 0
+            let _ = Jsc.call(p.js, f, .None, 1, [js_text(p.js, m.text)], mut e)
+            if e != 0 { report(p.js, p.id, "uncaught", Val { raw: e }) }
+        } }
+        if page is .Some(p) { Jsc.release(p.js) }
+        if m.worker != 0 { unref(r, m.worker) }
+        let quiet = r.own({ m => m.sent.is_empty() })
+        if !quiet { return }
+        let more = r.shared({ h => !h.mail.is_empty() })
+        if more && r.now() - start > 4.0 { wake_main(r); return }
+    }
+}
+
+@c_fn("dm_js_post") pub fn dm_js_post(js: Ctx, _f: Val, this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let a = Args { js, n, at: args, e }
+        let home = match this { .Some(o) => Jsc.data(o), .None => 0 }
+        let text = a.string(0)
+        let .Some(json) = text else { return a.refuse("post takes a string") }
+        if home == 0 { return a.refuse("post takes a string") }
+        let _ = put_task(root(), home, Task { json, run: 0, arg: 0 }, false)
+        Jsc.undefined(js)
+    } }
+}
+@c_fn("dm_js_terminate") pub fn dm_js_terminate(js: Ctx, _f: Val, this: Option<Val>, _n: u64, _args: Option<std.ffi.Ptr<Val>>, _e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let home = match this { .Some(o) => Jsc.data(o), .None => 0 }
+        let r = root()
+        // `js` may belong to another window, so ask whose it is.
+        let owner = r.shared({ h => match h.workers.get_view(home) { .Some(w) => Option<u64>.Some(w.owner), .None => Option<u64>.None } })
+        if owner is .Some(id) { end(r, home, match r.page(id) { .Some(p) => .Some(p.js), .None => Option<Ctx>.None }) }
+        Jsc.undefined(js)
+    } }
+}
+/// The collector took the object. This may be any thread, and no place to call JavaScriptCore.
+@c_fn("dm_js_gone") pub fn dm_js_gone(o: Val) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let home = Jsc.data(o)
+        if home != 0 { unref(root(), home) }
+    } }
+}
+
+@c_fn("dm_js_worker") pub fn dm_js_worker(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { start(root(), Args { js, n, at: args, e }) } }
+}
+priv fn start(r: Root, a: Args) -> Val needs { Jsc, Sys, Entries, std.Unsafe } {
+    let js = a.js
+    let wrong = "worker takes a path and two functions"
+    let .Some(path) = a.string(0) else { return a.refuse(wrong) }
+    let .Some(on_message) = a.function(1) else { return a.refuse(wrong) }
+    let .Some(on_error) = a.function(2) else { return a.refuse(wrong) }
+    let .Some(page) = r.page_of(js) else { return a.refuse("The window is closed") }
+    let info = r.own({ m => m.infos.lookup(page.id) ?? "null" })
+    let wake = Sys.calloc(1, 64)
+    let _ = Sys.cond_init(wake, 0)
+    Jsc.protect(js, on_message)
+    Jsc.protect(js, on_error)
+    let home = r.shared({ h => {
+        h.last += 1
+        let home = h.last | WORKER
+        h.workers.insert(home, Worker { owner: page.id, on_message, on_error, path: path.clone(), info: info.clone(), listed: true, closed: false, refs: 3, inbox: std.VecDeque.new(), wake })
+        home
+    } })
+    let attr: Vec<u64> = Vec.filled(16, 0) // pthread_attr_t
+    let _ = Sys.attr_init(mut attr.view_of_mut())
+    let _ = Sys.attr_detached(mut attr.view_of_mut(), 2)
+    let _ = Sys.attr_stack(mut attr.view_of_mut(), 4194304) // a thread's default 512 KB is too little for deep recursion
+    let t: u64 = 0
+    let bad = Sys.thread(mut t, attr.view_of(), Entries.thread(), home)
+    let _ = Sys.attr_destroy(mut attr.view_of_mut())
+    let o = Jsc.object(js, r.worker, home)
+    if bad != 0 {
+        end(r, home, .Some(page.js))
+        unref(r, home)
+        return a.refuse("Cannot start a thread")
+    }
+    o
+}

@@ -1,0 +1,25 @@
+/// NSWindows by core's window id, so every feature can find one: sheets, webviews, native views. Main thread only.
+namespace platform_mac
+
+priv fn window_key(id: u32) -> Sel needs { Rt } {
+    provide { std.mem.Arena } { Rt.sel(std.ffi.CStr.from_str("dm_window_$id") ?? c"dm_window_0") }
+}
+
+/// The window, or None once it has closed. It is not retained for you.
+pub fn window_of(id: u32) -> Option<Id> needs { Rt } { Rt.associated(Rt.object_class(), window_key(id)) }
+
+/// Keeps `window` until it is set to None. Only windows.blood calls this.
+pub fn set_window(id: u32, window: Option<Id>) needs { Rt } { Rt.set_associated(Rt.object_class(), window_key(id), window, 1) }
+
+test "a window is found by its id until it is cleared" {
+    provide { Rt } {
+        let o = Rt.new_of(Rt.object_class())
+        assert window_of(9) is .None
+        set_window(9, .Some(o))
+        assert window_of(9) is .Some(_)
+        assert window_of(8) is .None
+        set_window(9, .None)
+        assert window_of(9) is .None
+        Rt.release(o)
+    }
+}

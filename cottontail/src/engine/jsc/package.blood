@@ -1,0 +1,9 @@
+/// The engine package with JavaScriptCore in it. It has the name of the QuickJS one, and takes its place: `build.py` puts
+/// it and `../engine.blood` into a workspace of their own.
+Package {
+    name: "engine"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["JavaScriptCore", "Foundation"] }
+    }
+}

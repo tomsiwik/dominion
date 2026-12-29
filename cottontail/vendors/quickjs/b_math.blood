@@ -1,0 +1,360 @@
+namespace quickjs
+
+const MATH_ID: u32 = MOD_MATH << 16
+
+/// The smaller of two numbers that are not NaN; -0 is below 0.
+fn js_fmin(a: f64, b: f64) -> f64 {
+    if a == 0.0 && b == 0.0 { return std.f64.from_bits(std.f64.to_bits(a) | std.f64.to_bits(b)) }
+    if a < b { a } else { b }
+}
+fn js_fmax(a: f64, b: f64) -> f64 {
+    if a == 0.0 && b == 0.0 { return std.f64.from_bits(std.f64.to_bits(a) & std.f64.to_bits(b)) }
+    if a > b { a } else { b }
+}
+/// Math.min, or Math.max with magic number 1.
+fn js_math_min_max(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let is_max = args.magic != 0
+    if args.n == 0 { return mk_f64(if is_max { -std.f64.INFINITY } else { std.f64.INFINITY }) }
+    let i: u32 = 1
+    let r: f64 = 0.0
+    if cx.arg(args, 0).is_int() {
+        let m = cx.arg(args, 0).as_int()
+        while i < args.n && cx.arg(args, i).is_int() {
+            let x = cx.arg(args, i).as_int()
+            if (x > m) == is_max { m = x }
+            i += 1
+        }
+        if i == args.n { return mk_int(m) }
+        r = m.to_f64()
+    } else {
+        r = js_to_float64(mut cx, cx.arg(args, 0))?
+    }
+    while i < args.n {
+        let a = js_to_float64(mut cx, cx.arg(args, i))?
+        if r == r { r = if a != a { a } else if is_max { js_fmax(r, a) } else { js_fmin(r, a) } }
+        i += 1
+    }
+    mk_num(r)
+}
+fn js_math_sign(a: f64) -> f64 { if a != a || a == 0.0 { a } else if a < 0.0 { -1.0 } else { 1.0 } }
+/// To the nearest integer, halves up.
+fn js_math_round(a: f64) -> f64 {
+    let u = std.f64.to_bits(a)
+    let e = (u >> 52) & 0x7ff
+    let sign = u >> 63
+    if e < 1023 {
+        let one = e == 1022 && u != 0xbfe0_0000_0000_0000
+        return std.f64.from_bits((sign << 63) | (if one { 1023u64 << 52 } else { 0 }))
+    }
+    if e < 1023 + 52 {
+        let one = 1u64 << (52 - (e - 1023))
+        return std.f64.from_bits((u + (one >> 1) - sign) & ~(one - 1))
+    }
+    a
+}
+fn js_acosh(x: f64) -> f64 {
+    if x < 1.0 || x != x { return std.f64.NAN }
+    if x < 2.0 {
+        let t = x - 1.0
+        return std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+    }
+    if x < 268435456.0 { return std.f64.ln(2.0 * x - 1.0 / (x + std.f64.sqrt(x * x - 1.0))) }
+    std.f64.ln(x) + 0.6931471805599453
+}
+fn js_asinh(x: f64) -> f64 {
+    let a = x.abs()
+    if !std.f64.is_finite(x) || a < 3.725290298461914e-9 { return x }
+    let r = if a > 268435456.0 { std.f64.ln(a) + 0.6931471805599453 }
+        else if a > 2.0 { std.f64.ln(2.0 * a + 1.0 / (std.f64.sqrt(x * x + 1.0) + a)) }
+        else { std.f64.log1p(a + x * x / (1.0 + std.f64.sqrt(1.0 + x * x))) }
+    std.f64.copysign(r, x)
+}
+fn js_atanh(x: f64) -> f64 {
+    let a = x.abs()
+    if a > 1.0 || x != x { return std.f64.NAN }
+    if a == 1.0 { return std.f64.copysign(std.f64.INFINITY, x) }
+    if a < 3.725290298461914e-9 { return x }
+    let r = if a < 0.5 { 0.5 * std.f64.log1p(2.0 * a + 2.0 * a * a / (1.0 - a)) } else { 0.5 * std.f64.log1p(2.0 * a / (1.0 - a)) }
+    std.f64.copysign(r, x)
+}
+/// The functions of one number, by index in `JS_MATH_FUNCS`.
+fn js_math_f_f(i: u32, d: f64) -> Val {
+    mk_num(match i {
+        2 => d.abs(),
+        3 => d.floor(),
+        4 => d.ceil(),
+        5 => js_math_round(d),
+        6 => std.f64.sqrt(d),
+        7 => std.f64.acos(d),
+        8 => std.f64.asin(d),
+        9 => std.f64.atan(d),
+        11 => std.f64.cos(d),
+        12 => std.f64.exp(d),
+        13 => std.f64.ln(d),
+        15 => std.f64.sin(d),
+        16 => std.f64.tan(d),
+        17 => d.trunc(),
+        18 => js_math_sign(d),
+        19 => std.f64.cosh(d),
+        20 => std.f64.sinh(d),
+        21 => std.f64.tanh(d),
+        22 => js_acosh(d),
+        23 => js_asinh(d),
+        24 => js_atanh(d),
+        25 => std.f64.expm1(d),
+        26 => std.f64.log1p(d),
+        27 => std.f64.log2(d),
+        28 => std.f64.log10(d),
+        29 => std.f64.cbrt(d),
+        32 => d.to_f16().to_f64(),
+        33 => d.to_f32().to_f64(),
+        _ => d,
+    })
+}
+fn js_math_atan2(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = js_to_float64(mut cx, cx.arg(args, 0))?
+    let b = js_to_float64(mut cx, cx.arg(args, 1))?
+    mk_num(std.f64.atan2(a, b))
+}
+fn js_math_pow(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = js_to_float64(mut cx, cx.arg(args, 0))?
+    let b = js_to_float64(mut cx, cx.arg(args, 1))?
+    mk_num(js_pow(a, b))
+}
+fn js_math_hypot(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if args.n == 0 { return mk_int(0) }
+    let r = js_to_float64(mut cx, cx.arg(args, 0))?
+    if args.n == 1 { return mk_num(r.abs()) }
+    for i in 1..args.n {
+        let a = js_to_float64(mut cx, cx.arg(args, i))?
+        r = std.f64.hypot(r, a)
+    }
+    mk_num(r)
+}
+@overflow(wrap)
+fn js_math_imul(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = js_to_uint32(mut cx, cx.arg(args, 0))?
+    let b = js_to_uint32(mut cx, cx.arg(args, 1))?
+    mk_int((a * b).to_i32())
+}
+fn js_math_clz32(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = js_to_uint32(mut cx, cx.arg(args, 0))?
+    mk_int(std.u32.leading_zeros(a).to_i32())
+}
+
+const SUM_FINITE: u8 = 0
+const SUM_INFINITY: u8 = 1
+const SUM_MINUS_INFINITY: u8 = 2
+const SUM_NAN: u8 = 3
+const SP_LIMB_BITS: u64 = 56
+const SP_MASK: i64 = 0xff_ffff_ffff_ffff
+const SUM_COUNTER_INIT: u32 = 126
+
+/// An exact sum of doubles: a fixed point number in signed limbs of 56 bits.
+struct SumPrecise {
+    state: u8 = 0
+    /// Additions left before the limbs must be normalized.
+    counter: u32 = 126
+    /// Limbs in use; 0: only -0 was added.
+    n_limbs: u64 = 0
+    acc: [i64; 39] = [0; 39]
+}
+fn SumPrecise.renorm(mut s: SumPrecise) {
+    let carry: i64 = 0
+    for i in 0..s.n_limbs {
+        let v = s.acc[i] + carry
+        s.acc[i] = v & SP_MASK
+        carry = v >> 56
+    }
+    if carry != 0 && s.n_limbs < 39 {
+        s.acc[s.n_limbs] = carry
+        s.n_limbs += 1
+    }
+}
+fn SumPrecise.add(mut s: SumPrecise, d: f64) {
+    let a = std.f64.to_bits(d)
+    let neg = (a >> 63) != 0
+    let e = (a >> 52) & 0x7ff
+    let m = a & 0xf_ffff_ffff_ffff
+    if e == 2047 {
+        let opposite = (s.state == SUM_MINUS_INFINITY && !neg) || (s.state == SUM_INFINITY && neg)
+        s.state = if m != 0 || s.state == SUM_NAN || opposite { SUM_NAN } else if neg { SUM_MINUS_INFINITY } else { SUM_INFINITY }
+        return
+    }
+    if e == 0 && m == 0 {
+        if s.n_limbs == 0 && !neg { s.n_limbs = 1 }
+        return
+    }
+    let shift: u64 = 0
+    if e != 0 {
+        m |= 1u64 << 52
+        shift = e - 1
+    }
+    let p = shift / SP_LIMB_BITS
+    shift = shift % SP_LIMB_BITS
+    let a0 = ((m << shift) & SP_MASK.to_u64()).to_i64()
+    let a1 = (m >> (SP_LIMB_BITS - shift)).to_i64()
+    s.acc[p] += if neg { -a0 } else { a0 }
+    s.acc[p + 1] += if neg { -a1 } else { a1 }
+    if s.n_limbs < p + 2 { s.n_limbs = p + 2 }
+    s.counter -= 1
+    if s.counter == 0 {
+        s.counter = SUM_COUNTER_INIT
+        s.renorm()
+    }
+}
+fn SumPrecise.result(mut s: SumPrecise) -> f64 {
+    if s.state == SUM_INFINITY { return std.f64.INFINITY }
+    if s.state == SUM_MINUS_INFINITY { return -std.f64.INFINITY }
+    if s.state == SUM_NAN { return std.f64.NAN }
+    s.renorm()
+    let n = s.n_limbs
+    if n == 0 { return -0.0 }
+    while n > 0 && s.acc[n - 1] == 0 { n -= 1 }
+    if n == 0 { return 0.0 }
+    let sign: u64 = 0
+    if s.acc[n - 1] < 0 {
+        sign = 1u64 << 63
+        let carry: i64 = 1
+        for i in 0..n - 1 {
+            let v = SP_MASK - s.acc[i] + carry
+            carry = v >> 56
+            s.acc[i] = v & SP_MASK
+        }
+        s.acc[n - 1] = -s.acc[n - 1] + carry - 1
+        while n > 1 && s.acc[n - 1] == 0 { n -= 1 }
+    }
+    if n == 1 && s.acc[0] < (1i64 << 52) { return std.f64.from_bits(sign | s.acc[0].to_u64()) }
+    let p = n - 1
+    let m = s.acc[p].to_u64()
+    let shift = std.u64.leading_zeros(m) - 8
+    let e = n * SP_LIMB_BITS - shift - 52
+    if shift != 0 {
+        m = m << shift
+        if p > 0 {
+            p -= 1
+            let shift1 = SP_LIMB_BITS - shift
+            let v = s.acc[p].to_u64()
+            m |= (v >> shift1) | (if (v & ((1u64 << shift1) - 1)) != 0 { 1 } else { 0 })
+        }
+    }
+    if (m & 7) == 4 {
+        while p > 0 {
+            p -= 1
+            if s.acc[p] != 0 {
+                m |= 1
+                break
+            }
+        }
+    }
+    m = (m + 3 + ((m >> 3) & 1)) >> 3
+    if m == (1u64 << 53) { e += 1 }
+    if e >= 2047 { return std.f64.from_bits(sign | (2047u64 << 52)) }
+    std.f64.from_bits(sign | (e << 52) | (m & 0xf_ffff_ffff_ffff))
+}
+fn js_math_sum_precise(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let iter = js_get_iterator(mut cx, cx.arg(args, 0), false)?
+    let next = js_get_property(mut cx, iter, A_next)?
+    let s = SumPrecise {}
+    let m = cx.mark()
+    while true {
+        let (item, done) = js_iterator_next(mut cx, iter, next)?
+        if done { break }
+        if !item.is_number() {
+            let _ = cx.type_error("not a number")
+            js_iterator_close(mut cx, iter, true)?
+        }
+        s.add(item.num())
+        cx.release(m)
+    }
+    mk_f64(s.result())
+}
+
+/// Marsaglia's xorshift* generator.
+@overflow(wrap)
+fn xorshift64star(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    state = x
+    x * 0x2545_F491_4F6C_DD1D
+}
+fn js_math_random(mut cx: Rt, _this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    // 1 is the state of a new realm; 0 would stay 0.
+    if cx.realms[cx.realm].random_state == 1 { cx.realms[cx.realm].random_state = Host.random_seed() | 1 }
+    let v = xorshift64star(mut cx.realms[cx.realm].random_state)
+    mk_f64(std.f64.from_bits((0x3ffu64 << 52) | (v >> 12)) - 1.0)
+}
+
+priv const JS_MATH_FUNCS: [Def; 46] = [
+    Def { name: "min", id: MATH_ID + 0, len: 2 },
+    Def { name: "max", id: MATH_ID + 1, len: 2, magic: 1 },
+    Def { name: "abs", id: MATH_ID + 2, len: 1 },
+    Def { name: "floor", id: MATH_ID + 3, len: 1 },
+    Def { name: "ceil", id: MATH_ID + 4, len: 1 },
+    Def { name: "round", id: MATH_ID + 5, len: 1 },
+    Def { name: "sqrt", id: MATH_ID + 6, len: 1 },
+    Def { name: "acos", id: MATH_ID + 7, len: 1 },
+    Def { name: "asin", id: MATH_ID + 8, len: 1 },
+    Def { name: "atan", id: MATH_ID + 9, len: 1 },
+    Def { name: "atan2", id: MATH_ID + 10, len: 2 },
+    Def { name: "cos", id: MATH_ID + 11, len: 1 },
+    Def { name: "exp", id: MATH_ID + 12, len: 1 },
+    Def { name: "log", id: MATH_ID + 13, len: 1 },
+    Def { name: "pow", id: MATH_ID + 14, len: 2 },
+    Def { name: "sin", id: MATH_ID + 15, len: 1 },
+    Def { name: "tan", id: MATH_ID + 16, len: 1 },
+    Def { name: "trunc", id: MATH_ID + 17, len: 1 },
+    Def { name: "sign", id: MATH_ID + 18, len: 1 },
+    Def { name: "cosh", id: MATH_ID + 19, len: 1 },
+    Def { name: "sinh", id: MATH_ID + 20, len: 1 },
+    Def { name: "tanh", id: MATH_ID + 21, len: 1 },
+    Def { name: "acosh", id: MATH_ID + 22, len: 1 },
+    Def { name: "asinh", id: MATH_ID + 23, len: 1 },
+    Def { name: "atanh", id: MATH_ID + 24, len: 1 },
+    Def { name: "expm1", id: MATH_ID + 25, len: 1 },
+    Def { name: "log1p", id: MATH_ID + 26, len: 1 },
+    Def { name: "log2", id: MATH_ID + 27, len: 1 },
+    Def { name: "log10", id: MATH_ID + 28, len: 1 },
+    Def { name: "cbrt", id: MATH_ID + 29, len: 1 },
+    Def { name: "hypot", id: MATH_ID + 30, len: 2 },
+    Def { name: "random", id: MATH_ID + 31 },
+    Def { name: "f16round", id: MATH_ID + 32, len: 1 },
+    Def { name: "fround", id: MATH_ID + 33, len: 1 },
+    Def { name: "imul", id: MATH_ID + 34, len: 2 },
+    Def { name: "clz32", id: MATH_ID + 35, len: 1 },
+    Def { name: "sumPrecise", id: MATH_ID + 36, len: 1 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "Math" },
+    Def { name: "E", kind: DEF_NUM, flags: 0, num: 2.718281828459045 },
+    Def { name: "LN10", kind: DEF_NUM, flags: 0, num: 2.302585092994046 },
+    Def { name: "LN2", kind: DEF_NUM, flags: 0, num: 0.6931471805599453 },
+    Def { name: "LOG2E", kind: DEF_NUM, flags: 0, num: 1.4426950408889634 },
+    Def { name: "LOG10E", kind: DEF_NUM, flags: 0, num: 0.4342944819032518 },
+    Def { name: "PI", kind: DEF_NUM, flags: 0, num: 3.141592653589793 },
+    Def { name: "SQRT1_2", kind: DEF_NUM, flags: 0, num: 0.7071067811865476 },
+    Def { name: "SQRT2", kind: DEF_NUM, flags: 0, num: 1.4142135623730951 },
+]
+
+/// Functions of Math.
+pub fn b_math_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 | 1 => js_math_min_max(mut cx, this, args)?,
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 12 | 13 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 32 | 33 => js_math_f_f(i, js_to_float64(mut cx, cx.arg(args, 0))?),
+        10 => js_math_atan2(mut cx, this, args)?,
+        14 => js_math_pow(mut cx, this, args)?,
+        30 => js_math_hypot(mut cx, this, args)?,
+        31 => js_math_random(mut cx, this, args)?,
+        34 => js_math_imul(mut cx, this, args)?,
+        35 => js_math_clz32(mut cx, this, args)?,
+        36 => js_math_sum_precise(mut cx, this, args)?,
+        _ => { fail cx.internal_error("unknown native function") },
+    }
+}
+
+pub fn b_math_init(mut cx: Rt) {
+    let m = js_new_object(mut cx)
+    js_set_property_function_list(mut cx, m, JS_MATH_FUNCS)
+    let a = cx.atom("Math")
+    js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, m, PF_WRITABLE | PF_CONFIGURABLE)
+}

@@ -1,0 +1,129 @@
+/// platform.Displays with AppKit and CoreGraphics, after Electrobun's screen_api.h and nativeWrapper.mm (MIT).
+namespace platform_mac
+
+pub extern service DisplaySys {
+    @objc_class("NSScreen") fn screen_class() -> Class
+    @objc_class("NSEvent") fn event_class() -> Class
+    @objc_class("NSNotificationCenter") fn center_class() -> Class
+    @objc("screens") fn screens(c: Class) -> Id
+    @objc("frame") fn frame(s: Id) -> objc.CgRect
+    @objc("visibleFrame") fn work_area(s: Id) -> objc.CgRect
+    @objc("backingScaleFactor") fn scale(s: Id) -> f64
+    @objc("deviceDescription") fn description(s: Id) -> Id
+    @objc("objectForKey:") fn value(d: Id, key: Id) -> Option<Id>
+    @objc("unsignedIntValue") fn number(n: Id) -> u32
+    @objc("mouseLocation") fn mouse(c: Class) -> objc.CgPoint
+    @objc("pressedMouseButtons") fn pressed(c: Class) -> u64
+    @objc("defaultCenter") fn center(c: Class) -> Id
+    @objc("addObserver:selector:name:object:") fn observe(c: Id, who: Id, what: Sel, name: Id, from: Option<Id>)
+    @objc("removeObserver:") fn forget(c: Id, who: Id)
+    @c_symbol("dm_displays_changed") fn changed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    fn main_display() -> u32 = "CGMainDisplayID"
+    fn may_capture() -> bool = "CGPreflightScreenCaptureAccess"
+    fn capture(move r: objc.CgRect, list: u32, window: u32, options: u32) -> Option<Id> = "CGWindowListCreateImage"
+    fn image_width(i: Id) -> u64 = "CGImageGetWidth"
+    fn image_height(i: Id) -> u64 = "CGImageGetHeight"
+    fn color_space(name: Id) -> Option<Id> = "CGColorSpaceCreateWithName"
+    fn bitmap(data: Option<Id>, w: u64, h: u64, bits: u64, row: u64, space: Id, info: u32) -> Option<Id> = "CGBitmapContextCreate"
+    fn blend(c: Id, mode: i32) = "CGContextSetBlendMode"
+    fn interpolation(c: Id, quality: i32) = "CGContextSetInterpolationQuality"
+    fn draw(c: Id, move r: objc.CgRect, image: Id) = "CGContextDrawImage"
+    fn image_of(c: Id) -> Option<Id> = "CGBitmapContextCreateImage"
+    fn provider(i: Id) -> Option<Id> = "CGImageGetDataProvider"
+    fn provider_data(p: Id) -> Option<Id> = "CGDataProviderCopyData"
+    fn release(o: Id) = "CFRelease"
+    @objc("length") fn length(d: Id) -> u64
+    @objc("getBytes:length:") fn copy_bytes(d: Id, mut into: [u8])
+}
+
+@c_fn("dm_displays_changed")
+pub fn on_displays_changed(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"displayChange\"}") } }
+
+priv fn watcher() -> Id needs { Rt, DisplaySys } {
+    let key = Rt.sel(c"dm_display_watcher")
+    if Rt.associated(Rt.object_class(), key) is .Some(o) { return o }
+    let c = Rt.allocate(Rt.object_class(), c"DmDisplayWatcher", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"displaysChanged:"), DisplaySys.changed_ptr(), c"v@:@")
+    Rt.register(c)
+    let o = Rt.new_of(c)
+    Rt.set_associated(Rt.object_class(), key, .Some(o), 1)
+    Rt.release(o)
+    o
+}
+
+/// Electrobun reports whole points.
+priv fn whole(x: f64) -> f64 { x.to_i64().to_f64() }
+
+priv fn from_top(r: objc.CgRect, height: f64) -> platform.Rect {
+    platform.Rect { x: whole(r.origin.x), y: whole(height - r.origin.y - r.size.height), width: whole(r.size.width), height: whole(r.size.height) }
+}
+
+/// An image as RGBA rows from the top, always opaque. None when it isn't exactly `w` by `h`.
+priv fn pixels(image: Id, w: u64, h: u64) -> Option<Vec<u8>> needs { Rt, DisplaySys } {
+    if DisplaySys.image_width(image) != w || DisplaySys.image_height(image) != h { return .None }
+    let Option.Some(space) = DisplaySys.color_space(nsstring("kCGColorSpaceSRGB")) else { return .None }
+    // Big endian, alpha last: the bytes are R, G, B, A.
+    let context = DisplaySys.bitmap(.None, w, h, 8, w * 4, space, 16385)
+    DisplaySys.release(space)
+    let Option.Some(c) = context else { return .None }
+    // Copy, without smoothing.
+    DisplaySys.blend(c, 17)
+    DisplaySys.interpolation(c, 1)
+    DisplaySys.draw(c, objc.CgRect.new(0.0, 0.0, w.to_f64(), h.to_f64()), image)
+    let copy = DisplaySys.image_of(c)
+    DisplaySys.release(c)
+    let Option.Some(drawn) = copy else { return .None }
+    let data = match DisplaySys.provider(drawn) { .Some(p) => DisplaySys.provider_data(p), .None => Option<Id>.None }
+    DisplaySys.release(drawn)
+    let Option.Some(d) = data else { return .None }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let whole = DisplaySys.length(d) == out.len()
+    if whole { DisplaySys.copy_bytes(d, mut out) }
+    DisplaySys.release(d)
+    if !whole { return .None }
+    let i: u64 = 3
+    while i < out.len() { out[i] = 255; i += 4 }
+    .Some(out)
+}
+
+pub layer Displays: platform.Displays needs { Rt, DisplaySys } {
+    fn all() -> Vec<platform.Display> {
+        let list = DisplaySys.screens(DisplaySys.screen_class())
+        let out: Vec<platform.Display> = []
+        if Rt.array_count(list) == 0 { return out }
+        let height = DisplaySys.frame(Rt.array_at(list, 0)).size.height
+        for i in 0..Rt.array_count(list) {
+            let s = Rt.array_at(list, i)
+            let id = match DisplaySys.value(DisplaySys.description(s), nsstring("NSScreenNumber")) { .Some(n) => DisplaySys.number(n), .None => 0 }
+            out.push(platform.Display {
+                id: id.to_u64()
+                bounds: from_top(DisplaySys.frame(s), height)
+                workArea: from_top(DisplaySys.work_area(s), height)
+                scaleFactor: DisplaySys.scale(s)
+                isPrimary: id == DisplaySys.main_display()
+            })
+        }
+        out
+    }
+    fn watch(on: bool) {
+        let center = DisplaySys.center(DisplaySys.center_class())
+        DisplaySys.forget(center, watcher())
+        if on { DisplaySys.observe(center, watcher(), Rt.sel(c"displaysChanged:"), nsstring("NSApplicationDidChangeScreenParametersNotification"), .None) }
+    }
+    fn cursor() -> platform.Point {
+        let p = DisplaySys.mouse(DisplaySys.event_class())
+        let list = DisplaySys.screens(DisplaySys.screen_class())
+        let height = if Rt.array_count(list) == 0 { 0.0 } else { DisplaySys.frame(Rt.array_at(list, 0)).size.height }
+        platform.Point { x: whole(p.x), y: whole(height - p.y) }
+    }
+    fn mouse_buttons() -> u64 { DisplaySys.pressed(DisplaySys.event_class()) }
+    fn capture(r: platform.Rect) -> Option<Vec<u8>> {
+        // Without this, a denied capture would answer with the wallpaper.
+        if !DisplaySys.may_capture() { return .None }
+        // Windows on screen, opaque, at one pixel a point.
+        let Option.Some(image) = DisplaySys.capture(objc.CgRect.new(r.x, r.y, r.width, r.height), 1, 0, 24) else { return .None }
+        let out = pixels(image, r.width.to_u64(), r.height.to_u64())
+        DisplaySys.release(image)
+        out
+    }
+}

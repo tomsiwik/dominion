@@ -1,0 +1,9 @@
+/// The programs. `dominion-headless` runs core on the fake system.
+Package {
+    name: "launcher"
+    entry: "launcher.main.main"
+    deps: [Dep { name: "core" }, Dep { name: "platform" }, Dep { name: "platform_fake" }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }, Dep { name: "cottontail", allow_ffi: true }, Dep { name: "ui_gfx", allow_ffi: true }, Dep { name: "ui_wgpu", allow_ffi: true }
+        Dep { name: "ui_host", allow_ffi: true }, Dep { name: "ui_view" }, Dep { name: "ui_mac", allow_ffi: true }, Dep { name: "ui_js", allow_ffi: true }, Dep { name: "ui_bridge", allow_ffi: true }, Dep { name: "ui_program", allow_ffi: true }]
+    // Opens std.Unsafe for the layers in platform_mac that need it.
+    ffi: Ffi {}
+}

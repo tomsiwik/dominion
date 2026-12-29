@@ -1,0 +1,112 @@
+namespace core
+
+test "electrobunImageCreate checks its input, and electrobunImageRelease ends the id for good" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let px = [7u8, 8, 9, 10]
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", px[0..3]) == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1,\"scale\":16001}", px) == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":8193,\"height\":1}", px) == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1,\"scale\":2000}", px) == b"\x001"
+    assert fake_call(m, mut c, "electrobunImageInfo", "{\"id\":1}") == "{\"width\":1,\"height\":1,\"scale\":2000}"
+    assert desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":1,\"format\":1}", b"") == b"\x00\x07\x08\x09\x0a"
+    assert fake_call(m, mut c, "electrobunImageRelease", "{\"id\":1}") == "null"
+    assert why(fake_call(m, mut c, "electrobunImageRelease", "{\"id\":1}")) == "invalid_handle"
+    assert why(fake_call(m, mut c, "electrobunImageInfo", "{\"id\":1}")) == "invalid_handle"
+    assert desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":1,\"format\":1}", b"") == b"\x06"
+    assert c.desktop.images.live == 0
+    m.drop()
+}
+
+test "there are at most 256 images, and ids are never used again" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for _ in 0..256 { let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [1, 2, 3, 4]) }
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [1, 2, 3, 4]) == b"\x04"
+    let _ = fake_call(m, mut c, "electrobunImageRelease", "{\"id\":3}")
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [1, 2, 3, 4]) == b"\x00257"
+    c.desktop.images.live = 268435456
+    let _ = fake_call(m, mut c, "electrobunImageRelease", "{\"id\":4}")
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":2,\"height\":1}", [1, 2, 3, 4, 5, 6, 7, 8]) == b"\x04"
+    m.drop()
+}
+
+test "electrobunImageTransform resizes with alpha, crops and changes the scale" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let px = [255u8, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255]
+    let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":2,\"height\":2}", px)
+    for bad in ["\"op\":2,\"x\":1,\"width\":4294967295,\"height\":1", "\"op\":2,\"x\":4294967295,\"width\":1,\"height\":1", "\"op\":1,\"x\":1,\"width\":2,\"height\":1", "\"op\":1,\"width\":8192,\"height\":8192", "\"op\":3,\"width\":0", "\"op\":4,\"width\":1,\"height\":1"] {
+        assert why(fake_call(m, mut c, "electrobunImageTransform", "{\"id\":1,$bad}")) == "invalid_argument"
+    }
+    assert fake_call(m, mut c, "electrobunImageTransform", "{\"id\":1,\"op\":2,\"x\":1,\"width\":1,\"height\":2}") == "2"
+    assert desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":2,\"format\":1}", b"") == [0, 0, 255, 0, 0, 255, 255, 255, 255]
+    assert fake_call(m, mut c, "electrobunImageTransform", "{\"id\":1,\"op\":1,\"width\":1,\"height\":2}") == "3"
+    assert desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":3,\"format\":1}", b"") == [0, 255, 0, 0, 128, 128, 128, 255, 255]
+    assert fake_call(m, mut c, "electrobunImageTransform", "{\"id\":1,\"op\":3,\"width\":1500}") == "4"
+    assert fake_call(m, mut c, "electrobunImageInfo", "{\"id\":4}") == "{\"width\":3,\"height\":3,\"scale\":1500}"
+    m.drop()
+}
+
+test "files are checked before a system decoder sees them" {
+    let png = tiny_png()
+    let jpeg = tiny_jpeg()
+    assert valid_png(png) && valid_jpeg(jpeg)
+    for i in 0..png.len() { assert !valid_png(png[0..i]) }
+    for i in 0..jpeg.len() { assert !valid_jpeg(jpeg[0..i]) }
+    let longer = png.clone()
+    longer.push(0)
+    assert !valid_png(longer)
+    let wrong = png.clone()
+    wrong[44] = wrong[44] ^ 1
+    assert !valid_png(wrong)
+    let huge = png.clone()
+    huge.put_u32_be(16, 16384)
+    huge.put_u32_be(20, 16384)
+    huge.put_u32_be(29, std.hash.crc32(huge[12..29]))
+    assert !valid_png(huge)
+    let long = png.clone()
+    long.put_u32_be(33, 4294967295)
+    assert !valid_png(long)
+    let wide = jpeg.clone()
+    wide[7] = 255
+    assert !valid_jpeg(wide)
+}
+
+test "electrobunImageDecode checks the file and what the decoder answers" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let png = tiny_png()
+    let args = "{\"maxEdge\":0,\"scale\":2000}"
+    assert desktop_ask(m, mut c, "electrobunImageDecode", args, png[0..png.len() - 1]) == b"\x05"
+    assert desktop_ask(m, mut c, "electrobunImageDecode", "{\"maxEdge\":8193}", png) == b"\x05"
+    assert m.desktop.images.with { s => s.asked.len() } == 0
+    assert desktop_ask(m, mut c, "electrobunImageDecode", args, png) == b"\x01"
+    m.desktop.images.with { mut s => s.decoded = platform.Decoded { rgba: [255, 0, 0], width: 1, height: 1 } }
+    assert desktop_ask(m, mut c, "electrobunImageDecode", args, png) == b"\x04"
+    m.desktop.images.with { mut s => s.decoded = platform.Decoded { rgba: [0, 0, 0, 0, 0, 0, 0, 0], width: 2, height: 1 } }
+    assert desktop_ask(m, mut c, "electrobunImageDecode", "{\"maxEdge\":1}", png) == b"\x04"
+    assert c.desktop.images.live == 0
+    m.desktop.images.with { mut s => s.decoded = platform.Decoded { rgba: [255, 0, 0, 128], width: 1, height: 1 } }
+    assert desktop_ask(m, mut c, "electrobunImageDecode", args, png) == b"\x001"
+    assert fake_call(m, mut c, "electrobunImageInfo", "{\"id\":1}") == "{\"width\":1,\"height\":1,\"scale\":2000}"
+    m.drop()
+}
+
+test "electrobunImageCopy and electrobunImageCopyTo encode, and put JPEG on white" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [255, 0, 0, 128])
+    for bad in ["\"format\":3", "\"format\":3,\"quality\":101", "\"format\":2,\"quality\":1", "\"format\":1,\"quality\":1", "\"format\":4"] {
+        assert desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":1,$bad}", b"") == b"\x05"
+    }
+    assert desktop_ask(m, mut c, "electrobunImageCopyTo", "{\"id\":1,\"format\":2}", b"") == b"\x01"
+    m.desktop.images.with { mut s => s.encoded = platform.Encoded { data: tiny_jpeg() } }
+    // The wrong kind of file, then the right one.
+    assert desktop_ask(m, mut c, "electrobunImageCopyTo", "{\"id\":1,\"format\":2}", b"") == b"\x04"
+    assert m.desktop.images.with { s => s.first.clone() } == [255, 0, 0, 128]
+    let out = desktop_ask(m, mut c, "electrobunImageCopy", "{\"id\":1,\"format\":3,\"quality\":80}", b"")
+    assert out[0] == 0 && out[1..] == tiny_jpeg()[..]
+    assert m.desktop.images.with { s => s.first.clone() } == [255, 127, 127, 255]
+    m.drop()
+}

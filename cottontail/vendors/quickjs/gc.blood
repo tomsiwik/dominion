@@ -1,0 +1,487 @@
+namespace quickjs
+
+/// Marks a value and queues it for tracing.
+@inline(always)
+pub fn gc_mark(mut cx: Rt, v: Val) {
+    let t = v.tag()
+    if t >= TAG_OBJECT { gc_mark_slow(mut cx, v, t) }
+}
+@inline(always)
+fn gray_push(mut cx: Rt, v: Val) {
+    if cx.gray.len() == cx.gray.cap() { pool_grow(mut cx.gray) }
+    cx.gray.push(v)
+}
+fn gc_mark_slow(mut cx: Rt, v: Val, t: u64) {
+    let h = v.payload()
+    if t == TAG_OBJECT {
+        if !cx.objs[h].mark {
+            cx.objs[h].mark = true
+            gray_push(mut cx, v)
+        }
+    } else if t == TAG_STRING {
+        if !cx.strs[h].mark {
+            cx.strs[h].mark = true
+            if cx.strs[h].depth > 0 { gray_push(mut cx, v) }
+        }
+    } else if t == TAG_SYMBOL {
+        gc_mark_atom(mut cx, h)
+    } else if t == TAG_BIGINT {
+        gc_mark_bigint(mut cx, v)
+    } else if t == TAG_CELL {
+        let k = v.cell_kind()
+        if k == CELL_VREF {
+            if !cx.vrefs[h].mark {
+                cx.vrefs[h].mark = true
+                gc_mark(mut cx, cx.vrefs[h].v)
+            }
+        } else if k == CELL_GETSET {
+            if !cx.getsets[h].mark {
+                cx.getsets[h].mark = true
+                gc_mark(mut cx, cx.getsets[h].getter)
+                gc_mark(mut cx, cx.getsets[h].setter)
+            }
+        } else if k == CELL_FUNCB {
+            if !cx.funcs[h].mark {
+                cx.funcs[h].mark = true
+                gray_push(mut cx, v)
+            }
+        } else if k == CELL_ATOM {
+            gc_mark_atom(mut cx, h)
+        } else if k == CELL_ASYNC {
+            if !cx.ext.gen.states[h].mark {
+                cx.ext.gen.states[h].mark = true
+                gray_push(mut cx, v)
+            }
+        }
+    }
+}
+pub fn gc_mark_atom(mut cx: Rt, a: u32) {
+    if atom_is_int(a) || a < A_END { return }
+    if cx.ext.map.waiting_atoms.len() != 0 && !cx.atoms[a].mark { gray_push(mut cx, mk_symbol(a)) }
+    cx.atoms[a].mark = true
+}
+fn gc_mark_shape(mut cx: Rt, s: u32) {
+    if cx.shapes[s].mark { return }
+    cx.shapes[s].mark = true
+    let p = cx.shapes[s].proto
+    if p != 0 { gc_mark(mut cx, mk_obj(p)) }
+    for i in 0..cx.shapes[s].props.len() { gc_mark_atom(mut cx, cx.shapes[s].props[i].atom) }
+}
+
+fn gc_trace(mut cx: Rt, v: Val) {
+    let h = v.payload()
+    if v.is_obj() {
+        gc_mark_shape(mut cx, cx.objs[h].shape)
+        let n = cx.shapes[cx.objs[h].shape].props.len()
+        let at = cx.objs[h].slots.to_u64()
+        for i in 0..n { gc_mark(mut cx, cx.slots[at + i]) }
+        for i in 0..cx.objs[h].vals.len() { gc_mark(mut cx, cx.objs[h].vals[i]) }
+        let c = cx.objs[h].class
+        if (c >= CL_MAP && c <= CL_WEAKSET) || c == CL_FINALIZATION_REGISTRY { gc_trace_map(mut cx, h) }
+        if cx.ext.map.waiting_objs.len() != 0 { gc_mark_waiting(mut cx, v) }
+        if c == CL_BYTECODE_FUNCTION || (c >= CL_GENERATOR_FUNCTION && c == CL_GENERATOR_FUNCTION) || c == CL_ASYNC_FUNCTION || c == CL_ASYNC_GENERATOR_FUNCTION {
+            if cx.objs[h].a != 0 { gc_mark(mut cx, mk_cell(CELL_FUNCB, cx.objs[h].a)) }
+            if cx.objs[h].b != 0 { gc_mark(mut cx, mk_obj(cx.objs[h].b)) }
+        }
+        if (c == CL_GENERATOR || c == CL_ASYNC_FUNCTION_RESOLVE || c == CL_ASYNC_FUNCTION_REJECT) && cx.objs[h].a != 0 { gc_mark(mut cx, mk_cell(CELL_ASYNC, cx.objs[h].a)) }
+        if (c == CL_PROMISE_RESOLVE_FUNCTION || c == CL_PROMISE_REJECT_FUNCTION) && cx.objs[h].a != 0 {
+            gc_mark(mut cx, mk_obj(cx.objs[h].a))
+            gc_mark(mut cx, mk_cell(CELL_VREF, cx.objs[h].b))
+        }
+        if c >= CL_UINT8C_ARRAY && c <= CL_DATAVIEW && cx.objs[h].b != 0 { gc_mark(mut cx, mk_obj(cx.objs[h].b)) }
+    } else if v.is_str() {
+        gc_mark(mut cx, mk_str(cx.strs[h].a))
+        gc_mark(mut cx, mk_str(cx.strs[h].b))
+    } else if v.is_symbol() {
+        gc_mark_waiting(mut cx, v)
+    } else if v.cell_kind() == CELL_ASYNC {
+        gc_trace_async(mut cx, h)
+    } else {
+        for i in 0..cx.funcs[h].cpool.len() { gc_mark(mut cx, cx.funcs[h].cpool[i]) }
+        for i in 0..cx.funcs[h].atoms.len() { gc_mark_atom(mut cx, cx.funcs[h].atoms[i]) }
+        for i in 0..cx.funcs[h].vardefs.len() { gc_mark_atom(mut cx, cx.funcs[h].vardefs[i].name) }
+        for i in 0..cx.funcs[h].closure.len() { gc_mark_atom(mut cx, cx.funcs[h].closure[i].name) }
+        gc_mark_atom(mut cx, cx.funcs[h].name)
+        gc_mark_atom(mut cx, cx.funcs[h].filename)
+    }
+}
+fn gc_drain(mut cx: Rt) {
+    while cx.gray.try_pop() is .Some(v) { gc_trace(mut cx, v) }
+}
+
+fn gc_mark_roots(mut cx: Rt) {
+    for i in 0..cx.sp.to_u64() { gc_mark(mut cx, cx.stack[i]) }
+    for i in 0..cx.tmp.len() { gc_mark(mut cx, cx.tmp[i]) }
+    for i in 0..cx.roots.len() { gc_mark(mut cx, cx.roots[i]) }
+    gc_mark(mut cx, cx.exc)
+    for i in 0..cx.frames.len() {
+        let f = cx.frames[i]
+        gc_mark(mut cx, f.func)
+        gc_mark(mut cx, f.this)
+        gc_mark(mut cx, f.nt)
+        if f.fb != 0 { gc_mark(mut cx, mk_cell(CELL_FUNCB, f.fb)) }
+        if f.gen != 0 { gc_mark(mut cx, mk_cell(CELL_ASYNC, f.gen)) }
+    }
+    gc_mark_jobs(mut cx)
+    gc_mark_embed(mut cx)
+    gc_mark_lanes(mut cx)
+    for m in 1..cx.modules.len() { gc_mark_module(mut cx, m.to_u32()) }
+    buffer_mark_roots(mut cx)
+    for r in 1..cx.realms.len() {
+        if cx.realms[r].live { gc_mark_realm(mut cx, r.to_u32()) }
+    }
+}
+fn gc_mark_module(mut cx: Rt, m: u32) {
+    gc_mark_atom(mut cx, cx.modules[m].name)
+    for i in 0..cx.modules[m].reqs.len() {
+        gc_mark_atom(mut cx, cx.modules[m].reqs[i].name)
+        gc_mark(mut cx, cx.modules[m].reqs[i].attributes)
+    }
+    for i in 0..cx.modules[m].exports.len() {
+        gc_mark(mut cx, cx.modules[m].exports[i].var_ref)
+        gc_mark_atom(mut cx, cx.modules[m].exports[i].local_name)
+        gc_mark_atom(mut cx, cx.modules[m].exports[i].export_name)
+    }
+    for i in 0..cx.modules[m].imports.len() { gc_mark_atom(mut cx, cx.modules[m].imports[i].import_name) }
+    gc_mark(mut cx, cx.modules[m].attributes)
+    gc_mark(mut cx, cx.modules[m].module_ns)
+    gc_mark(mut cx, cx.modules[m].func_obj)
+    gc_mark(mut cx, cx.modules[m].promise)
+    gc_mark(mut cx, cx.modules[m].resolve)
+    gc_mark(mut cx, cx.modules[m].reject)
+    gc_mark(mut cx, cx.modules[m].eval_exception)
+    gc_mark(mut cx, cx.modules[m].meta_obj)
+    gc_mark(mut cx, cx.modules[m].private_value)
+}
+fn gc_mark_realm(mut cx: Rt, r: u32) {
+    for i in 0..cx.realms[r].class_proto.len() { gc_mark(mut cx, cx.realms[r].class_proto[i]) }
+    for i in 0..cx.realms[r].native_error_proto.len() { gc_mark(mut cx, cx.realms[r].native_error_proto[i]) }
+    gc_mark(mut cx, cx.realms[r].global_obj)
+    gc_mark(mut cx, cx.realms[r].global_var_obj)
+    gc_mark(mut cx, cx.realms[r].function_proto)
+    gc_mark(mut cx, cx.realms[r].function_ctor)
+    gc_mark(mut cx, cx.realms[r].array_ctor)
+    gc_mark(mut cx, cx.realms[r].regexp_ctor)
+    gc_mark(mut cx, cx.realms[r].promise_ctor)
+    gc_mark(mut cx, cx.realms[r].iterator_ctor)
+    gc_mark(mut cx, cx.realms[r].async_iterator_proto)
+    gc_mark(mut cx, cx.realms[r].array_proto_values)
+    gc_mark(mut cx, cx.realms[r].throw_type_error)
+    gc_mark(mut cx, cx.realms[r].eval_obj)
+    gc_mark(mut cx, cx.realms[r].regexp_legacy_str)
+    gc_mark(mut cx, cx.realms[r].regexp_legacy_str_set)
+    let shapes: [u32; 7] = [cx.realms[r].function_shape, cx.realms[r].iter_result_shape, cx.realms[r].array_shape, cx.realms[r].arguments_shape,
+        cx.realms[r].mapped_arguments_shape, cx.realms[r].regexp_shape, cx.realms[r].regexp_result_shape]
+    for s in shapes { if s != 0 { gc_mark_shape(mut cx, s) } }
+}
+
+/// Collects garbage. Only call it where every live value is on the VM stack (below `cx.sp`), in
+/// `cx.tmp`, or reachable from them.
+pub fn js_run_gc(mut cx: Rt) {
+    cx.gc_count += 1
+    let before = cx.live_bytes + cx.alloc
+    cx.char_strs.clear()
+    gc_mark_roots(mut cx)
+    gc_drain(mut cx)
+    gc_clear_weak(mut cx)
+    gc_sweep(mut cx)
+    cx.alloc = 0
+    // `cx.alloc`, the bytes since this collection, is compared with this. A heap of which nearly
+    // everything is still alive, as while a program builds its data, may double.
+    let more = cx.live_bytes / 2
+    if cx.live_bytes < 33554432 && cx.live_bytes > before - before / 4 { more = cx.live_bytes }
+    cx.gc_threshold = std.num.max(more, GC_FIRST)
+    cx.oom_skip = 0
+    if cx.live_bytes <= cx.mem_limit - cx.mem_limit / 8 { cx.oom_wait = 0 }
+    if cx.mem_limit != 0 {
+        // Look again when the limit can be reached, but not after every few objects.
+        let room = if cx.mem_limit > cx.live_bytes { cx.mem_limit - cx.live_bytes } else { 0 }
+        let least = gc_step(cx)
+        if room < least { room = least }
+        if room < cx.gc_threshold { cx.gc_threshold = room }
+        // Far over it: every check fails until something is let go.
+        if cx.live_bytes > cx.mem_limit + cx.mem_limit / 4 { cx.gc_threshold = 0 }
+    }
+}
+
+/// Bytes that are allocated before the first collection, and at least before each other one.
+pub const GC_FIRST: u64 = 262144
+
+/// Bytes to allocate before another collection is worth its time.
+pub fn gc_step(cx: Rt) -> u64 { 65536 + cx.live_bytes / 8 }
+
+fn gc_sweep(mut cx: Rt) {
+    let live: u64 = 0
+    for i in 1..cx.objs.len() {
+        if cx.objs[i].class == CL_FREE { continue }
+        if cx.objs[i].mark {
+            cx.objs[i].mark = false
+            live += OBJ_BYTES + cx.objs[i].vals.len() * 8
+            continue
+        }
+        gc_free_obj(mut cx, i.to_u32())
+    }
+    gc_sweep_shapes(mut cx)
+    gc_clear_ics(mut cx)
+    for i in 1..cx.funcs.len() {
+        if !cx.funcs[i].live { continue }
+        if cx.funcs[i].mark {
+            cx.funcs[i].mark = false
+            live += 512 + cx.funcs[i].code_len.to_u64() * 2
+            continue
+        }
+        cx.code_dead += cx.funcs[i].code_len
+        cx.funcs[i] = FuncB { live: false }
+        cx.funcs_free.push(i.to_u32())
+    }
+    gc_cut_code(mut cx)
+    for i in 1..cx.vrefs.len() {
+        if cx.vrefs[i].mark {
+            cx.vrefs[i].mark = false
+        } else if cx.vrefs[i].live {
+            cx.vrefs[i] = VarRef { live: false }
+            cx.vrefs_free.push(i.to_u32())
+        }
+    }
+    for i in 1..cx.getsets.len() {
+        if cx.getsets[i].mark {
+            cx.getsets[i].mark = false
+        } else if cx.getsets[i].live {
+            cx.getsets[i] = GetSet { live: false }
+            cx.getsets_free.push(i.to_u32())
+        }
+    }
+    live += gc_sweep_async(mut cx)
+    live += gc_map_bytes(cx)
+    live += gc_embed_bytes(cx)
+    live += gc_lanes_bytes(cx)
+    live += gc_job_bytes(cx)
+    live += gc_table_bytes(cx)
+    let unlinked = false
+    for i in 1..cx.atoms.len() {
+        let a = cx.atoms[i]
+        if a.kind == ATOM_FREE { continue }
+        if a.mark || i < A_END.to_u64() {
+            cx.atoms[i].mark = false
+            if a.str != 0 { cx.strs[a.str].mark = true }
+            continue
+        }
+        if a.kind == ATOM_STRING { cx.strs[a.str].atom = 0 }
+        unlinked = true
+        cx.atoms[i] = Atom {}
+        cx.atoms_free.push(i.to_u32())
+    }
+    if unlinked { atoms_rehash(mut cx) }
+    live += gc_sweep_strs(mut cx)
+    live += gc_sweep_bigints(mut cx)
+    live += gc_sweep_sources(mut cx)
+    live += buffer_live_bytes(cx)
+    live += cx.slots.len() * 8
+    for cap in 1..cx.slots_free.len() { live -= (cx.slots_free[cap].len() * 8) << (cap - 1) }
+    cx.live_bytes = live
+}
+
+/// Drops the dead bytecode after the last live function, as a loop of `eval` leaves it.
+fn gc_cut_code(mut cx: Rt) {
+    if cx.code_dead == 0 { return }
+    let code: u32 = 0
+    let ics: u32 = 0
+    for i in 1..cx.funcs.len() {
+        if !cx.funcs[i].live { continue }
+        code = std.num.max(code, cx.funcs[i].code + cx.funcs[i].code_len)
+        ics = std.num.max(ics, cx.funcs[i].ics_end)
+    }
+    cx.code_dead -= cx.code.len().to_u32() - code
+    cx.code.truncate(code.to_u64())
+    // `js_loop` reads 8 bytes at a time.
+    cx.xcode.truncate(code.to_u64() + 8)
+    cx.ics.truncate(ics.to_u64())
+}
+/// Bytes of text of a string that is not a rope.
+@inline(always)
+fn str_bytes(s: Str) -> u64 { if s.wide { s.len.to_u64() * 2 } else { s.len.to_u64() } }
+
+fn gc_sweep_strs(mut cx: Rt) -> u64 {
+    for c in 1..cx.texts.len() {
+        cx.texts[c].live = 0
+        cx.texts[c].end = 0
+    }
+    let live: u64 = 0
+    for i in 1..cx.strs.len() {
+        let s = cx.strs[i]
+        if s.mark {
+            cx.strs[i].mark = false
+            // Its atom may have been freed just now: the index goes to another one next.
+            if s.atom != 0 && cx.atoms[s.atom].kind == ATOM_FREE { cx.strs[i].atom = 0 }
+            live += STR_BYTES
+            if s.depth == 0 {
+                let n = str_bytes(s)
+                cx.texts[s.a].live += n
+                cx.texts[s.a].end = std.num.max(cx.texts[s.a].end, s.b.to_u64() + n)
+            }
+        } else if s.live {
+            cx.strs[i] = Str { live: false }
+            cx.strs_free.push(i.to_u32())
+        }
+    }
+    live + gc_sweep_texts(mut cx)
+}
+/// Frees blocks without live strings, cuts dead text off long ones, and moves the strings out of
+/// shared blocks that are mostly dead when that gives back enough.
+fn gc_sweep_texts(mut cx: Rt) -> u64 {
+    cx.pre_text = 0
+    cx.pre_next = 0
+    // Nobody needed these since the last collection.
+    let idle = cx.texts_long.len() != 0
+    cx.texts_long.clear()
+    let used: u64 = 0
+    let dead: u64 = 0
+    let shared: u64 = 0
+    for c in 1..cx.texts.len() {
+        let end = cx.texts[c].end
+        let n = cx.texts[c].b.len()
+        if n == 0 { continue }
+        if cx.texts[c].own {
+            if end == 0 {
+                let t = std.mem.replace(mut cx.texts[c], Text {})
+                let Text { b, .. } = move t
+                long_give(mut cx, move b)
+                cx.texts_free.push(c.to_u32())
+                continue
+            }
+            if end < n / 2 {
+                let b = std.bytes.Bytes.with_capacity(end)
+                b.push_bytes(cx.texts[c].b.view_range(0, end))
+                cx.texts[c].b = move b
+            } else {
+                cx.texts[c].b.truncate(end)
+            }
+            used += end
+            continue
+        }
+        cx.texts[c].b.truncate(end)
+        if c.to_u32() == cx.text_cur {
+            used += end
+        } else if end == 0 {
+            cx.texts_spare.push(c.to_u32())
+        } else {
+            shared += end
+            if cx.texts[c].live < TEXT_BLOCK / 2 {
+                dead += end - std.num.min(end, cx.texts[c].live)
+                cx.texts[c].move_out = true
+            }
+        }
+    }
+    let go = dead > 262144 && dead > shared / 8
+    if go { gc_move_texts(mut cx) }
+    for c in 1..cx.texts.len() {
+        if cx.texts[c].move_out {
+            cx.texts[c].move_out = false
+            if go {
+                cx.texts[c].b.clear()
+                cx.texts_spare.push(c.to_u32())
+            }
+        }
+    }
+    // Room for the garbage of the next cycle stays.
+    let keep = 8 + (cx.texts.len() - cx.texts_free.len()) / 8
+    while cx.texts_spare.len() > keep {
+        let c = cx.texts_spare.try_pop() ?? 0
+        cx.texts[c] = Text {}
+        cx.texts_free.push(c)
+    }
+    if idle { let _ = std.mem.trim_heap() }
+    used + (if go { shared - dead } else { shared })
+}
+fn gc_move_texts(mut cx: Rt) {
+    for i in 1..cx.strs.len() {
+        let s = cx.strs[i]
+        if s.live && s.depth == 0 && s.a != 0 && cx.texts[s.a].move_out {
+            let n = str_bytes(s)
+            let c = text_room(mut cx, n)
+            cx.strs[i].a = c
+            cx.strs[i].b = cx.texts[c].b.len().to_u32()
+            text_copy(mut cx, c, s.a, s.b.to_u64(), n)
+        }
+    }
+}
+/// Captured variables, accessor pairs, atoms, shapes and temporary roots.
+fn gc_table_bytes(cx: Rt) -> u64 {
+    let n = (cx.vrefs.len() - cx.vrefs_free.len()) * 16 + (cx.getsets.len() - cx.getsets_free.len()) * 24
+    n += (cx.atoms.len() - cx.atoms_free.len()) * 20
+    for i in 1..cx.shapes.len() {
+        if cx.shapes[i].live { n += 80 + cx.shapes[i].props.len() * 12 + cx.shapes[i].table.len() * 4 }
+    }
+    // Dead bytecode stays until `js_compact_code`; `xcode` is as long as `code`.
+    n + cx.tmp.len() * 8 + cx.code_dead.to_u64() * 2
+}
+fn gc_free_obj(mut cx: Rt, h: u32) {
+    let class = cx.objs[h].class
+    let cap = cx.objs[h].cap
+    let at = cx.objs[h].slots
+    let s = cx.objs[h].shape
+    // Delayed values die with their property.
+    for i in 0..cx.shapes[s].props.len() {
+        if (cx.shapes[s].props[i].flags & PF_TMASK) == PF_AUTOINIT {
+            free_autoinit(mut cx, cx.slots[at.to_u64() + i].payload(), true)
+        }
+    }
+    if cap != 0 { cx.slots_free[cap].push(at) }
+    if class == CL_C_FUNCTION || class == CL_C_FUNCTION_DATA {
+        let n = cx.objs[h].a
+        cx.nats[n].live = false
+        cx.nats_free.push(n)
+    }
+    if (class >= CL_MAP && class <= CL_WEAKSET) || class == CL_MAP_ITERATOR || class == CL_SET_ITERATOR || class == CL_FINALIZATION_REGISTRY { gc_free_map(mut cx, h) }
+    if class >= CL_ARRAY_BUFFER && class <= CL_DATAVIEW { buffer_free_obj(mut cx, h) }
+    if class == CL_HOST_OBJECT { gc_free_host_object(mut cx, h) }
+    js_free_shape(mut cx, s)
+    cx.objs[h] = Obj {}
+    cx.objs_free.push(h)
+}
+
+/// For a native function about to allocate about `bytes`, where every live value is a root: collects
+/// first when the program would be due for it in the middle, so that the garbage there is now and
+/// the new values are not in memory together.
+fn gc_before(mut cx: Rt, bytes: u64) {
+    if cx.gc_stress { js_run_gc(mut cx) }
+    if cx.alloc + bytes <= cx.gc_threshold { return }
+    if cx.alloc > cx.gc_threshold / 4 { js_run_gc(mut cx) }
+    // Those bytes are no reason to collect while the new values are still in use: that would take
+    // the heap for one of which everything stays alive, and let it double.
+    if cx.mem_limit == 0 { cx.gc_threshold = std.num.max(cx.gc_threshold, cx.alloc + bytes + cx.gc_threshold / 4) }
+}
+
+/// Called at function entry and loop back-edges with the frame saved.
+fn safepoint_gc(mut cx: Rt) {
+    if cx.gc_stress || cx.alloc > cx.gc_threshold { js_run_gc(mut cx) }
+}
+
+/// Drops the bytecode of freed functions and moves the rest together. Every position in
+/// `cx.code` changes: only the interpreter loop calls it, when no other loop is active, and
+/// `js_eval_internal` when none is.
+fn js_compact_code(mut cx: Rt) {
+    let top = cx.frames.len()
+    if top > 0 { cx.frames[top - 1].pc = cx.pc }
+    for i in 0..top {
+        let fb = cx.frames[i].fb
+        if fb != 0 { cx.frames[i].pc -= cx.funcs[fb].code }
+    }
+    let old = std.mem.replace(mut cx.code, [])
+    cx.xcode.clear()
+    cx.ics.clear()
+    for i in 1..cx.funcs.len() {
+        if !cx.funcs[i].live { continue }
+        let from = cx.funcs[i].code.to_u64()
+        cx.funcs[i].code = cx.code.len().to_u32()
+        push_slice(mut cx.code, old[from..from + cx.funcs[i].code_len.to_u64()])
+        quicken(mut cx, old[from..from + cx.funcs[i].code_len.to_u64()])
+        cx.funcs[i].ics_end = cx.ics.len().to_u32()
+    }
+    cx.code_dead = 0
+    for i in 0..top {
+        let fb = cx.frames[i].fb
+        if fb != 0 { cx.frames[i].pc += cx.funcs[fb].code }
+    }
+    if top > 0 { cx.pc = cx.frames[top - 1].pc }
+}

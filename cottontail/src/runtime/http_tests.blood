@@ -1,0 +1,74 @@
+namespace cottontail
+
+/// The state as a word, for the tests.
+fn Stand.word(s: Stand) -> str {
+    match s {
+        .Head(op, reused) => "head $op $reused"
+        .Rest(f) => "rest ${frame_word(f)}"
+        .Reading(f, op) => "reading ${frame_word(f)} $op"
+    }
+}
+fn frame_word(f: Frame) -> str {
+    match f { .Length(n) => "length $n", .ChunkSize => "size", .Chunk(n) => "chunk $n", .ChunkEnd => "end", .Trailer => "trailer", .ToClose => "close", .Done => "done" }
+}
+fn step_at(n: u64) -> Step {
+    match n { 0 => .Reused, 1 => .Fresh, 2 => .Answered(.ToClose), 3 => .Read(9), 4 => .Framed(.Trailer), _ => .Given }
+}
+fn stand_at(n: u64) -> Stand {
+    match n { 0 => .Head(7, false), 1 => .Head(7, true), 2 => .Rest(.Length(5)), _ => .Reading(.Length(5), 8) }
+}
+
+test "an exchange goes from one named state to the next, and nowhere else" {
+    assert Stand.Head(7, false).after(.Reused).word() == "head 7 true"
+    assert Stand.Head(7, true).after(.Fresh).word() == "head 7 false"
+    assert Stand.Head(7, true).after(.Answered(.Length(5))).word() == "rest length 5"
+    assert Stand.Rest(.Length(5)).after(.Read(8)).word() == "reading length 5 8"
+    assert Stand.Rest(.Length(5)).after(.Framed(.Length(2))).word() == "rest length 2"
+    assert Stand.Reading(.ChunkSize, 8).after(.Framed(.Chunk(3))).word() == "reading chunk 3 8"
+    assert Stand.Reading(.Chunk(3), 8).after(.Given).word() == "rest chunk 3"
+    // Every other pair changes nothing: of these 24 pairs, 8 are legal.
+    let legal: u64 = 0
+    for s in 0u64..4 {
+        for e in 0u64..6 { if stand_at(s).after(step_at(e)).word() != stand_at(s).word() { legal += 1 } }
+    }
+    assert legal == 8
+    // A second read does not take the place of the first, and nothing is read or given before the head.
+    assert Stand.Reading(.Length(5), 8).after(.Read(9)).word() == "reading length 5 8"
+    assert Stand.Head(7, false).after(.Read(9)).word() == "head 7 false" && Stand.Head(7, false).after(.Given).word() == "head 7 false"
+    assert Stand.Rest(.Length(5)).after(.Answered(.Done)).word() == "rest length 5"
+}
+test "the state says who waits and how far the body is" {
+    assert Stand.Head(7, true).waiting() == .Some(7) && Stand.Reading(.Done, 8).waiting() == .Some(8)
+    assert Stand.Rest(.Done).waiting().is_none()
+    assert Stand.Head(7, true).frame().is_none() && !Stand.Head(7, true).done()
+    assert Stand.Rest(.Done).done() && Stand.Reading(.Done, 8).done() && !Stand.Rest(.Length(0)).done()
+}
+
+fn exchange_in(move stand: Stand, move coding: Coding) -> Exchange {
+    Exchange { id: 1, conn: 0, url: "http://localhost/", key: "", host: "localhost", port: 80, tls: false, head_only: false, repeatable: true, request: [], stand: move stand, coding: move coding }
+}
+test "a deflate body in two pieces gives nothing until it is whole" {
+    // zlib of "hello hello hello hello".
+    let packed: Vec<u8> = [120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 39, 1, 104, 3, 8, 177]
+    let x = exchange_in(.Reading(.Length(packed.len()), 3), .Deflate([]))
+    for i in 0u64..7 { x.input.push(packed[i]) }
+    let first = try decode_body(mut x, false)
+    assert first.is_ok() && x.out.is_empty() && x.stand.word() == "reading length 9 3"
+    for i in 7..packed.len() { x.input.push(packed[i]) }
+    let second = try decode_body(mut x, false)
+    assert second.is_ok() && x.stand.done()
+    assert std.bytes.of_str("hello hello hello hello") == x.out
+}
+fn feed(mut x: Exchange, t: str) { for i in 0..t.len() { x.input.push(t.byte(i)) } }
+test "a chunked body is followed through its frames" {
+    let x = exchange_in(.Reading(.ChunkSize, 3), .Plain)
+    feed(mut x, "5\r\nhel")
+    assert (try decode_body(mut x, false)).is_ok() && x.out.len() == 3 && x.stand.word() == "reading chunk 2 3"
+    x.out = []
+    feed(mut x, "lo\r\n0\r\n")
+    assert (try decode_body(mut x, false)).is_ok() && x.out.len() == 2 && x.stand.word() == "reading end 3"
+    x.out = []
+    assert (try decode_body(mut x, false)).is_ok() && x.out.is_empty() && x.stand.word() == "reading trailer 3"
+    feed(mut x, "\r\n")
+    assert (try decode_body(mut x, false)).is_ok() && x.stand.done()
+}

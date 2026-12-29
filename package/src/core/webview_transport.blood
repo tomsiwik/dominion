@@ -1,0 +1,342 @@
+/// The optional WebSocket on 127.0.0.1 between pages and the host. What pages send ends up in host_queue.blood.
+/// Ported from Electrobun (MIT, see NOTICE.md): core/main.zig.
+namespace core
+
+const PROTOCOL: str = "electrobun-rpc."
+const FIRST_PORT: u32 = 50000
+const LAST_PORT: u32 = 65535
+const MAX_PAYLOAD: u64 = 33554432
+const MAX_HEAD: u64 = 16384
+const MAX_CONNS: u64 = 256
+
+/// How far a connection is. It is kept here only: a view has the connection whose state names it.
+@derive(Copy, Eq)
+pub enum Link {
+    /// The client has not finished its greeting.
+    Greeting,
+    /// It greeted with the token of this view. The host sends nothing yet.
+    Open(u32),
+    /// The page of this view sent a packet that its key opens, so the host may send too.
+    Ready(u32),
+}
+
+@derive(Copy, Eq)
+pub enum LinkTurn { Greeted(u32), Proved }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Link.after(l: Link, t: LinkTurn) -> Link {
+    match (l, t) {
+        (.Greeting, .Greeted(view)) => .Open(view),
+        (.Open(view), .Proved) => .Ready(view),
+        (same, _) => same,
+    }
+}
+
+/// The view it belongs to, or 0.
+pub fn Link.view(l: Link) -> u32 { match l { .Greeting => 0, .Open(view) => view, .Ready(view) => view } }
+
+pub struct Conn { id: u32, link: Link = .Greeting, input: Vec<u8> = [], parts: Vec<u8> = [], opcode: u8 = 0 }
+
+/// The connection of a view, by its place in the list.
+priv fn conn_of(w: Webviews, view: u32) -> Option<u64> { if view == 0 { .None } else { w.transport.conns.find_index { c => c.link.view() == view } } }
+pub struct Transport {
+    enabled: bool = false
+    port: u32 = 0
+    conns: Vec<Conn> = []
+    connections: u64 = 0
+    frames_read: u64 = 0
+    dispatched: u64 = 0
+    decrypt_ok: u64 = 0
+    decrypt_errors: u64 = 0
+    written: u64 = 0
+    write_errors: u64 = 0
+}
+
+const WS_TEXT: u8 = 1
+const WS_CLOSE: u8 = 8
+const WS_PING: u8 = 9
+const WS_PONG: u8 = 10
+
+pub struct WsFrame { fin: bool, opcode: u8, masked: bool, payload: Vec<u8> }
+pub enum WsRead { Incomplete, Malformed, Frame { frame: WsFrame, consumed: u64 } }
+
+/// One whole frame from the server, which never masks.
+pub fn ws_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [128 | opcode]
+    let n = payload.len()
+    if n < 126 { out.push(n.to_u8()) } else {
+        let wide: u64 = if n < 65536 { 2 } else { 8 }
+        out.push(if wide == 2 { 126 } else { 127 })
+        for i in 0..wide { out.push(((n >> ((wide - 1 - i) * 8)) & 255).to_u8()) }
+    }
+    out.append_copy(payload.to_vec())
+    out
+}
+
+pub fn ws_read(b: Vec<u8>) -> WsRead {
+    if b.len() < 2 { return .Incomplete }
+    if (b[0] & 112) != 0 { return .Malformed }
+    let masked = (b[1] & 128) != 0
+    let n = (b[1] & 127).to_u64()
+    let at: u64 = 2
+    let wide: u64 = if n == 126 { 2 } else if n == 127 { 8 } else { 0 }
+    if wide > 0 {
+        if b.len() < 2 + wide { return .Incomplete }
+        if (b[2] & 128) != 0 && wide == 8 { return .Malformed }
+        n = 0
+        for i in 0..wide { n = n * 256 + b[2 + i].to_u64() }
+        at = 2 + wide
+    }
+    if n > MAX_PAYLOAD { return .Malformed }
+    let mask: Vec<u8> = []
+    if masked {
+        if b.len() < at + 4 { return .Incomplete }
+        mask = b.slice(at, at + 4)
+        at = at + 4
+    }
+    if b.len() < at + n { return .Incomplete }
+    let payload = b.slice(at, at + n)
+    if masked { for i in 0..n { payload[i] = payload[i] ^ mask[i % 4] } }
+    .Frame { frame: WsFrame { fin: (b[0] & 128) != 0, opcode: b[0] & 15, masked, payload }, consumed: at + n }
+}
+
+pub fn accept_key(key: str) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    std.enc.base64_str(h.finish(), .Standard)
+}
+
+/// `{"encryptedData","iv","tag"}` in base64, AES-256-GCM.
+pub fn seal_packet(text: str, key: Vec<u8>, nonce: Vec<u8>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    try {
+        let k = std.crypto.AesGcmKey.new(key)?
+        k.seal(nonce, [], std.bytes.of_str(text), mut out)?
+    } catch { _ => return .None }
+    let sealed = out.view_of().to_vec()
+    let at = sealed.len() - 16
+    let data = std.enc.base64_str(sealed.slice(0, at), .Standard)
+    let tag = std.enc.base64_str(sealed.slice(at, sealed.len()), .Standard)
+    .Some("{\"encryptedData\":\"$data\",\"iv\":\"${std.enc.base64_str(nonce, .Standard)}\",\"tag\":\"$tag\"}")
+}
+
+pub fn open_packet(packet: str, key: Vec<u8>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(packet))
+        let sealed = std.enc.base64_decode_vec(std.bytes.of_str(c.field("encryptedData")?.as_str()?), .Standard)?
+        let nonce = std.enc.base64_decode_vec(std.bytes.of_str(c.field("iv")?.as_str()?), .Standard)?
+        let tag = std.enc.base64_decode_vec(std.bytes.of_str(c.field("tag")?.as_str()?), .Standard)?
+        if nonce.len() != 12 || tag.len() != 16 { return .None }
+        sealed.append_copy(tag)
+        let k = std.crypto.AesGcmKey.new(key)?
+        k.open(nonce, [], sealed, mut out)?
+        .Some(out.to_str()?)
+    } catch { _ => .None }
+}
+
+priv fn webview_transport(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str> needs { platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    match name {
+        "setWebviewHostTransportEnabled" => {
+            let on = args.bool_or("enabled", true)?
+            if w.configured && w.transport.enabled != on { return .Some(failure(.Denied, "Webview RPC transport cannot change after runtime initialization")) }
+            w.transport.enabled = on
+            .Some("true")
+        }
+        "configureWebviewRuntime" => {
+            w.preload = args.str_or("preload", "")?
+            w.preload_sandboxed = args.str_or("preloadSandboxed", "")?
+            if w.transport.enabled && w.transport.port == 0 {
+                let asked = args.u64_or("rpcPort", 0)?
+                if asked > 65535 { return .Some(failure(.InvalidArgument, "Requested websocket port is out of range: $asked")) }
+                let port = if asked == 0 { FIRST_PORT } else { asked.to_u32() }
+                let last = if asked == 0 { LAST_PORT } else { port }
+                while !platform.WebviewHost.listen(port) {
+                    if port == last { return .Some(failure(.Failed, "Unable to find an available websocket port")) }
+                    port = port + 1
+                }
+                w.transport.port = port
+            }
+            w.configured = true
+            .Some("true")
+        }
+        "clearWebviewHostTransport" => {
+            drop_view_conn(mut w, id_arg(args, "id")?)
+            .Some("null")
+        }
+        "setWebviewPlaintextHostTransport" => {
+            let id = id_arg(args, "id")?
+            let .Some(i) = view_index(w, id) else { return .Some(missing_view(id)) }
+            w.views[i].plain = args.bool_or("enabled", true)?
+            .Some("null")
+        }
+        "sendHostMessageToWebviewViaTransport" => .Some(yes_no(send_to_page(mut w, id_arg(args, "id")?, args.str_or("messageJson", "")?, false)))
+        "sendPreEncryptedHostMessageToWebviewViaTransport" => .Some(yes_no(send_to_page(mut w, id_arg(args, "id")?, args.str_or("packetJson", "")?, true)))
+        "getHostTransportDebugJSON" => {
+            let t = w.transport
+            .Some("{\"socketListenerStarted\":${t.port > 0},\"socketPort\":${t.port},\"connections\":${t.connections},\"framesRead\":${t.frames_read},\"framesDispatched\":${t.dispatched},\"decryptOk\":${t.decrypt_ok},\"decryptErrors\":${t.decrypt_errors},\"socketWriteFrames\":${t.written},\"socketWriteErrors\":${t.write_errors}}")
+        }
+        _ => .None
+    }
+}
+
+/// A message from a page for the host's typed RPC. Sandboxed views have none.
+priv fn queue_message(mut w: Webviews, id: u32, text: str) needs { platform.Events } {
+    let .Some(i) = view_index(w, id) else { return }
+    if w.views[i].sandbox { return }
+    platform.Events.push("{\"type\":\"hostMessage\",\"webviewId\":$id,\"message\":${quoted(text)}}")
+}
+
+/// False means the host must use the script bridge for this message.
+priv fn send_to_page(mut w: Webviews, id: u32, text: str, sealed: bool) -> bool needs { platform.WebviewHost } {
+    let .Some(i) = view_index(w, id) else { return false }
+    let .Some(c) = conn_of(w, id) else { return false }
+    if text.len() > MAX_PAYLOAD || w.transport.conns[c].link != .Ready(id) { return false }
+    let packet = if sealed || w.views[i].plain { text.clone() } else { seal_packet(text, w.views[i].secret, platform.WebviewHost.random(12)) ?? return false }
+    if packet.len() > MAX_PAYLOAD { return false }
+    let conn = w.transport.conns[c].id
+    write_frame(mut w, conn, WS_TEXT, std.bytes.of_str(packet))
+}
+
+priv fn write_frame(mut w: Webviews, conn: u32, opcode: u8, payload: [u8]) -> bool needs { platform.WebviewHost } {
+    let frame = ws_frame(opcode, payload)
+    if platform.WebviewHost.send(conn, frame) { w.transport.written = w.transport.written + 1; return true }
+    w.transport.write_errors = w.transport.write_errors + 1
+    drop_conn(mut w, conn)
+    false
+}
+
+/// Ends the connection of a view, if it has one.
+priv fn drop_view_conn(mut w: Webviews, view: u32) needs { platform.WebviewHost } {
+    if conn_of(w, view) is .Some(c) { let conn = w.transport.conns[c].id; drop_conn(mut w, conn) }
+}
+
+priv fn drop_conn(mut w: Webviews, conn: u32) needs { platform.WebviewHost } {
+    if (w.transport.conns.any { c => c.id == conn }) {
+        w.transport.conns.retain { c => c.id != conn }
+        platform.WebviewHost.hang_up(conn)
+    }
+}
+
+/// A connection opened, has bytes or closed.
+priv fn socket_event(mut w: Webviews, conn: u32, state: str) needs { platform.WebviewHost, platform.Events } {
+    if state == "open" {
+        if w.transport.conns.len() >= MAX_CONNS {
+            // The client that has greeted nobody for the longest makes room, so silent clients can't keep a page out.
+            let .Some(silent) = (w.transport.conns.find_index { c => c.link == .Greeting }) else { platform.WebviewHost.hang_up(conn); return }
+            let old = w.transport.conns[silent].id
+            drop_conn(mut w, old)
+        }
+        w.transport.connections = w.transport.connections + 1
+        w.transport.conns.push(Conn { id: conn })
+        return
+    }
+    if state == "closed" { drop_conn(mut w, conn); return }
+    let .Some(c) = (w.transport.conns.find_index { c => c.id == conn }) else { return }
+    w.transport.conns[c].input.append_copy(platform.WebviewHost.receive(conn))
+    if w.transport.conns[c].link == .Greeting && !greet(mut w, c, conn) { return }
+    read_frames(mut w, conn)
+}
+
+priv fn refuse_conn(mut w: Webviews, conn: u32, status: str, body: str) needs { platform.WebviewHost } {
+    let _ = platform.WebviewHost.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))
+    drop_conn(mut w, conn)
+}
+
+priv fn header(head: str, name: str) -> str {
+    let lines = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let at = line.find(":") ?? continue
+        if lower(line[0..at].clone()) == name { return line[at + 1..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// The WebSocket greeting. The page proves who it is with its own token, before anything is accepted.
+priv fn greet(mut w: Webviews, c: u64, conn: u32) -> bool needs { platform.WebviewHost } {
+    // A header is ASCII. Other bytes become `?`, so a position in the text is also one in the input.
+    let ascii: Vec<u8> = []
+    for b in w.transport.conns[c].input { ascii.push(if b < 128 { b } else { 63 }) }
+    let text = std.text.from_utf8_lossy(ascii)
+    let end = text.find("\r\n\r\n") ?? text.len()
+    if end == text.len() {
+        if text.len() > MAX_HEAD { refuse_conn(mut w, conn, "431 Request Header Fields Too Large", "Header too large") }
+        return false
+    }
+    let head = text[0..end].clone()
+    let first = head.split("\r\n")[0].clone().split(" ")
+    let key = header(head, "sec-websocket-key")
+    if key.is_empty() || first.len() < 2 || first[0] != "GET" { refuse_conn(mut w, conn, "400 Bad Request", "Missing Sec-WebSocket-Key"); return false }
+    let target = first[1].clone()
+    let id: u32 = 0
+    if target.starts_with("/socket?") {
+        for pair in target[8..target.len()].clone().split("&") {
+            if pair.starts_with("webviewId=") { id = std.num.parse_u32(pair[10..pair.len()].clone()) ?? 0; break }
+        }
+    }
+    if id == 0 { refuse_conn(mut w, conn, "400 Bad Request", "Missing webviewId"); return false }
+    let protocol = header(head, "sec-websocket-protocol")
+    let known = match view_index(w, id) {
+        .Some(i) => !w.views[i].sandbox && std.crypto.ct_eq(std.bytes.of_str(protocol), std.bytes.of_str("$PROTOCOL${w.views[i].socket_token}"))
+        .None => false
+    }
+    if !known { refuse_conn(mut w, conn, "403 Forbidden", "Unauthorized transport"); return false }
+    // A second connection never replaces the live one.
+    if conn_of(w, id) is .Some(_) { refuse_conn(mut w, conn, "409 Conflict", "Transport already connected"); return false }
+    w.transport.conns[c].link = w.transport.conns[c].link.after(.Greeted(id))
+    let rest = w.transport.conns[c].input.slice(end + 4, w.transport.conns[c].input.len())
+    w.transport.conns[c].input = rest
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\nSec-WebSocket-Protocol: $protocol\r\n\r\n"
+    if platform.WebviewHost.send(conn, std.bytes.of_str(answer)) { return true }
+    drop_conn(mut w, conn)
+    false
+}
+
+priv fn read_frames(mut w: Webviews, conn: u32) needs { platform.WebviewHost, platform.Events } {
+    loop {
+        let .Some(c) = (w.transport.conns.find_index { c => c.id == conn }) else { return }
+        let id = w.transport.conns[c].link.view()
+        match ws_read(w.transport.conns[c].input) {
+            .Incomplete => return
+            .Malformed => { drop_conn(mut w, conn); return }
+            .Frame { frame, consumed } => {
+                w.transport.conns[c].input = w.transport.conns[c].input.slice(consumed, w.transport.conns[c].input.len())
+                w.transport.frames_read = w.transport.frames_read + 1
+                let control = frame.opcode >= 8
+                if !frame.masked || (control && !frame.fin) { drop_conn(mut w, conn); return }
+                if frame.opcode == WS_CLOSE { let _ = write_frame(mut w, conn, WS_CLOSE, []); drop_conn(mut w, conn); return }
+                if frame.opcode == WS_PING { if !write_frame(mut w, conn, WS_PONG, frame.payload) { return } }
+                if control { continue }
+                let started = w.transport.conns[c].opcode != 0
+                if (frame.opcode == 0) != started { drop_conn(mut w, conn); return }
+                if w.transport.conns[c].parts.len() + frame.payload.len() > MAX_PAYLOAD { drop_conn(mut w, conn); return }
+                if !started { w.transport.conns[c].opcode = frame.opcode }
+                w.transport.conns[c].parts.append_copy(frame.payload)
+                if !frame.fin { continue }
+                let text = std.text.from_utf8_lossy(w.transport.conns[c].parts)
+                let is_text = w.transport.conns[c].opcode == WS_TEXT
+                w.transport.conns[c].parts.clear()
+                w.transport.conns[c].opcode = 0
+                if is_text { page_packet(mut w, id, text) }
+            }
+        }
+    }
+}
+
+priv fn page_packet(mut w: Webviews, id: u32, packet: str) needs { platform.Events } {
+    let .Some(i) = view_index(w, id) else { return }
+    w.transport.dispatched = w.transport.dispatched + 1
+    let text = match open_packet(packet, w.views[i].secret) {
+        .Some(t) => { w.transport.decrypt_ok = w.transport.decrypt_ok + 1; t }
+        .None if w.views[i].plain && plain_packet(packet) => packet.clone()
+        .None => { w.transport.decrypt_errors = w.transport.decrypt_errors + 1; return }
+    }
+    if conn_of(w, id) is .Some(c) { w.transport.conns[c].link = w.transport.conns[c].link.after(.Proved) }
+    queue_message(mut w, id, text)
+}
+
+priv fn plain_packet(packet: str) -> bool {
+    let kind = try { std.json.Cursor.new(std.bytes.of_str(packet)).str_or("type", "")? } catch { _ => "" }
+    kind == "message" || kind == "request" || kind == "response"
+}

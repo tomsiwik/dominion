@@ -1,0 +1,57 @@
+namespace ui_gfx
+
+priv extern service DoorTest {
+    fn turn(mode: u64, seconds: f64, once: bool) -> i32 = "CFRunLoopRunInMode"
+    @c_symbol("dm_test_door_done") fn done() -> std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+}
+/// Keeps the text in the context, where the test finds it.
+@c_fn("dm_test_door_done") pub fn on_test_done(js: Js, f: Val, this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<u64>>, exc: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { Jsc, Cf, Heap, std.Unsafe } {
+        if args is .Some(a) { js_set(js, Jsc.global_object(js), c"posted", Val { raw: a.read() }) }
+        Jsc.undefined(js)
+    }
+}
+priv fn said(d: Door, name: str, args: str, data: [u8]) -> str needs { Plain, DoorSys } {
+    let b = door_run(d, name, args, data)
+    if b[0] == 1 { return "${b.len() - 1} bytes" }
+    "${b[0]} ${std.text.from_utf8_lossy(b[1..b.len()])}"
+}
+
+test "text and bytes reach the canvas functions, and answers and errors come back" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall, Kept, DoorSys, DoorTest } {
+        assert said(no_door(), "create", "[1,1]", b"") == "2 The canvas functions are closed."
+        let d = door_open_with(FakeCall.cb_test_call(), DoorTest.done())
+        assert d.js != 0
+        assert said(d, "create", "[4,5]", b"") == "0 1"
+        assert said(d, "resize", "[1,7,8]", b"") == "0 null"
+        assert said(d, "gpu", "[1]", b"") == "0 \"Fake\""
+        // A buffer of 32 bytes that can be mapped to read, and what is written comes back.
+        assert said(d, "gpu", "[2,1,32,9]", b"") == "0 true"
+        assert said(d, "writeMapped", "[1,0]", [1, 2, 3, 4, 5, 6, 7, 8]) == "0 true"
+        assert door_run(d, "readMapped", "[1,2,4]", b"") == [1, 3, 4, 5, 6]
+        assert said(d, "readMapped", "[1,28,8]", b"") == "0 null"
+        assert said(d, "writeMapped", "[1,28]", [1, 2, 3, 4, 5, 6, 7, 8]) == "0 false"
+        assert said(d, "writeMapped", "[9,0]", [1]) == "0 false"
+        assert said(d, "gpu", "[9,1,0,{\"$$data\":\"Uint8Array\"}]", [9, 9, 9, 9]).starts_with("0 ")
+        assert door_run(d, "readMapped", "[1,0,8]", b"") == [1, 9, 9, 9, 9, 5, 6, 7, 8]
+        // Bad text, types and lengths are errors, not crashes.
+        for (args, data) in [("[", 0u64), ("[9,1,0,{\"$$data\":\"Float64Array\"}]", 3), ("[9,1,0,{\"$$data\":\"constructor\"}]", 4), ("7", 0)] {
+            let bytes: Vec<u8> = []
+            bytes.resize_u8(data, 0)
+            assert said(d, "gpu", args, bytes).starts_with("2 ")
+        }
+        assert said(d, "none", "[]", b"").starts_with("2 TypeError")
+        assert said(d, "decode", "[{\"$$data\":\"ArrayBuffer\"},{\"$$done\":5}]", b"not an image") == "0 null"
+        let page = Page { root: root_now(), js: Js { raw: d.js } }
+        for _ in 0..100 { if run(page, "globalThis.posted ?? ''") != "" { break }; let _ = DoorTest.turn(constant(c"kCFRunLoopDefaultMode"), 0.01, false) }
+        assert run(page, "posted") == "{\"type\":\"canvasDone\",\"id\":5,\"result\":[]}"
+        // A PNG of 9 by 6 becomes a canvas.
+        assert said(d, "decode", "[{\"$$data\":\"ArrayBuffer\"},{\"$$done\":6}]", PNG) == "0 null"
+        for _ in 0..100 { if run(page, "globalThis.posted.includes('6,')") == "true" { break }; let _ = DoorTest.turn(constant(c"kCFRunLoopDefaultMode"), 0.01, false) }
+        assert run(page, "posted") == "{\"type\":\"canvasDone\",\"id\":6,\"result\":[2,9,6]}"
+        provide { FakeGl(root_now()), FakeMetal(root_now()) } { door_close(mut d); door_close(mut d) }
+        assert table_count(get<Root>(root_now()).canvases) == 0
+        assert said(d, "create", "[1,1]", b"").starts_with("2 ")
+    }
+}
+priv const PNG: [u8; 250] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 9, 0, 0, 0, 6, 8, 6, 0, 0, 0, 17, 199, 180, 197, 0, 0, 0, 20, 73, 68, 65, 84, 120, 218, 53, 204, 191, 10, 65, 97, 28, 198, 241, 7, 167, 12, 54, 69, 175, 50, 40, 157, 249, 141, 178, 209, 0, 0, 0, 161, 73, 68, 65, 84, 88, 13, 82, 22, 187, 50, 43, 148, 217, 228, 92, 2, 247, 96, 112, 5, 182, 151, 197, 98, 211, 111, 117, 1, 22, 41, 139, 197, 114, 22, 197, 57, 47, 63, 143, 127, 195, 167, 103, 121, 250, 2, 128, 250, 105, 104, 187, 8, 29, 183, 160, 179, 0, 186, 89, 65, 143, 14, 154, 234, 66, 171, 91, 104, 34, 131, 222, 231, 228, 231, 168, 76, 53, 226, 217, 239, 80, 159, 70, 208, 36, 79, 120, 31, 233, 73, 15, 114, 20, 83, 68, 119, 186, 165, 242, 88, 79, 140, 103, 159, 38, 67, 89, 251, 48, 5, 42, 89, 103, 42, 214, 205, 151, 54, 54, 117, 27, 123, 223, 18, 88, 2, 75, 96, 9, 238, 207, 255, 45, 26, 16, 29, 164, 37, 154, 22, 229, 186, 104, 73, 184, 11, 228, 18, 174, 228, 156, 115, 114, 106, 118, 229, 48, 220, 202, 254, 5, 98, 223, 88, 58, 161, 164, 20, 140, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]

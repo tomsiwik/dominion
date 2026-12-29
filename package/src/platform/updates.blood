@@ -1,0 +1,30 @@
+namespace platform
+
+/// What a piece of update work reported.
+pub enum Work {
+    /// Nothing new yet.
+    Pending
+    /// One JSON object.
+    Line(str)
+    /// It ended. Everything it reported has been read.
+    Ended { ok: bool }
+}
+
+/// The slow part of updates, outside the app's thread. One piece of work runs at a time.
+pub service Updates {
+    /// Contents/Resources/version.json of the app, and the folder where updates of this identifier and channel are kept.
+    /// Contents/Resources of the running app. None when the program is not in a bundle.
+    fn resources() -> Option<str>
+    fn version(resources: str) -> Option<str>
+    fn root(identifier: str, channel: str) -> str
+    /// `action` is check, prepare, apply or result.
+    /// check reports {"document","signature","ready"}, or {"document":null} when nothing is published.
+    /// prepare reports statuses and then {"prepared":HASH}. apply reports {"armed":true} once it waits for the app to quit.
+    /// result reports what an update before this launch wrote, or nothing.
+    fn start(action: str, resources: str, hash: str) -> bool
+    fn next() -> Work
+    fn cancel()
+    /// 32 lowercase hex digits.
+    fn new_id() -> str
+    fn now_ms() -> i64
+}

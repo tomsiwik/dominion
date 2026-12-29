@@ -1,0 +1,38 @@
+namespace platform
+
+pub struct TrayLook {
+    pub title: str = ""
+    pub image: str = ""
+    pub template: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Items in the menu bar, by core's id. A u32 answer is Electrobun's status code.
+///
+/// Events: `tray-press` {id, button, modifiers} for a click on an item whose menu isn't attached, and `tray-menu`
+/// {id, open} when a menu opens and closes.
+pub service Tray {
+    fn create(id: u32, look: TrayLook) -> bool
+    fn remove(id: u32)
+    fn set_title(id: u32, title: str)
+    /// Keeps the old image when the file can't be read.
+    fn set_image(id: u32, path: str)
+    /// RGBA, not premultiplied. `scale` is pixels per 1000 points.
+    fn set_pixels(id: u32, rgba: [u8], width: u32, height: u32, scale: u32, template: bool) -> u32
+    /// `menu` is the app's number for it, as in MenuItem.
+    fn set_menu(id: u32, items: Vec<MenuItem>, menu: u64) -> u32
+    /// The image while the item is pressed. None goes back to the usual one.
+    fn set_pressed(id: u32, image: Option<Pixels>) -> u32
+    /// `attached` lets the system open the menu on a click. Otherwise clicks arrive as events, the middle button only
+    /// when asked for.
+    fn configure(id: u32, attached: bool, middle: bool) -> u32
+    fn set_tooltip(id: u32, text: str) -> u32
+    /// Opens the menu after the caller has returned: 0 at the item, 1 at the mouse, 2 at x and y from the top left.
+    /// A `tray-menu` event with `open` false follows in any case.
+    fn popup(id: u32, position: u32, x: f64, y: f64)
+    /// From the top left of the first screen. None while the item isn't on screen.
+    fn bounds(id: u32) -> Option<Rect>
+    /// AppKit's own coordinates, from the bottom left. All zero without a window.
+    fn screen_frame(id: u32) -> Rect
+}

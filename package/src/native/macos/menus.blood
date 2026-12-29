@@ -1,0 +1,175 @@
+/// NSMenus out of platform.MenuItem, after Electrobun's native/macos/menu_builder.h. Copyright Blackboard Technologies
+/// Inc., MIT license; see NOTICE.md. Main thread only.
+namespace platform_mac
+
+pub extern service MenuSys {
+    @c_symbol("dm_menu_picked") fn picked_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_menu_will_open") fn will_open_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_menu_did_close") fn did_close_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc("setDelegate:") fn set_delegate(m: Id, d: Id)
+    @objc("numberOfItems") fn count(m: Id) -> i64
+    @objc("itemAtIndex:") fn item_at(m: Id, i: i64) -> Id
+    @objc("setImage:") fn set_image(i: Id, image: Id)
+    @objc("respondsToSelector:") fn responds(o: Id, s: Sel) -> bool
+    @objc("setSubtitle:") fn set_subtitle(i: Id, s: Id)
+    @objc("contentView") fn content(w: Id) -> Option<Id>
+    @objc("isFlipped") fn flipped(v: Id) -> bool
+    @objc("bounds") fn view_bounds(v: Id) -> objc.CgRect
+    @c_symbol("dm_menu_open") fn open_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc_class("NSMenu") fn menu_class() -> Class
+    @objc_class("NSMenuItem") fn item_class() -> Class
+    @objc("setAutoenablesItems:") fn set_auto(m: Id, on: bool)
+    @objc("separatorItem") fn separator(c: Class) -> Id
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Id, title: Id, action: Option<Sel>, key: Id) -> Id
+    @objc("setTarget:") fn set_target(i: Id, t: Id)
+    @objc("setRepresentedObject:") fn set_object(i: Id, o: Id)
+    @objc("representedObject") fn object(i: Id) -> Option<Id>
+    @objc("setKeyEquivalentModifierMask:") fn set_modifiers(i: Id, m: u64)
+    @objc("setEnabled:") fn set_enabled(i: Id, on: bool)
+    @objc("setState:") fn set_state(i: Id, s: i64)
+    @objc("setHidden:") fn set_hidden(i: Id, on: bool)
+    @objc("setToolTip:") fn set_tooltip(i: Id, s: Id)
+    @objc("setSubmenu:") fn set_submenu(i: Id, m: Id)
+    @objc("addItem:") fn add(m: Id, i: Id)
+    @objc("setMainMenu:") fn set_main(app: Id, m: Id)
+    @objc("mouseLocation") fn mouse(c: Class) -> objc.CgPoint
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn popup(m: Id, item: Option<Id>, move at: objc.CgPoint, view: Option<Id>) -> bool
+}
+
+/// The picked item carries the event that core wrote for it.
+@c_fn("dm_menu_picked")
+pub fn on_menu_picked(_this: Id, _cmd: Sel, item: Option<Id>) {
+    provide { Rt, MenuSys } {
+        let Option.Some(i) = item else { return }
+        if MenuSys.object(i) is .Some(e) { post(Rt.utf8(e) ?? "") }
+    }
+}
+
+@c_fn("dm_menu_open")
+pub fn on_menu_open(_this: Id, _cmd: Sel, menu: Option<Id>) {
+    provide { Rt, DeskSys, MenuSys } {
+        let Option.Some(m) = menu else { return }
+        open_menu(m)
+        // Core waits for this even when there was nothing to open.
+        let id = menu_number(m)
+        if id != 0 { post("{\"type\":\"menu-done\",\"menu\":$id}") }
+    }
+}
+
+/// The app's number for a menu, kept on the menu.
+priv fn menu_number(m: Id) -> u64 needs { Rt, DeskSys } { match DeskSys.attached(m, Rt.sel(c"dm_menu_number")) { .Some(n) => DeskSys.as_whole(n), .None => 0 } }
+pub fn number_menu(m: Id, id: u64) needs { Rt, DeskSys } { if id != 0 { DeskSys.attach(m, Rt.sel(c"dm_menu_number"), .Some(DeskSys.whole(DeskSys.number_class(), id)), 1) } }
+/// Tells about a menu with a number. The tray's delegate calls it too.
+pub fn menu_state(menu: Option<Id>, open: bool) needs { Rt, DeskSys } {
+    let .Some(m) = menu else { return }
+    let id = menu_number(m)
+    if id != 0 { post("{\"type\":\"menu-state\",\"menu\":$id,\"open\":$open}") }
+}
+@c_fn("dm_menu_will_open") pub fn on_menu_will_open(_this: Id, _cmd: Sel, menu: Option<Id>) { provide { Rt, DeskSys } { menu_state(menu, true) } }
+@c_fn("dm_menu_did_close") pub fn on_menu_did_close(_this: Id, _cmd: Sel, menu: Option<Id>) { provide { Rt, DeskSys } { menu_state(menu, false) } }
+
+/// A point from the top left of a view, in the view's own coordinates.
+fn from_top_left(view: Id, x: f64, y: f64) -> objc.CgPoint needs { MenuSys } {
+    let b = MenuSys.view_bounds(view)
+    objc.CgPoint.new(b.origin.x + x, if MenuSys.flipped(view) { b.origin.y + y } else { b.origin.y + b.size.height - y })
+}
+
+/// The place, kept on the menu until it opens: window, x, y, and the item or -1. Window 0 is for the mouse.
+fn place_menu(m: Id, p: platform.MenuPlace) needs { Rt, DeskSys } {
+    if p.at is .None && p.item is .None { return }
+    let at = p.at ?? platform.Point {}
+    let window = if p.at is .Some(_) { p.window } else { 0 }
+    let all = DeskSys.array(Rt.array_class())
+    for n in [window.to_f64(), at.x, at.y, match p.item { .Some(i) => i.to_f64(), .None => -1.0 }] { Rt.array_add(all, DeskSys.double(DeskSys.number_class(), n)) }
+    DeskSys.attach(m, Rt.sel(c"dm_menu_place"), .Some(all), 1)
+}
+
+/// Blocks until the menu is closed.
+priv fn open_menu(m: Id) needs { Rt, DeskSys, MenuSys } {
+    let .Some(p) = DeskSys.attached(m, Rt.sel(c"dm_menu_place")) else {
+        let _ = MenuSys.popup(m, .None, MenuSys.mouse(DeskSys.event_class()), .None)
+        return
+    }
+    let n = DeskSys.as_double(Rt.array_at(p, 3)).to_i64()
+    let item: Option<Id> = if n >= 0 && n < MenuSys.count(m) { .Some(MenuSys.item_at(m, n)) } else { .None }
+    let id = DeskSys.as_double(Rt.array_at(p, 0)).to_u32()
+    if id == 0 { let _ = MenuSys.popup(m, item, MenuSys.mouse(DeskSys.event_class()), .None); return }
+    // The window may have gone since.
+    let .Some(w) = window_of(id) else { return }
+    let .Some(v) = MenuSys.content(w) else { return }
+    let _ = MenuSys.popup(m, item, from_top_left(v, DeskSys.as_double(Rt.array_at(p, 1)), DeskSys.as_double(Rt.array_at(p, 2))), .Some(v))
+}
+
+/// The one target of every item. It lives as long as the program, so no menu can outlive it.
+fn menu_target() -> Id needs { Rt, MenuSys } {
+    if kept_object(c"dm_menu_target") is .Some(t) { return t }
+    let c = Rt.allocate(Rt.object_class(), c"DominionMenuTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"dmPicked:"), MenuSys.picked_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmOpen:"), MenuSys.open_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"menuWillOpen:"), MenuSys.will_open_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"menuDidClose:"), MenuSys.did_close_ptr(), c"v@:@")
+    Rt.register(c)
+    let t = Rt.new_of(c)
+    keep_object(c"dm_menu_target", .Some(t))
+    t
+}
+
+/// A menu that tells when it opens and closes, if it has a number.
+fn watched_menu(items: Vec<platform.MenuItem>, id: u64) -> Id needs { Rt, DeskSys, MenuSys, TraySys, ImageSys, std.Unsafe } {
+    let m = menu_of(items)
+    number_menu(m, id)
+    if id != 0 { MenuSys.set_delegate(m, menu_target()) }
+    m
+}
+
+/// An NSImage of the size that the pixels' scale gives.
+pub fn image_of(p: platform.Pixels) -> Option<Id> needs { Rt, DeskSys, TraySys, ImageSys, std.Unsafe } {
+    let .Some(pixels) = pixels_image(p.rgba, p.width, p.height) else { return .None }
+    let size = objc.CgSize.new(p.width.to_f64() * 1000.0 / p.scale.to_f64(), p.height.to_f64() * 1000.0 / p.scale.to_f64())
+    let made = TraySys.image_pixels(DeskSys.alloc(DeskSys.image_class()), pixels, size)
+    ImageSys.cf_release(pixels)
+    let .Some(i) = made else { return .None }
+    TraySys.set_template(i, p.template)
+    .Some(DeskSys.autorelease(i))
+}
+priv fn menu_icon(m: platform.MenuItem) -> Option<Id> needs { Rt, DeskSys, TraySys, ImageSys, std.Unsafe } {
+    if m.pixels is .Some(p) { return image_of(p) }
+    if m.icon == "" { .None } else { tray_file(m.icon) }
+}
+
+/// Autoreleased.
+pub fn menu_of(items: Vec<platform.MenuItem>) -> Id needs { Rt, DeskSys, MenuSys, TraySys, ImageSys, std.Unsafe } {
+    let menu = DeskSys.autorelease(Rt.new_of(MenuSys.menu_class()))
+    MenuSys.set_auto(menu, false)
+    for m in items {
+        if m.divider { MenuSys.add(menu, MenuSys.separator(MenuSys.item_class())); continue }
+        // A parent has neither action nor target: AppKit installs its own, and any other closes the menu on a click.
+        let action: Option<Sel> = if m.submenu is .Some(_) { .None } else if m.selector != "" {
+            provide { std.mem.Arena } { .Some(Rt.sel(std.ffi.CStr.from_str(m.selector) ?? c"dmPicked:")) }
+        } else { .Some(Rt.sel(c"dmPicked:")) }
+        let i = DeskSys.autorelease(MenuSys.init_item(DeskSys.alloc(MenuSys.item_class()), nsstring(m.label), action, nsstring(m.key)))
+        // Without a target, a role goes to whoever has the focus.
+        if m.submenu is .None && m.selector == "" { MenuSys.set_target(i, menu_target()) }
+        if m.event != "" { MenuSys.set_object(i, nsstring(m.event)) }
+        if m.key != "" { MenuSys.set_modifiers(i, m.modifiers) }
+        MenuSys.set_enabled(i, m.enabled)
+        MenuSys.set_state(i, if m.checked { 1 } else { 0 })
+        MenuSys.set_hidden(i, m.hidden)
+        if m.tooltip != "" { MenuSys.set_tooltip(i, nsstring(m.tooltip)) }
+        // macOS has it from 14.4. Before that the item shows its label alone.
+        if m.sublabel != "" && MenuSys.responds(i, Rt.sel(c"setSubtitle:")) { MenuSys.set_subtitle(i, nsstring(m.sublabel)) }
+        if menu_icon(m) is .Some(image) { MenuSys.set_image(i, image) }
+        if m.submenu is .Some(below) { MenuSys.set_submenu(i, watched_menu(below, m.menu)) }
+        MenuSys.add(menu, i)
+    }
+    menu
+}
+
+pub layer Menus: platform.Menus needs { Rt, DeskSys, MenuSys, TraySys, ImageSys, std.Unsafe } {
+    fn set_application(items: Vec<platform.MenuItem>) { MenuSys.set_main(DeskSys.shared(DeskSys.app_class()), menu_of(items)) }
+    fn show_context(items: Vec<platform.MenuItem>, menu: u64, place: platform.MenuPlace) {
+        let m = watched_menu(items, menu)
+        place_menu(m, place)
+        DeskSys.later(menu_target(), Rt.sel(c"dmOpen:"), .Some(m), 0.0)
+    }
+}

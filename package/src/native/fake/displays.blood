@@ -1,0 +1,29 @@
+namespace platform_fake
+
+pub struct DisplayState {
+    pub all: Vec<platform.Display> = [platform.Display {
+        id: 1
+        bounds: platform.Rect { width: 1440.0, height: 900.0 }
+        workArea: platform.Rect { y: 25.0, width: 1440.0, height: 875.0 }
+        scaleFactor: 2.0
+        isPrimary: true
+    }]
+    pub watched: bool = false
+    pub cursor: platform.Point = platform.Point { x: 12.0, y: 34.0 }
+    pub buttons: u64 = 0
+    pub may_capture: bool = true
+}
+
+pub layer Displays(st: view std.sync.Mutex<DisplayState>): platform.Displays {
+    fn all() -> Vec<platform.Display> { st.with { s => s.all.clone() } }
+    fn watch(on: bool) { st.with { mut s => s.watched = on } }
+    fn cursor() -> platform.Point { st.with { s => s.cursor } }
+    fn mouse_buttons() -> u64 { st.with { s => s.buttons } }
+    /// Every pixel is its own column and row, blue 7, opaque.
+    fn capture(r: platform.Rect) -> Option<Vec<u8>> {
+        if !st.with({ s => s.may_capture }) { return .None }
+        let out: Vec<u8> = []
+        for y in 0..r.height.to_u64() { for x in 0..r.width.to_u64() { out.push(x.to_u8()); out.push(y.to_u8()); out.push(7); out.push(255) } }
+        .Some(out)
+    }
+}

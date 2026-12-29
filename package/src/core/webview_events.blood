@@ -1,0 +1,426 @@
+/// What pages and WebKit report, and what core decides about it. A page is never trusted: a view may only speak for
+/// itself and for the views its own tags made. Ported from Electrobun (MIT, see NOTICE.md): core/main.zig, native/macos/nativeWrapper.mm.
+namespace core
+
+priv fn yes(mut w: Webviews, token: u64, ok: bool) needs { platform.Webviews } { answer_allow(mut w, token, if ok { 1 } else { 0 }) }
+
+pub fn stop_webviews(mut w: Webviews) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    w.lifecycle_on = false
+    while w.views.len() > 0 { let id = w.views[0].id; remove_webview(mut w, id) }
+}
+
+/// Tells JavaScript, and the tag in the host page if there is one.
+priv fn emit(w: Webviews, i: u64, name: str, detail: str) needs { platform.Webviews, platform.Events } {
+    let id = w.views[i].id
+    platform.Events.push("{\"type\":\"webviewEvent\",\"id\":$id,\"name\":${quoted(name)},\"detail\":${quoted(detail)}}")
+    let host = w.views[i].host
+    if host != 0 { platform.Webviews.evaluate(host, host_event_script(id, name, detail)) }
+}
+
+pub fn webviews_event(mut st: State, json: str) -> Seen needs { platform.System } {
+    let kind = event_type(json)
+    if kind == "windowClose" {
+        try { remove_window_webviews(mut st.webviews, id_arg(std.json.Cursor.new(json), "id")?) } catch { std.json.Bad { .. } => () }
+        return .NotMine
+    }
+    if !kind.starts_with("webview.") { return .NotMine }
+    try { webkit_event(mut st, kind, std.json.Cursor.new(json))? } catch { std.json.Bad { .. } => () }
+    .Drop
+}
+
+priv fn webkit_event(mut st: State, kind: str, e: std.json.Cursor) needs { platform.System } fails { std.json.Bad } {
+    let id = id_arg(e, "id")?
+    let token = e.u64_or("token", 0)?
+    if kind == "webview.socket" { socket_event(mut st.webviews, id_arg(e, "conn")?, e.str_or("state", "")?); return }
+    if kind == "webview.output" { output_event(mut st.webviews, token, e.str_or("status", "")?); return }
+    let url = e.str_or("url", "")?
+    match kind {
+        "webview.navigate" | "webview.response" | "webview.grant" | "webview.choose" => asked(mut st.webviews, token, id, .Decision)
+        "webview.scheme" => asked(mut st.webviews, token, id, .Scheme)
+        "webview.policy" => asked(mut st.webviews, token, id, .Request)
+        _ => {}
+    }
+    // WebKit waits for an answer even when the view is gone by now.
+    let i = match view_index(st.webviews, id) {
+        .Some(i) => i
+        .None => {
+            match kind {
+                "webview.navigate" | "webview.response" | "webview.grant" | "webview.choose" => yes(mut st.webviews, token, false)
+                "webview.scheme" => answer_refuse(mut st.webviews, token)
+                "webview.policy" => answer_reject(mut st.webviews, token, "Denied")
+                _ => {}
+            }
+            return
+        }
+    }
+    match kind {
+        "webview.navigate" => navigate(mut st.webviews, i, token, url, e.bool_or("main", true)?, e.bool_or("download", false)?, e.bool_or("command", false)?, e.u64_or("flags", 0)?)
+        "webview.response" => {
+            // A redirect may lead somewhere the first address did not, so the guard looks again before the page appears.
+            let showable = e.bool_or("showable", true)?
+            let ok = st.webviews.views[i].restriction.lets(url)
+            // What WebKit can't show becomes a download, unless the view is restricted.
+            let answer: u32 = if !ok || (!showable && st.webviews.views[i].restriction.guarded()) { 0 } else if showable { 1 } else { 2 }
+            answer_allow(mut st.webviews, token, answer)
+            if e.bool_or("main", false)? {
+                // WebKit says no more about a load whose answer was not shown, so it ends here.
+                if answer == 0 { page_load(mut st.webviews, i, .Refused, url, 0, "policy") }
+                else if answer == 2 { page_load(mut st.webviews, i, .Cancelled, url, 0, "download") }
+            }
+        }
+        // A file dialog for `<input type=file>`.
+        "webview.choose" => { let ok = !st.webviews.views[i].restriction.guarded(); yes(mut st.webviews, token, ok) }
+        "webview.scheme" => if st.webviews.views[i].schemes.any({ s => url.starts_with("$s:") }) {
+            platform.Events.push("{\"type\":\"webviewScheme\",\"id\":$id,\"token\":$token,\"url\":${quoted(url)},\"method\":${quoted(e.str_or("method", "GET")?)},\"headers\":${match e.opt_field("headers")? { .Some(h) => std.text.from_utf8_lossy(h.raw()?), .None => "{}" }},\"body\":${quoted(e.str_or("body", "")?)}}")
+        } else { match served_file(st.webviews.views[i], url) {
+            .Some(f) => answer_serve(mut st.webviews, token, f.mime, f.body)
+            .None => answer_refuse(mut st.webviews, token)
+        } }
+        "webview.popup" => popup(st.webviews, i, url, e.bool_or("command", false)?, e.u64_or("flags", 0)?)
+        "webview.load" => {
+            if Phase.from_name(e.str_or("phase", "")?) is .Some(phase) { page_load(mut st.webviews, i, phase, url, e.i64_or("code", 0)?, e.str_or("reason", "")?) }
+        }
+        "webview.message" => {
+            let text = e.str_or("text", "")?
+            match e.str_or("bridge", "")? {
+                "event" => page_event(st.webviews, i, text)
+                "host" => queue_message(mut st.webviews, id, text)
+                "world" => platform.Events.push("{\"type\":\"webviewWorld\",\"id\":$id,\"text\":${quoted(text)}}")
+                "internal" => { if !st.webviews.views[i].sandbox { internal_messages(mut st, id, text) } }
+                _ => {}
+            }
+        }
+        "webview.policy" => policy_message(mut st.webviews, id, token, e)?
+        "webview.grant" => {
+            let ok = false
+            let origin = e.str_or("origin", "")?
+            let main = e.bool_or("main", false)?
+            if st.webviews.views[i].restriction.held() {
+                platform.Events.push("{\"type\":\"webviewGrant\",\"id\":$id,\"token\":$token,\"origin\":${quoted(origin)},\"main\":$main,\"names\":${std.text.from_utf8_lossy(e.field("names")?.raw()?)}}")
+                return
+            }
+            if (st.webviews.policies.find_index { p => p.id == id }) is .Some(p) {
+                let names = std.json.Value.parse(std.text.from_utf8_lossy(e.field("names")?.raw()?))?
+                ok = names.len() > 0
+                for n in 0..names.len() {
+                    let name = match names.at_view(n) { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if st.webviews.policies[p].policy.grant(st.webviews.policies[p].proof.epoch(), origin, main, name) is .Some(_) { ok = false }
+                }
+            }
+            // The app's own pages may use the camera. For any other page WebKit asks the user.
+            let guarded = st.webviews.views[i].restriction.guarded()
+            answer_allow(mut st.webviews, token, if ok || (!guarded && origin.starts_with("views://")) { 1 } else if guarded { 0 } else { 2 })
+        }
+        "webview.download" => download_event(mut st.webviews, i, e)?
+        _ => {}
+    }
+}
+
+priv fn popup(w: Webviews, i: u64, url: str, command: bool, flags: u64) needs { platform.Webviews, platform.Events } {
+    if w.views[i].restriction.guarded() { return }
+    emit(w, i, "new-window-open", "{\"url\":${quoted(url)},\"isCmdClick\":$command,\"modifierFlags\":$flags}")
+}
+
+priv fn navigate(mut w: Webviews, i: u64, token: u64, url: str, main: bool, download: bool, command: bool, flags: u64) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    let guard_ok = w.views[i].restriction.lets(url)
+    if command && guard_ok { yes(mut w, token, false); popup(w, i, url, true, flags); return }
+    // A link with `download` leaves the page where it is.
+    if download { let answer: u32 = if w.views[i].restriction.guarded() { 0 } else { 2 }; answer_allow(mut w, token, answer); return }
+    let ok = guard_ok && (!main || navigation_allowed(w.views[i].rules, url))
+    // The rules come first. What they allow, JavaScript may still refuse.
+    if ok && main && w.views[i].restriction.held() { platform.Events.push("{\"type\":\"webviewNavigate\",\"id\":${w.views[i].id},\"token\":$token,\"url\":${quoted(url)}}"); return }
+    yes(mut w, token, ok)
+    if !main { return }
+    emit(w, i, "will-navigate", "{\"url\":${quoted(url)},\"allowed\":$ok}")
+    if !ok { page_load(mut w, i, .Blocked, url, 0, "policy") }
+}
+
+priv fn page_load(mut w: Webviews, i: u64, phase: Phase, url: str, code: i64, reason: str) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+    let id = w.views[i].id
+    let was = w.views[i].load
+    // These two are WebKit's own words for the page's listeners, and go on as they come.
+    match phase { .Committed => emit(w, i, "did-commit-navigation", url), .Finished => emit(w, i, "did-navigate", url), _ => {} }
+    // The one place where the state of a view's document changes. A phase that doesn't belong to it changes nothing,
+    // for the view, its policy and whoever follows the lifecycle.
+    let .Some(now) = was.step(phase, w.next_document) else { return }
+    w.views[i].load = now
+    match phase {
+        .Started | .Failed | .Cancelled | .Refused | .RendererGone => leave_document(mut w, id)
+        .Committed => { leave_document(mut w, id); w.next_document = w.next_document + 1 }
+        .Finished => w.views[i].crashed = false
+        .Redirected | .Blocked | .Destroyed => {}
+    }
+    if (w.policies.find_index { p => p.id == id }) is .Some(p) {
+        match phase { .Started | .Committed | .Failed | .Cancelled | .Refused | .RendererGone => close_policy(mut w, id), _ => {} }
+        w.policies[p].policy.transition(was, phase, url)
+        if phase == .Committed {
+            let challenge = hex_text(platform.WebviewHost.random(16))
+            w.policies[p].proof = w.policies[p].proof.after(.Challenge(challenge.clone()))
+            platform.Webviews.bootstrap(id, challenge)
+        }
+    }
+    // Someone who follows the lifecycle decides alone what happens after a crash. Anyone else gets the page back, once.
+    if phase == .RendererGone && !w.lifecycle_on && !w.views[i].restriction.guarded() && !w.views[i].crashed {
+        w.views[i].crashed = true
+        platform.Webviews.reload(id)
+    }
+    if !w.lifecycle_on { return }
+    w.lifecycle.record(id, was, phase, url, code, reason)
+    platform.Events.push("{\"type\":\"webviewLifecycle\",\"id\":$id}")
+}
+
+/// A page may report its own events, under its own id. Focus news comes from the system only.
+priv fn page_event(w: Webviews, i: u64, text: str) needs { platform.Webviews, platform.Events } {
+    let v = try { std.json.Value.parse(text)? } catch { _ => return }
+    if value_text(v, "id") != "webviewEvent" || value_text(v, "type") != "message" { return }
+    if v.get_view("payload") is .Some(p) { stored_event(w, i, p) }
+}
+
+priv fn stored_event(w: Webviews, i: u64, p: std.json.Value) needs { platform.Webviews, platform.Events } {
+    let claimed = match p.get_view("id") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+    let name = value_text(p, "eventName")
+    let .Some(detail) = p.get_view("detail") else { return }
+    let .Some(text) = detail.as_str() else { return }
+    if claimed != w.views[i].id.to_u64() || name.is_empty() || name.contains("\0") || core_says(name) { return }
+    emit(w, i, name, text)
+}
+
+/// What core reports about a view from what WebKit told it. A page that could send these would report its own navigations and downloads.
+/// `new-window-open` is not among them: the preload sends it for a click with the command key.
+priv fn core_says(name: str) -> bool {
+    name == "webview-focus" || name == "webview-blur" || name == "will-navigate" || name == "did-navigate" || name == "did-commit-navigation" || name.starts_with("download-")
+}
+
+/// The hidden script proves which document it runs in with the challenge core gave it. The page then spends one ticket per request.
+priv fn policy_message(mut w: Webviews, id: u32, token: u64, e: std.json.Cursor) needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    let .Some(p) = (w.policies.find_index { p => p.id == id }) else { answer_reject(mut w, token, "Denied"); return }
+    let origin = e.str_or("origin", "")?
+    let main = e.bool_or("main", false)?
+    let body = std.json.Value.parse(std.text.from_utf8_lossy(e.field("body")?.raw()?))?
+    if !main || origin != w.policies[p].policy.origin { answer_reject(mut w, token, "Denied"); return }
+    if e.bool_or("private", false)? {
+        let challenge = w.policies[p].proof.challenge()
+        if challenge.is_empty() || value_text(body, "challenge") != challenge { answer_reject(mut w, token, "Stale document"); return }
+        if value_text(body, "kind") == "commit" && w.policies[p].proof.epoch() == 0 {
+            let epoch = w.policies[p].policy.current(origin, main)
+            w.policies[p].proof = w.policies[p].proof.after(.Commit(epoch))
+            answer_reply(mut w, token, yes_no(epoch != 0))
+        } else if value_text(body, "kind") == "ticket" && w.policies[p].proof.epoch() != 0 && w.policies[p].tickets.len() < 64 {
+            let ticket = hex_text(platform.WebviewHost.random(16))
+            w.policies[p].tickets.push(ticket.clone())
+            answer_reply(mut w, token, quoted(ticket))
+        } else { answer_reject(mut w, token, "Denied") }
+        return
+    }
+    let ticket = value_text(body, "ticket")
+    if ticket.is_empty() || !w.policies[p].tickets.contains(ticket) { answer_reject(mut w, token, "Denied"); return }
+    w.policies[p].tickets.retain { t => t != ticket }
+    let epoch = w.policies[p].proof.epoch()
+    if w.policies[p].policy.enqueue(id, epoch, origin, main, token, value_text(body, "method"), value_text(body, "params"), mut w.requests) is .Some(_) {
+        answer_reject(mut w, token, "Denied")
+        return
+    }
+    platform.Events.push("{\"type\":\"webviewRequest\",\"id\":$id}")
+}
+
+/// A view whose host asked for downloads waits for a decision. Any other view saves to Downloads under a free name.
+priv fn download_event(mut w: Webviews, i: u64, e: std.json.Cursor) needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
+    let id = w.views[i].id
+    let .Some(phase) = DownloadPhase.from_name(e.str_or("phase", "")?) else { return }
+    let news = DownloadNews {
+        id: id_arg(e, "download")?, phase, received: e.i64_or("received", 0)?, total: e.i64_or("total", -1)?, url: e.str_or("url", "")?
+        filename: safe_name(e.str_or("filename", "")?), destination: e.str_or("path", "")?, message: e.str_or("message", "")?
+    }
+    let download = news.id
+    if (w.downloads.find_index { d => d.id == id }) is .Some(d) {
+        if w.downloads[d].downloads.push(id, news) is .Some(_) { let _ = platform.Webviews.download(id, download, 2, "") }
+        else { platform.Events.push("{\"type\":\"webviewDownload\",\"id\":$id}") }
+        return
+    }
+    let file = quoted(news.filename)
+    let path = quoted(news.destination)
+    match phase {
+        .Requested => {
+            let free = if w.views[i].restriction.guarded() { "" } else { free_name(platform.WebviewHost.downloads_folder(), news.filename) }
+            let _ = platform.Webviews.download(id, download, if free.is_empty() { 2 } else { 1 }, free)
+        }
+        .Started => emit(w, i, "download-started", "{\"filename\":$file,\"path\":$path}")
+        .Progress => { if news.total > 0 { emit(w, i, "download-progress", "{\"progress\":${news.received * 100 / news.total}}") } }
+        .Completed => emit(w, i, "download-completed", "{\"filename\":$file,\"path\":$path}")
+        .Failed => emit(w, i, "download-failed", "{\"filename\":$file,\"path\":$path,\"error\":${quoted(news.message)}}")
+        .Cancelled | .Paused => {}
+    }
+}
+
+/// The last part of a name a server chose, so it can't pick a folder or a hidden file.
+priv fn safe_name(name: str) -> str {
+    let parts = name.replace("\\", "/").split("/")
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(parts[parts.len() - 1]) { if c >= 32 && c != 127 && c != 58 { out.push_byte(c) } }
+    let text = out.into_str_lossy()
+    while text.starts_with(".") { text = text[1..text.len()].clone() }
+    if text.is_empty() { "download" } else { text }
+}
+
+priv fn free_name(folder: str, name: str) -> str needs { platform.WebviewHost } {
+    if folder.is_empty() { return "" }
+    let at = name.len()
+    let b = std.bytes.of_str(name)
+    for i in 1..b.len() { if b[i] == 46 { at = i } }
+    for n in 0..1000 {
+        let path = if n == 0 { "$folder/$name" } else { "$folder/${name[0..at]} ($n)${name[at..name.len()]}" }
+        if platform.WebviewHost.resolve(path) is .None { return path }
+    }
+    ""
+}
+
+/// What tags in a trusted page ask for, as `["{..}","{..}"]` or one packet.
+priv fn internal_messages(mut st: State, source: u32, text: str) needs { platform.System } {
+    let v = try { std.json.Value.parse(text)? } catch { _ => return }
+    if !v.is_array() { internal_packet(mut st, source, v); return }
+    for n in 0..v.len() {
+        let one = match v.at_view(n) { .Some(s) => s.as_str() ?? "", .None => "" }
+        let packet = try { std.json.Value.parse(one)? } catch { _ => continue }
+        internal_packet(mut st, source, packet)
+    }
+}
+
+/// Only the page that holds a tag may steer its view.
+priv fn owns_view(st: State, source: u32, id: u64) -> bool { st.webviews.views.any { v => v.id.to_u64() == id && v.host == source } }
+
+priv fn value_id(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(n) => n.as_u64() ?? 0, .None => 0 } }
+
+priv fn internal_packet(mut st: State, source: u32, packet: std.json.Value) needs { platform.System } {
+    let .Some(i) = view_index(st.webviews, source) else { return }
+    let kind = value_text(packet, "type")
+    if kind == "message" {
+        let .Some(p) = packet.get_view("payload") else { return }
+        let id = value_text(packet, "id")
+        if id == "webviewEvent" { stored_event(st.webviews, i, p); return }
+        internal_message(mut st, source, id, p)
+        return
+    }
+    if kind != "request" { return }
+    let request = value_text(packet, "id")
+    let params = match packet.get_view("params") { .Some(p) => p.encode(), .None => "null" }
+    let answer: Option<str> = internal_request(mut st, source, value_text(packet, "method"), std.json.Value.parse(params) ?? return)
+    let body = match answer { .Some(json) => "\"success\":true,\"payload\":$json", .None => "\"success\":false,\"payload\":\"Failed\"" }
+    platform.Webviews.evaluate(source, internal_script("{\"type\":\"response\",\"id\":${quoted(request)},$body}"))
+}
+
+/// The answer as JSON, or None when it is refused.
+priv fn internal_request(mut st: State, source: u32, method: str, p: std.json.Value) -> Option<str> needs { platform.System } {
+    let target = value_id(p, "id")
+    match method {
+        "webviewTagInit" => tag_webview(mut st, source, p)
+        "webviewTagCanGoBack" | "webviewTagCanGoForward" | "webviewTagSetSpellCheck" => {
+            if !owns_view(st, source, target) { return .None }
+            let name = match method { "webviewTagCanGoBack" => "webviewCanGoBack", "webviewTagCanGoForward" => "webviewCanGoForward", _ => "webviewSetSpellCheck" }
+            page_call(mut st, name, p.encode())
+        }
+        "wgpuTagInit" => tag_gpu_view(mut st, source, p)
+        "restoreWindowFocusAfterExternalDrop" => page_call(mut st, "activateWindow", own_window(st, source, p))
+        _ => .None
+    }
+}
+
+/// The page's arguments with its own window put in, whatever it claimed.
+priv fn own_window(st: State, source: u32, p: std.json.Value) -> str {
+    let window = match view_index(st.webviews, source) { .Some(i) => st.webviews.views[i].window, .None => 0 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", window.to_u64())
+    w.field_u64("windowId", window.to_u64())
+    if p is .Object { keys, .. } {
+        for k in 0..keys.len() {
+            let key = keys[k].clone()
+            if key == "id" || key == "windowId" || key == "frame" { continue }
+            if p.get_view(key) is .Some(v) { w.key(key); let _ = try w.raw(v.encode()) }
+        }
+        if p.get_view("frame") is .Some(f) {
+            for key in ["x", "y", "width", "height"] { if f.get_view(key) is .Some(n) { w.key(key); w.f64(n.as_f64() ?? 0.0) } }
+        }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+/// A core function for a page. None when it fails.
+priv fn page_call(mut st: State, name: str, args: str) -> Option<str> needs { platform.System } {
+    let answer = try { route(mut st, name, std.json.Cursor.new(args))? ?? return .None } catch { std.json.Bad { .. } => return .None }
+    if answer.starts_with("{\"error\":") { .None } else { .Some(answer) }
+}
+
+/// A view for a tag. It belongs to the page's own window, and a sandboxed page has no tags at all.
+priv fn tag_webview(mut st: State, source: u32, p: std.json.Value) -> Option<str> needs { platform.System } {
+    if value_text(p, "renderer") == "cef" { return .None }
+    let html = value_text(p, "html")
+    let url = value_text(p, "url")
+    // The view starts empty: its rules must be in place before anything loads.
+    let args = own_window(st, source, p)
+    let v = std.json.Value.parse(args) ?? return .None
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if v is .Object { keys, .. } {
+        for k in 0..keys.len() {
+            let key = keys[k].clone()
+            // A page can't choose the folder that `views://` serves, nor keys.
+            if match key { "id" | "url" | "html" | "hostWebviewId" | "viewsRoot" | "secretKey" | "partition" | "transparent" | "passthrough" | "autoResize" => true, _ => false } { continue }
+            if v.get_view(key) is .Some(f) { if !f.is_null() { w.key(key); let _ = try w.raw(f.encode()) } }
+        }
+    }
+    let partition = value_text(p, "partition")
+    w.field_str("partition", if partition.is_empty() { "persist:default" } else { partition })
+    w.field_u64("hostWebviewId", source.to_u64())
+    for pair in [("transparent", "startTransparent"), ("passthrough", "startPassthrough")] {
+        w.field_bool(pair.1, match p.get_view(pair.0) { .Some(f) => f.as_bool() ?? false, .None => false })
+    }
+    w.end_object()
+    // A pending permission of the host's own next view is not for this one.
+    let kept = std.mem.replace(mut st.webviews.next, NextView {})
+    let made = page_call(mut st, "createWebview", std.json.Writer.finish(move w))
+    st.webviews.next = kept
+    let .Some(id) = made else { return .None }
+    let host = match view_index(st.webviews, source) { .Some(i) => st.webviews.views[i].window, .None => 0 }
+    platform.Events.push("{\"type\":\"webviewTagCreated\",\"id\":$id,\"hostWebviewId\":$source,\"windowId\":$host,\"url\":${quoted(url)}}")
+    if !html.is_empty() { let _ = page_call(mut st, "loadHTMLInWebView", "{\"id\":$id,\"html\":${quoted(html)}}") }
+    else if !url.is_empty() { let _ = page_call(mut st, "loadURLInWebView", "{\"id\":$id,\"url\":${quoted(url)}}") }
+    .Some(id)
+}
+
+priv fn internal_message(mut st: State, source: u32, id: str, p: std.json.Value) needs { platform.System } {
+    match id {
+        "startWindowMove" => { let _ = page_call(mut st, "beginWindowMove", own_window(st, source, p)); return }
+        "stopWindowMove" => { let _ = page_call(mut st, "endWindowMove", "{}"); return }
+        _ => {}
+    }
+    if tag_gpu_message(mut st, source, id, p) { return }
+    if !owns_view(st, source, value_id(p, "id")) { return }
+    let args = p.encode()
+    let name = match id {
+        "webviewTagResize" => {
+            let f = p.get_view("frame") ?? return
+            args = "{\"id\":${value_id(p, "id")},\"x\":${value_number(f, "x")},\"y\":${value_number(f, "y")},\"width\":${value_number(f, "width")},\"height\":${value_number(f, "height")},\"masks\":${quoted(value_text(p, "masks"))}}"
+            "resizeWebview"
+        }
+        "webviewTagUpdateSrc" => "loadURLInWebView"
+        "webviewTagUpdateHtml" => "loadHTMLInWebView"
+        "webviewTagUpdatePreload" => { args = "{\"id\":${value_id(p, "id")},\"script\":${quoted(value_text(p, "preload"))}}"; "updatePreloadScriptToWebView" }
+        "webviewTagGoBack" => "webviewGoBack"
+        "webviewTagGoForward" => "webviewGoForward"
+        "webviewTagReload" => "webviewReload"
+        "webviewTagRemove" => "webviewRemove"
+        "webviewTagSetTransparent" => "webviewSetTransparent"
+        "webviewTagSetPassthrough" => { args = args.replace("\"enablePassthrough\"", "\"passthrough\""); "webviewSetPassthrough" }
+        "webviewTagSetHidden" => "webviewSetHidden"
+        "webviewTagSetNavigationRules" => { args = args.replace("\"rules\"", "\"rulesJson\""); "setWebviewNavigationRules" }
+        "webviewTagFindInPage" => "webviewFindInPage"
+        "webviewTagStopFind" => "webviewStopFind"
+        "webviewTagOpenDevTools" => "webviewOpenDevTools"
+        "webviewTagCloseDevTools" => "webviewCloseDevTools"
+        "webviewTagToggleDevTools" => "webviewToggleDevTools"
+        "webviewTagExecuteJavascript" => "evaluateJavaScriptWithNoCompletion"
+        _ => return
+    }
+    let _ = page_call(mut st, name, args)
+}

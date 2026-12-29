@@ -1,0 +1,265 @@
+/// An app on a system in memory, with JavaScriptCore. Its scripts talk to the host directly, without the runtime of packages/runtime.
+namespace ui_program.host_tests
+
+/// What the desk was asked to do, one line each.
+pub struct Asked { lines: Vec<str> = [], scale: f64 = 2.0 }
+
+priv layer FakeDesk(st: view std.sync.Mutex<Asked>): ui_host.Desk {
+    fn screen() -> str { "\"locale\":\"en-US\",\"width\":1440,\"height\":900,\"scale\":2" }
+    fn watch() {}
+    fn scale(_id: u32) -> f64 { st.with { s => s.scale } }
+    fn dress(id: u32, win: u64, framed: bool, at: Option<platform.Point>) { note(st, "dress $id $win $framed ${at is .Some(_)}") }
+    fn mount(id: u32, win: u64) -> bool { note(st, "mount $id $win"); true }
+    fn background(id: u32, rgb: u32) { note(st, "background $id $rgb") }
+    fn resize(id: u32, w: f64, h: f64) { note(st, "resize $id $w $h") }
+    fn open_files(title: Option<str>, p: platform.OpenPanel) -> Vec<str> { note(st, "open ${title ?? "-"} ${p.folder} ${p.types.len()}"); [] }
+    fn save_file(_title: Option<str>, p: platform.SavePanel) -> Option<str> { note(st, "save ${p.folder} ${p.name}"); .Some("/x/${p.name}") }
+    fn message(a: ui_host.Alert) -> i64 { note(st, "message ${a.critical} ${a.message} ${a.buttons.len()}"); a.cancel }
+    fn popup(id: u32, x: f64, y: f64, items: Vec<ui_host.PopupItem>) -> Option<u64> { note(st, "popup $id $x $y ${items.len()}"); .Some(1) }
+    fn age_us() -> u64 { 0 }
+    fn trace_shown(_id: u32, _win: u64) {}
+    fn install(ctx: u64, js: u64) { note(st, "install $ctx ${js != 0}") }
+    fn uninstall(ctx: u64) { note(st, "uninstall $ctx") }
+}
+priv fn note(st: view std.sync.Mutex<Asked>, line: str) { st.with { mut s => s.lines.push(line.clone()) } }
+
+/// What every script starts with: `call` for commands, `later` for timers, and `on` for what the host sends.
+const RUNTIME: str = "
+var d = __dominion, waiting = new Map(), hear = [], last = 0, lines = []
+var send = m => d.send(JSON.stringify(m))
+var call = (m, a) => new Promise((ok, no) => { waiting.set(++last, [ok, no]); send({ k: 'call', id: last, m, a }) })
+var later = (f, ms) => { const id = ++last; waiting.set('t' + id, f); send({ k: 'timer', id, ms }); return id }
+var on = f => {
+  hear.push(f)
+  d.onmessage = j => {
+    const m = JSON.parse(j)
+    if (m.k === 'reply') { const [ok, no] = waiting.get(m.id); m.ok ? ok(m.v) : no(new Error(m.e.code)); return }
+    if (m.k === 'timer') { waiting.get('t' + m.id)(); return }
+    for (const h of hear) h(m)
+  }
+}
+var say = s => lines.push(s)
+var end = async (code = 0) => { await call('fs.writeText', { path: OUT, text: lines.join('\\n') }); await call('app.exit', { code }) }
+"
+
+/// Runs an app with these scripts until it exits or `turns` are over, and answers what main wrote to `out`.
+priv fn run_app(m: view platform_fake.Machine, asked: view std.sync.Mutex<Asked>, dir: str, script: str, page: str, events: [str], steps: str) -> (Option<u8>, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, ui_js.Js, objc.BlockSys, objc.BlockRuntime } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/dominion.json", "{\"name\":\"ui-host-test\",\"version\":\"1\",\"main\":\"main.js\",\"runtime\":\"runtime.js\",\"pages\":{\"index.html\":\"page.js\"}}")?
+    std.sys.write_text("$dir/runtime.js", RUNTIME)?
+    std.sys.write_text("$dir/main.js", "const OUT = ${std.json.encode("$dir/out")};\n$script")?
+    std.sys.write_text("$dir/page.js", page)?
+    std.sys.write_text("$dir/steps.json", steps)?
+    let code: Option<u8> = .None
+    // Nothing of the user's: localStorage goes into the test's directory too.
+    let vars = std.sys.EnvMap.from([("HOME", dir.clone()), ("DOMINION_AUTOMATION", "$dir/steps.json")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move vars), ui_view.Fake, FakeDesk(asked) } { provide {
+        platform_fake.Events(m.events), platform_fake.Windows(m.windows), platform_fake.SystemAppearance(m.desktop.appearance), platform_fake.Dock(m.dock)
+        platform_fake.Shell(m.desktop.shell), platform_fake.Notifications(m.desktop.notifications)
+    } {
+        if ui_host.start(ui_host.Options { dir: dir.clone(), exe: "/bin/test", first: 100 }) is .Some(host) {
+            let given: u64 = 0
+            for _ in 0..500 {
+                while platform.Events.next() is .Some(e) { let _ = host.event(e) }
+                let next = host.turn()
+                code = host.exit_code()
+                if code is .Some(_) { break }
+                if next is .Some(t) {
+                    let now = std.sys.Clock.now()
+                    if t > now { std.sys.Clock.sleep(std.time.nanos(t - now)) }
+                } else if given < events.len() { platform.Events.push(events[given]); given += 1 } else { break }
+            }
+            host.stop()
+        }
+    } }
+    (code, std.sys.Fs.read_text("$dir/out") ?? "")
+}
+
+/// The test's own part, so that the directory goes away however it ends.
+priv fn with_app(script: str, page: str, events: [str], steps: str, check: (Option<u8>, str, Vec<str>, view platform_fake.Machine) -> ()) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.Unsafe, ui_js.Js, objc.BlockSys, objc.BlockRuntime } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("dm-host")?
+    let m = platform_fake.Machine.new()
+    let asked = std.sync.Mutex.new(Asked {})
+    let went = try run_app(m, asked, dir.path(), script, page, events, steps)
+    let lines = asked.with({ s => s.lines.clone() })
+    if went is .Ok(r) { check(r.0, r.1, lines, m) }
+    let _ = asked.into_inner()
+    m.drop()
+    dir.close()?
+    let _ = went?
+}
+
+priv fn life(l: ui_host.Life) -> str { match l { .Asked => "asked", .Paged(d) => "paged $d", .Bare => "bare", .Apart(d) => "apart $d", .Mounted => "mounted", .Drawn => "drawn", .Presented => "presented" } }
+/// Where each state goes: asked, paged without and with a drawing, bare, apart without and with one, mounted, drawn, presented.
+priv fn lives(e: ui_host.Lived) -> str {
+    let out = ""
+    for l in [ui_host.Life.Asked, ui_host.Life.Paged(false), ui_host.Life.Paged(true), ui_host.Life.Bare, ui_host.Life.Apart(false), ui_host.Life.Apart(true), ui_host.Life.Mounted, ui_host.Life.Drawn, ui_host.Life.Presented] { out = "$out${life(l.after(e))}, " }
+    out
+}
+
+test "a window goes from one named state to the next, and nowhere else" {
+    assert lives(.Load) == "paged false, paged false, paged true, apart false, apart false, apart true, mounted, drawn, presented, "
+    assert lives(.Open) == "bare, apart false, apart true, bare, apart false, apart true, mounted, drawn, presented, "
+    // Only a page that has its window is put in, only a page draws, and the first frame is news once.
+    assert lives(.Mount) == "asked, paged false, paged true, bare, mounted, drawn, mounted, drawn, presented, "
+    assert lives(.Draw) == "asked, paged true, paged true, bare, apart true, apart true, drawn, drawn, presented, "
+    assert lives(.Present) == "asked, paged false, paged true, bare, apart false, apart true, mounted, presented, presented, "
+    assert !ui_host.Life.Asked.opened() && !ui_host.Life.Paged(true).opened() && ui_host.Life.Bare.opened() && ui_host.Life.Presented.opened()
+    assert !ui_host.Life.Asked.loaded() && !ui_host.Life.Bare.loaded() && ui_host.Life.Paged(false).loaded() && ui_host.Life.Apart(false).loaded() && ui_host.Life.Mounted.loaded()
+}
+
+test "a window opens with its page, and its events reach the app" {
+    let script = "
+        on(m => { if (m.k === 'ev') say(m.n + ' ' + m.w + ' ' + JSON.stringify(m.d)); if (m.n === 'window:closed') end(3) })
+        call('window.create', { id: 1, title: 'One', width: 300, height: 200, x: 10, y: 20, backgroundColor: '#102030', alwaysOnTop: true })
+          .then(() => call('window.load', { id: 1, page: 'index.html' }))
+          .then(() => call('window.setTitle', { id: 1, title: 'Two' }))"
+    let page = "send({ k: 'ops', o: [['c', 1, 'view', {}], ['r', 1]] })"
+    let events: Vec<str> = [
+        "{\"type\":\"windowResize\",\"id\":101,\"x\":0,\"y\":0,\"width\":320,\"height\":240}", "{\"type\":\"windowMove\",\"id\":101,\"x\":5,\"y\":6}"
+        "{\"type\":\"windowBlur\",\"id\":101}", "{\"type\":\"windowBlur\",\"id\":7}", "{\"type\":\"activate\"}", "{\"type\":\"windowShouldClose\",\"id\":101}"
+    ]
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } { with_app(script, page, events.view_of(), "[]") { code, out, asked, m =>
+        assert code == .Some(3)
+        assert m.windows.with({ s => s.list.is_empty() })
+        assert out == "app:ready 0 {}
+window:created 1 {}
+window:first-frame 1 {}
+window:focus 1 {}
+window:resize 1 {\"width\":320,\"height\":240,\"scale\":2}
+window:move 1 {\"x\":5,\"y\":6}
+window:blur 1 {}
+app:activate 0 {\"hasVisibleWindows\":true}
+window:closed 1 {}"
+        assert asked == ["install 0 true", "install 1 true", "dress 101 1 true true", "background 101 1056816", "mount 101 1", "uninstall 1", "uninstall 0"]
+    }? } } }
+}
+
+/// Runs a script whose windows are 1 (shown) and 2 (not), and answers what it said.
+test "what a page may call, and what main can" {
+    let script = "
+        on(m => { if (m.k === 'post') say(m.from + ' ' + m.d) })
+        const t = (m, a) => call(m, a).then(v => say(m + ' ' + JSON.stringify(v)), e => say(m + ' ' + e.message))
+        ;(async () => {
+          await t('window.create', { id: 1, minWidth: 100, frame: false }); await t('window.create', { id: 1 }); await t('window.create', { id: 2, show: false })
+          await t('window.load', { id: 1, page: 'none.html' }); await t('window.load', { id: 9, page: 'index.html' }); await t('window.load', { id: 1, page: 'index.html' })
+          await new Promise(ok => on(m => m.k === 'post' && m.d === 'end' && ok()))
+          await t('window.setZoom', { id: 1, factor: 2 }); await t('menu.popup', { id: 1, x: 3, y: 4, items: [{ label: 'a' }, { separator: true }] })
+          await t('window.setSize', { id: 1, width: 500, height: 400 }); await t('window.fullscreen', { id: 1 }); await t('window.show', { id: 2, inactive: true })
+          await t('dialog.save', { title: 't', defaultPath: '/none/a.txt', extensions: ['txt'] }); await t('dialog.open', { multiple: true })
+          await t('dialog.message', { type: 'error', message: 'm', cancelId: 2, buttons: ['a', 'b', 'c'] })
+          await t('shell.openExternal', { url: 'https://example.com' }); await t('shell.openExternal', { url: 'no url' }); await t('app.setBadge', { text: '3' })
+          await t('notification.show', { title: 'n' }); await t('example.add', { x: 2, y: 3 }); await t('example.add', { x: 2 }); await t('none', {}); await t('fs.readText', { path: '/none' })
+          await end()
+        })()"
+    let page = "
+        on(m => {})
+        const t = (m, a) => call(m, a).then(v => 'ok', e => e.message).then(v => send({ k: 'post', to: 0, d: m + ' ' + v }))
+        ;(async () => {
+          await t('fs.readText', { path: '/etc/hosts' }); await t('window.close', { id: 2 }); await t('window.setTitle', { id: 1, title: 'x' }); await t('clipboard.writeText', { text: 'x' })
+          await t('example.add', { x: 1, y: 1 }); await t('window.create', { id: 3 }); await t('storage.save', { data: { a: 'b' } }); await t('storage.save', { data: { a: 1 } })
+          send({ k: 'post', to: 0, d: 'end' })
+        })()"
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } { with_app(script, page, [], "[]") { code, out, asked, m =>
+        assert out == "window.create null
+window.create ERR_INVALID_ARG_VALUE
+window.create null
+window.load ERR_FILE_NOT_FOUND
+window.load ERR_WINDOW_DESTROYED
+window.load null
+1 fs.readText ERR_ACCESS_DENIED
+1 window.close ERR_ACCESS_DENIED
+1 window.setTitle ok
+1 clipboard.writeText ERR_ACCESS_DENIED
+1 example.add ERR_ACCESS_DENIED
+1 window.create ERR_ACCESS_DENIED
+1 storage.save ok
+1 storage.save ERR_INVALID_ARG_VALUE
+1 end
+window.setZoom null
+menu.popup 1
+window.setSize null
+window.fullscreen null
+window.show null
+dialog.save \"/x/a.txt\"
+dialog.open null
+dialog.message 2
+shell.openExternal null
+shell.openExternal ERR_INVALID_URL
+app.setBadge null
+notification.show null
+example.add 5
+example.add ERR_INVALID_ARG_VALUE
+none ERR_DOMINION_NOT_IMPLEMENTED
+fs.readText ENOENT"
+        // The windows would open at the end of the turn, which the app didn't wait for.
+        assert asked == ["install 0 true", "install 1 true", "popup 101 6.0 8.0 2", "save /none a.txt", "open -  0", "message true m 3", "uninstall 1", "uninstall 2", "uninstall 0"]
+        assert code == .Some(0)
+        assert m.desktop.shell.with({ s => s.done.clone() }) == ["url https://example.com"]
+    }? } } }
+}
+
+test "main gets the environment, and pages, preload scripts and their workers get none" {
+    let script = "
+        say('main ' + JSON.stringify(Object.keys(d.info.env).sort()) + ' ' + (d.info.env.HOME === d.info.home))
+        on(m => { if (m.k !== 'post') return; say(m.d); if (m.d.startsWith('worker')) end() })
+        const wait = () => later(wait, 10)
+        wait()
+        call('window.create', { id: 1 }).then(() => call('window.load', { id: 1, page: 'index.html', preload: 'page.js', isolate: true }))"
+    // The same file for all three: a preload script has a world, and a worker has no ctx.
+    let page = "
+        const seen = JSON.stringify(Object.keys(d.info.env ?? {}))
+        const tell = s => send({ k: 'post', to: 0, d: s })
+        if (d.ctx === undefined) d.send(seen)
+        else {
+          tell((d.world ?? 'page') + ' ' + seen)
+          if (d.worker) globalThis.worker = d.worker('page.js', t => tell('worker ' + t), e => tell('worker failed ' + e))
+        }"
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } { with_app(script, page, [], "[]") { code, out, _asked, _m =>
+        assert out == "main [\"DOMINION_AUTOMATION\",\"HOME\"] true\npreload []\npage []\nworker []"
+        assert code == .Some(0)
+    }? } } }
+}
+
+test "a window can keep itself open, and a theme that stays the same is no news" {
+    let script = "
+        call('window.create', { id: 1 }); call('window.preventClose', { id: 1, on: true })
+        on(m => { if (m.k !== 'ev') return; say(m.n); if (m.n === 'window:close') call('window.destroy', { id: 1 }); if (m.n === 'app:window-all-closed') end() })"
+    let events: Vec<str> = ["not json", "{\"type\":\"appearance\"}", "{\"type\":\"windowShouldClose\",\"id\":101}"]
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } { with_app(script, "", events.view_of(), "[]") { code, out, _asked, _m =>
+        assert code == .Some(0)
+        assert out == "app:ready\nwindow:created\nwindow:focus\nwindow:close\nwindow:closed\napp:window-all-closed"
+    }? } } }
+}
+
+test "a page's timers end with it: the next page of the window never hears them, and they keep no app running" {
+    // The first page sets a timer and is replaced before it is due. The second one sets none, and tells main of any it hears.
+    let script = "
+        on(m => { if (m.k === 'post') say('heard ' + m.d) })
+        call('window.create', { id: 1 }).then(() => call('window.load', { id: 1, page: 'index.html', query: 'first' })).then(() => call('window.load', { id: 1, page: 'index.html' }))
+        later(() => end(4), 150)"
+    let page = "if (d.info.query === 'first') later(() => {}, 40); else d.onmessage = j => { if (JSON.parse(j).k === 'timer') send({ k: 'post', to: 0, d: 'a timer of the page before' }) }"
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        with_app(script, page, [], "[]") { code, out, _asked, _m =>
+            assert code == .Some(4)
+            assert out == ""
+        }?
+        // Main closes its only window while the page waits for a timer far off, and listens no more.
+        let page = "later(() => {}, 3000)"
+        let began = std.sys.Clock.now()
+        with_app("on(() => {}); call('window.create', { id: 1 }).then(() => call('window.load', { id: 1, page: 'index.html' })).then(() => { d.onmessage = null; call('window.destroy', { id: 1 }) })", page, [], "[]") { code, _out, _asked, _m =>
+            assert code == .Some(0)
+        }?
+        assert std.sys.Clock.now() - began < 2000000000
+    } } }
+}
+
+test "command-Q ends an app that doesn't listen, and steps end one that does" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        with_app("call('window.create', { id: 1 })", "", ["{\"type\":\"quitRequested\"}"], "[]") { code, _out, _asked, m =>
+            assert code == .Some(0)
+            assert m.windows.with({ s => s.list.is_empty() })
+        }?
+        with_app("on(() => {}); call('window.create', { id: 1 })", "", [], "[{\"wait\":5},{\"key\":\"a\"},{\"quit\":true}]") { code, _out, _asked, _m => assert code == .Some(0) }?
+    } } }
+}

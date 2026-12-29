@@ -1,0 +1,351 @@
+/// What the canvases use of the system, apart from the GPU: see gl.blood and metal.blood for that.
+namespace ui_gfx
+
+@derive(Copy) @repr(transparent) pub struct Js { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Val { priv raw: u64 }
+
+@derive(Copy) @repr(C) pub struct Point { x: f64, y: f64 }
+@derive(Copy) @repr(C) pub struct Size { w: f64, h: f64 }
+@derive(Copy) @repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@derive(Copy) @repr(C) pub struct Affine { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
+@derive(Copy) @repr(C) pub struct Range { at: i64, count: i64 }
+
+
+/// JavaScriptCore
+pub extern service Jsc {
+    fn context_new(global_class: u64) -> Js = "JSGlobalContextCreate"
+    fn global(c: Js) -> Js = "JSContextGetGlobalContext"
+    fn context_retain(c: Js) -> Js = "JSGlobalContextRetain"
+    fn context_release(c: Js) = "JSGlobalContextRelease"
+    fn global_object(c: Js) -> Val = "JSContextGetGlobalObject"
+    fn undefined(c: Js) -> Val = "JSValueMakeUndefined"
+    fn null(c: Js) -> Val = "JSValueMakeNull"
+    fn boolean(c: Js, v: bool) -> Val = "JSValueMakeBoolean"
+    fn number(c: Js, v: f64) -> Val = "JSValueMakeNumber"
+    fn is_object(c: Js, v: Val) -> bool = "JSValueIsObject"
+    fn is_number(c: Js, v: Val) -> bool = "JSValueIsNumber"
+    fn is_function(c: Js, v: Val) -> bool = "JSObjectIsFunction"
+    fn to_number(c: Js, v: Val, exc: u64) -> f64 = "JSValueToNumber"
+    fn to_boolean(c: Js, v: Val) -> bool = "JSValueToBoolean"
+    fn to_string(c: Js, v: Val, exc: u64) -> Option<Obj> = "JSValueToStringCopy"
+    fn string(c: Js, s: Obj) -> Val = "JSValueMakeString"
+    fn string_utf8(s: std.ffi.CStr) -> Obj = "JSStringCreateWithUTF8CString"
+    fn string_cf(s: Obj) -> Obj = "JSStringCreateWithCFString"
+    fn string_to_cf(allocator: u64, s: Obj) -> Obj = "JSStringCopyCFString"
+    fn string_release(s: Obj) = "JSStringRelease"
+    fn get(c: Js, o: Val, name: Obj, exc: u64) -> Option<Val> = "JSObjectGetProperty"
+    fn set(c: Js, o: Val, name: Obj, v: Val, flags: u32, exc: u64) = "JSObjectSetProperty"
+    fn at(c: Js, o: Val, i: u32, exc: u64) -> Option<Val> = "JSObjectGetPropertyAtIndex"
+    fn set_at(c: Js, o: Val, i: u32, v: Val, exc: u64) = "JSObjectSetPropertyAtIndex"
+    fn array(c: Js, n: u64, items: u64, exc: u64) -> Val = "JSObjectMakeArray"
+    fn object(c: Js, class: u64, private: u64) -> Val = "JSObjectMake"
+    fn private(o: Val) -> u64 = "JSObjectGetPrivate"
+    fn class(definition: u64) -> u64 = "JSClassCreate"
+    fn class_release(class: u64) = "JSClassRelease"
+    fn call(c: Js, f: Val, this: u64, n: u64, @ptr args: [Val], exc: u64) -> Option<Val> = "JSObjectCallAsFunction"
+    fn protect(c: Js, v: Val) = "JSValueProtect"
+    fn unprotect(c: Js, v: Val) = "JSValueUnprotect"
+    fn array_type(c: Js, v: Val, exc: u64) -> i32 = "JSValueGetTypedArrayType"
+    fn buffer_bytes(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetArrayBufferBytesPtr"
+    fn buffer_size(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetArrayBufferByteLength"
+    fn view_bytes(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayBytesPtr"
+    fn view_size(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayByteLength"
+    fn view_offset(c: Js, v: Val, exc: u64) -> u64 = "JSObjectGetTypedArrayByteOffset"
+    fn buffer_over(c: Js, p: u64, n: u64, free: std.ffi.CFn<fn(u64, u64) -> ()>, info: u64, exc: u64) -> Option<Val> = "JSObjectMakeArrayBufferWithBytesNoCopy"
+    fn evaluate(c: Js, script: Obj, this: u64, url: u64, line: i32, exc: u64) -> Option<Val> = "JSEvaluateScript"
+    @c_symbol("dm_gfx_cb_call") fn cb_call() -> std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_gfx_cb_free") fn cb_free() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// Core Foundation, Foundation, IOSurface and QuartzCore
+pub extern service Cf {
+    fn retain(o: Obj) -> Obj = "CFRetain"
+    fn release(o: Obj) = "CFRelease"
+    fn retains(o: Obj) -> i64 = "CFGetRetainCount"
+    fn string(allocator: u64, bytes: [u8], encoding: u32, bom: bool) -> Option<Obj> = "CFStringCreateWithBytes"
+    fn string_length(s: Obj) -> i64 = "CFStringGetLength"
+    fn string_at(s: Obj, i: i64) -> u16 = "CFStringGetCharacterAtIndex"
+    fn string_bytes(s: Obj, move r: Range, encoding: u32, loss: u8, external: bool, to: u64, max: i64, used: u64) -> i64 = "CFStringGetBytes"
+    fn number(allocator: u64, kind: i64, value: std.ffi.Ptr<f64>) -> Obj = "CFNumberCreate"
+    fn dictionary(allocator: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, key_calls: u64, value_calls: u64) -> Obj = "CFDictionaryCreate"
+    fn dictionary_get(d: Obj, key: u64) -> Option<Obj> = "CFDictionaryGetValue"
+    fn map(allocator: u64, max: i64, key_calls: u64, value_calls: u64) -> Obj = "CFDictionaryCreateMutable"
+    fn map_set(d: Obj, key: Obj, value: Obj) = "CFDictionarySetValue"
+    fn map_count(d: Obj) -> i64 = "CFDictionaryGetCount"
+    fn map_clear(d: Obj) = "CFDictionaryRemoveAllValues"
+    fn array(allocator: u64, @ptr values: [u64], n: i64, calls: u64) -> Obj = "CFArrayCreate"
+    fn array_count(a: Obj) -> i64 = "CFArrayGetCount"
+    fn array_at(a: Obj, i: i64) -> Obj = "CFArrayGetValueAtIndex"
+    fn set(allocator: u64, @ptr values: [u64], n: i64, calls: u64) -> Obj = "CFSetCreate"
+    fn data(allocator: u64, bytes: u64, n: i64) -> Option<Obj> = "CFDataCreate"
+    fn data_new(allocator: u64, max: i64) -> Obj = "CFDataCreateMutable"
+    fn data_bytes(d: Obj) -> u64 = "CFDataGetBytePtr"
+    fn data_mutable(d: Obj) -> u64 = "CFDataGetMutableBytePtr"
+    fn data_length(d: Obj) -> i64 = "CFDataGetLength"
+    fn styled(allocator: u64, max: i64) -> Obj = "CFAttributedStringCreateMutable"
+    fn styled_text(s: Obj, move r: Range, text: Obj) = "CFAttributedStringReplaceString"
+    fn styled_set(s: Obj, move r: Range, key: u64, value: Obj) = "CFAttributedStringSetAttribute"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn weak_store(at: u64, o: Option<Obj>) -> u64 = "objc_storeWeak"
+    fn weak_load(at: u64) -> Option<Obj> = "objc_loadWeakRetained"
+    fn weak_end(at: u64) = "objc_destroyWeak"
+    fn symbol(from: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+
+    fn surface(properties: Obj) -> Option<Obj> = "IOSurfaceCreate"
+    fn surface_align(name: Obj, n: u64) -> u64 = "IOSurfaceAlignProperty"
+    fn surface_lock(s: Obj, options: u32, seed: u64) -> i32 = "IOSurfaceLock"
+    fn surface_unlock(s: Obj, options: u32, seed: u64) -> i32 = "IOSurfaceUnlock"
+    fn surface_bytes(s: Obj) -> u64 = "IOSurfaceGetBaseAddress"
+    fn surface_row(s: Obj) -> u64 = "IOSurfaceGetBytesPerRow"
+    fn surface_width(s: Obj) -> u64 = "IOSurfaceGetWidth"
+    fn surface_height(s: Obj) -> u64 = "IOSurfaceGetHeight"
+    fn surface_used(s: Obj) -> bool = "IOSurfaceIsInUse"
+    fn surface_set(s: Obj, key: Obj, value: Obj) = "IOSurfaceSetValue"
+
+    @objc_class("CATransaction") fn transaction() -> Obj
+    @objc("begin") fn begin(c: Obj)
+    @objc("setDisableActions:") fn no_actions(c: Obj, on: bool)
+    @objc("commit") fn commit(c: Obj)
+    @objc("setOpaque:") fn set_opaque(layer: Obj, on: bool)
+    @objc("setContents:") fn set_contents(layer: Obj, o: Obj)
+
+    fn main_loop() -> Obj = "CFRunLoopGetMain"
+    fn observer(allocator: u64, when: u64, again: bool, order: i64, f: std.ffi.CFn<fn(Obj, u64, u64) -> ()>, @ptr context: [u64]) -> Obj = "CFRunLoopObserverCreate"
+    fn observe(loop_: Obj, o: Obj, mode: u64) = "CFRunLoopAddObserver"
+    fn queue(kind: i64, flags: u64) -> Obj = "dispatch_get_global_queue"
+    fn later(queue: Obj, info: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    @c_symbol("dm_gfx_cb_sleep") fn cb_sleep() -> std.ffi.CFn<fn(Obj, u64, u64) -> ()>
+    @c_symbol("dm_gfx_cb_decode") fn cb_decode() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("dm_gfx_cb_decoded") fn cb_decoded() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// CoreGraphics, CoreText and ImageIO
+pub extern service Cg {
+    fn space(name: Obj) -> Obj = "CGColorSpaceCreateWithName"
+    fn bitmap(data: u64, w: u64, h: u64, depth: u64, row: u64, space: Obj, info: u32) -> Option<Obj> = "CGBitmapContextCreate"
+    fn bitmap_image(g: Obj) -> Option<Obj> = "CGBitmapContextCreateImage"
+    fn bitmap_bytes(g: Obj) -> u64 = "CGBitmapContextGetData"
+    fn save(g: Obj) = "CGContextSaveGState"
+    fn restore(g: Obj) = "CGContextRestoreGState"
+    fn smooth_fonts(g: Obj, on: bool) = "CGContextSetShouldSmoothFonts"
+    fn antialias(g: Obj, on: bool) = "CGContextSetShouldAntialias"
+    fn translate(g: Obj, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(g: Obj, x: f64, y: f64) = "CGContextScaleCTM"
+    fn concat(g: Obj, move m: Affine) = "CGContextConcatCTM"
+    fn blend(g: Obj, mode: i32) = "CGContextSetBlendMode"
+    fn alpha(g: Obj, a: f64) = "CGContextSetAlpha"
+    fn color(space: Obj, @ptr v: [f64]) -> Option<Obj> = "CGColorCreate"
+    fn shadow(g: Obj, move by: Size, blur: f64, color: Obj) = "CGContextSetShadowWithColor"
+    fn layer_begin(g: Obj, options: u64) = "CGContextBeginTransparencyLayer"
+    fn layer_end(g: Obj) = "CGContextEndTransparencyLayer"
+    fn fill_space(g: Obj, s: Obj) = "CGContextSetFillColorSpace"
+    fn fill_color(g: Obj, @ptr v: [f64]) = "CGContextSetFillColor"
+    fn stroke_space(g: Obj, s: Obj) = "CGContextSetStrokeColorSpace"
+    fn stroke_color(g: Obj, @ptr v: [f64]) = "CGContextSetStrokeColor"
+    fn line_width(g: Obj, w: f64) = "CGContextSetLineWidth"
+    fn line_cap(g: Obj, k: i32) = "CGContextSetLineCap"
+    fn line_join(g: Obj, k: i32) = "CGContextSetLineJoin"
+    fn miter(g: Obj, v: f64) = "CGContextSetMiterLimit"
+    fn dash(g: Obj, phase: f64, @ptr v: [f64], n: u64) = "CGContextSetLineDash"
+    fn interpolation(g: Obj, q: i32) = "CGContextSetInterpolationQuality"
+    fn add_path(g: Obj, p: Obj) = "CGContextAddPath"
+    fn begin_path(g: Obj) = "CGContextBeginPath"
+    fn draw_path(g: Obj, mode: i32) = "CGContextDrawPath"
+    fn stroke_path(g: Obj) = "CGContextStrokePath"
+    fn outline(g: Obj) = "CGContextReplacePathWithStrokedPath"
+    fn no_path(g: Obj) -> bool = "CGContextIsPathEmpty"
+    fn copy_path(g: Obj) -> Option<Obj> = "CGContextCopyPath"
+    fn clip(g: Obj) = "CGContextClip"
+    fn clip_even(g: Obj) = "CGContextEOClip"
+    fn clip_rect(g: Obj, move r: Rect) = "CGContextClipToRect"
+    fn clip_box(g: Obj) -> Rect = "CGContextGetClipBoundingBox"
+    fn fill_rect(g: Obj, move r: Rect) = "CGContextFillRect"
+    fn clear_rect(g: Obj, move r: Rect) = "CGContextClearRect"
+    fn draw_image(g: Obj, move r: Rect, i: Obj) = "CGContextDrawImage"
+    fn linear(g: Obj, gradient: Obj, move a: Point, move b: Point, options: u32) = "CGContextDrawLinearGradient"
+    fn radial(g: Obj, gradient: Obj, move a: Point, ra: f64, move b: Point, rb: f64, options: u32) = "CGContextDrawRadialGradient"
+    fn conic(g: Obj, gradient: Obj, move at: Point, angle: f64) = "CGContextDrawConicGradient"
+    fn gradient(space: Obj, colors: u64, stops: u64, n: u64) -> Option<Obj> = "CGGradientCreateWithColorComponents"
+    fn image_width(i: Obj) -> u64 = "CGImageGetWidth"
+    fn image_height(i: Obj) -> u64 = "CGImageGetHeight"
+    fn image_part(i: Obj, move r: Rect) -> Option<Obj> = "CGImageCreateWithImageInRect"
+
+    fn path() -> Obj = "CGPathCreateMutable"
+    fn path_empty(p: Obj) -> bool = "CGPathIsEmpty"
+    fn path_move(p: Obj, m: Affine, x: f64, y: f64) = "CGPathMoveToPoint"
+    fn path_line(p: Obj, m: Affine, x: f64, y: f64) = "CGPathAddLineToPoint"
+    fn path_quad(p: Obj, m: Affine, cx: f64, cy: f64, x: f64, y: f64) = "CGPathAddQuadCurveToPoint"
+    fn path_cubic(p: Obj, m: Affine, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) = "CGPathAddCurveToPoint"
+    fn path_arc(p: Obj, m: Affine, x: f64, y: f64, r: f64, from: f64, by: f64) = "CGPathAddRelativeArc"
+    fn path_arc_to(p: Obj, m: Affine, ax: f64, ay: f64, bx: f64, by: f64, r: f64) = "CGPathAddArcToPoint"
+    fn path_close(p: Obj) = "CGPathCloseSubpath"
+    fn path_rect(p: Obj, m: Affine, move r: Rect) = "CGPathAddRect"
+    fn path_add(p: Obj, m: u64, other: Obj) = "CGPathAddPath"
+    fn path_box(p: Obj) -> Rect = "CGPathGetBoundingBox"
+    fn path_mapped(p: Obj, m: Affine) -> Option<Obj> = "CGPathCreateCopyByTransformingPath"
+    fn path_holds(p: Obj, m: u64, move at: Point, even: bool) -> bool = "CGPathContainsPoint"
+
+    fn ui_font(kind: u32, size: f64, language: u64) -> Option<Obj> = "CTFontCreateUIFontForLanguage"
+    fn descriptor(attributes: Obj) -> Obj = "CTFontDescriptorCreateWithAttributes"
+    fn descriptor_match(d: Obj, needed: Obj) -> Option<Obj> = "CTFontDescriptorCreateMatchingFontDescriptor"
+    fn font_copy(f: Obj, size: f64, m: u64, d: Obj) -> Option<Obj> = "CTFontCreateCopyWithAttributes"
+    fn font_of(d: Obj, size: f64, m: u64) -> Option<Obj> = "CTFontCreateWithFontDescriptor"
+    fn font_named(name: Obj, size: f64, m: u64) -> Obj = "CTFontCreateWithName"
+    fn font_family(f: Obj) -> Obj = "CTFontCopyFamilyName"
+    fn ascent(f: Obj) -> f64 = "CTFontGetAscent"
+    fn descent(f: Obj) -> f64 = "CTFontGetDescent"
+    fn font_size(f: Obj) -> f64 = "CTFontGetSize"
+    fn glyph_path(f: Obj, glyph: u16, m: Affine) -> Option<Obj> = "CTFontCreatePathForGlyph"
+    fn line(s: Obj) -> Option<Obj> = "CTLineCreateWithAttributedString"
+    fn line_width_of(l: Obj, up: u64, down: u64, lead: u64) -> f64 = "CTLineGetTypographicBounds"
+    fn line_box(l: Obj, options: u64) -> Rect = "CTLineGetBoundsWithOptions"
+    fn line_draw(l: Obj, g: Obj) = "CTLineDraw"
+    fn line_runs(l: Obj) -> Obj = "CTLineGetGlyphRuns"
+    fn run_count(r: Obj) -> i64 = "CTRunGetGlyphCount"
+    fn run_glyphs(r: Obj, move which: Range, to: u64) = "CTRunGetGlyphs"
+    fn run_positions(r: Obj, move which: Range, to: u64) = "CTRunGetPositions"
+    fn run_attributes(r: Obj) -> Obj = "CTRunGetAttributes"
+    fn text_matrix(g: Obj, move m: Affine) = "CGContextSetTextMatrix"
+    fn text_position(g: Obj, x: f64, y: f64) = "CGContextSetTextPosition"
+
+    fn to_data(data: Obj, kind: Obj, n: u64, options: u64) -> Option<Obj> = "CGImageDestinationCreateWithData"
+    fn to_add(d: Obj, image: Obj, options: Obj) = "CGImageDestinationAddImage"
+    fn to_done(d: Obj) -> bool = "CGImageDestinationFinalize"
+    fn from_data(data: Obj, options: u64) -> Option<Obj> = "CGImageSourceCreateWithData"
+    fn from_first(s: Obj, i: u64, options: Obj) -> Option<Obj> = "CGImageSourceCreateThumbnailAtIndex"
+
+    fn rect_whole(move r: Rect) -> Rect = "CGRectIntegral"
+    fn rect_cross(move a: Rect, move b: Rect) -> Rect = "CGRectIntersection"
+    fn rect_empty(move r: Rect) -> bool = "CGRectIsEmpty"
+    fn rect_same(move a: Rect, move b: Rect) -> bool = "CGRectEqualToRect"
+
+    fn sin(v: f64) -> f64 = "sin"
+    fn cos(v: f64) -> f64 = "cos"
+    fn exp(v: f64) -> f64 = "exp"
+    fn fmod(a: f64, b: f64) -> f64 = "fmod"
+    fn floor(v: f64) -> f64 = "floor"
+    fn ceil(v: f64) -> f64 = "ceil"
+}
+
+priv const UTF8: u32 = 0x08000100
+
+/// The value of a constant that a framework exports, such as kCTFontAttributeName. 0 when there is none.
+pub fn constant(name: std.ffi.CStr) -> u64 needs { Cf, std.Unsafe } {
+    let at = Cf.symbol(18446744073709551614, name) // RTLD_DEFAULT
+    if at == 0 { 0 } else { get<u64>(at) }
+}
+pub fn known(name: std.ffi.CStr) -> Obj needs { Cf, std.Unsafe } { Obj { raw: constant(name) } }
+/// The address of something a framework exports, such as kCFTypeArrayCallBacks.
+pub fn exported(name: std.ffi.CStr) -> u64 needs { Cf } { Cf.symbol(18446744073709551614, name) }
+
+/// Owned by the caller.
+pub fn cf_text(s: str) -> Obj needs { Cf } {
+    let empty: str = ""
+    match Cf.string(0, s, UTF8, false) { .Some(o) => o, .None => Cf.string(0, empty, UTF8, false) ?? Obj { raw: 0 } }
+}
+pub fn cf_double(v: f64) -> Obj needs { Cf, std.Unsafe, Heap } {
+    let at = Heap.calloc(1, 8)
+    put(at, v)
+    let o = Cf.number(0, 13, std.ffi.Ptr.from_raw<f64>(at)) // kCFNumberDoubleType
+    Heap.free(at)
+    o
+}
+/// A dictionary that keeps its objects. It is the caller's.
+pub fn cf_pairs(keys: [u64], values: [u64]) -> Obj needs { Cf } {
+    Cf.dictionary(0, keys, values, keys.len().to_i64(), exported(c"kCFTypeDictionaryKeyCallBacks"), exported(c"kCFTypeDictionaryValueCallBacks"))
+}
+/// Half a surrogate pair becomes a question mark.
+pub fn text_of(s: Obj) -> str needs { Cf, Heap, std.Unsafe } {
+    let n = Cf.string_length(s)
+    if n <= 0 { return "" }
+    let at = Heap.calloc(n.to_u64() + 1, 3)
+    let used = Heap.calloc(1, 8)
+    let _ = Cf.string_bytes(s, Range { at: 0, count: n }, UTF8, 63u8, false, at, n * 3, used)
+    let out: Vec<u8> = Vec.with_capacity(get<u64>(used))
+    for i in 0..get<u64>(used) { out.push(get<u8>(at + i)) }
+    Heap.free(at)
+    Heap.free(used)
+    std.text.from_utf8_lossy(out)
+}
+/// One line on stderr.
+pub fn log(line: str) needs { Cf } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte(10)
+    let _ = Cf.write(2, out)
+}
+
+// A page can call these functions with anything. Objects are never converted, since that would run the page's code in the middle of a call.
+
+/// NaN for an object.
+pub fn num(js: Js, v: Val) -> f64 needs { Jsc } { if Jsc.is_object(js, v) { 0.0 / 0.0 } else { Jsc.to_number(js, v, 0) } }
+/// Owned by the caller. Empty for an object.
+pub fn text_in(js: Js, v: Val) -> Obj needs { Jsc, Cf } {
+    if Jsc.is_object(js, v) { return cf_text("") }
+    match Jsc.to_string(js, v, 0) {
+        .Some(s) => { let o = Jsc.string_to_cf(0, s); Jsc.string_release(s); o }
+        .None => cf_text("")
+    }
+}
+pub fn str_in(js: Js, v: Val) -> str needs { Jsc, Cf, Heap, std.Unsafe } {
+    let o = text_in(js, v)
+    let s = text_of(o)
+    Cf.release(o)
+    s
+}
+pub fn js_text(js: Js, s: str) -> Val needs { Jsc, Cf } {
+    let o = cf_text(s)
+    let j = Jsc.string_cf(o)
+    let v = Jsc.string(js, j)
+    Jsc.string_release(j)
+    Cf.release(o)
+    v
+}
+/// Values wait in the array, where the collector sees them. It wouldn't in a Vec.
+pub fn js_list(js: Js, v: [f64]) -> Val needs { Jsc } {
+    let a = Jsc.array(js, 0, 0, 0)
+    for i in 0..v.len() { Jsc.set_at(js, a, i.to_u32(), Jsc.number(js, v[i]), 0) }
+    a
+}
+pub fn js_get(js: Js, o: Val, name: std.ffi.CStr) -> Option<Val> needs { Jsc } {
+    let s = Jsc.string_utf8(name)
+    let v = Jsc.get(js, o, s, 0)
+    Jsc.string_release(s)
+    v
+}
+pub fn js_set(js: Js, o: Val, name: std.ffi.CStr, v: Val) needs { Jsc } {
+    let s = Jsc.string_utf8(name)
+    Jsc.set(js, o, s, v, 0, 0)
+    Jsc.string_release(s)
+}
+
+@derive(Copy) pub struct Memory { at: u64, size: u64 }
+/// The bytes of a typed array, DataView or ArrayBuffer, without a copy. Valid until the script runs again. `at` is 0 when it is none.
+pub fn memory_of(js: Js, v: Val) -> Memory needs { Jsc } {
+    let none = Memory { at: 0, size: 0 }
+    if !Jsc.is_object(js, v) { return none }
+    let kind = Jsc.array_type(js, v, 0)
+    if kind == 10 { return none } // kJSTypedArrayTypeNone
+    if kind == 9 { // kJSTypedArrayTypeArrayBuffer
+        let at = Jsc.buffer_bytes(js, v, 0)
+        return if at == 0 { none } else { Memory { at, size: Jsc.buffer_size(js, v, 0) } }
+    }
+    // The pointer is to the buffer's start, not the view's.
+    let at = Jsc.view_bytes(js, v, 0)
+    if at == 0 { return none }
+    Memory { at: at + Jsc.view_offset(js, v, 0), size: Jsc.view_size(js, v, 0) }
+}
+
+/// The arguments of a call. One that is missing is undefined.
+@derive(Copy) pub struct Args { js: Js, n: u64, at: u64 }
+pub fn Args.val(a: Args, i: u64) -> Val needs { Jsc, std.Unsafe } { if i < a.n { get<Val>(a.at + i * 8) } else { Jsc.undefined(a.js) } }
+pub fn Args.num(a: Args, i: u64) -> f64 needs { Jsc, std.Unsafe } { num(a.js, a.val(i)) }
+pub fn Args.int(a: Args, i: u64) -> i64 needs { Jsc, std.Unsafe } { whole(a.num(i)) }
+/// A negative number is a large one.
+pub fn Args.uint(a: Args, i: u64) -> u64 needs { Jsc, std.Unsafe } { a.int(i).to_u64() }
+pub fn Args.i32(a: Args, i: u64) -> i32 needs { Jsc, std.Unsafe } { a.int(i).to_i32() }
+pub fn Args.bool(a: Args, i: u64) -> bool needs { Jsc, std.Unsafe } { Jsc.to_boolean(a.js, a.val(i)) }
+pub fn Args.str(a: Args, i: u64) -> str needs { Jsc, Cf, Heap, std.Unsafe } { str_in(a.js, a.val(i)) }
+pub fn Args.memory(a: Args, i: u64) -> Memory needs { Jsc, std.Unsafe } { memory_of(a.js, a.val(i)) }

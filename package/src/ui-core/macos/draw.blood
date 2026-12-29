@@ -1,0 +1,418 @@
+/// Runs the drawing programs that paint.blood writes, for what a CALayer's own properties can't show.
+namespace ui_mac
+
+/// What drawing needs besides the program. Callbacks from the system read it from the layer's delegate.
+@derive(Copy) pub struct Pens { pub fonts: u64, pub pictures: u64 }
+
+pub extern service TextDraw {
+    @objc_class("NSColor") fn color_class() -> platform_mac.Class
+    @objc("colorWithCGColor:") fn color(c: platform_mac.Class, k: platform_mac.Id) -> platform_mac.Id
+    @objc_class("NSGraphicsContext") fn context_class() -> platform_mac.Class
+    @objc("currentContext") fn current(c: platform_mac.Class) -> Option<platform_mac.Id>
+    @objc("setCurrentContext:") fn set_current(c: platform_mac.Class, now: Option<platform_mac.Id>)
+    @objc("graphicsContextWithCGContext:flipped:") fn wrap(c: platform_mac.Class, g: platform_mac.Id, flipped: bool) -> platform_mac.Id
+    @objc("setAlignment:") fn align(p: platform_mac.Id, a: i64)
+    @objc("setLineBreakMode:") fn break_mode(p: platform_mac.Id, m: u64)
+    @objc("drawWithRect:options:attributes:context:") fn draw(s: platform_mac.Id, move r: objc.CgRect, options: u64, attributes: platform_mac.Id, context: Option<platform_mac.Id>)
+    @objc("ascender") fn ascender(f: platform_mac.Id) -> f64
+    @objc("descender") fn descender(f: platform_mac.Id) -> f64
+}
+
+/// Stops as position and color. CSS mixes premultiplied colors and CoreGraphics doesn't, so a stretch where alpha changes gets steps in between.
+priv fn cg_gradient(s: [f64], n: u64) -> platform_mac.Id needs { Ns, Ct, Cg, std.Unsafe } {
+    let c: Vec<f64> = []
+    let at: Vec<f64> = []
+    for i in 0..n {
+        let a = parts(s[2 * i + 1].to_u32())
+        let b = if i + 1 < n { parts(s[2 * i + 3].to_u32()) } else { a }
+        let mix = i + 1 < n && a[3] != b[3] && s[2 * i + 2] > s[2 * i]
+        for j in 0..(if mix { 16u64 } else { 1u64 }) {
+            let t = j.to_f64() / 16.0
+            let alpha = if mix { a[3] + (b[3] - a[3]) * t } else { a[3] }
+            for q in 0..3 { c.push(if !mix { a[q] } else if alpha > 0.0 { (a[q] * a[3] * (1.0 - t) + b[q] * b[3] * t) / alpha } else { b[q] }) }
+            c.push(alpha)
+            at.push(s[2 * i] + (if mix { (s[2 * i + 2] - s[2 * i]) * t } else { 0.0 }))
+        }
+    }
+    // An empty array has no address to give.
+    if n == 0 { c.push(0.0); at.push(0.0) }
+    let space = srgb()
+    let g = Cg.gradient(space, c.view_of(), at.view_of(), if n == 0 { 0 } else { at.len() })
+    Ct.release(space)
+    g
+}
+
+/// The shadow of a path, without the path. To blur it, the path is drawn beside a bitmap that its shadow falls into. In a layer's own
+/// context that doesn't work: CoreAnimation leaves out what is drawn beside the layer, and its shadow too.
+priv fn only_shadow(c: platform_mac.Id, path: platform_mac.Id, dx: f64, dy: f64, blur: f64, color: platform_mac.Id, scale: f64) needs { Ns, Ct, Cg, std.Unsafe } {
+    if blur <= 0.0 {
+        Cg.translate(c, dx, dy)
+        Cg.add_path(c, path)
+        Cg.fill_with(c, color)
+        Cg.eo_fill(c)
+        return
+    }
+    let box = Cg.clip_box(c)
+    let w = std.f64.ceil(box.size.width * scale).to_u64()
+    let h = std.f64.ceil(box.size.height * scale).to_u64()
+    let .Some(b) = cg_bitmap(w, h) else { return }
+    Cg.scale(b, scale, -scale)
+    Cg.translate(b, -box.origin.x - 10000.0, -box.origin.y)
+    Cg.shadow(b, objc.CgSize.new((dx + 10000.0) * scale, -dy * scale), blur * scale, color)
+    Cg.add_path(b, path)
+    Cg.eo_fill(b)
+    if Cg.image_of(b) is .Some(img) {
+        Cg.translate(c, box.origin.x, box.origin.y + h.to_f64() / scale)
+        Cg.scale(c, 1.0, -1.0)
+        Cg.draw_image(c, objc.CgRect.new(0.0, 0.0, w.to_f64() / scale, h.to_f64() / scale), img)
+        Ct.release(img)
+    }
+    Ct.release(b)
+}
+
+priv fn fill_color(c: platform_mac.Id, rgba: f64) needs { Ns, Ct, Cg, std.Unsafe } {
+    let k = cg_color(rgba.to_u32())
+    Cg.fill_with(c, k)
+    Cg.stroke_with(c, k)
+    Ct.release(k)
+}
+/// A span of the program's bytes. None when it ends outside of them.
+fn span_of(text: [u8], from: f64, count: f64) -> Option<(u64, u64)> {
+    let a = from.to_u64()
+    let b = a + count.to_u64()
+    if b <= text.len() { .Some((a, b)) } else { .None }
+}
+priv fn outset(r: objc.CgRect, x: f64, y: f64) -> objc.CgRect {
+    objc.CgRect.new(r.origin.x - x, r.origin.y - y, r.size.width + 2.0 * x, r.size.height + 2.0 * y)
+}
+/// The attributes of a field's text, the same for the text view and for a field that is only drawn, so that nothing moves with the focus.
+fn field_text(font: platform_mac.Id, color: platform_mac.Id, lh: f64, ls: f64, align: f64, clip: bool) -> (platform_mac.Id, platform_mac.Id) needs { Ns, TextView, TextDraw, std.Unsafe } {
+    let p = Ns.autorelease(TextView.init(Ns.alloc(TextView.style_class())))
+    TextView.min_line(p, lh)
+    TextView.max_line(p, lh)
+    TextDraw.align(p, if align == 1.0 { 1 } else if align == 2.0 { 2 } else { 0 })
+    if clip { TextDraw.break_mode(p, 2) }
+    let a = ns_dict()
+    Ns.put(a, font, constant(c"NSFontAttributeName"))
+    Ns.put(a, TextDraw.color(TextDraw.color_class(), color), constant(c"NSForegroundColorAttributeName"))
+    Ns.put(a, p, constant(c"NSParagraphStyleAttributeName"))
+    Ns.put(a, ns_num(ls), constant(c"NSKernAttributeName"))
+    // AppKit puts extra line height above the text, CSS half of it on each side.
+    Ns.put(a, ns_num(std.f64.max(lh - std.f64.ceil(TextDraw.ascender(font) - TextDraw.descender(font)), 0.0) / 2.0), constant(c"NSBaselineOffsetAttributeName"))
+    (a, p)
+}
+
+/// Runs a program. The y axis points down. Operations, each a number followed by its arguments:
+///  1 rect[12]                      sets the shape
+///  2 rgba                          fills the shape
+///  3                               clips to the shape
+///  4, 5                            save, restore
+///  6 x0 y0 x1 y1 n (at rgba)*n     linear gradient
+///  7 cx cy rx ry n (at rgba)*n     radial gradient
+///  8 cx cy deg n (at rgba)*n       conic gradient, positions 0 to 1
+///  9 font rgba x base ls from len  text, a span of the program's bytes
+/// 10 rect[12] rgba                 fills between the shape and this one: a border of one color
+/// 11 dx dy blur rgba rect[12]      inset shadow: everything outside of rect casts it. Clip first.
+/// 12 x0 y0 x1 y1 w rgba on off     line, dashed when on > 0
+/// 13 n (x y)*n rgba                polygon
+/// 14 n (x y)*n                     clips to a polygon
+/// 15 dx dy blur rgba               shadow under what follows, until restore
+/// 16 rect[12] cut[12] blur rgba    shadow of the first shape, outside of the second
+/// 17 x y                           moves the origin
+/// 18 from len                      sets the shape to an SVG path, a span of the program's bytes
+/// 19 rgba evenodd                  fills the shape
+/// 20 w cap join miter offset n dash[n] rgba clip   strokes the shape, or clips to the stroke
+/// 21 a b c d e f                   applies a matrix
+/// 22 alpha                         what follows, until 23, is one group
+/// 23
+/// 24                               clips to the shape, even-odd
+/// 25 smooth                        text from here on: 1 as macOS smooths it, 0 thin
+/// 26 x y w h from len              an image by its source, a span of the program's bytes
+/// 27 font rgba x y w h lh ls align single from len   the text of a field
+/// 28 mode                          a CGBlendMode for what follows
+/// 29 id                            the shape that starts here, for Shapes.shape
+/// 30 x y w h n program             the program of n numbers as a tile of w by h, all over the clip
+fn draw(c: platform_mac.Id, pens: Pens, p: [f64], text: [u8]) needs { Ns, Ct, Cg, Img, TextView, TextDraw, std.Unsafe } {
+    let shape = Cg.path()
+    Cg.text_matrix(c, Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 })
+    let scale = std.f64.abs(Cg.matrix(c).a)
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        let a = p[i + 1..n]
+        match p[i].to_i64() {
+            1 => { Ct.release(shape); shape = Cg.path(); rounded(shape, a); i += 13 }
+            2 => { fill_color(c, a[0]); Cg.add_path(c, shape); Cg.fill(c); i += 2 }
+            3 => { Cg.add_path(c, shape); Cg.clip(c); i += 1 }
+            4 => { Cg.save(c); i += 1 }
+            5 => { Cg.restore(c); i += 1 }
+            6 => {
+                let k = a[4].to_u64()
+                let g = cg_gradient(a[5..a.len()], k)
+                Cg.linear(c, g, objc.CgPoint.new(a[0], a[1]), objc.CgPoint.new(a[2], a[3]), 3u32)
+                Ct.release(g)
+                i += 6 + 2 * k
+            }
+            7 => {
+                let k = a[4].to_u64()
+                Cg.save(c)
+                Cg.translate(c, a[0], a[1])
+                Cg.scale(c, 1.0, if a[2] > 0.0 { a[3] / a[2] } else { 1.0 })
+                let g = cg_gradient(a[5..a.len()], k)
+                Cg.radial(c, g, objc.CgPoint.zero(), 0.0, objc.CgPoint.zero(), std.f64.max(a[2], 0.001), 3u32)
+                Ct.release(g)
+                Cg.restore(c)
+                i += 6 + 2 * k
+            }
+            8 => {
+                let k = a[3].to_u64()
+                let g = cg_gradient(a[4..a.len()], k)
+                Cg.save(c)
+                Cg.translate(c, a[0], a[1])
+                // Starts upwards and turns clockwise. The y axis already points down.
+                Cg.conic(c, g, objc.CgPoint.zero(), (a[2] - 90.0) * std.f64.PI / 180.0)
+                Cg.restore(c)
+                Ct.release(g)
+                i += 5 + 2 * k
+            }
+            9 => {
+                if span_of(text, a[5], a[6]) is .Some((from, to)) {
+                    if font_at(pens.fonts, a[0].to_u32()) is .Some(f) {
+                        let k = cg_color(a[1].to_u32())
+                        let line = ct_line(pens.fonts, f, text[from..to], a[4], .Some(k))
+                        Cg.text_at(c, a[2], a[3])
+                        Cg.draw_line(line, c)
+                        Ct.release(line)
+                        Ct.release(k)
+                    }
+                }
+                i += 8
+            }
+            10 => {
+                fill_color(c, a[12])
+                Cg.add_path(c, shape)
+                let inner = Cg.path()
+                rounded(inner, a)
+                Cg.add_path(c, inner)
+                Ct.release(inner)
+                Cg.eo_fill(c)
+                i += 14
+            }
+            11 => {
+                let k = cg_color(a[3].to_u32())
+                Cg.save(c)
+                let hole = Cg.path()
+                Cg.p_rect(hole, 0, outset(Cg.clip_box(c), a[2] * 3.0 + std.f64.abs(a[0]) + 50.0, a[2] * 3.0 + std.f64.abs(a[1]) + 50.0))
+                rounded(hole, a[4..16])
+                only_shadow(c, hole, a[0], a[1], a[2], k, scale)
+                Ct.release(hole)
+                Cg.restore(c)
+                Ct.release(k)
+                i += 17
+            }
+            12 => {
+                Cg.save(c)
+                fill_color(c, a[5])
+                Cg.line_width(c, a[4])
+                if a[6] > 0.0 {
+                    if a[6] == a[4] / 1000.0 { Cg.cap(c, 1) } // dots
+                    Cg.dash(c, 0.0, a[6..8], 2)
+                }
+                Cg.move_to(c, a[0], a[1])
+                Cg.line_to(c, a[2], a[3])
+                Cg.stroke(c)
+                Cg.restore(c)
+                i += 9
+            }
+            13 | 14 => {
+                let k = a[0].to_u64()
+                Cg.begin(c)
+                for j in 0..k { if j == 0 { Cg.move_to(c, a[1], a[2]) } else { Cg.line_to(c, a[1 + 2 * j], a[2 + 2 * j]) } }
+                Cg.close(c)
+                if p[i] == 14.0 { Cg.clip(c); i += 2 + 2 * k } else { fill_color(c, a[1 + 2 * k]); Cg.fill(c); i += 3 + 2 * k }
+            }
+            15 => {
+                let k = cg_color(a[3].to_u32())
+                // Shadow offsets ignore the matrix. In a layer's context y goes down for them, unlike in a bitmap's.
+                Cg.shadow(c, objc.CgSize.new(a[0] * scale, a[1] * scale), a[2] * scale, k)
+                Ct.release(k)
+                i += 5
+            }
+            16 => {
+                let k = cg_color(a[25].to_u32())
+                Cg.save(c)
+                let out = Cg.path()
+                let cast = Cg.path()
+                Cg.p_rect(out, 0, Cg.clip_box(c))
+                rounded(out, a[12..24])
+                Cg.add_path(c, out)
+                Cg.eo_clip(c)
+                rounded(cast, a)
+                only_shadow(c, cast, 0.0, 0.0, a[24], k, scale)
+                Ct.release(out)
+                Ct.release(cast)
+                Cg.restore(c)
+                Ct.release(k)
+                i += 27
+            }
+            17 => { Cg.translate(c, a[0], a[1]); i += 3 }
+            18 => {
+                Ct.release(shape)
+                shape = Cg.path()
+                if span_of(text, a[0], a[1]) is .Some((from, to)) { svg_path(shape, text[from..to]) }
+                i += 3
+            }
+            19 => { fill_color(c, a[0]); Cg.add_path(c, shape); if a[1] != 0.0 { Cg.eo_fill(c) } else { Cg.fill(c) }; i += 3 }
+            20 => {
+                let k = a[5].to_u64()
+                Cg.save(c)
+                Cg.line_width(c, a[0])
+                Cg.cap(c, a[1].to_i32())
+                Cg.join(c, a[2].to_i32())
+                Cg.miter(c, a[3])
+                if k > 0 { Cg.dash(c, a[4], a[6..6 + k], k) }
+                Cg.add_path(c, shape)
+                if a[7 + k] != 0.0 {
+                    Cg.to_stroke(c)
+                    let line = Cg.copy_path(c)
+                    Cg.restore(c)
+                    Cg.begin(c)
+                    if line is .Some(l) { Cg.add_path(c, l); Ct.release(l) }
+                    Cg.clip(c)
+                } else {
+                    fill_color(c, a[6 + k])
+                    Cg.stroke(c)
+                    Cg.restore(c)
+                }
+                i += 9 + k
+            }
+            21 => { Cg.concat(c, Affine { a: a[0], b: a[1], c: a[2], d: a[3], tx: a[4], ty: a[5] }); i += 7 }
+            22 => { Cg.save(c); Cg.alpha(c, a[0]); Cg.group(c, 0); i += 2 }
+            23 => { Cg.end_group(c); Cg.restore(c); i += 1 }
+            24 => { Cg.add_path(c, shape); Cg.eo_clip(c); i += 1 }
+            25 => { Cg.smooth(c, a[0] != 0.0); i += 2 }
+            26 => {
+                if span_of(text, a[4], a[5]) is .Some((from, to)) {
+                    if picture(pens.pictures, text[from..to]) is .Some(img) {
+                        Cg.save(c)
+                        Cg.translate(c, a[0], a[1] + a[3])
+                        Cg.scale(c, 1.0, -1.0)
+                        Cg.draw_image(c, objc.CgRect.new(0.0, 0.0, a[2], a[3]), img)
+                        Cg.restore(c)
+                    }
+                }
+                i += 7
+            }
+            27 => {
+                if span_of(text, a[10], a[11]) is .Some((from, to)) {
+                    if font_at(pens.fonts, a[0].to_u32()) is .Some(f) {
+                        let k = cg_color(a[1].to_u32())
+                        let (at, _) = field_text(f, k, a[6], a[7], a[8], a[9] != 0.0)
+                        Ct.release(k)
+                        let was = TextDraw.current(TextDraw.context_class())
+                        TextDraw.set_current(TextDraw.context_class(), .Some(TextDraw.wrap(TextDraw.context_class(), c, true)))
+                        TextDraw.draw(ns_text(text[from..to]), objc.CgRect.new(a[2], a[3], a[4], a[5]), 1, at, .None)
+                        TextDraw.set_current(TextDraw.context_class(), was)
+                    }
+                }
+                i += 13
+            }
+            28 => { Cg.blend(c, a[0].to_i32()); i += 2 }
+            29 => i += 2
+            30 => {
+                let count = a[4].to_u64()
+                // Drawn once and copied: a grid of thin lines over a whole page has more than a thousand tiles.
+                let k = std.f64.abs(Cg.device_size(c, objc.CgSize.new(1.0, 1.0)).width)
+                let w = std.f64.round(a[2] * k)
+                let h = std.f64.round(a[3] * k)
+                if cg_bitmap(w.to_u64(), h.to_u64()) is .Some(t) {
+                    Cg.scale(t, w / a[2], -(h / a[3]))
+                    draw(t, pens, a[5..5 + count], text)
+                    if Cg.image_of(t) is .Some(img) {
+                        Cg.save(c)
+                        Cg.translate(c, a[0], a[1] + a[3])
+                        Cg.scale(c, 1.0, -1.0)
+                        Cg.interpolation(c, 1)
+                        Cg.tile_image(c, objc.CgRect.new(0.0, 0.0, a[2], a[3]), img)
+                        Cg.restore(c)
+                        Ct.release(img)
+                    }
+                    Ct.release(t)
+                }
+                i += 6 + count
+            }
+            _ => i = n // a bug in paint.blood
+        }
+    }
+    Ct.release(shape)
+}
+
+/// Finds a shape in what shape_program wrote: the topmost one painted at x, y when id is 0, or else the one with that id, whose box
+/// (left, top, right, bottom, without its stroke) goes to out. Returns its id, or 0.
+pub layer MacShapes(fonts: u64): ui_view.Shapes needs { Ns, Ct, Cg, std.Unsafe } {
+    fn shape(p: [f64], text: [u8], id: u64, x: f64, y: f64, mut out: [f64]) -> u64 {
+        let n = p.len()
+        let shape = Cg.path()
+        let still = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+        let m = still
+        let now: u64 = 0
+        let found: u64 = 0
+        let box: Option<objc.CgRect> = .None
+        let depth: i64 = 0
+        let i: u64 = 0
+        while i < n {
+            let a = p[i + 1..n]
+            let part: Option<objc.CgRect> = .None
+            let hit = false
+            let at = Cg.apply(objc.CgPoint.new(x, y), Cg.inverse(m))
+            match p[i].to_i64() {
+                4 => { if depth == 0 { m = still; now = 0 }; depth += 1; i += 1 }
+                5 => { depth -= 1; i += 1 }
+                6 | 7 => i += 6 + 2 * a[4].to_u64()
+                9 => {
+                    if span_of(text, a[5], a[6]) is .Some((from, to)) {
+                        if font_at(fonts, a[0].to_u32()) is .Some(f) {
+                            let r = objc.CgRect.new(a[2], a[3] - Ct.ascent(f), text_width(fonts, a[0].to_u32(), a[4], text[from..to]), Ct.ascent(f) + Ct.descent(f))
+                            part = .Some(r)
+                            hit = at.x >= r.origin.x && at.x < r.origin.x + r.size.width && at.y >= r.origin.y && at.y < r.origin.y + r.size.height
+                        }
+                    }
+                    i += 8
+                }
+                18 => {
+                    Ct.release(shape)
+                    shape = Cg.path()
+                    if span_of(text, a[0], a[1]) is .Some((from, to)) { svg_path(shape, text[from..to]) }
+                    let r = Cg.p_box(shape)
+                    // An empty path has the null rectangle, which starts at infinity.
+                    if !std.f64.is_infinite(r.origin.x) { part = .Some(r) }
+                    i += 3
+                }
+                19 => { hit = Cg.p_has(shape, 0, at, a[1] != 0.0); i += 3 }
+                3 | 24 => { hit = Cg.p_has(shape, 0, at, p[i] == 24.0); i += 1 }
+                20 => {
+                    let line = Cg.p_stroked(shape, 0, std.f64.max(a[0], 0.001), a[1].to_i32(), a[2].to_i32(), a[3])
+                    hit = Cg.p_has(line, 0, at, false)
+                    Ct.release(line)
+                    i += 9 + a[5].to_u64()
+                }
+                21 => { m = Cg.product(Affine { a: a[0], b: a[1], c: a[2], d: a[3], tx: a[4], ty: a[5] }, m); i += 7 }
+                29 => { now = a[0].to_u64(); i += 2 }
+                22 => i += 2
+                23 => i += 1
+                _ => i = n
+            }
+            if id != 0 && now == id && part is .Some(r) {
+                let r = Cg.apply_rect(r, m)
+                box = .Some(match box { .Some(b) => Cg.union(b, r), .None => r })
+                found = id
+            }
+            if id == 0 && now != 0 && hit { found = now }
+        }
+        Ct.release(shape)
+        if box is .Some(b) {
+            if out.len() >= 4 { out[0] = b.origin.x; out[1] = b.origin.y; out[2] = b.origin.x + b.size.width; out[3] = b.origin.y + b.size.height }
+        }
+        found
+    }
+}

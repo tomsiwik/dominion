@@ -1,0 +1,168 @@
+namespace quickjs
+
+// The expected output is that of the C engine.
+
+/// Strings made by appending: the earlier ones stay as they were.
+const STRINGS_SRC: str = """
+(function(){
+// every prefix of a growing string stays what it was
+var s='',all=[]; for(var i=0;i<300;i++){ all.push(s); s+=String.fromCharCode(97+i%26); if(i%50==49) s+='é\\u1234'.slice(0,1+i%2); }
+var bad=0; for(var i=0;i<all.length;i++){ if(!s.startsWith(all[i])||all[i].length>s.length) bad++; if(i&&all[i].slice(0,all[i-1].length)!==all[i-1]) bad++ } print('prefixes',bad,s.length);
+// two strings that grow from one
+var a='ab'+all[3], b=a, c=a; for(var i=0;i<40;i++){ b+='x'; c+='y'; } a+='z'; print(a,b.length,c.length,b.slice(0,9),c.slice(0,9));
+// itself, its own prefix, wide and narrow
+var t='q'+all[2]; t+=t; t+=t; print(t); var u=t; t+='1'; t+=u; t+=u; print(t,u); var w=t; w+='\\u4444'; w+='a'; w+='\\u5555'; var w2=w; w+='bc'; print(w.length,w2.length,w.charCodeAt(w.length-3).toString(16),w2.at(-1)===w[w2.length-1],t);
+// as keys, in maps, compared, as constants
+var o={},m=new Map,k='k'+all[4]; for(var i=0;i<30;i++){ o[k]=i; m.set(k,i); k+=i } k='k'+all[4]; var n=0; for(var i=0;i<30;i++){ if(o[k]!==i||m.get(k)!==i) n++; k+=i } print('keys',n,Object.keys(o).length,Object.keys(o)[3]);
+function lit(x){ var r='lit'; r+=x; r+=x; return r } print(lit(1),lit(2),lit('é'),lit('\\u1000'));
+// numbers
+print([0,9,10,-1,-10,99,100,2147483647,-2147483648].map(x=>'<'+x+'>'+`$${x}|$${-x}`).join());
+print(1+'a',('a'+1.5),('a'+null),('a'+undefined),(true+'a'),('a'+[1,2]),('a'+{}),(1n+'a')); try { 'a'+Symbol() } catch(e) { print(e.name,e.message) } try { `$${Symbol()}` } catch(e) { print(e.name,e.message) }
+// ropes from long parts, and appending to them
+var L='0123456789'.repeat(900), p=L+'!'; for(var i=0;i<700;i++) p+='ab'; var p1=p; p+=L; p+='end'; p='<'+p; print(p.length,p1.length,p.slice(-6),p1.slice(-3),p[9001],p.indexOf('!'),(p+p1).length);
+// a callback that appends while a native function reads the string
+var g='m'+all[9], h=g; print(g.replace(/[a-z]/g,x=>{ h+=x; g+=x; return x+x }),g,h===g,[...g].length);
+var q='z'+all[5], keep=[]; for(var i=0;i<20;i++){ keep.push(q.length); q+=q.charAt(i)+q[i]; } print(q,keep.join());
+var e='x'; e+=''; e=''+e; e+=''; print(e,e.length); print(('a'+'b'<'ab'+'c'),('ab'==='a'+'b'),'ab'+1<'ab'+2);
+print(JSON.stringify({s:w2.slice(-3),t:all[7]+'"'}),new Function('return "'+all[6]+'"+1')(),eval('var ev="'+all[6]+'"; ev+=1; ev+=2; ev'));
+})()
+"""
+const STRINGS_WANT: [str; 17] = [
+    "prefixes 0 312",
+    "ababcz 45 45 ababcxxxx ababcyyyy",
+    "qabqabqabqab",
+    "qabqabqabqab1qabqabqabqabqabqabqabqab qabqabqabqab",
+    "42 40 5555 true qabqabqabqab1qabqabqabqabqabqabqabqab",
+    "keys 0 30 kabcd012",
+    "lit11 lit22 litéé litကက",
+    "<0>0|0,<9>9|-9,<10>10|-10,<-1>-1|1,<-10>-10|10,<99>99|-99,<100>100|-100,<2147483647>2147483647|-2147483647,<-2147483648>-2147483648|2147483648",
+    "1a a1.5 anull aundefined truea a1,2 a[object Object] 1a",
+    "TypeError cannot convert symbol to string",
+    "TypeError cannot convert symbol to string",
+    "19405 10401 789end bab ! 9001 29806",
+    "mmaabbccddeeffgghhii mabcdefghimabcdefghi true 20",
+    "zabcdezzaabbccddeezzzzaaaabbbbccccddddeeeezzzz 6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44",
+    "x 1",
+    "true true true",
+    "{\"s\":\"䑄a啕\",\"t\":\"abcdefg\\\"\"} abcdef1 abcdef12",
+]
+
+/// The functions of `native_leaf`, also with arguments that it leaves to the general way.
+const LEAVES_SRC: str = """
+(function(){
+function show(f){ try { return f() } catch(e) { return e.name+':'+e.message } }
+var fr=Object.freeze([1,2]), se=Object.seal([1,2]), pe=Object.preventExtensions([1,2]), ho=[1,,3], ro=[1,2]; Object.defineProperty(ro,'length',{writable:false}); var sub=new (class X extends Array{})(3); var al={length:2,push:[].push,pop:[].pop};
+for(var x of [fr,se,pe,ho,ro,sub,al,[]]) print(show(()=>x.push(9)),show(()=>x.pop()),show(()=>x.pop()),x.length,JSON.stringify(x));
+var ap=[1,2]; Object.defineProperty(Array.prototype,'5',{set(v){ print('setter',v) },configurable:true}); for(var i=0;i<6;i++) print(ap.push(i)); delete Array.prototype[5]; print(ap.length,5 in ap);
+var a=[]; print(a.push(),a.push(1,2),a.push(3),a.pop(),a.push.call(a,4),a.push.apply(a,[5,6]),show(()=>[].push.call(null,1)),show(()=>[].pop.call(undefined)));
+var m=new Map, s=new Set; print(m.set(NaN,1)===m,m.get(NaN),m.get(),m.set()===m,m.has(undefined),m.has(),m.get(-0),m.set(-0,'z').get(0),[...m.keys()].map(x=>Object.is(x,-0)).join(),m.set(1,'i').get(1.0),m.set('1','s').get(1),m.get(1n),m.set(1n,'b').get(1n),m.size);
+print(show(()=>m.get.call(s,1)),show(()=>m.set.call({},1)),show(()=>s.has.call(m,1)),s.add.call(s,5)===s,show(()=>s.add.call(m,1)),show(()=>new WeakMap().set(1,2)),show(()=>new WeakSet().add('a')),new WeakMap().get(1),new WeakSet().has(1));
+var k={}; var wm=new WeakMap([[k,1]]); print(wm.get(k),wm.has(k),wm.set(k,2)===wm,wm.get(k)); for(var i=0;i<50;i++){ m.set('k'+i,i); s.add(i%7) } print(m.size,s.size,m.get('k'+49),m.delete('k3'),m.has('k3'));
+var st='aé\\u1234'; print(st.charCodeAt(0),st.charCodeAt(2),st.charCodeAt(3),st.charCodeAt(-1),st.charCodeAt(),st.charCodeAt('1'),st.charCodeAt(1.7),(5).toString().charCodeAt(0),st.charCodeAt.call(77,1),show(()=>st.charCodeAt.call(null,1)),show(()=>st.charCodeAt(1n)),show(()=>st.charCodeAt(Symbol())));
+print(st.charAt(1),st.charAt(9)==='',st.charAt(-1)==='',st.charAt(),st.at(-1)===st[2],st.at(5),st.charAt.call(12,1)); print(String.fromCharCode(65),String.fromCharCode(65601),String.fromCharCode(-1).charCodeAt(0),String.fromCharCode(),String.fromCharCode(65,66),String.fromCharCode('67'),String.fromCharCode(68.9));
+print(Math.max(1,2),Math.min(1,2),Math.max(1.5,2),Math.max(-0,0),Object.is(Math.min(0,-0),-0),Object.is(Math.max(-0,0),0),Math.max(NaN,1),Math.max(1,NaN),Math.max(),Math.min(),Math.max('3',2),Math.max(1,2,3),Math.min(null,1),show(()=>Math.max(1n,2)),Math.max(5),Math.min(undefined,1));
+print(Math.floor(1.5),Math.floor(-1.5),Math.floor(7),Math.floor('8.5'),Math.floor(),Math.floor(null),Object.is(Math.ceil(-0.5),-0),Math.round(2.5),Math.round(-2.5),Math.sqrt(16),Math.abs(-5),Math.abs(-2147483648),Math.trunc(-4.7),Math.sign(-3),Math.sin(0),Math.fround(1.1),show(()=>Math.floor(1n)),show(()=>Math.abs(Symbol())),Math.abs({valueOf(){return -3}}));
+print(Math.imul(65537,65537),Math.imul(-5,12),Math.imul(1.5,2),Math.imul(),Math.pow(2,10),Math.pow(2,0.5),Math.pow(NaN,0),Math.pow(1,Infinity),Math.atan2(1,1),Math.hypot(3,4),Math.clz32(1),Math.clz32());
+var MF=Math.floor, f=(0,Math.max), bnd=Math.max.bind(null,5); print(MF(2.5),f(1,2),bnd(3),bnd(9),new Function('m','return m.floor(3.9)')(Math)); print(show(()=>new Math.max(1)),Reflect.apply(Math.max,null,[1,5]));
+function tail(x){ return Math.max(x,2) } function tail2(a){ return a.push(1) } print(tail(1),tail(3),tail2([1,2]));
+})()
+"""
+const LEAVES_WANT: [str; 30] = [
+    "TypeError:object is not extensible TypeError:could not delete property TypeError:could not delete property 2 [1,2]",
+    "TypeError:object is not extensible TypeError:could not delete property TypeError:could not delete property 2 [1,2]",
+    "TypeError:object is not extensible 2 1 0 []",
+    "4 9 3 2 [1,null]",
+    "TypeError:'length' is read-only TypeError:'length' is read-only TypeError:'length' is read-only 2 [1,null]",
+    "4 9 undefined 2 [null,null]",
+    "3 9 undefined 1 {\"length\":1}",
+    "1 9 undefined 0 []",
+    "3",
+    "4",
+    "5",
+    "setter 3",
+    "6",
+    "7",
+    "8",
+    "8 false",
+    "0 2 3 3 3 5 TypeError:cannot convert to object TypeError:cannot convert to object",
+    "true 1 undefined true true true undefined z false,false,false i i undefined b 6",
+    "TypeError:Map object expected TypeError:Map object expected TypeError:Set object expected true TypeError:Set object expected TypeError:invalid value used as WeakMap key TypeError:invalid value used as WeakSet key undefined false",
+    "1 true true 2",
+    "56 7 49 true false",
+    "97 4660 NaN NaN 97 233 233 53 55 TypeError:null or undefined are forbidden TypeError:cannot convert bigint to number TypeError:cannot convert symbol to number",
+    "é true true a true undefined 2",
+    "A A 65535  AB C D",
+    "2 1 2 0 true true NaN NaN -Infinity Infinity 3 3 0 TypeError:cannot convert bigint to number 5 NaN",
+    "1 -2 7 8 NaN 0 true 3 -2 4 5 2147483648 -4 -1 0 1.100000023841858 TypeError:cannot convert bigint to number TypeError:cannot convert symbol to number 3",
+    "131073 -60 2 0 1024 1.4142135623730951 1 NaN 0.7853981633974483 5 31 32",
+    "2 2 5 9 3",
+    "TypeError:max is not a constructor 5",
+    "2 3 3",
+]
+
+/// The default sort against one with a comparison function that does the same.
+const SORTS_SRC: str = """
+(function(){
+var x=7; function rnd(n){ x=(x*1103515245+12345)&0x7fffffff; return x%n }
+function check(a){ var b=a.slice().sort((p,q)=>{ p=String(p); q=String(q); return p<q?-1:p>q?1:0 }); var c=a.slice().sort(); return c.length===a.length&&c.every((v,i)=>Object.is(v,b[i])) }
+var bad=0; for(var n of [0,1,2,3,7,8,9,15,16,17,33,100,1000]) for(var k=0;k<4;k++) {
+ var ints=[],small=[],strs=[],wide=[],mixed=[],long=[]; for(var i=0;i<n;i++){ ints.push(rnd(2)?rnd(0x7fffffff):-rnd(100000)); small.push(rnd(30)-15); strs.push('ab\\0c'.slice(0,rnd(5))+rnd(20)); wide.push(['a','é','\\u1234','\\ud800\\udc00','','ab\\u0100'][rnd(6)]+rnd(5)); mixed.push([rnd(50),'x'+rnd(9),rnd(9)/4,null,true][rnd(5)]); long.push('a long common start '+'z'.repeat(rnd(4))+rnd(40)) }
+ for(var a of [ints,small,strs,wide,mixed,long]) if(!check(a)) bad++;
+}
+print('wrong',bad);
+print([10,9,1,2147483647,-2147483648,-1,-10,0,100,20].sort().join(), ['b',undefined,'a',,'\\0','','a\\0'].sort().map(v=>JSON.stringify(v)).join(), [,3,,1].sort().length, [3,undefined,1].toSorted().join());
+var log=[]; var o=(v)=>({toString(){ log.push(v); return v }}); [o('b'),o('a'),o('c'),'aa'].sort(); print(log.join());
+var s=[]; for(var i=0;i<20;i++) s.push({toString(){return 'k'},i}); print(s.sort().map(v=>v.i).join()); print(Object.freeze([1]).toSorted()+'', (()=>{ try { Object.freeze([2,1]).sort() } catch(e) { return e.name+e.message } })());
+var g='q'; g+='w'; var h=g; g+='e'; print([g,h,'qa'].sort().join()); 
+})()
+"""
+const SORTS_WANT: [str; 6] = [
+    "wrong 0",
+    "-1,-10,-2147483648,0,1,10,100,20,2147483647,9 \"\",\"\\u0000\",\"a\",\"a\\u0000\",\"b\",, 4 1,3,",
+    "b,a,c",
+    "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19",
+    "1 TypeError'0' is read-only",
+    "qa,qw,qwe",
+]
+
+test "strings that share a buffer" { check_script([STRINGS_SRC], STRINGS_WANT) }
+
+test "native functions called without a frame" { check_script([LEAVES_SRC], LEAVES_WANT) }
+
+test "default sort" {
+    let got = run_script([SORTS_SRC], false)
+    let lines = got.lines()
+    for i in 0..SORTS_WANT.len() { assert (if i < lines.len() { lines[i] } else { got }) == SORTS_WANT[i] }
+}
+
+/// Arithmetic on BigInts, whose buffers are used again. The output is that of the C engine but for the
+/// first number: C divides -2147483648n by -1n wrongly.
+const BIG_SRC: str = """
+// Edge values around the limb sizes, every pair, and values that a collection lets reuse buffers.
+var P = (...a) => print(a.join(' '));
+var V = [0n, 1n, -1n, 2n, -2n, 3n, 10n, -10n];
+for (var b of [31n, 32n, 33n, 63n, 64n, 65n, 95n, 96n, 127n, 128n, 160n, 600n]) for (var d of [-1n, 0n, 1n]) { V.push((1n << b) + d); V.push(-(1n << b) + d) }
+var h = 7n, M = (1n << 61n) - 1n, bad = 0;
+for (var x of V) for (var y of V) {
+  var s = x + y, d = x - y, p = x * y;
+  if (s - y !== x || d + y !== x || (y && (p / y !== x || p % y !== 0n)) || p !== y * x || -(-p) !== p) bad++;
+  if (BigInt(p.toString()) !== p || BigInt('0x' + (p < 0n ? -p : p).toString(16)) !== (p < 0n ? -p : p)) bad++;
+  for (var r of [s, d, p]) h = (h * 1000003n + r % M) % M;
+}
+P(bad, h);
+var keep = [], t = 1n;
+for (var i = 0; i < 30000; i++) { t = t * 3n + BigInt(i); if (i % 60 == 0) { keep.push(t); t = -t >> 80n } }
+var q = 0n; for (var k of keep) q = q * 31n + k; P(q % M, keep[3], keep[499]);
+var u = 1n << 40n, w = u; u += 1n; u -= 1n; P(u === w, u, u++, u, --u); P(2n ** 100n - 2n ** 100n, (2n ** 70n - 2n ** 70n + 5n) * -1n);
+try { var z = 1n << 1048000n; z * z } catch (e) { P(e.name, e.message) }
+P(Number(2n ** 64n * -3n), BigInt.asIntN(64, 2n ** 63n * 3n), [3n ** 50n, -(2n ** 90n), 5n].sort((a, b) => a < b ? -1 : 1).join());
+"""
+const BIG_WANT: [str; 6] = [
+    "0 562500198143147238",
+    "-2245751137913270047 -13075944771628798467022065480045868038 -237020324287792721254677626134420999369581656030070518916603998363149448206505833003638516079599288665209274685482708902072423884151891378005895397689717021241595422200376867758726593854445636221289105027551069934222157147347047462161922079887175601086375356367346199816578522526874107530889991020568192403868713058199748593461887286517523167010235864513482144849914587480651830762537835648481300903943143951243879700941424496461382262577375051437791503880506960670369883710732447645278664095721176251184169494800274126875747321542470413111204740143883500275372357329644982096813198648790248054061142442825586610610262056052182730111582967028652292461175310502976457781763621535556460171682211711182786865540219866317178134135186747502745622455219826931650811398975706547510226100922295403259989599474074309522900180711679010416343540152339164974406404091078689753244450322085400829154149239975604050003915125564855458665602611342106653394064695528764191233494242150183563133899461026768029823056884449328203652770872434007179162380829681632718492289801129382169024443080260606097120202035252810199039720999780603154425998847674284203026511693955318838243400368488259771474653170387967838148307752629388575673584096615000789115933095791181842380908825762869050150245648897240912200377358159224226831697885821678012001111870218162036225255306071932407026984935301482349976400733658500984889638787433614876544073693161614792540457242187295344307698705938850790918479025905347856687548894713612472809263403782298148356335262421623900521668878745623307037955745558372553979772973622357034602150757654810848342636270576535821477460341306077501850757630231266697251463497349376001382771888010569211576108762915841673734040285557375367787625166864231816310967567726050579826367872619629164949951880208753150795787142970642082459643723649412857305852423779497293515735012597091409250672421071315743670921052498914062342026800496649155066305206901051909416843042828041278303559651443219145990969335767339035536660817721808242944187374974538857621050410256675186168059946688005503345126811046050122062497611045996294683795711021759569146226577995668859211887681005795222220677830434339163293707331739627318500500872977553279638563591205131850420725275950526892159304545035993297024604797296796005703954",
+    "true 1099511627776 1099511627776 1099511627777 1099511627776",
+    "0 -5",
+    "RangeError BigInt is too large to allocate",
+    "-55340232221128655000 -9223372036854775808 -1237940039285380274899124224,5,717897987691852588770249",
+]
+test "BigInt arithmetic with buffers used again" { check_script([BIG_SRC], BIG_WANT) }

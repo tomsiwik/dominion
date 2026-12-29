@@ -1,0 +1,242 @@
+namespace quickjs
+
+/// Is there an unpaired surrogate in the string `v`?
+priv fn has_invalid_codepoint(mut cx: Rt, v: Val) -> bool {
+    let _ = cx.flat(v)
+    let s = cx.sv(v)
+    if !s.wide { return false }
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.at(i)
+        i += 1
+        if c >= 0xd800 && c < 0xe000 {
+            if c >= 0xdc00 || i >= n || (s.at(i) & 0xfc00) != 0xdc00 { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Parses `with { key: "value", .. }`: the attributes object, or undefined when it is empty.
+pub fn js_parse_with_clause(mut cx: Rt, mut s: Parser) -> Val needs { Host } fails { Throw } {
+    let attributes = UNDEFINED
+    next_token(mut cx, mut s)?
+    js_parse_expect(mut cx, mut s, '{')?
+    while s.token.val != '}' {
+        let key_token_ptr = s.token.ptr
+        let key: u32 = 0
+        if s.token.val == TOK_STRING {
+            key = cx.atom_of(s.token.v)
+        } else {
+            if !token_is_ident(s.token.val) { fail js_parse_error(mut cx, mut s, "identifier expected") }
+            key = s.token.atom
+        }
+        next_token(mut cx, mut s)?
+        js_parse_expect(mut cx, mut s, ':')?
+        if s.token.val != TOK_STRING { fail js_parse_error_pos(mut cx, mut s, key_token_ptr, "string expected") }
+        if attributes.is_undef() { attributes = js_new_object_proto(mut cx, NULL) }
+        if find_own_property(cx, attributes.obj(), key) != NO_PROP {
+            fail js_parse_error(mut cx, mut s, "duplicate with key")
+        }
+        add_property(mut cx, attributes.obj(), key, PF_C_W_E, s.token.v)
+        next_token(mut cx, mut s)?
+        if s.token.val != ',' { break }
+        next_token(mut cx, mut s)?
+    }
+    js_parse_expect(mut cx, mut s, '}')?
+    attributes
+}
+
+/// Parses a module name with its attributes, and adds it to the requests of module `m`. Returns
+/// its index in `reqs`.
+priv fn js_parse_module_request(mut cx: Rt, mut s: Parser, m: u32) -> i32 needs { Host } fails { Throw } {
+    let module_name = cx.atom_of(s.token.v)
+    next_token(mut cx, mut s)?
+    let attributes = UNDEFINED
+    if s.token.val == TOK_WITH { attributes = js_parse_with_clause(mut cx, mut s)? }
+    add_req_module_entry(mut cx, m, module_name, attributes)
+}
+
+/// Parses `from "name"`. Returns the index of the module in `reqs` of module `m`.
+pub fn js_parse_from_clause(mut cx: Rt, mut s: Parser, m: u32) -> i32 needs { Host } fails { Throw } {
+    if !token_is_pseudo_keyword(s, A_from) { fail js_parse_error(mut cx, mut s, "from clause expected") }
+    next_token(mut cx, mut s)?
+    if s.token.val != TOK_STRING { fail js_parse_error(mut cx, mut s, "string expected") }
+    js_parse_module_request(mut cx, mut s, m)?
+}
+
+/// Parses the name of an export or import: an identifier or a string.
+priv fn js_parse_binding_name(mut cx: Rt, mut s: Parser, expected: str) -> u32 needs { Host } fails { Throw } {
+    if s.token.val == TOK_STRING {
+        if has_invalid_codepoint(mut cx, s.token.v) { fail js_parse_error(mut cx, mut s, "contains unpaired surrogate") }
+        return cx.atom_of(s.token.v)
+    }
+    if !token_is_ident(s.token.val) { fail js_parse_error(mut cx, mut s, expected) }
+    s.token.atom
+}
+
+priv fn at_function(s: Parser) -> bool {
+    s.token.val == TOK_FUNCTION || (token_is_pseudo_keyword(s, A_async) && peek_token(s, true) == TOK_FUNCTION)
+}
+
+pub fn js_parse_export(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let m = s.fds[s.fd].module
+    next_token(mut cx, mut s)?
+
+    let tok = s.token.val
+    if tok == TOK_CLASS {
+        js_parse_class(mut cx, mut s, false, EXPORT_NAMED)?
+        return
+    }
+    if at_function(s) {
+        let _ = js_parse_function_decl2(mut cx, mut s, PFT_STATEMENT, FK_NORMAL, 0, s.token.ptr, EXPORT_NAMED)?
+        return
+    }
+    next_token(mut cx, mut s)?
+
+    match tok {
+        '{' => js_parse_export_list(mut cx, mut s, m)?,
+        '*' => {
+            if token_is_pseudo_keyword(s, A_as) {
+                // export ns from
+                next_token(mut cx, mut s)?
+                let export_name = js_parse_binding_name(mut cx, mut s, "identifier or string expected")?
+                next_token(mut cx, mut s)?
+                let idx = js_parse_from_clause(mut cx, mut s, m)?
+                let me = add_export_entry(mut cx, mut s, m, A__star_, export_name, EXP_INDIRECT)?
+                cx.modules[m].exports[me].idx = idx
+            } else {
+                let idx = js_parse_from_clause(mut cx, mut s, m)?
+                cx.modules[m].star_exports.push(idx)
+            }
+        },
+        TOK_DEFAULT => {
+            if s.token.val == TOK_CLASS {
+                js_parse_class(mut cx, mut s, false, EXPORT_DEFAULT)?
+                return
+            }
+            if at_function(s) {
+                let _ = js_parse_function_decl2(mut cx, mut s, PFT_STATEMENT, FK_NORMAL, 0, s.token.ptr, EXPORT_DEFAULT)?
+                return
+            }
+            js_parse_assign_expr(mut cx, mut s)?
+            // set the name of anonymous functions
+            set_object_name(mut s, A_default)
+
+            // store the value in the _default_ global variable and export it
+            let _ = define_var(mut cx, mut s, s.fd, A__default_, VD_LET)?
+            emit_scope_op(mut s, OP_scope_put_var_init, A__default_, 0)
+            let _ = add_export_entry(mut cx, mut s, m, A__default_, A_default, EXP_LOCAL)?
+        },
+        TOK_VAR | TOK_LET | TOK_CONST => {
+            js_parse_var(mut cx, mut s, PE_IN_ACCEPTED, tok, true, false)?
+            return
+        },
+        _ => { fail js_parse_error(mut cx, mut s, "invalid export syntax") },
+    }
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+/// Parses `a, b as c } [from "name"]`.
+priv fn js_parse_export_list(mut cx: Rt, mut s: Parser, m: u32) needs { Host } fails { Throw } {
+    let first_export = cx.modules[m].exports.len()
+    let has_string_binding = false
+    while s.token.val != '}' {
+        if s.token.val == TOK_STRING { has_string_binding = true }
+        let local_name = js_parse_binding_name(mut cx, mut s, "identifier or string expected")?
+        let export_name = local_name
+        next_token(mut cx, mut s)?
+        if token_is_pseudo_keyword(s, A_as) {
+            next_token(mut cx, mut s)?
+            export_name = js_parse_binding_name(mut cx, mut s, "identifier or string expected")?
+            next_token(mut cx, mut s)?
+        }
+        let _ = add_export_entry(mut cx, mut s, m, local_name, export_name, EXP_LOCAL)?
+        if s.token.val != ',' { break }
+        next_token(mut cx, mut s)?
+    }
+    js_parse_expect(mut cx, mut s, '}')?
+    if token_is_pseudo_keyword(s, A_from) {
+        let idx = js_parse_from_clause(mut cx, mut s, m)?
+        for i in first_export..cx.modules[m].exports.len() {
+            cx.modules[m].exports[i].kind = EXP_INDIRECT
+            cx.modules[m].exports[i].idx = idx
+        }
+    } else if has_string_binding {
+        fail js_parse_error(mut cx, mut s, "string export name only allowed with 'from' clause")
+    }
+}
+
+/// Adds an import and its variable to the module being parsed.
+priv fn add_import(mut cx: Rt, mut s: Parser, m: u32, local_name: u32, import_name: u32, is_star: bool) needs { Host } fails { Throw } {
+    if local_name == A_arguments || local_name == A_eval { fail js_parse_error(mut cx, mut s, "invalid import binding") }
+    let fd = s.fd
+    if local_name != A_default {
+        for cv in s.fds[fd].closure {
+            if cv.name == local_name { fail js_parse_error(mut cx, mut s, "duplicate import binding") }
+        }
+    }
+    let n = cx.modules[m].imports.len().to_i32()
+    let var_idx = add_closure_var(mut cx, mut s, fd, if is_star { CV_MODULE_DECL } else { CV_MODULE_IMPORT }, n, local_name, true, true, VK_NORMAL)?
+    cx.modules[m].imports.push(ImportEntry { var_idx, is_star, import_name })
+}
+
+pub fn js_parse_import(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let m = s.fds[s.fd].module
+    next_token(mut cx, mut s)?
+
+    let first_import = cx.modules[m].imports.len()
+    let idx: i32 = 0
+    if s.token.val == TOK_STRING {
+        idx = js_parse_module_request(mut cx, mut s, m)?
+    } else {
+        js_parse_import_clause(mut cx, mut s, m)?
+        idx = js_parse_from_clause(mut cx, mut s, m)?
+    }
+    for i in first_import..cx.modules[m].imports.len() { cx.modules[m].imports[i].req_module_idx = idx }
+    js_parse_expect_semi(mut cx, mut s)?
+}
+
+/// Parses the names before `from`.
+priv fn js_parse_import_clause(mut cx: Rt, mut s: Parser, m: u32) needs { Host } fails { Throw } {
+    if s.token.val == TOK_IDENT {
+        if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+        // "default" import
+        let local_name = s.token.atom
+        next_token(mut cx, mut s)?
+        add_import(mut cx, mut s, m, local_name, A_default, false)?
+        if s.token.val != ',' { return }
+        next_token(mut cx, mut s)?
+    }
+    if s.token.val == '*' {
+        // name space import
+        next_token(mut cx, mut s)?
+        if !token_is_pseudo_keyword(s, A_as) { fail js_parse_error(mut cx, mut s, "expecting 'as'") }
+        next_token(mut cx, mut s)?
+        if !token_is_ident(s.token.val) { fail js_parse_error(mut cx, mut s, "identifier expected") }
+        let local_name = s.token.atom
+        next_token(mut cx, mut s)?
+        add_import(mut cx, mut s, m, local_name, A__star_, true)?
+    } else if s.token.val == '{' {
+        next_token(mut cx, mut s)?
+        while s.token.val != '}' {
+            let is_string = s.token.val == TOK_STRING
+            let import_name = js_parse_binding_name(mut cx, mut s, "identifier expected")?
+            let local_name = import_name
+            next_token(mut cx, mut s)?
+            if token_is_pseudo_keyword(s, A_as) {
+                next_token(mut cx, mut s)?
+                if !token_is_ident(s.token.val) { fail js_parse_error(mut cx, mut s, "identifier expected") }
+                local_name = s.token.atom
+                next_token(mut cx, mut s)?
+            } else if is_string {
+                fail js_parse_error(mut cx, mut s, "expecting 'as'")
+            }
+            add_import(mut cx, mut s, m, local_name, import_name, false)?
+            if s.token.val != ',' { break }
+            next_token(mut cx, mut s)?
+        }
+        js_parse_expect(mut cx, mut s, '}')?
+    }
+}

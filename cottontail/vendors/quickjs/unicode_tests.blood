@@ -1,0 +1,248 @@
+namespace quickjs.unicode
+
+// The expected values are hashes computed by the C code over the same input.
+
+test "case conversion" {
+    let r: [u32; 3] = [0; 3]
+    assert lre_case_conv(mut r, 0xdf, TO_UPPER) == 2 && r[0] == 'S' && r[1] == 'S'
+    assert lre_case_conv(mut r, 'A', TO_LOWER) == 1 && r[0] == 'a'
+}
+
+@overflow(wrap)
+fn mix(h: u32, v: u32) -> u32 { h * 31 + v + 1 }
+fn hash_all(h: u32, a: [u32]) -> u32 {
+    let r = mix(h, a.len().to_u32())
+    for v in a { r = mix(r, v) }
+    r
+}
+fn bit(b: bool, n: u32) -> u32 { if b { 1u32 << n } else { 0 } }
+
+/// One test for each kind of conversion, so that they run side by side.
+fn conv_hash(t: u32) -> u32 {
+    let r: [u32; 3] = [0; 3]
+    let h: u32 = 1
+    for c in 0u32..0x110000 {
+        let n = lre_case_conv(mut r, c, t)
+        h = mix(h, n)
+        for i in 0..n { h = mix(h, r[i]) }
+    }
+    h
+}
+fn canon_hash(t: u32) -> u32 {
+    let h: u32 = 1
+    for c in 0u32..0x110000 { h = mix(h, lre_canonicalize(c, t == 1)) }
+    h
+}
+test "every character: case conversion 0" { assert conv_hash(0) == CONV[0] }
+test "every character: case conversion 1" { assert conv_hash(1) == CONV[1] }
+test "every character: case conversion 2" { assert conv_hash(2) == CONV[2] }
+test "every character: canonical case 0" { assert canon_hash(0) == CANON[0] }
+test "every character: canonical case 1" { assert canon_hash(1) == CANON[1] }
+/// All characters below 0x3000 and a sample of the others.
+fn step(c: u32) -> u32 { if c < 0x3000 { 1 } else { 23 } }
+
+test "characters: classes" {
+    let h: u32 = 1
+    let c: u32 = 0
+    while c < 0x110000 {
+        h = mix(h, bit(lre_is_cased(c), 0) | bit(lre_is_case_ignorable(c), 1) | bit(lre_is_id_start(c), 2) | bit(lre_is_id_continue(c), 3)
+            | bit(lre_is_space(c), 4) | bit(lre_js_is_ident_first(c), 5) | bit(lre_js_is_ident_next(c), 6))
+        c += step(c)
+    }
+    assert h == CLASSES
+}
+fn norm_hash(t: u32) -> u32 {
+    let h: u32 = 1
+    let c: u32 = 0
+    while c < 0x110000 {
+        h = hash_all(h, unicode_normalize([c, 0x323, 0x307, 0x1161], t))
+        c += step(c)
+    }
+    h
+}
+test "characters: normalization 0" { assert norm_hash(0) == NORM[0] }
+test "characters: normalization 1" { assert norm_hash(1) == NORM[1] }
+test "characters: normalization 2" { assert norm_hash(2) == NORM[2] }
+test "characters: normalization 3" { assert norm_hash(3) == NORM[3] }
+test "canonicalized ranges" {
+    for t in 0u32..2 {
+        let h: u32 = 1
+        let c: u32 = 0
+        while c < 0x3000 {
+            let cr = CharRange {}
+            cr_add_interval(mut cr, c, c + 100)
+            cr_add_interval(mut cr, c + 300, c + 2000)
+            cr_regexp_canonicalize(mut cr, t == 1)
+            h = hash_all(h, cr.points)
+            c += 7
+        }
+        assert h == CR_CANON[t]
+    }
+}
+fn check_names(names: [str], hashes: [u32], kind: u32) -> str {
+    let bad = ""
+    for i in 0..names.len() {
+        let cr = CharRange {}
+        let r = match kind {
+            0 => try unicode_general_category(mut cr, names[i]),
+            1 => try unicode_script(mut cr, names[i], false),
+            2 => try unicode_script(mut cr, names[i], true),
+            _ => try unicode_prop(mut cr, names[i]),
+        }
+        if (r.is_err() && cr.points.len() != 0) || hash_all(1, cr.points) != hashes[i] { bad.push("${names[i]} ") }
+    }
+    bad
+}
+test "categories, scripts and properties" {
+    assert check_names(GC_NAMES, GC_HASHES, 0) == ""
+    assert check_names(SC_NAMES, SC_HASHES, 1) == ""
+    assert check_names(SCX_NAMES, SCX_HASHES, 2) == ""
+    assert check_names(PROP_NAMES, PROP_HASHES, 3) == ""
+    let cr = CharRange {}
+    assert (try unicode_prop(mut cr, "nope")).is_err()
+    assert (try unicode_script(mut cr, "", false)).is_err()
+}
+test "sequence properties" {
+    for i in 0..SEQ_NAMES.len() {
+        let out: Vec<u32> = []
+        assert (try unicode_sequence_prop(mut out, SEQ_NAMES[i])).is_ok()
+        let h: u32 = 1
+        for v in out { h = mix(h, v) }
+        assert h == SEQ_HASHES[i]
+    }
+}
+const CONV: [u32; 3] = [2868527029, 335744845, 837765488]
+const CANON: [u32; 2] = [3971895278, 1484649906]
+const NORM: [u32; 4] = [2797092198, 2445374687, 1268930691, 2299575405]
+const CR_CANON: [u32; 2] = [2158367479, 3346927863]
+const CLASSES: u32 = 465386939
+const GC_NAMES: [str; 38] = [
+    "Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Sm", "Sc", "Sk", "So", "Pc", "Pd",
+    "Ps", "Pe", "Pi", "Pf", "Po", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co", "LC", "L", "M", "N", "S", "P", "Z",
+    "C",
+]
+const GC_HASHES: [u32; 38] = [
+    890161768, 3756735486, 794104393, 2960461331, 4049178392, 4148518712, 1167750181, 2058746745, 1149748599,
+    2281728338, 1880984937, 1029657827, 1684219078, 2717971146, 2208002747, 329900654, 3243807574, 991899715,
+    4142228493, 697125797, 950213378, 3332309310, 802237381, 644370847, 296131, 296163, 33312389, 2609566804,
+    1804226, 3724133762, 665216684, 3618206268, 2103340117, 2485906270, 206688729, 562101008, 3427794757,
+    949617477,
+]
+const SC_NAMES: [str; 176] = [
+    "Unknown", "Adlam", "Ahom", "Anatolian_Hieroglyphs", "Arabic", "Armenian", "Avestan", "Balinese", "Bamum",
+    "Bassa_Vah", "Batak", "Beria_Erfe", "Bengali", "Bhaiksuki", "Bopomofo", "Brahmi", "Braille", "Buginese",
+    "Buhid", "Canadian_Aboriginal", "Carian", "Caucasian_Albanian", "Chakma", "Cham", "Cherokee", "Chorasmian",
+    "Common", "Coptic", "Cuneiform", "Cypriot", "Cyrillic", "Cypro_Minoan", "Deseret", "Devanagari", "Dives_Akuru",
+    "Dogra", "Duployan", "Egyptian_Hieroglyphs", "Elbasan", "Elymaic", "Ethiopic", "Garay", "Georgian",
+    "Glagolitic", "Gothic", "Grantha", "Greek", "Gujarati", "Gunjala_Gondi", "Gurmukhi", "Gurung_Khema", "Han",
+    "Hangul", "Hanifi_Rohingya", "Hanunoo", "Hatran", "Hebrew", "Hiragana", "Imperial_Aramaic", "Inherited",
+    "Inscriptional_Pahlavi", "Inscriptional_Parthian", "Javanese", "Kaithi", "Kannada", "Katakana",
+    "Katakana_Or_Hiragana", "Kawi", "Kayah_Li", "Kharoshthi", "Khmer", "Khojki", "Khitan_Small_Script",
+    "Khudawadi", "Kirat_Rai", "Lao", "Latin", "Lepcha", "Limbu", "Linear_A", "Linear_B", "Lisu", "Lycian",
+    "Lydian", "Makasar", "Mahajani", "Malayalam", "Mandaic", "Manichaean", "Marchen", "Masaram_Gondi",
+    "Medefaidrin", "Meetei_Mayek", "Mende_Kikakui", "Meroitic_Cursive", "Meroitic_Hieroglyphs", "Miao", "Modi",
+    "Mongolian", "Mro", "Multani", "Myanmar", "Nabataean", "Nag_Mundari", "Nandinagari", "New_Tai_Lue", "Newa",
+    "Nko", "Nushu", "Nyiakeng_Puachue_Hmong", "Ogham", "Ol_Chiki", "Ol_Onal", "Old_Hungarian", "Old_Italic",
+    "Old_North_Arabian", "Old_Permic", "Old_Persian", "Old_Sogdian", "Old_South_Arabian", "Old_Turkic",
+    "Old_Uyghur", "Oriya", "Osage", "Osmanya", "Pahawh_Hmong", "Palmyrene", "Pau_Cin_Hau", "Phags_Pa",
+    "Phoenician", "Psalter_Pahlavi", "Rejang", "Runic", "Samaritan", "Saurashtra", "Sharada", "Shavian", "Siddham",
+    "Sidetic", "SignWriting", "Sinhala", "Sogdian", "Sora_Sompeng", "Soyombo", "Sundanese", "Sunuwar",
+    "Syloti_Nagri", "Syriac", "Tagalog", "Tagbanwa", "Tai_Le", "Tai_Tham", "Tai_Viet", "Tai_Yo", "Takri", "Tamil",
+    "Tangut", "Telugu", "Thaana", "Thai", "Tibetan", "Tifinagh", "Tirhuta", "Tangsa", "Todhri", "Tolong_Siki",
+    "Toto", "Tulu_Tigalari", "Ugaritic", "Vai", "Vithkuqi", "Wancho", "Warang_Citi", "Yezidi", "Yi",
+    "Zanabazar_Square",
+]
+const SC_HASHES: [u32; 176] = [
+    1716525855, 581192094, 3560646823, 2687497, 565534741, 4220349448, 2137479233, 246133091, 1348069109,
+    2892525320, 252018972, 2922565558, 2310310652, 3100919433, 354643571, 2135453337, 360642, 238203714, 223190,
+    1168599388, 2151411, 2091670905, 2184762411, 3335450555, 2076758322, 2258398, 3230482563, 3364273135,
+    2364535610, 834666723, 3985256592, 2519589, 2162706, 2221904654, 2694732216, 2326526, 2293704857, 2430118101,
+    2170858, 2259929, 2782517971, 2745326827, 602319105, 1638881586, 2155997, 4214476275, 2113695374, 3884187415,
+    2083340779, 673837232, 2924540, 3681024737, 3208310679, 2153226902, 222167, 3953374208, 1565679832, 369311113,
+    2115775459, 1222444872, 2140399807, 2139417602, 3254560928, 2180836232, 1699736790, 835644477, 32, 4008474525,
+    1365162227, 3910491508, 2646974778, 2192608389, 2641095742, 2198067177, 3024892, 3584196553, 3410727356,
+    1049348496, 1530074318, 3933710427, 3273148257, 1333168789, 2150367, 2122675167, 2382811, 2271721, 381240004,
+    98321217, 2135494199, 1795922986, 1876516569, 3033117, 736710485, 3879256793, 1048344864, 2207714, 47755419,
+    2224182131, 395655956, 2686850033, 3370065648, 3699696667, 2117754796, 4004332, 1947791687, 179585019,
+    2208443237, 94411650, 2932960721, 1021679983, 217055, 264690, 3861864880, 1373006194, 2074415915, 2215906,
+    2157037, 2079341206, 2252778, 2214882, 2228235, 2256348, 3382012343, 2087714476, 2086230796, 3522358249,
+    2198498, 2349051, 1411066, 2121692001, 2357852771, 1366630249, 211653050, 96368929, 1361245942, 2188823244,
+    2165234, 2220226624, 2205660, 1233023718, 232267017, 2254316, 2183257159, 2345493, 250068652, 2269461520,
+    1409007, 2539967296, 214555867, 341166296, 232787719, 1318144489, 1377004876, 677966589, 2228111400,
+    1563818783, 2064105403, 1328149439, 94196, 143695962, 2744191005, 2367646593, 2212363958, 2889618685, 2177014,
+    2284739994, 3985889, 3047168550, 2078350051, 1384686, 4120642038, 3837745151, 2244882904, 3625827797,
+    1295347176, 2342922,
+]
+const SCX_NAMES: [str; 176] = [
+    "Unknown", "Adlam", "Ahom", "Anatolian_Hieroglyphs", "Arabic", "Armenian", "Avestan", "Balinese", "Bamum",
+    "Bassa_Vah", "Batak", "Beria_Erfe", "Bengali", "Bhaiksuki", "Bopomofo", "Brahmi", "Braille", "Buginese",
+    "Buhid", "Canadian_Aboriginal", "Carian", "Caucasian_Albanian", "Chakma", "Cham", "Cherokee", "Chorasmian",
+    "Common", "Coptic", "Cuneiform", "Cypriot", "Cyrillic", "Cypro_Minoan", "Deseret", "Devanagari", "Dives_Akuru",
+    "Dogra", "Duployan", "Egyptian_Hieroglyphs", "Elbasan", "Elymaic", "Ethiopic", "Garay", "Georgian",
+    "Glagolitic", "Gothic", "Grantha", "Greek", "Gujarati", "Gunjala_Gondi", "Gurmukhi", "Gurung_Khema", "Han",
+    "Hangul", "Hanifi_Rohingya", "Hanunoo", "Hatran", "Hebrew", "Hiragana", "Imperial_Aramaic", "Inherited",
+    "Inscriptional_Pahlavi", "Inscriptional_Parthian", "Javanese", "Kaithi", "Kannada", "Katakana",
+    "Katakana_Or_Hiragana", "Kawi", "Kayah_Li", "Kharoshthi", "Khmer", "Khojki", "Khitan_Small_Script",
+    "Khudawadi", "Kirat_Rai", "Lao", "Latin", "Lepcha", "Limbu", "Linear_A", "Linear_B", "Lisu", "Lycian",
+    "Lydian", "Makasar", "Mahajani", "Malayalam", "Mandaic", "Manichaean", "Marchen", "Masaram_Gondi",
+    "Medefaidrin", "Meetei_Mayek", "Mende_Kikakui", "Meroitic_Cursive", "Meroitic_Hieroglyphs", "Miao", "Modi",
+    "Mongolian", "Mro", "Multani", "Myanmar", "Nabataean", "Nag_Mundari", "Nandinagari", "New_Tai_Lue", "Newa",
+    "Nko", "Nushu", "Nyiakeng_Puachue_Hmong", "Ogham", "Ol_Chiki", "Ol_Onal", "Old_Hungarian", "Old_Italic",
+    "Old_North_Arabian", "Old_Permic", "Old_Persian", "Old_Sogdian", "Old_South_Arabian", "Old_Turkic",
+    "Old_Uyghur", "Oriya", "Osage", "Osmanya", "Pahawh_Hmong", "Palmyrene", "Pau_Cin_Hau", "Phags_Pa",
+    "Phoenician", "Psalter_Pahlavi", "Rejang", "Runic", "Samaritan", "Saurashtra", "Sharada", "Shavian", "Siddham",
+    "Sidetic", "SignWriting", "Sinhala", "Sogdian", "Sora_Sompeng", "Soyombo", "Sundanese", "Sunuwar",
+    "Syloti_Nagri", "Syriac", "Tagalog", "Tagbanwa", "Tai_Le", "Tai_Tham", "Tai_Viet", "Tai_Yo", "Takri", "Tamil",
+    "Tangut", "Telugu", "Thaana", "Thai", "Tibetan", "Tifinagh", "Tirhuta", "Tangsa", "Todhri", "Tolong_Siki",
+    "Toto", "Tulu_Tigalari", "Ugaritic", "Vai", "Vithkuqi", "Wancho", "Warang_Citi", "Yezidi", "Yi",
+    "Zanabazar_Square",
+]
+const SCX_HASHES: [u32; 176] = [
+    1716525855, 4230446986, 3560646823, 2687497, 2004563037, 1229133739, 3924318632, 246133091, 1348069109,
+    2892525320, 252018972, 2922565558, 439746504, 3100919433, 593300888, 2135453337, 360642, 3056900933, 216167578,
+    1168599388, 503507423, 3945207682, 3633522371, 3335450555, 2169467366, 2258398, 1285054993, 1686514849,
+    2364535610, 3870844034, 2041460013, 2059001929, 2162706, 289186959, 2694732216, 3057575512, 707760238,
+    2430118101, 534990576, 2259929, 2736725814, 669011348, 3872285836, 3938970128, 1376117162, 3781892614,
+    2408462347, 1281008491, 678579922, 2297523140, 110128895, 3991547037, 193726761, 1503206149, 222169,
+    3953374208, 3950775260, 1212113459, 2115775459, 1053915106, 2140399807, 2139417602, 3254531137, 2468988579,
+    451367062, 545603875, 32, 4008474525, 1417202, 3910491508, 2646974778, 1121385757, 2641095742, 927821369,
+    3024892, 3584196553, 2719988337, 1049348496, 773312209, 2637693002, 1880310592, 3362946079, 290084226,
+    3938143717, 2382811, 3942362886, 3792118359, 3795554404, 1537760090, 1795922986, 1738756221, 3033117,
+    736710485, 3879256793, 1048344864, 290233829, 47755419, 2704650783, 2154335296, 2686850033, 180132316,
+    2931763390, 2117754796, 4004332, 3540877515, 179585019, 3249695132, 236048911, 2932960721, 1021679983, 217055,
+    264690, 1255598804, 3395915422, 2074415915, 2215906, 2460146238, 2079341206, 2252778, 2214882, 3998777553,
+    1539298210, 3595302949, 3168350392, 2086230796, 3522358249, 2198498, 2349051, 3645640711, 2121692001,
+    2366042694, 1366630249, 218139, 4191613348, 1361245942, 1354028557, 41038645, 2220226624, 2205660, 1233023718,
+    4262776336, 84703311, 2183257159, 2345493, 250068652, 3186751011, 1801290239, 1722529755, 1804955487,
+    3406930588, 3451323326, 1318144489, 1377004876, 677966589, 957865592, 4093562551, 1644836080, 4245958036,
+    2384187824, 3902133830, 2764648963, 252630640, 3847595219, 2889618685, 3209007432, 2284739994, 58758084,
+    2038383619, 2078350051, 1384686, 4120642038, 3837745151, 2244882904, 1163014122, 248355340, 2342922,
+]
+const PROP_NAMES: [str; 58] = [
+    "ASCII_Hex_Digit", "Bidi_Control", "Dash", "Deprecated", "Diacritic", "Extender", "Hex_Digit",
+    "IDS_Unary_Operator", "IDS_Binary_Operator", "IDS_Trinary_Operator", "Ideographic", "Join_Control",
+    "Logical_Order_Exception", "Modifier_Combining_Mark", "Noncharacter_Code_Point", "Pattern_Syntax",
+    "Pattern_White_Space", "Quotation_Mark", "Radical", "Regional_Indicator", "Sentence_Terminal", "Soft_Dotted",
+    "Terminal_Punctuation", "Unified_Ideograph", "Variation_Selector", "White_Space", "Bidi_Mirrored", "Emoji",
+    "Emoji_Component", "Emoji_Modifier", "Emoji_Modifier_Base", "Emoji_Presentation", "Extended_Pictographic",
+    "Default_Ignorable_Code_Point", "ID_Start", "Case_Ignorable", "ASCII", "Alphabetic", "Any", "Assigned",
+    "Cased", "Changes_When_Casefolded", "Changes_When_Casemapped", "Changes_When_Lowercased",
+    "Changes_When_NFKC_Casefolded", "Changes_When_Titlecased", "Changes_When_Uppercased", "Grapheme_Base",
+    "Grapheme_Extend", "ID_Continue", "ID_Compat_Math_Start", "ID_Compat_Math_Continue", "InCB", "Lowercase",
+    "Math", "Uppercase", "XID_Continue", "XID_Start",
+]
+const PROP_HASHES: [u32; 58] = [
+    824756188, 1447537908, 1624384431, 1733962527, 90072535, 2802162292, 2074815000, 425860, 1667900147, 425476,
+    4279987529, 295236, 355906785, 881319168, 3126760070, 1006648352, 237487637, 1067553048, 3689025903, 4111516,
+    3257550522, 2365931990, 2817226507, 287839020, 2955975212, 1720025357, 1656714350, 3893652268, 1652725030,
+    4128551, 3064781398, 544900997, 766596088, 1675903056, 3791963444, 3195149258, 32834, 1960896335, 1146818,
+    2882070005, 2140855188, 3552690085, 718993233, 27764540, 3110664055, 1982025781, 820278918, 629494215,
+    3723673718, 574921334, 32, 32, 32, 2971717933, 2478134444, 1421538366, 1985894641, 3248842571,
+]
+const SEQ_NAMES: [str; 7] = [
+    "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence",
+    "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji",
+]
+const SEQ_HASHES: [u32; 7] = [
+    1465191187, 4173084455, 573698755, 2134459640, 608525558, 313916976, 2474919358,
+]

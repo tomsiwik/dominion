@@ -1,0 +1,42 @@
+namespace quickjs
+
+/// Rejected promises without a handler (`Rt.ext.rejection`).
+pub struct RejectionExt {
+    /// Off: rejections are not recorded.
+    pub on: bool = false
+    pub list: Vec<Rejected> = []
+}
+/// Root ids of a promise and of the reason it was rejected with.
+@derive(Copy)
+pub struct Rejected {
+    pub promise: u32
+    pub reason: u32
+}
+
+/// Called when a promise is rejected without a handler, and when such a promise gets one
+/// (`is_handled`).
+pub fn js_host_promise_rejection_tracker(mut cx: Rt, promise: Val, reason: Val, is_handled: bool) {
+    if !cx.ext.rejection.on { return }
+    for i in 0..cx.ext.rejection.list.len() {
+        let e = cx.ext.rejection.list[i]
+        let p = cx.rooted(e.promise)
+        if !p.is_obj() || !promise.is_obj() || p.payload() != promise.payload() { continue }
+        if is_handled {
+            cx.unroot(e.promise)
+            cx.unroot(e.reason)
+            let _ = try cx.ext.rejection.list.remove(i)
+        }
+        return
+    }
+    if is_handled { return }
+    let p = cx.root(promise)
+    let r = cx.root(reason)
+    cx.ext.rejection.list.push(Rejected { promise: p, reason: r })
+}
+
+/// For a rejected promise of the engine's own, whose reason goes on another way.
+fn js_promise_mark_handled(mut cx: Rt, promise: Val, reason: Val) {
+    let o = promise.payload()
+    if cx.objs[o].b == 0 { js_host_promise_rejection_tracker(mut cx, promise, reason, true) }
+    cx.objs[o].b = 1
+}

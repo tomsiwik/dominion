@@ -1,0 +1,46 @@
+/// What the host needs of the system beyond `platform`.
+namespace ui_host
+
+/// One item of a menu that a page opens.
+pub struct PopupItem { pub separator: bool = false, pub enabled: bool = true, pub checked: bool = false, pub label: str = "" }
+
+/// An alert. `cancel` is also the answer when it goes away without a button.
+pub struct Alert {
+    pub critical: bool = false
+    pub title: str = "", pub message: str = "", pub detail: str = ""
+    pub buttons: Vec<str> = []
+    pub default: i64 = 0, pub cancel: i64 = 0
+}
+
+/// `id` is the number `platform.Windows` has for a window, `win` the app's.
+pub service Desk {
+    /// The members of `Info` about the user and the main screen, as JSON: locale, width, height and scale.
+    fn screen() -> str
+    /// From now on posts `activate` when the app becomes the active one, and `windowScale {id}` when a window's pixels change size.
+    fn watch()
+    /// The pixels in a point.
+    fn scale(id: u32) -> f64
+    /// Finishes a window that was just created: its name for packages/native, its title bar and its place, the middle without `at`.
+    fn dress(id: u32, win: u64, framed: bool, at: Option<platform.Point>)
+    /// Puts the page into its window. False without a window or a page.
+    fn mount(id: u32, win: u64) -> bool
+    /// 0xRRGGBB
+    fn background(id: u32, rgb: u32)
+    /// Sets the size of the content and keeps the top left corner in place.
+    fn resize(id: u32, w: f64, h: f64)
+    /// Blocks. Empty when cancelled.
+    fn open_files(title: Option<str>, p: platform.OpenPanel) -> Vec<str>
+    fn save_file(title: Option<str>, p: platform.SavePanel) -> Option<str>
+    /// The index of the button.
+    fn message(a: Alert) -> i64
+    /// Opens a menu at a point of the content and answers the index of the picked item.
+    fn popup(id: u32, x: f64, y: f64, items: Vec<PopupItem>) -> Option<u64>
+    /// Microseconds since the kernel started this process.
+    fn age_us() -> u64
+    /// Prints a trace line for the frame that shows what the page draws in this turn.
+    fn trace_shown(id: u32, win: u64)
+    /// Adds what only native code has to a new context: native calls for main, canvases for a page. `js` is a JSGlobalContextRef.
+    fn install(ctx: u64, js: u64)
+    /// Undoes that before the context goes: frees a page's canvases, and ends native calls.
+    fn uninstall(ctx: u64)
+}

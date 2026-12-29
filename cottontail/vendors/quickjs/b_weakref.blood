@@ -1,0 +1,133 @@
+namespace quickjs
+
+const NF_FINREC_JOB: u32 = M_MAP | 35
+
+// A WeakRef does not have its target in `vals`, which are always traced: `a` is the target's
+// handle and `b` its kind, `WEAKREF_*`.
+const WEAKREF_OBJECT: u32 = 1
+const WEAKREF_SYMBOL: u32 = 2
+
+const WEAKREF_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "deref", len: 0, id: M_MAP | 31 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "WeakRef", flags: PF_CONFIGURABLE },
+]
+const FINREC_PROTO_FUNCS: [Def; 3] = [
+    Def { name: "register", len: 2, id: M_MAP | 33 },
+    Def { name: "unregister", len: 1, id: M_MAP | 34 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "FinalizationRegistry", flags: PF_CONFIGURABLE },
+]
+
+pub fn b_weakref_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_WEAK_REF, "WeakRef", M_MAP | 30, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED, [], WEAKREF_PROTO_FUNCS, 0)
+    let _ = js_new_cconstructor(mut cx, CL_FINALIZATION_REGISTRY, "FinalizationRegistry", M_MAP | 32, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED, [], FINREC_PROTO_FUNCS, 0)
+}
+
+fn weakref_target(cx: Rt, o: u32) -> Val {
+    if cx.objs[o].b == 0 { UNDEFINED } else if cx.objs[o].b == WEAKREF_OBJECT { mk_obj(cx.objs[o].a) } else { mk_symbol(cx.objs[o].a) }
+}
+fn js_weakref_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if new_target.is_undef() { fail cx.type_error("constructor requires 'new'") }
+    let arg = cx.arg(args, 0)
+    if !js_weakref_is_target(cx, arg) { fail cx.type_error("invalid target") }
+    let obj = js_create_from_constructor(mut cx, new_target, CL_WEAK_REF)?
+    let o = obj.payload()
+    cx.objs[o].a = arg.payload()
+    cx.objs[o].b = if arg.is_obj() { WEAKREF_OBJECT } else { WEAKREF_SYMBOL }
+    cx.ext.map.weakrefs.push(o)
+    obj
+}
+fn js_weakref_deref(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    if cx.class_of(this) != CL_WEAK_REF { fail cx.invalid_class(CL_WEAK_REF) }
+    weakref_target(cx, this.payload())
+}
+
+/// One registration. Only `held_val` is kept alive.
+@derive(Copy)
+struct FinRecEntry {
+    target: Val
+    held_val: Val
+    /// Undefined when there is none.
+    token: Val
+}
+/// The content of a FinalizationRegistry. The callback is in the object's `vals`.
+pub struct FinRec {
+    live: bool = true
+    owner: u32 = 0
+    realm: u32 = 0
+    entries: Vec<FinRecEntry> = []
+}
+
+fn js_finrec_job(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } { js_call(mut cx, cx.arg(args, 0), UNDEFINED, [cx.arg(args, 1)])? }
+
+fn gc_clear_finrecs(mut cx: Rt) {
+    let realm = cx.realm
+    for f in 1..cx.ext.map.finrecs.len() {
+        if !cx.ext.map.finrecs[f].live || !cx.objs[cx.ext.map.finrecs[f].owner].mark { continue }
+        let j: u64 = 0
+        let n = cx.ext.map.finrecs[f].entries.len()
+        for i in 0..n {
+            let e = cx.ext.map.finrecs[f].entries[i]
+            if !gc_is_marked(cx, e.token) { e.token = UNDEFINED }
+            if gc_is_marked(cx, e.target) {
+                cx.ext.map.finrecs[f].entries[j] = e
+                j += 1
+            } else {
+                cx.realm = cx.ext.map.finrecs[f].realm
+                js_enqueue_job(mut cx, NF_FINREC_JOB, [cx.objs[cx.ext.map.finrecs[f].owner].vals[0], e.held_val])
+            }
+        }
+        cx.ext.map.finrecs[f].entries.truncate(j)
+    }
+    cx.realm = realm
+}
+fn js_finrec_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if new_target.is_undef() { fail cx.type_error("constructor requires 'new'") }
+    let cb = cx.arg(args, 0)
+    if !js_is_function(cx, cb) { fail cx.type_error("argument must be a function") }
+    let obj = js_create_from_constructor(mut cx, new_target, CL_FINALIZATION_REGISTRY)?
+    let o = obj.payload()
+    if cx.ext.map.finrecs.len() == 0 { cx.ext.map.finrecs.push(FinRec { live: false }) }
+    let r = FinRec { owner: o, realm: cx.realm }
+    let f: u32 = 0
+    if cx.ext.map.finrecs_free.try_pop() is .Some(i) {
+        cx.ext.map.finrecs[i] = move r
+        f = i
+    } else {
+        cx.ext.map.finrecs.push(move r)
+        f = (cx.ext.map.finrecs.len() - 1).to_u32()
+    }
+    cx.objs[o].vals = [cb]
+    cx.objs[o].a = f
+    obj
+}
+fn finrec_state(mut cx: Rt, this: Val) -> u32 fails { Throw } {
+    if cx.class_of(this) != CL_FINALIZATION_REGISTRY { fail cx.invalid_class(CL_FINALIZATION_REGISTRY) }
+    cx.objs[this.payload()].a
+}
+fn js_finrec_register(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let f = finrec_state(mut cx, this)?
+    let target = cx.arg(args, 0)
+    let held_val = cx.arg(args, 1)
+    let token = cx.arg(args, 2)
+    if !js_weakref_is_target(cx, target) { fail cx.type_error("invalid target") }
+    if js_same_value(mut cx, target, held_val) { fail cx.type_error("held value cannot be the target") }
+    if !token.is_undef() && !js_weakref_is_target(cx, token) { fail cx.type_error("invalid unregister token") }
+    cx.alloc += 24
+    cx.ext.map.finrecs[f].entries.push(FinRecEntry { target, held_val, token })
+    UNDEFINED
+}
+fn js_finrec_unregister(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let f = finrec_state(mut cx, this)?
+    let token = cx.arg(args, 0)
+    if !js_weakref_is_target(cx, token) { fail cx.type_error("invalid unregister token") }
+    let n = cx.ext.map.finrecs[f].entries.len()
+    let j: u64 = 0
+    for i in 0..n {
+        let e = cx.ext.map.finrecs[f].entries[i]
+        if e.token == token { continue }
+        cx.ext.map.finrecs[f].entries[j] = e
+        j += 1
+    }
+    cx.ext.map.finrecs[f].entries.truncate(j)
+    mk_bool(j != n)
+}

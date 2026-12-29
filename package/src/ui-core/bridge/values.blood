@@ -1,0 +1,315 @@
+/// Values between JavaScript and C. Ported from Dominion's earlier Objective-C version, native.m.
+///
+/// A JavaScript value in malloc'ed memory is not seen by the collector, so such values are protected or only pass through.
+namespace ui_bridge
+
+/// One JavaScript context's bridge, on the heap until the process ends.
+@derive(Copy) @repr(C) pub struct Bridge {
+    js: Js, object: Val
+    obj_class: u64, ptr_class: u64, fn_class: u64
+    proto: u64, pending: u64      // protected JavaScript values, or 0
+    depth: i64                    // native calls and callbacks in progress
+    errno: i32, quiet: bool
+    closed: bool                  // its context is gone, so nothing may use `js`
+    wakes: u32
+    callbacks: u64                // from callback(), until free()
+    queue: u64                    // the main one
+    yes: u64, no: u64, none: u64  // kCFBooleanTrue, kCFBooleanFalse, kCFNull
+    strings: Obj, numbers: Obj    // the classes
+}
+pub bundle Base = { Jsc, Rt, Heap, std.Unsafe }
+
+pub const WHOLE: i64 = 9007199254740992 // 2^53, above which a double skips integers
+
+pub fn js_text(js: Js, s: str) -> Val needs { Base } { let t = c_text(s); let v = js_c_string(js, t); Heap.free(t); v }
+pub fn js_c_string(js: Js, at: u64) -> Val needs { Base } {
+    let s = Jsc.string_c(at)
+    if s == 0 { return Jsc.null(js) }
+    let v = Jsc.string(js, s)
+    Jsc.string_release(s)
+    v
+}
+/// The text of a JSStringRef
+pub fn string_text(s: u64) -> str needs { Base } {
+    let m = Heap.calloc(Jsc.string_most(s) + 1, 1)
+    let n = Jsc.string_bytes(s, m, Jsc.string_most(s))
+    let out = if n == 0 { "" } else { text_between(m, m + n - 1) }
+    Heap.free(m)
+    out
+}
+pub fn text_of(js: Js, v: Val) -> str needs { Base } {
+    let s = Jsc.to_string(js, v, 0)
+    if s == 0 { return "?" }
+    let out = string_text(s)
+    Jsc.string_release(s)
+    out
+}
+/// A C string that the caller frees
+priv fn c_text_of(js: Js, v: Val) -> u64 needs { Base } {
+    let s = Jsc.to_string(js, v, 0)
+    if s == 0 { return c_text("?") }
+    let n = Jsc.string_most(s)
+    let m = Heap.calloc(n + 1, 1)
+    let _ = Jsc.string_bytes(s, m, n)
+    Jsc.string_release(s)
+    m
+}
+priv fn js_nsstring(js: Js, o: u64) -> Val needs { Base } { let s = Jsc.string_cf(o); let v = Jsc.string(js, s); Jsc.string_release(s); v }
+pub fn js_nsstring_or(js: Js, o: Option<Obj>) -> Val needs { Base } { match o { .Some(x) => js_nsstring(js, x.raw), .None => js_text(js, "") } }
+
+pub fn set(js: Js, o: Val, key: str, v: Val) needs { Base } { let t = c_text(key); let k = Jsc.string_c(t); Jsc.set(js, o, k, v, 0, 0); Jsc.string_release(k); Heap.free(t) }
+pub fn get_of(js: Js, o: Val, key: str) -> Val needs { Base } {
+    let t = c_text(key)
+    let k = Jsc.string_c(t)
+    let v = Jsc.get(js, o, k, 0) ?? Jsc.undefined(js)
+    Jsc.string_release(k)
+    Heap.free(t)
+    v
+}
+/// Writes an Error to `e` unless there is one already. Always false.
+pub fn refuse(js: Js, e: u64, code: str, text: str) -> bool needs { Base } {
+    if get<u64>(e) != 0 { return false }
+    let error = Jsc.error(js, 1, [js_text(js, text)], 0)
+    set(js, error, "code", js_text(js, code))
+    put(e, error)
+    false
+}
+pub fn type_error(js: Js, e: u64, text: str) -> bool needs { Base } { refuse(js, e, "ERR_NATIVE_TYPE", text) }
+pub fn is_nothing(js: Js, v: Val) -> bool needs { Jsc } { Jsc.kind(js, v) < 2 }
+pub fn is_object(js: Js, v: Val) -> bool needs { Jsc } { Jsc.kind(js, v) == 5 }
+pub fn is_function(js: Js, v: Val) -> bool needs { Jsc } { is_object(js, v) && Jsc.is_function(js, v) }
+/// What a native object or pointer holds, 0 when `v` isn't one or it holds nothing.
+pub fn held(b: Bridge, v: Val) -> u64 needs { Jsc } { if Jsc.is_of(b.js, v, b.obj_class) { Jsc.private(v) } else { 0 } }
+pub fn pointed(b: Bridge, v: Val) -> u64 needs { Jsc } { if Jsc.is_of(b.js, v, b.ptr_class) { Jsc.private(v) } else { 0 } }
+pub fn js_pointer(b: Bridge, p: u64) -> Val needs { Jsc } { if p == 0 { Jsc.null(b.js) } else { Jsc.object(b.js, b.ptr_class, p) } }
+
+// C to JavaScript
+
+priv fn js_signed(js: Js, v: i64) -> Val needs { Jsc } { if v > WHOLE || v < 0 - WHOLE { Jsc.big_signed(js, v, 0) } else { Jsc.number(js, v.to_f64()) } }
+priv fn js_unsigned(js: Js, v: u64) -> Val needs { Jsc } { if v > WHOLE.to_u64() { Jsc.big_unsigned(js, v, 0) } else { Jsc.number(js, v.to_f64()) } }
+
+/// An object as JavaScript sees it. `owned`: it is retained for this already.
+pub fn wrap(b: Bridge, o: u64, owned: bool) -> Val needs { Base } {
+    if o == 0 { return Jsc.null(b.js) }
+    if !Rt.is_class(o) {
+        let v: Option<Val> =
+            if o == b.yes || o == b.no { .Some(Jsc.boolean(b.js, o == b.yes)) }
+            else if o == b.none { .Some(Jsc.null(b.js)) }
+            else if Rt.is_kind(Obj { raw: o }, b.strings) { .Some(js_nsstring(b.js, o)) }
+            else if Rt.is_kind(Obj { raw: o }, b.numbers) {
+                let k = get<u8>(Rt.number_type(Obj { raw: o }))
+                .Some(match k {
+                    'Q' => js_unsigned(b.js, Rt.number_unsigned(Obj { raw: o }))
+                    'f' | 'd' => Jsc.number(b.js, Rt.number_double(Obj { raw: o }))
+                    _ => js_signed(b.js, Rt.number_signed(Obj { raw: o }))
+                })
+            } else { .None }
+        if v is .Some(x) { if owned { Rt.release(o) }; return x }
+        if !owned { let _ = Rt.retain(o) }
+    }
+    js_object(b, o)
+}
+/// An object that the caller retained for this, whatever it is
+pub fn js_object(b: Bridge, o: u64) -> Val needs { Jsc } {
+    let j = Jsc.object(b.js, b.obj_class, o)
+    if b.proto != 0 { Jsc.set_prototype(b.js, j, Val { raw: b.proto }) }
+    j
+}
+/// The `t` at `p`. `owned`: an object that is retained for this already. Blocks are copied, since they may be on the stack.
+pub fn to_js(b: Bridge, t: u64, p: u64, owned: bool) -> Val needs { Base } {
+    let js = b.js
+    let k = get<Type>(t)
+    match k.code.to_u8() {
+        'v' => Jsc.undefined(js)
+        'B' => Jsc.boolean(js, get<u8>(p) != 0)
+        'c' => Jsc.number(js, get<i8>(p).to_f64())
+        'C' => Jsc.number(js, get<u8>(p).to_f64())
+        's' => Jsc.number(js, get<i16>(p).to_f64())
+        'S' => Jsc.number(js, get<u16>(p).to_f64())
+        'i' | 'l' => Jsc.number(js, get<i32>(p).to_f64())
+        'I' | 'L' => Jsc.number(js, get<u32>(p).to_f64())
+        'f' => Jsc.number(js, get<f32>(p).to_f64())
+        'd' => Jsc.number(js, get<f64>(p))
+        'q' => js_signed(js, get<i64>(p))
+        'Q' => js_unsigned(js, get<u64>(p))
+        '@' | '#' => { let o = get<u64>(p); if k.name != 0 && o != 0 && !owned { wrap(b, Rt.copy_of(Obj { raw: o }), true) } else { wrap(b, o, owned) } }
+        ':' => { let s = get<u64>(p); if s == 0 { Jsc.null(js) } else { js_c_string(js, Rt.sel_name(s)) } }
+        '*' => { let s = get<u64>(p); if s == 0 { Jsc.null(js) } else { js_c_string(js, s) } }
+        '{' => {
+            let names = members(text_at(k.name))
+            let o = if names.len() > 0 { Jsc.object(js, 0, 0) } else { Jsc.array(js, 0, 0, 0) }
+            let _ = leaves(b, k, p, o, names, 0)
+            o
+        }
+        _ => js_pointer(b, get<u64>(p))
+    }
+}
+/// Puts a struct's scalars into `into`, by name or in a row. The number of them so far.
+priv fn leaves(b: Bridge, t: Type, p: u64, into: Val, names: Vec<str>, from: u64) -> u64 needs { Base } {
+    let n = from
+    let offsets = offsets_of(t)
+    for i in 0..t.count {
+        let f = field(t, i)
+        if code_of(f) == '{' { n = leaves(b, get<Type>(f), p + offsets[i], into, names, n); continue }
+        if n >= 256 { break }
+        let v = to_js(b, f, p + offsets[i], false)
+        if names.len() == 0 { Jsc.set_at(b.js, into, n.to_u32(), v, 0) }
+        else if n < names.len() { set(b.js, into, names[n], v) }
+        n += 1
+    }
+    n
+}
+
+// JavaScript to C
+
+/// Memory that a call needs until it returns
+@derive(Copy) @repr(C) pub struct Temps { n: u64, list: [u64; 24] }
+pub fn free_temps(at: u64) needs { Heap, std.Unsafe } { let t = get<Temps>(at); for i in 0..t.n { Heap.free(t.list[i]) } }
+
+/// The bytes of a typed array, DataView or ArrayBuffer: where and how many.
+pub fn bytes_of(js: Js, v: Val) -> Option<(u64, u64)> needs { Jsc } {
+    match Jsc.array_type(js, v, 0) {
+        10 => .None
+        9 => .Some((Jsc.buffer_bytes(js, v, 0), Jsc.buffer_size(js, v, 0)))
+        _ => { let p = Jsc.view_bytes(js, v, 0); .Some((if p == 0 { 0 } else { p + Jsc.view_offset(js, v, 0) }, Jsc.view_size(js, v, 0))) }
+    }
+}
+/// `v` as an object that lives until the pool is popped, 0 for none.
+pub fn object(b: Bridge, v: Val, e: u64) -> u64 needs { Base } { object_in(b, v, e, 0) }
+priv fn object_in(b: Bridge, v: Val, e: u64, deep: u64) -> u64 needs { Base } {
+    let js = b.js
+    match Jsc.kind(js, v) {
+        0 | 1 => return 0
+        2 => return if Jsc.to_boolean(js, v) { b.yes } else { b.no }
+        3 => {
+            let d = Jsc.to_number(js, v, 0)
+            let i = if d.abs() <= WHOLE.to_f64() { d.to_i64() } else { 0 }
+            return if d.abs() <= WHOLE.to_f64() && i.to_f64() == d { Rt.number_with(b.numbers, i).raw } else { Rt.number_with_double(b.numbers, d).raw }
+        }
+        4 => { let s = Jsc.to_string(js, v, 0); let o = Jsc.string_to_cf(0, s); Jsc.string_release(s); return Rt.autorelease(o) }
+        5 => {}
+        6 => { let _ = type_error(js, e, "A symbol cannot be an object"); return 0 }
+        _ => return Rt.number_with(b.numbers, Jsc.to_signed(js, v, e)).raw
+    }
+    if Jsc.is_of(js, v, b.obj_class) {
+        let o = Jsc.private(v)
+        if o == 0 { let _ = type_error(js, e, "This object was disposed") }
+        return o
+    }
+    if Jsc.is_date(js, v) { return Rt.date(class_("NSDate"), Jsc.to_number(js, v, 0) / 1000.0).raw }
+    if bytes_of(js, v) is .Some(m) { return Rt.data(class_("NSData"), m.0, m.1).raw }
+    if Jsc.is_of(js, v, b.ptr_class) { let _ = type_error(js, e, "A pointer is not an object"); return 0 }
+    if Jsc.is_function(js, v) { let _ = type_error(js, e, "Wrap the function with block(types, function)"); return 0 }
+    if deep > 200 { let _ = type_error(js, e, "This object is nested too deeply, or contains itself"); return 0 }
+    if Jsc.is_array(js, v) {
+        let a = Rt.array(class_("NSMutableArray"))
+        let n = Jsc.to_number(js, get_of(js, v, "length"), 0).to_u32()
+        for i in 0..n {
+            let x = object_in(b, Jsc.at(js, v, i, e) ?? Jsc.undefined(js), e, deep + 1)
+            if get<u64>(e) != 0 { return 0 }
+            Rt.array_add(a, Obj { raw: if x == 0 { b.none } else { x } })
+        }
+        return a.raw
+    }
+    let d = Rt.map(class_("NSMutableDictionary"))
+    let names = Jsc.names(js, v)
+    for i in 0..Jsc.names_count(names) {
+        let k = Jsc.names_at(names, i)
+        let m = Jsc.get(js, v, k, e) ?? Jsc.undefined(js)
+        if get<u64>(e) != 0 { break }
+        if Jsc.kind(js, m) == 0 { continue }
+        let x = object_in(b, m, e, deep + 1)
+        if get<u64>(e) != 0 { break }
+        Rt.map_set(d, Obj { raw: if x == 0 { b.none } else { x } }, Obj { raw: Rt.autorelease(Jsc.string_to_cf(0, k)) })
+    }
+    Jsc.names_release(names)
+    if get<u64>(e) != 0 { 0 } else { d.raw }
+}
+/// Writes `v` to `out` as an integer of `bits`, or refuses it when it isn't one or doesn't fit.
+pub fn integer(js: Js, v: Val, bits: u64, signed: bool, out: u64, e: u64) -> bool needs { Base } {
+    let i: i64 = 0
+    if Jsc.is_big(js, v) {
+        // Wraps modulo 2^64, so compare it with the original
+        let u = Jsc.to_unsigned(js, v, 0)
+        i = u.to_i64()
+        if (if signed { Jsc.compare_signed(js, v, i, 0) } else { Jsc.compare_unsigned(js, v, u, 0) }) != 1 { return type_error(js, e, "${text_of(js, v)} is out of range for a 64-bit integer") }
+        if !signed && bits == 64 { put(out, u); return true }
+    } else {
+        let k = Jsc.kind(js, v)
+        let d: f64 = if k == 2 { if Jsc.to_boolean(js, v) { 1.0 } else { 0.0 } } else if k == 3 { Jsc.to_number(js, v, 0) } else { 0.5 }
+        if d.is_nan() || d.abs() > WHOLE.to_f64() || d.to_i64().to_f64() != d { return type_error(js, e, "Expected an integer, got ${text_of(js, v)}") }
+        i = d.to_i64()
+    }
+    let one: i64 = 1
+    let low: i64 = if !signed { 0 } else if bits == 64 { -9223372036854775808 } else { 0 - (one << (bits - 1).to_i64()) }
+    let high: i64 = if bits == 64 { 9223372036854775807 } else if signed { (one << (bits - 1).to_i64()) - 1 } else { (one << bits.to_i64()) - 1 }
+    if i < low || i > high { return type_error(js, e, "$i is out of range for a${if signed { "" } else { "n unsigned" }} $bits-bit integer") }
+    match bits { 8 => put(out, i.to_u8()), 16 => put(out, i.to_u16()), 32 => put(out, i.to_u32()), _ => put(out, i) }
+    true
+}
+priv fn fill(b: Bridge, t: Type, o: Val, names: Vec<str>, mut i: u64, out: u64, e: u64) -> bool needs { Base } {
+    let offsets = offsets_of(t)
+    for k in 0..t.count {
+        let f = field(t, k)
+        if code_of(f) == '{' { if !fill(b, get<Type>(f), o, names, mut i, out + offsets[k], e) { return false }; continue }
+        let named = i < names.len()
+        let v = if named { get_of(b.js, o, names[i]) } else { Jsc.at(b.js, o, i.to_u32(), 0) ?? Jsc.undefined(b.js) }
+        if Jsc.kind(b.js, v) == 0 { return type_error(b.js, e, "${if t.name == 0 { "The struct" } else { text_at(t.name) }} needs ${if named { names[i].clone() } else { "more numbers" }}") }
+        i += 1
+        if !to_c(b, f, v, out + offsets[k], 0, e) { return false }
+    }
+    true
+}
+/// Writes `v` as a `t` to `out`. `temps` is 0 where nothing would free them.
+pub fn to_c(b: Bridge, t: u64, v: Val, out: u64, temps: u64, e: u64) -> bool needs { Base } {
+    let js = b.js
+    let k = get<Type>(t)
+    match k.code.to_u8() {
+        'B' => { put(out, if Jsc.to_boolean(js, v) { 1u8 } else { 0u8 }); return true }
+        'c' => return integer(js, v, 8, true, out, e)
+        'C' => return integer(js, v, 8, false, out, e)
+        's' => return integer(js, v, 16, true, out, e)
+        'S' => return integer(js, v, 16, false, out, e)
+        'i' | 'l' => return integer(js, v, 32, true, out, e)
+        'I' | 'L' => return integer(js, v, 32, false, out, e)
+        'q' => return integer(js, v, 64, true, out, e)
+        'Q' => return integer(js, v, 64, false, out, e)
+        'f' | 'd' => {
+            if Jsc.kind(js, v) != 3 { return type_error(js, e, "Expected a number, got ${text_of(js, v)}") }
+            let d = Jsc.to_number(js, v, 0)
+            if k.code == 100 { put(out, d) } else { put(out, d.to_f32()) }
+            return true
+        }
+        '@' | '#' => { put(out, object(b, v, e)); return get<u64>(e) == 0 }
+        ':' => {
+            if is_nothing(js, v) { put(out, 0u64); return true }
+            if Jsc.kind(js, v) != 4 { return type_error(js, e, "Expected a selector name") }
+            let s = c_text_of(js, v)
+            put(out, Rt.sel(s))
+            Heap.free(s)
+            return true
+        }
+        '{' => {
+            if !is_object(js, v) { return type_error(js, e, "Expected a ${if k.name == 0 { "struct" } else { text_at(k.name) }}, got ${text_of(js, v)}") }
+            let i: u64 = 0
+            return fill(b, k, v, if Jsc.is_array(js, v) { [] } else { members(text_at(k.name)) }, mut i, out, e)
+        }
+        _ => {}
+    }
+    if (k.code == 42 || k.name != 0) && Jsc.kind(js, v) == 4 { // '*'
+        if temps == 0 { return type_error(js, e, "A string needs memory of its own here") }
+        let m = get<Temps>(temps)
+        m.list[m.n] = c_text_of(js, v)
+        put(out, m.list[m.n])
+        m.n += 1
+        put(temps, m)
+        return true
+    }
+    let p: u64 = 0
+    if is_nothing(js, v) {}
+    else if Jsc.is_of(js, v, b.ptr_class) || Jsc.is_of(js, v, b.obj_class) { p = Jsc.private(v) }
+    else if !is_object(js, v) { return type_error(js, e, "Expected a pointer or a typed array, got ${text_of(js, v)}") }
+    else { match bytes_of(js, v) { .Some(m) => { p = m.0 }, .None => return type_error(js, e, "Expected a pointer or a typed array, got ${text_of(js, v)}") } }
+    put(out, p)
+    true
+}

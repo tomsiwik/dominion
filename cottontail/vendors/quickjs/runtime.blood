@@ -1,0 +1,684 @@
+namespace quickjs
+
+/// A heap string: a run of bytes in `Rt.texts`, Latin-1 or, when `wide`, UTF-16 code units as
+/// little-endian pairs. A rope (`depth > 0`) has two halves instead; `Rt.flat` flattens it.
+@derive(Copy)
+pub struct Str {
+    /// The text block, or the left half of a rope.
+    pub a: u32 = 0
+    /// The offset in the text block, or the right half of a rope.
+    pub b: u32 = 0
+    /// In code units.
+    pub len: u32 = 0
+    /// 0: not computed.
+    pub hash: u32 = 0
+    /// The string's atom, 0 when it has none.
+    pub atom: u32 = 0
+    pub wide: bool = false
+    pub depth: u8 = 0
+    pub mark: bool = false
+    pub live: bool = true
+}
+
+/// A block of string text. Many short strings share one of `TEXT_BLOCK` bytes; a text longer than
+/// `TEXT_LONG` has its `own`. Text is added at the end or in the free room of `Rt.pre_lo`, and never
+/// changes, so strings can overlap: `s + t` and `s` when `s` was the last one, or a string and a
+/// part of it.
+pub struct Text {
+    pub b: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub own: bool = false
+    /// For the collector: bytes of live strings, where the last one ends, and that the block is
+    /// about to be emptied.
+    pub live: u64 = 0
+    pub end: u64 = 0
+    pub move_out: bool = false
+}
+/// Less than 64 KB with the allocator's guard bytes.
+pub const TEXT_BLOCK: u64 = 65528
+pub const TEXT_LONG: u64 = 8192
+
+pub const ATOM_FREE: u8 = 0
+pub const ATOM_STRING: u8 = 1
+/// `Symbol.for()` symbols.
+pub const ATOM_GLOBAL_SYMBOL: u8 = 2
+pub const ATOM_SYMBOL: u8 = 3
+pub const ATOM_PRIVATE: u8 = 4
+
+/// A property key: an interned string, a symbol or a private name. Array indexes up to 2^31-1 are
+/// atoms with bit 31 set and have no entry.
+@derive(Copy)
+pub struct Atom {
+    /// The text (a symbol's description); 0 for a symbol without a description.
+    pub str: u32 = 0
+    pub hash: u32 = 0
+    /// Next in the hash chain, or in the free list.
+    pub next: u32 = 0
+    pub kind: u8 = 0
+    pub mark: bool = false
+}
+
+@derive(Copy)
+pub struct ShapeProp {
+    pub atom: u32
+    /// Next in the hash chain: index + 1.
+    pub next: u32
+    pub flags: u32
+}
+
+/// The prototype and property names of an object, shared between objects while `hashed`.
+pub struct Shape {
+    pub proto: u32 = 0
+    /// Number of objects and realm fields that hold the shape.
+    pub refs: u32 = 0
+    pub hash: u32 = 0
+    pub next: u32 = 0
+    pub deleted: u32 = 0
+    pub hashed: bool = false
+    pub live: bool = true
+    /// Its prototype and atoms are marked.
+    pub mark: bool = false
+    /// `IC_*`: what inline caches rely on.
+    pub ic: u8 = 0
+    pub props: Vec<ShapeProp> = []
+    /// Power of two sized: index + 1 into `props`.
+    pub table: Vec<u32> = []
+}
+
+pub const OF_EXTENSIBLE: u16 = 1
+/// The object has special property handling (see `exotic_*`).
+pub const OF_EXOTIC: u16 = 2
+/// Elements are in `vals` (or in the array buffer for typed arrays).
+pub const OF_FAST_ARRAY: u16 = 4
+pub const OF_CONSTRUCTOR: u16 = 8
+pub const OF_STD_ARRAY_PROTO: u16 = 16
+pub const OF_IMMUTABLE_PROTO: u16 = 32
+pub const OF_HTMLDDA: u16 = 64
+/// Scratch mark for cycle checks.
+pub const OF_TMP_MARK: u16 = 128
+/// Held by a WeakRef, a weak collection or a finalization registry.
+pub const OF_WEAK_TARGET: u16 = 256
+
+/// A JavaScript object. What `a`, `b` and `vals` hold depends on `class`: see docs/DESIGN.md.
+pub struct Obj {
+    pub shape: u32 = 0
+    /// Offset of the property values in `Rt.slots`.
+    pub slots: u32 = 0
+    /// log2 of the slot capacity, plus one; 0: none.
+    pub cap: u8 = 0
+    pub mark: bool = false
+    pub class: u16 = 0
+    pub flags: u16 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+    /// Always traced by the collector.
+    pub vals: Vec<Val> = []
+}
+
+@derive(Copy)
+pub struct GetSet {
+    pub getter: Val = UNDEFINED
+    pub setter: Val = UNDEFINED
+    pub mark: bool = false
+    pub live: bool = true
+}
+
+/// A variable shared between a frame and closures, or a global variable.
+@derive(Copy)
+pub struct VarRef {
+    pub v: Val = UNDEFINED
+    pub is_const: bool = false
+    pub is_lexical: bool = false
+    pub mark: bool = false
+    pub live: bool = true
+}
+
+/// A property whose value is built when it is first used.
+@derive(Copy)
+pub struct AutoInit {
+    /// `AI_*`
+    pub kind: u8 = 0
+    pub live: bool = true
+    pub realm: u32 = 0
+    /// Index in `Rt.nats` of the function to make (`AI_PROP`), else free for the kind.
+    pub list: u32 = 0
+    pub index: u32 = 0
+}
+pub const AI_PROTOTYPE: u8 = 0
+pub const AI_MODULE_NS: u8 = 1
+pub const AI_PROP: u8 = 2
+
+@derive(Copy)
+pub struct VarDef {
+    pub name: u32
+    /// Next variable in the same or enclosing scope, for direct eval.
+    pub scope_next: i32 = -1
+    pub is_const: bool = false
+    pub is_lexical: bool = false
+    pub is_captured: bool = false
+    pub has_scope: bool = false
+    pub kind: u8 = 0
+}
+
+@derive(Copy)
+pub struct ClosureVar {
+    /// `CV_*`
+    pub ctype: u8
+    pub is_lexical: bool = false
+    pub is_const: bool = false
+    /// `VK_*`
+    pub kind: u8 = 0
+    pub idx: u16 = 0
+    pub name: u32 = 0
+}
+
+pub const FK_NORMAL: u8 = 0
+pub const FK_GENERATOR: u8 = 1
+pub const FK_ASYNC: u8 = 2
+pub const FK_ASYNC_GENERATOR: u8 = 3
+
+/// Compiled code of one function.
+pub struct FuncB {
+    pub live: bool = true
+    pub mark: bool = false
+    /// Start and length in `Rt.code`.
+    pub code: u32 = 0
+    pub code_len: u32 = 0
+    /// The caches in `Rt.ics` from here on belong to later functions.
+    pub ics_end: u32 = 0
+    pub strict: bool = false
+    pub has_prototype: bool = false
+    pub simple_params: bool = true
+    pub derived_ctor: bool = false
+    pub need_home_object: bool = false
+    pub kind: u8 = 0
+    pub new_target_allowed: bool = false
+    pub super_call_allowed: bool = false
+    pub super_allowed: bool = false
+    pub arguments_allowed: bool = false
+    pub is_eval: bool = false
+    pub backtrace_barrier: bool = false
+    pub name: u32 = 0
+    pub arg_count: u32 = 0
+    pub var_count: u32 = 0
+    pub defined_arg_count: u32 = 0
+    pub stack_size: u32 = 0
+    pub realm: u32 = 0
+    /// Arguments, then local variables.
+    pub vardefs: Vec<VarDef> = []
+    /// Indexes in `vardefs` of the captured variables: they get a `VarRef` on entry.
+    pub captured: Vec<u32> = []
+    pub closure: Vec<ClosureVar> = []
+    pub cpool: Vec<Val> = []
+    /// Every atom the code refers to, to keep them alive.
+    pub atoms: Vec<u32> = []
+    pub filename: u32 = 0
+    /// Line and column of the function, 1-based.
+    pub line: u32 = 0
+    pub col: u32 = 0
+    pub pc2line: Vec<u8> = []
+    /// UTF-8 source of the whole script: index in `Rt.sources`; 0: stripped.
+    pub source: u32 = 0
+    pub source_start: u32 = 0
+    pub source_end: u32 = 0
+}
+
+/// A native function object's data: `Obj.a` of `CL_C_FUNCTION` and `CL_C_FUNCTION_DATA`.
+@derive(Copy)
+pub struct NatInfo {
+    /// Module << 8 | index: see native.blood.
+    pub id: u32 = 0
+    pub realm: u32 = 0
+    pub magic: i32 = 0
+    /// `CF_*`
+    pub kind: u8 = 0
+    pub len: u8 = 0
+    pub live: bool = true
+}
+
+pub const FR_NATIVE: u16 = 1
+/// Return to the native caller of `js_exec` when this frame ends.
+pub const FR_ENTRY: u16 = 2
+/// Called with `new`.
+pub const FR_CTOR: u16 = 4
+/// The frame belongs to a generator or an async function.
+pub const FR_SUSPENDABLE: u16 = 8
+pub const FR_BARRIER: u16 = 16
+/// The caller returns this frame's result as its own.
+pub const FR_TAIL: u16 = 32
+/// Not in stack traces: C calls these functions without a stack frame.
+pub const FR_HIDDEN: u16 = 64
+
+/// A call in progress.
+@derive(Copy)
+pub struct Frame {
+    pub func: Val = UNDEFINED
+    pub this: Val = UNDEFINED
+    /// new.target
+    pub nt: Val = UNDEFINED
+    pub fb: u32 = 0
+    /// Absolute offset in `Rt.code`; valid while the frame is not the running one, or after a sync.
+    pub pc: u32 = 0
+    /// First argument, first local variable and first operand in `Rt.stack`.
+    pub ap: u32 = 0
+    pub bp: u32 = 0
+    pub op: u32 = 0
+    pub sp: u32 = 0
+    pub argc: u32 = 0
+    /// `Rt.tmp` length on entry.
+    pub tmp: u32 = 0
+    pub realm: u32 = 0
+    pub flags: u16 = 0
+    /// Saved state of a `FR_SUSPENDABLE` frame: index in `Rt.ext.gen.states`; 0: none.
+    pub gen: u32 = 0
+}
+
+pub struct Realm {
+    pub live: bool = true
+    pub mark: bool = false
+    pub global_obj: Val = UNDEFINED
+    /// Global let/const/class definitions.
+    pub global_var_obj: Val = UNDEFINED
+    /// By class id.
+    pub class_proto: Vec<Val> = []
+    pub native_error_proto: Vec<Val> = []
+    pub function_proto: Val = UNDEFINED
+    pub function_ctor: Val = UNDEFINED
+    pub array_ctor: Val = UNDEFINED
+    pub regexp_ctor: Val = UNDEFINED
+    pub promise_ctor: Val = UNDEFINED
+    pub iterator_ctor: Val = UNDEFINED
+    pub async_iterator_proto: Val = UNDEFINED
+    pub array_proto_values: Val = UNDEFINED
+    pub throw_type_error: Val = UNDEFINED
+    pub eval_obj: Val = UNDEFINED
+    pub array_shape: u32 = 0
+    pub arguments_shape: u32 = 0
+    pub mapped_arguments_shape: u32 = 0
+    pub regexp_shape: u32 = 0
+    pub regexp_result_shape: u32 = 0
+    /// Functions with `length` and `name`.
+    pub function_shape: u32 = 0
+    /// `{ value, done }`
+    pub iter_result_shape: u32 = 0
+    pub random_state: u64 = 1
+    /// Legacy static properties of RegExp: the subject of the last match (undefined: not
+    /// available), the value set for `input` (undefined: none), and the captures of the match.
+    pub regexp_legacy_str: Val = UNDEFINED
+    pub regexp_legacy_str_set: Val = UNDEFINED
+    pub regexp_legacy_capture: Vec<u32> = []
+}
+
+/// Pools and other state that one source file owns. Each file defines its own state struct with
+/// default field values and adds one line here.
+pub struct Ext {
+    pub bigs: BigPool = BigPool {}
+    pub reserved: u8 = 0
+    pub gen: GenExt = GenExt {}
+    pub module: ModuleExt = ModuleExt {}
+    pub regexp: quickjs.regexp.ReExec = quickjs.regexp.ReExec {}
+    pub rejection: RejectionExt = RejectionExt {}
+    pub job: JobExt = JobExt {}
+    pub map: MapExt = MapExt {}
+    pub buf: BufExt = BufExt {}
+    pub embed: EmbedExt = EmbedExt {}
+    pub lanes: LanesExt = LanesExt {}
+    /// Names of classes that are not built in.
+    pub class_names: Vec<(u16, str)> = []
+}
+
+/// Everything one engine owns. Handles are indexes into its pools; 0 is never a valid handle.
+pub struct Rt {
+    pub objs: Vec<Obj> = []
+    pub objs_free: Vec<u32> = []
+    pub strs: Vec<Str> = []
+    pub strs_free: Vec<u32> = []
+    /// Text of strings. Block 0 is empty.
+    pub texts: Vec<Text> = []
+    /// Entries of `texts` without a buffer, and empty shared blocks.
+    pub texts_free: Vec<u32> = []
+    pub texts_spare: Vec<u32> = []
+    /// Large empty blocks for long texts: what the last collection freed and nobody took yet.
+    pub texts_long: Vec<std.bytes.Bytes> = []
+    /// The shared block that gets new text.
+    pub text_cur: u32 = 0
+    /// The last string that `str_prepend` made: its block and offset, and where the free room in
+    /// front of it starts. Block 0: none.
+    pub pre_text: u32 = 0
+    pub pre_at: u32 = 0
+    pub pre_lo: u32 = 0
+    /// The last string made by copying a short text and a longer one: something in front of it
+    /// again makes room.
+    pub pre_next: u32 = 0
+    pub pre_next_at: u32 = 0
+    pub slots: Vec<Val> = []
+    /// Free property blocks by log2 size.
+    pub slots_free: Vec<Vec<u32>> = []
+    pub vrefs: Vec<VarRef> = []
+    pub vrefs_free: Vec<u32> = []
+    pub getsets: Vec<GetSet> = []
+    pub getsets_free: Vec<u32> = []
+    pub autoinits: Vec<AutoInit> = []
+    pub autoinits_free: Vec<u32> = []
+    pub nats: Vec<NatInfo> = []
+    pub nats_free: Vec<u32> = []
+    pub shapes: Vec<Shape> = []
+    pub shapes_free: Vec<u32> = []
+    pub shape_hash: Vec<u32> = []
+    pub shape_count: u32 = 0
+    pub funcs: Vec<FuncB> = []
+    pub funcs_free: Vec<u32> = []
+    pub code: Vec<u8> = []
+    /// What `js_loop` runs: `code` with the opcodes that `quicken` puts in, at the same offsets, and
+    /// 8 more bytes.
+    pub xcode: Vec<u8> = []
+    /// Inline caches of property accesses, by the operand of their opcodes in `xcode`.
+    pub ics: Vec<Ic> = []
+    /// Changes when a prototype that a cache relies on does.
+    pub ic_epoch: u32 = 1
+    /// Bytes of `code` that belong to freed functions.
+    pub code_dead: u32 = 0
+    pub sources: Vec<Vec<u8>> = []
+    pub atoms: Vec<Atom> = []
+    pub atoms_free: Vec<u32> = []
+    pub atom_hash: Vec<u32> = []
+    pub realms: Vec<Realm> = []
+    pub modules: Vec<ModuleDef> = []
+    /// State of the built-in classes, by file.
+    pub ext: Ext = Ext {}
+
+    pub stack: Vec<Val> = []
+    pub frames: Vec<Frame> = []
+    /// First free stack slot. The running bytecode frame writes it before any call out of the
+    /// interpreter loop.
+    pub sp: u32 = 0
+    /// Bytecode offset of the running frame, written at the same points.
+    pub pc: u32 = 0
+    /// The current realm.
+    pub realm: u32 = 0
+    /// Temporary roots.
+    pub tmp: Vec<Val> = []
+    /// The one-unit strings below 256 made since the last collection, or UNDEFINED.
+    pub char_strs: Vec<Val> = []
+    /// Roots held by the embedder.
+    pub roots: Vec<Val> = []
+    pub roots_free: Vec<u32> = []
+    /// The exception being thrown.
+    pub exc: Val = UNINIT
+    /// No handler may catch it (interrupts, `std.exit`).
+    pub exc_uncatchable: bool = false
+    /// Second result of a `CF_ITERATOR_NEXT` function: `ITER_*`.
+    pub iter_done: u8 = 0
+    /// Nested native calls and parser recursion.
+    pub depth: u32 = 0
+    pub max_depth: u32 = 1200
+    pub max_stack: u32 = 1000000
+    pub max_frames: u32 = 20000
+
+    /// Approximate bytes allocated since the last collection, and live after it.
+    pub alloc: u64 = 0
+    pub live_bytes: u64 = 0
+    /// While the program is over `mem_limit`: how many checks fail before the next collection, and
+    /// how many did after the last one.
+    pub oom_skip: u32 = 0
+    pub oom_wait: u32 = 0
+    pub gc_threshold: u64 = GC_FIRST
+    /// 0: no limit.
+    pub mem_limit: u64 = 0
+    /// Collect at every safepoint, to find missing roots.
+    pub gc_stress: bool = false
+    pub gc_count: u64 = 0
+    /// What a bytecode function returns to native code, for a moment.
+    pub ret: Val = UNDEFINED
+    pub gray: Vec<Val> = []
+
+    /// Safepoints left before the interrupt check.
+    pub ticks: u32 = 10000
+    /// `Host.now_ns` value at which execution stops; 0: none.
+    pub deadline: u64 = 0
+    pub interrupted: bool = false
+}
+
+pub const INTERRUPT_TICKS: u32 = 10000
+
+/// Temporary-root position, for loops in native code that make many values.
+@inline(always)
+pub fn Rt.mark(cx: Rt) -> u64 { cx.tmp.len() }
+@inline(always)
+pub fn Rt.release(mut cx: Rt, m: u64) { cx.tmp.truncate(m) }
+/// Keeps `v` alive until the current native call returns.
+@inline(always)
+pub fn Rt.keep(mut cx: Rt, v: Val) -> Val {
+    cx.tmp.push(v)
+    v
+}
+@inline(always)
+pub fn Rt.keep_atom(mut cx: Rt, atom: u32) -> u32 {
+    if atom >= A_END && atom < ATOM_INT { cx.tmp.push(mk_cell(CELL_ATOM, atom)) }
+    atom
+}
+@inline(always)
+pub fn Rt.charge(mut cx: Rt, bytes: u64) { cx.alloc += bytes }
+
+pub const OBJ_BYTES: u64 = 64
+pub const STR_BYTES: u64 = 28
+
+/// A new object with `shape`, which gets one more reference.
+pub fn Rt.new_obj(mut cx: Rt, shape: u32, class: u16) -> u32 {
+    cx.shapes[shape].refs += 1
+    let o = Obj { shape, class, flags: OF_EXTENSIBLE }
+    cx.alloc += OBJ_BYTES
+    let h: u32 = 0
+    if cx.objs_free.try_pop() is .Some(i) {
+        cx.objs[i] = move o
+        h = i
+    } else {
+        if cx.objs.len() == cx.objs.cap() { pool_grow(mut cx.objs) }
+        cx.objs.push(move o)
+        h = (cx.objs.len() - 1).to_u32()
+    }
+    cx.tmp.push(mk_obj(h))
+    let n = cx.shapes[shape].props.len()
+    if n == 1 {
+        // An array: `length` is its only property.
+        let at = cx.take_slots(1)
+        cx.slots[at] = UNDEFINED
+        cx.objs[h].slots = at
+        cx.objs[h].cap = 1
+        cx.alloc += 8
+    } else if n > 0 {
+        cx.grow_slots(h, n)
+    }
+    h
+}
+
+/// A block for `cap` from a larger free one, whose rest stays free.
+fn Rt.split_slots(mut cx: Rt, cap: u8) -> Option<u32> {
+    for k in cap.to_u64() + 1..cx.slots_free.len() {
+        if cx.slots_free[k].try_pop() is .Some(at) {
+            for j in cap.to_u64()..k { cx.slots_free[j].push(at + (1u32 << (j - 1).to_u32())) }
+            return .Some(at)
+        }
+    }
+    .None
+}
+/// A block for `1 << (cap - 1)` property values. What a used one holds stays in it.
+@inline(always)
+fn Rt.take_slots(mut cx: Rt, cap: u8) -> u32 {
+    while cx.slots_free.len() <= cap.to_u64() { cx.slots_free.push([]) }
+    if cx.slots_free[cap].try_pop() is .Some(i) { return i }
+    if cx.split_slots(cap) is .Some(i) { return i }
+    let at = cx.slots.len().to_u32()
+    let size = 1u64 << (cap - 1).to_u64()
+    if cx.slots.len() + size > cx.slots.cap() { pool_grow(mut cx.slots) }
+    for _ in 0..size { cx.slots.push(UNDEFINED) }
+    at
+}
+/// Makes room for `n` property values.
+pub fn Rt.grow_slots(mut cx: Rt, h: u32, n: u64) {
+    let old_cap = cx.objs[h].cap
+    let cap: u8 = if old_cap == 0 { 2 } else { old_cap }
+    while (1u64 << (cap - 1).to_u64()) < n { cap += 1 }
+    if cap == old_cap { return }
+    let size = 1u64 << (cap - 1).to_u64()
+    let at = cx.take_slots(cap)
+    if old_cap != 0 {
+        let from = cx.objs[h].slots
+        let k = 1u64 << (old_cap - 1).to_u64()
+        for i in 0..k { cx.slots[at.to_u64() + i] = cx.slots[from.to_u64() + i] }
+        cx.slots_free[old_cap].push(from)
+    }
+    for i in (if old_cap == 0 { 0 } else { 1u64 << (old_cap - 1).to_u64() })..size {
+        cx.slots[at.to_u64() + i] = UNDEFINED
+    }
+    cx.objs[h].slots = at
+    cx.objs[h].cap = cap
+    cx.alloc += size * 8
+}
+
+pub fn Rt.new_vref(mut cx: Rt, v: Val) -> u32 {
+    let r = VarRef { v }
+    cx.alloc += 16
+    let h: u32 = 0
+    if cx.vrefs_free.try_pop() is .Some(i) {
+        cx.vrefs[i] = r
+        h = i
+    } else {
+        cx.vrefs.push(r)
+        h = (cx.vrefs.len() - 1).to_u32()
+    }
+    cx.tmp.push(mk_cell(CELL_VREF, h))
+    h
+}
+
+pub fn Rt.new_getset(mut cx: Rt, getter: Val, setter: Val) -> u32 {
+    let r = GetSet { getter, setter }
+    cx.alloc += 24
+    let h: u32 = 0
+    if cx.getsets_free.try_pop() is .Some(i) {
+        cx.getsets[i] = r
+        h = i
+    } else {
+        cx.getsets.push(r)
+        h = (cx.getsets.len() - 1).to_u32()
+    }
+    cx.tmp.push(mk_cell(CELL_GETSET, h))
+    h
+}
+
+pub fn Rt.new_autoinit(mut cx: Rt, r: AutoInit) -> u32 {
+    if cx.autoinits_free.try_pop() is .Some(i) {
+        cx.autoinits[i] = r
+        return i
+    }
+    cx.autoinits.push(r)
+    (cx.autoinits.len() - 1).to_u32()
+}
+
+pub fn Rt.new_nat(mut cx: Rt, r: NatInfo) -> u32 {
+    if cx.nats_free.try_pop() is .Some(i) {
+        cx.nats[i] = r
+        return i
+    }
+    cx.nats.push(r)
+    (cx.nats.len() - 1).to_u32()
+}
+
+/// Makes room in a pool that is full. It moves once, while it is small, to a block with room for
+/// 4 million entries: memory that is never touched costs nothing, but the block that a pool leaves
+/// stays with the allocator, which does not give it back to the system.
+@inline(never)
+fn pool_grow<T: ?Discard>(mut v: Vec<T>) {
+    let n = v.len()
+    if n >= 1024 { v.reserve(if n < 4194304 { 4194304 - n } else { n }) }
+}
+/// The same for the elements of one array: a program can have many of them.
+@inline(never)
+fn vals_grow(mut v: Vec<Val>) {
+    let n = v.len()
+    if n >= 4096 { v.reserve(if n < 4194304 { n * 31 } else { n }) }
+}
+
+/// Appends an element to an array.
+@inline(always)
+pub fn Rt.push_val(mut cx: Rt, o: u32, v: Val) {
+    if cx.objs[o].vals.len() == cx.objs[o].vals.cap() { vals_grow(mut cx.objs[o].vals) }
+    cx.objs[o].vals.push(v)
+    cx.alloc += 8
+}
+/// Appends `xs` to `v`.
+pub fn push_slice(mut v: Vec<u8>, xs: [u8]) {
+    let at = v.len()
+    if at + xs.len() > v.cap() { v.grow_u8((at + xs.len()) * 2) }
+    v.resize_u8(at + xs.len(), 0)
+    v.copy_from_slice(at, xs, 0, xs.len())
+}
+
+/// Takes ownership of compiled code: `code` is appended to the code arena.
+pub fn Rt.new_func(mut cx: Rt, move f: FuncB, code: [u8]) -> Val {
+    f.code = cx.code.len().to_u32()
+    f.code_len = code.len().to_u32()
+    f.realm = cx.realm
+    push_slice(mut cx.code, code)
+    quicken(mut cx, code)
+    f.ics_end = cx.ics.len().to_u32()
+    cx.alloc += 512 + code.len() * 2 + f.cpool.len() * 8 + f.vardefs.len() * 16
+    let h: u32 = 0
+    if cx.funcs_free.try_pop() is .Some(i) {
+        cx.funcs[i] = move f
+        h = i
+    } else {
+        cx.funcs.push(move f)
+        h = (cx.funcs.len() - 1).to_u32()
+    }
+    let v = mk_cell(CELL_FUNCB, h)
+    cx.tmp.push(v)
+    v
+}
+
+/// Keeps `v` alive until `unroot`: for embedders that hold values between calls.
+pub fn Rt.root(mut cx: Rt, v: Val) -> u32 {
+    if cx.roots_free.try_pop() is .Some(i) {
+        cx.roots[i] = v
+        return i
+    }
+    cx.roots.push(v)
+    (cx.roots.len() - 1).to_u32()
+}
+pub fn Rt.rooted(cx: Rt, id: u32) -> Val { cx.roots[id] }
+pub fn Rt.unroot(mut cx: Rt, id: u32) {
+    cx.roots[id] = UNDEFINED
+    cx.roots_free.push(id)
+}
+
+/// A runtime with the predefined atoms and no realm.
+pub fn Rt.bare() -> Rt {
+    let cx = Rt {}
+    // What a realm and a small program need. Pages that stay unused cost nothing, a block that was
+    // too small does.
+    cx.objs.reserve(1024)
+    cx.strs.reserve(2048)
+    cx.slots.reserve(4096)
+    cx.nats.reserve(2048)
+    cx.atoms.reserve(2048)
+    cx.autoinits.reserve(1024)
+    cx.shapes.reserve(512)
+    cx.objs.push(Obj {})
+    cx.strs.push(Str {})
+    cx.texts.push(Text {})
+    text_next(mut cx)
+    cx.slots.push(UNDEFINED)
+    cx.vrefs.push(VarRef {})
+    cx.getsets.push(GetSet {})
+    cx.autoinits.push(AutoInit {})
+    cx.nats.push(NatInfo {})
+    cx.shapes.push(Shape {})
+    cx.funcs.push(FuncB {})
+    cx.sources.push([])
+    cx.realms.push(Realm {})
+    cx.modules.push(ModuleDef {})
+    cx.shape_hash = Vec.filled<u32>(16, 0)
+    cx.stack = Vec.filled<Val>(4096, UNDEFINED)
+    atoms_init(mut cx)
+    cx.tmp.clear()
+    cx
+}

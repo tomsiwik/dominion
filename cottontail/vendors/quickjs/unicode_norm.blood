@@ -1,0 +1,317 @@
+namespace quickjs.unicode
+
+const UNICODE_DECOMP_LEN_MAX: u64 = 18
+
+const DECOMP_TYPE_C1: u32 = 0
+const DECOMP_TYPE_L1: u32 = 1
+const DECOMP_TYPE_L7: u32 = 7
+const DECOMP_TYPE_LL1: u32 = 8
+const DECOMP_TYPE_LL2: u32 = 9
+const DECOMP_TYPE_S1: u32 = 10
+const DECOMP_TYPE_S5: u32 = 14
+const DECOMP_TYPE_I1: u32 = 15
+const DECOMP_TYPE_I2_0: u32 = 16
+const DECOMP_TYPE_I4_2: u32 = 21
+const DECOMP_TYPE_B1: u32 = 22
+const DECOMP_TYPE_B8: u32 = 29
+const DECOMP_TYPE_B18: u32 = 30
+const DECOMP_TYPE_LS2: u32 = 31
+const DECOMP_TYPE_PAT3: u32 = 32
+const DECOMP_TYPE_S2_UL: u32 = 33
+const DECOMP_TYPE_LS2_UL: u32 = 34
+
+fn unicode_get_short_code(c: u32) -> u32 {
+    if c < 0x80 { return c }
+    if c < 0xd0 { return c - 0x80 + 0x300 }
+    if c == 0xd0 { 0x2044 } else { 0x2215 }
+}
+fn unicode_get_lower_simple(c: u32) -> u32 {
+    if c < 0x100 || (c >= 0x410 && c <= 0x42f) { c + 0x20 } else { c + 1 }
+}
+fn decomp8(at: u32) -> u32 { UNICODE_DECOMP_DATA[at].to_u32() }
+fn decomp16(at: u32) -> u32 { UNICODE_DECOMP_DATA[at].to_u32() | (UNICODE_DECOMP_DATA[at + 1].to_u32() << 8) }
+
+fn unicode_decomp_entry(mut res: [u32; 18], c: u32, idx: u32, code: u32, len: u32, kind: u32) -> u32 {
+    let d = UNICODE_DECOMP_TABLE2[idx].to_u32()
+    if kind == DECOMP_TYPE_C1 {
+        res[0] = d
+        return 1
+    }
+    let n = c - code
+    if kind <= DECOMP_TYPE_L7 {
+        let l = kind - DECOMP_TYPE_L1 + 1
+        d += n * l * 2
+        for i in 0..l {
+            res[i] = decomp16(d + 2 * i)
+            if res[i] == 0 { return 0 }
+        }
+        return l
+    }
+    if kind <= DECOMP_TYPE_LL2 {
+        let l = kind - DECOMP_TYPE_LL1 + 1
+        let k = n * l
+        let p = len * l * 2
+        for i in 0..l {
+            let c1 = decomp16(d + 2 * k) | (((decomp8(d + p + k / 4) >> ((k % 4) * 2)) & 3) << 16)
+            if c1 == 0 { return 0 }
+            res[i] = c1
+            k += 1
+        }
+        return l
+    }
+    if kind <= DECOMP_TYPE_S5 {
+        let l = kind - DECOMP_TYPE_S1 + 1
+        d += n * l
+        for i in 0..l {
+            res[i] = unicode_get_short_code(decomp8(d + i))
+            if res[i] == 0 { return 0 }
+        }
+        return l
+    }
+    if kind <= DECOMP_TYPE_I4_2 {
+        let l: u32 = 1
+        let p: u32 = 0
+        if kind != DECOMP_TYPE_I1 {
+            l = 2 + ((kind - DECOMP_TYPE_I2_0) >> 1)
+            p = ((kind - DECOMP_TYPE_I2_0) & 1) + (if l > 2 { 1 } else { 0 })
+        }
+        for i in 0..l { res[i] = decomp16(d + 2 * i) + (if i == p { n } else { 0 }) }
+        return l
+    }
+    if kind <= DECOMP_TYPE_B18 {
+        let l = if kind == DECOMP_TYPE_B18 { 18 } else { kind - DECOMP_TYPE_B1 + 1 }
+        let c_min = decomp16(d)
+        d += 2 + n * l
+        for i in 0..l {
+            let c1 = decomp8(d + i)
+            res[i] = if c1 == 0xff { 0x20 } else { c1 + c_min }
+        }
+        return l
+    }
+    if kind == DECOMP_TYPE_LS2 {
+        d += n * 3
+        res[0] = decomp16(d)
+        if res[0] == 0 { return 0 }
+        res[1] = unicode_get_short_code(decomp8(d + 2))
+        return 2
+    }
+    if kind == DECOMP_TYPE_PAT3 {
+        res[0] = decomp16(d)
+        res[2] = decomp16(d + 2)
+        res[1] = decomp16(d + 4 + n * 2)
+        return 3
+    }
+    if kind == DECOMP_TYPE_S2_UL || kind == DECOMP_TYPE_LS2_UL {
+        let r: u32 = 0
+        if kind == DECOMP_TYPE_S2_UL {
+            d += n & 0xffff_fffe
+            r = unicode_get_short_code(decomp8(d))
+            d += 1
+        } else {
+            d += (n >> 1) * 3
+            r = decomp16(d)
+            d += 2
+        }
+        if (n & 1) != 0 { r = unicode_get_lower_simple(r) }
+        res[0] = r
+        res[1] = unicode_get_short_code(decomp8(d))
+        return 2
+    }
+    0
+}
+
+/// Writes the decomposition of `c` to `res` and returns its length, 0 when it has none.
+fn unicode_decomp_char(mut res: [u32; 18], c: u32, is_compat: bool) -> u32 {
+    let lo: u32 = 0
+    let hi = UNICODE_DECOMP_TABLE1.len().to_u32()
+    while lo < hi {
+        let idx = (lo + hi) / 2
+        let v = UNICODE_DECOMP_TABLE1[idx]
+        let code = v >> 14
+        let len = (v >> 7) & 0x7f
+        if c < code {
+            hi = idx
+        } else if c >= code + len {
+            lo = idx + 1
+        } else {
+            if (v & 1) != 0 && !is_compat { return 0 }
+            return unicode_decomp_entry(mut res, c, idx, code, len, (v >> 1) & 0x3f)
+        }
+    }
+    0
+}
+
+/// The character that `c0` and `c1` compose to, or 0.
+fn unicode_compose_pair(c0: u32, c1: u32) -> u32 {
+    let pair: [u32; 18] = [0; 18]
+    let lo: u64 = 0
+    let hi = UNICODE_COMP_TABLE.len()
+    while lo < hi {
+        let idx = (lo + hi) / 2
+        // An entry of the decomposition table and an offset in it.
+        let idx1 = UNICODE_COMP_TABLE[idx].to_u32()
+        let d_idx = idx1 >> 6
+        let v = UNICODE_DECOMP_TABLE1[d_idx]
+        let code = v >> 14
+        let ch = code + (idx1 & 0x3f)
+        let _ = unicode_decomp_entry(mut pair, ch, d_idx, code, (v >> 7) & 0x7f, (v >> 1) & 0x3f)
+        if c0 < pair[0] || (c0 == pair[0] && c1 < pair[1]) {
+            hi = idx
+        } else if c0 == pair[0] && c1 == pair[1] {
+            return ch
+        } else {
+            lo = idx + 1
+        }
+    }
+    0
+}
+
+/// The combining class of `c`, between 0 and 255.
+pub fn unicode_get_cc(c: u32) -> u32 {
+    let start = get_index_pos(c, UNICODE_CC_INDEX)
+    if start.1 == NO_ENTRY { return 0 }
+    let code = start.0
+    let p = start.1
+    // The 2 high bits are the type: 0: extra byte, 1: extra byte with linear progression, 2: 0, 3: 230.
+    // 00..2F: range length (add 1)
+    // 30..37: 3-bit range length + 1 extra byte
+    // 38..3F: 3-bit range length + 2 extra bytes
+    while true {
+        let b = UNICODE_CC_TABLE[p].to_u32()
+        p += 1
+        let kind = b >> 6
+        let n = b & 0x3f
+        if n >= 56 {
+            n = (((n - 56) << 8) | (UNICODE_CC_TABLE[p].to_u32() << 8) | UNICODE_CC_TABLE[p + 1].to_u32()) + 48 + 2048
+            p += 2
+        } else if n >= 48 {
+            n = (((n - 48) << 8) | UNICODE_CC_TABLE[p].to_u32()) + 48
+            p += 1
+        }
+        if kind <= 1 { p += 1 }
+        let c1 = code + n + 1
+        if c < c1 {
+            return match kind {
+                0 => UNICODE_CC_TABLE[p - 1].to_u32(),
+                1 => UNICODE_CC_TABLE[p - 1].to_u32() + c - code,
+                2 => 0,
+                _ => 230,
+            }
+        }
+        code = c1
+    }
+    0
+}
+
+/// Sorts each run of combining characters by combining class; the sort is stable.
+fn sort_cc(mut buf: Vec<u32>) {
+    let len = buf.len()
+    let i: u64 = 0
+    while i < len {
+        if unicode_get_cc(buf[i]) != 0 {
+            let start = i
+            let j = i + 1
+            while j < len {
+                let ch1 = buf[j]
+                let cc1 = unicode_get_cc(ch1)
+                if cc1 == 0 { break }
+                let k = j
+                while k > start && unicode_get_cc(buf[k - 1]) > cc1 {
+                    buf[k] = buf[k - 1]
+                    k -= 1
+                }
+                buf[k] = ch1
+                j += 1
+            }
+            i = j
+        }
+        i += 1
+    }
+}
+
+fn to_nfd_rec(mut out: Vec<u32>, src: [u32], is_compat: bool) {
+    let res: [u32; 18] = [0; 18]
+    for c0 in src {
+        if c0 >= 0xac00 && c0 < 0xd7a4 {
+            // Hangul decomposition
+            let c = c0 - 0xac00
+            out.push(0x1100 + c / 588)
+            out.push(0x1161 + (c % 588) / 28)
+            let v = c % 28
+            if v != 0 { out.push(0x11a7 + v) }
+        } else {
+            let l = if c0 < 0x80 { 0 } else { unicode_decomp_char(mut res, c0, is_compat) }
+            if l != 0 {
+                to_nfd_rec(mut out, res[0..l.to_u64()], is_compat)
+            } else {
+                out.push(c0)
+            }
+        }
+    }
+}
+
+fn compose_pair(c0: u32, c1: u32) -> u32 {
+    // Hangul composition
+    if c0 >= 0x1100 && c0 < 0x1100 + 19 && c1 >= 0x1161 && c1 < 0x1161 + 21 {
+        return 0xac00 + (c0 - 0x1100) * 588 + (c1 - 0x1161) * 28
+    }
+    if c0 >= 0xac00 && c0 < 0xac00 + 11172 && (c0 - 0xac00) % 28 == 0 && c1 >= 0x11a7 && c1 < 0x11a7 + 28 {
+        return c0 + c1 - 0x11a7
+    }
+    unicode_compose_pair(c0, c1)
+}
+
+pub const UNICODE_NFC: u32 = 0
+pub const UNICODE_NFD: u32 = 1
+pub const UNICODE_NFKC: u32 = 2
+pub const UNICODE_NFKD: u32 = 3
+
+/// The normal form `n_type` (`UNICODE_NFC`, ...) of the code points `src`.
+pub fn unicode_normalize(src: [u32], n_type: u32) -> Vec<u32> {
+    let buf = Vec.with_capacity<u32>(src.len())
+    if n_type == UNICODE_NFC {
+        // Common case: NFC does not change Latin-1.
+        let latin1 = true
+        for c in src {
+            if c >= 0x100 {
+                latin1 = false
+                break
+            }
+        }
+        if latin1 {
+            for c in src { buf.push(c) }
+            return buf
+        }
+    }
+    to_nfd_rec(mut buf, src, (n_type >> 1) != 0)
+    sort_cc(mut buf)
+    if buf.len() <= 1 || (n_type & 1) != 0 { return buf }
+    let i: u64 = 1
+    let out_len: u64 = 1
+    while i < buf.len() {
+        // Find the starter character and test if it is blocked from the character at i.
+        let last_cc = unicode_get_cc(buf[i])
+        let starter = out_len
+        let blocked = false
+        while starter > 0 {
+            let cc = unicode_get_cc(buf[starter - 1])
+            if cc == 0 { break }
+            if cc >= last_cc {
+                blocked = true
+                break
+            }
+            last_cc = 256
+            starter -= 1
+        }
+        let p = if blocked || starter == 0 { 0 } else { compose_pair(buf[starter - 1], buf[i]) }
+        if p != 0 {
+            buf[starter - 1] = p
+        } else {
+            buf[out_len] = buf[i]
+            out_len += 1
+        }
+        i += 1
+    }
+    buf.truncate(out_len)
+    buf
+}

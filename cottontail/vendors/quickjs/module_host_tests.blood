@@ -1,0 +1,69 @@
+namespace quickjs
+
+// A host that asks its scripts for modules.
+
+priv layer Finder: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn random_seed() -> u64 { 1 }
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { fail cx.type_error("no such extension") }
+    fn call(mut _cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { UNDEFINED }
+    fn module_name(_base: str, _name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn module_find(mut cx: Rt, base: str, name: str) -> Option<str> fails { Throw } { provide { Finder } { asked(mut cx, "find", [base.clone(), name.clone()])? } }
+    fn module_load(mut cx: Rt, name: str) -> Option<str> fails { Throw } { provide { Finder } { asked(mut cx, "load", [name.clone()])? } }
+    fn module_meta(mut cx: Rt, name: str, meta: Val) fails { Throw } {
+        let v = cx.str("dir of $name")
+        provide { Finder } { let _ = js_set_property_str(mut cx, meta, "dirname", v)? }
+    }
+    fn module_begin(mut cx: Rt) fails { Throw } { provide { Finder } { let _ = asked(mut cx, "begin", [])? } }
+    fn module_end(mut cx: Rt) { provide { Finder } { let _ = try asked(mut cx, "end", []) } }
+    fn sleep_ns(_ns: u64) {}
+}
+
+/// What a global function says.
+priv fn asked(mut cx: Rt, name: str, words: [str]) -> Option<str> needs { Host } fails { Throw } {
+    let global = js_get_global_object(cx)
+    let f = js_get_property_str(mut cx, global, name)?
+    let args: Vec<Val> = []
+    for w in words { args.push(cx.str(w)) }
+    let v = js_call(mut cx, f, UNDEFINED, args)?
+    if v.is_undef() { .None } else { .Some(js_to_text(mut cx, v)?) }
+}
+
+test "a host's scripts find and load modules" {
+    provide { Finder } {
+        let cx = js_new_engine(Limits {})
+        let done = try {
+            let _ = js_eval(mut cx, "globalThis.said = []; globalThis.find = (base, name) => { if (name == 'none') throw new Error('Cannot find ' + name + ' from ' + base); return '/m/' + name; };\nglobalThis.load = p => p == '/m/data.json' ? 'export default 7' : p == '/m/a' ? 'import n from \"data.json\"; export const v = n + 1, dir = import.meta.dirname;' : 'await 1; export const late = 1';\nglobalThis.begin = () => { said.push('begin'); }; globalThis.end = () => { said.push('end'); };", "first.js", 0)?
+            let _ = js_eval(mut cx, "(async () => { const a = await import('a'), b = await import('a'); said.push(a.v, a.dir, a === b); await import('late'); said.push('late'); try { await import('none'); } catch (e) { said.push(e.message); } })()", "x.js", 0)?
+            loop { if !js_run_job(mut cx)? { break } }
+            let v = js_eval(mut cx, "said.join()", "y.js", 0)?
+            js_to_text(mut cx, v)?
+        }
+        let said = match done { .Ok(s) => s.clone(), .Err(_) => "it threw" }
+        assert said == "begin,end,8,dir of /m/a,true,begin,end,late,Cannot find none from x.js"
+    }
+}
+
+test "a module that throws is not reported once somebody caught it" {
+    provide { Finder } {
+        let cx = js_new_engine(Limits {})
+        js_track_rejections(mut cx)
+        let done = try {
+            let _ = js_eval(mut cx, "globalThis.said = []; globalThis.find = (base, name) => '/m/' + name; globalThis.load = p => p == '/m/lost' ? 'throw new Error(\"lost\")' : 'throw new Error(\"thrown\")'; globalThis.begin = globalThis.end = () => {};", "first.js", 0)?
+            let _ = js_eval(mut cx, "(async () => { try { await import('caught') } catch (e) { said.push(e.message) } })()", "x.js", 0)?
+            loop { if !js_run_job(mut cx)? { break } }
+            assert js_take_rejections(mut cx).len() == 0
+            let _ = js_eval(mut cx, "void import('lost')", "y.js", 0)?
+            loop { if !js_run_job(mut cx)? { break } }
+            assert js_take_rejections(mut cx).len() == 1
+            let v = js_eval(mut cx, "said.join()", "z.js", 0)?
+            js_to_text(mut cx, v)?
+        }
+        let said = match done { .Ok(s) => s.clone(), .Err(_) => "it threw" }
+        assert said == "thrown"
+    }
+}

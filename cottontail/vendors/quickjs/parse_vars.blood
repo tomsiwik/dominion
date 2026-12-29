@@ -1,0 +1,265 @@
+namespace quickjs
+
+// Scopes and variable definitions.
+
+pub const JS_MAX_LOCAL_VARS: u64 = 65534
+pub const JS_MAX_SCOPES: u64 = 65533
+/// Added to the index of an argument, to tell it from a variable.
+pub const ARGUMENT_VAR_OFFSET: i32 = 0x2000_0000
+/// Returned for a variable that is in `global_vars`.
+pub const GLOBAL_VAR_OFFSET: i32 = 0x4000_0000
+
+/// Index of an argument plus `ARGUMENT_VAR_OFFSET`, or -1.
+pub fn find_arg(s: Parser, fd: u64, name: u32) -> i32 {
+    let i = s.fds[fd].args.len()
+    while i > 0 {
+        i -= 1
+        if s.fds[fd].args[i].name == name { return i.to_i32() | ARGUMENT_VAR_OFFSET }
+    }
+    -1
+}
+/// Index of a function-level variable, that of an argument (see `find_arg`), or -1.
+pub fn find_var(s: Parser, fd: u64, name: u32) -> i32 {
+    let i = s.fds[fd].vars.len()
+    while i > 0 {
+        i -= 1
+        if s.fds[fd].vars[i].name == name && s.fds[fd].vars[i].scope_level == 0 { return i.to_i32() }
+    }
+    find_arg(s, fd, name)
+}
+/// Finds a variable declared in one scope; -1 when there is none.
+pub fn find_var_in_scope(s: Parser, fd: u64, name: u32, scope_level: i32) -> i32 {
+    let i = s.fds[fd].scopes[scope_level.to_u64()].first
+    while i >= 0 {
+        let vd = s.fds[fd].vars[i.to_u64()]
+        if vd.scope_level != scope_level { break }
+        if vd.name == name { return i }
+        i = vd.scope_next
+    }
+    -1
+}
+/// True when `scope` is `parent_scope` or inside it.
+pub fn is_child_scope(s: Parser, fd: u64, scope: i32, parent_scope: i32) -> bool {
+    let i = scope
+    while i >= 0 {
+        if i == parent_scope { return true }
+        i = s.fds[fd].scopes[i.to_u64()].parent
+    }
+    false
+}
+/// Finds a `var` declared in the scope or in a child scope; -1 when there is none.
+pub fn find_var_in_child_scope(s: Parser, fd: u64, name: u32, scope_level: i32) -> i32 {
+    for i in 0..s.fds[fd].vars.len() {
+        let vd = s.fds[fd].vars[i]
+        if vd.name == name && vd.scope_level == 0 && is_child_scope(s, fd, vd.scope_next, scope_level) {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+/// Index in `global_vars`, or -1.
+pub fn find_global_var(s: Parser, fd: u64, name: u32) -> i32 {
+    for i in 0..s.fds[fd].global_vars.len() {
+        if s.fds[fd].global_vars[i].name == name { return i.to_i32() }
+    }
+    -1
+}
+pub fn find_lexical_global_var(s: Parser, fd: u64, name: u32) -> i32 {
+    let i = find_global_var(s, fd, name)
+    if i >= 0 && s.fds[fd].global_vars[i.to_u64()].is_lexical { i } else { -1 }
+}
+/// Finds a lexical declaration from variable `scope_idx` outwards: its index,
+/// `GLOBAL_VAR_OFFSET`, or -1.
+pub fn find_lexical_decl(s: Parser, fd: u64, name: u32, scope_idx: i32, check_catch_var: bool) -> i32 {
+    let i = scope_idx
+    while i >= 0 {
+        let vd = s.fds[fd].vars[i.to_u64()]
+        if vd.name == name && (vd.is_lexical || (vd.kind == VK_CATCH && check_catch_var)) { return i }
+        i = vd.scope_next
+    }
+    if s.fds[fd].is_eval && s.fds[fd].eval_type == EVAL_TYPE_GLOBAL && find_lexical_global_var(s, fd, name) >= 0 {
+        return GLOBAL_VAR_OFFSET
+    }
+    -1
+}
+
+/// Opens a scope and returns its number.
+pub fn push_scope(mut cx: Rt, mut s: Parser) -> i32 needs { Host } fails { Throw } {
+    let fd = s.fd
+    let scope = s.fds[fd].scopes.len()
+    if scope >= JS_MAX_SCOPES { fail cx.syntax_error("too many scopes") }
+    let slot = VarScope { parent: s.fds[fd].scope_level, first: s.fds[fd].scope_first }
+    s.fds[fd].scopes.push(slot)
+    emit_op(mut s, OP_enter_scope)
+    emit_u16(mut s, scope.to_u32())
+    s.fds[fd].scope_level = scope.to_i32()
+    scope.to_i32()
+}
+pub fn get_first_lexical_var(s: Parser, fd: u64, scope: i32) -> i32 {
+    let i = scope
+    while i >= 0 {
+        let first = s.fds[fd].scopes[i.to_u64()].first
+        if first >= 0 { return first }
+        i = s.fds[fd].scopes[i.to_u64()].parent
+    }
+    -1
+}
+pub fn pop_scope(mut s: Parser) {
+    let fd = s.fd
+    let scope = s.fds[fd].scope_level
+    emit_op(mut s, OP_leave_scope)
+    emit_u16(mut s, scope.to_u32())
+    let parent = s.fds[fd].scopes[scope.to_u64()].parent
+    s.fds[fd].scope_level = parent
+    s.fds[fd].scope_first = get_first_lexical_var(s, fd, parent)
+}
+/// Emits `OP_leave_scope` from `scope` out to `scope_stop`, without closing them for the parser.
+pub fn close_scopes(mut s: Parser, scope: i32, scope_stop: i32) {
+    let i = scope
+    while i > scope_stop {
+        emit_op(mut s, OP_leave_scope)
+        emit_u16(mut s, i.to_u32())
+        i = s.fds[s.fd].scopes[i.to_u64()].parent
+    }
+}
+
+pub fn add_var(mut cx: Rt, mut s: Parser, fd: u64, name: u32) -> i32 needs { Host } fails { Throw } {
+    if s.fds[fd].vars.len() >= JS_MAX_LOCAL_VARS { fail cx.syntax_error("too many local variables") }
+    // In a function-level variable, scope_next is the scope of its declaration.
+    s.fds[fd].vars.push(VarInfo { name, scope_next: 0 })
+    s.fds[fd].vars.len().to_i32() - 1
+}
+/// Adds a variable to the current scope. `var_kind` is a `VK_*`.
+pub fn add_scope_var(mut cx: Rt, mut s: Parser, fd: u64, name: u32, var_kind: u8) -> i32 needs { Host } fails { Throw } {
+    let idx = add_var(mut cx, mut s, fd, name)?
+    let i = idx.to_u64()
+    let level = s.fds[fd].scope_level
+    s.fds[fd].vars[i].kind = var_kind
+    s.fds[fd].vars[i].scope_level = level
+    s.fds[fd].vars[i].scope_next = s.fds[fd].scope_first
+    s.fds[fd].scopes[level.to_u64()].first = idx
+    s.fds[fd].scope_first = idx
+    idx
+}
+/// The variable that holds the function itself, for its own name in a function expression.
+pub fn add_func_var(mut cx: Rt, mut s: Parser, fd: u64, name: u32) -> i32 needs { Host } fails { Throw } {
+    if s.fds[fd].func_var_idx >= 0 { return s.fds[fd].func_var_idx }
+    let idx = add_var(mut cx, mut s, fd, name)?
+    s.fds[fd].func_var_idx = idx
+    s.fds[fd].vars[idx.to_u64()].kind = VK_FUNCTION_NAME
+    if s.fds[fd].strict { s.fds[fd].vars[idx.to_u64()].is_const = true }
+    idx
+}
+pub fn add_arguments_var(mut cx: Rt, mut s: Parser, fd: u64) -> i32 needs { Host } fails { Throw } {
+    if s.fds[fd].arguments_var_idx >= 0 { return s.fds[fd].arguments_var_idx }
+    let idx = add_var(mut cx, mut s, fd, A_arguments)?
+    s.fds[fd].arguments_var_idx = idx
+    idx
+}
+/// Defines `arguments` in the argument scope, for an `eval()` there.
+pub fn add_arguments_arg(mut cx: Rt, mut s: Parser, fd: u64) needs { Host } fails { Throw } {
+    if s.fds[fd].arguments_arg_idx >= 0 { return }
+    if find_var_in_scope(s, fd, A_arguments, ARG_SCOPE_INDEX) >= 0 { return }
+    let idx = add_var(mut cx, mut s, fd, A_arguments)?
+    let i = idx.to_u64()
+    let scope = ARG_SCOPE_INDEX.to_u64()
+    s.fds[fd].vars[i].scope_next = s.fds[fd].scopes[scope].first
+    s.fds[fd].scopes[scope].first = idx
+    s.fds[fd].vars[i].scope_level = ARG_SCOPE_INDEX
+    s.fds[fd].vars[i].is_lexical = true
+    s.fds[fd].arguments_arg_idx = idx
+}
+pub fn add_arg(mut cx: Rt, mut s: Parser, fd: u64, name: u32) -> i32 needs { Host } fails { Throw } {
+    if s.fds[fd].args.len() >= JS_MAX_LOCAL_VARS { fail cx.syntax_error("too many arguments") }
+    s.fds[fd].args.push(VarInfo { name, scope_next: 0 })
+    s.fds[fd].args.len().to_i32() - 1
+}
+/// Adds a global variable definition and returns its index in `global_vars`.
+pub fn add_global_var(mut s: Parser, fd: u64, name: u32) -> i32 {
+    let g = GlobalVar { name, scope_level: s.fds[fd].scope_level }
+    s.fds[fd].global_vars.push(g)
+    s.fds[fd].global_vars.len().to_i32() - 1
+}
+
+/// Declares a variable in the current scope of `fd`; `var_def_type` is a `VD_*`. Returns its index,
+/// that of an existing argument plus `ARGUMENT_VAR_OFFSET`, or `GLOBAL_VAR_OFFSET`.
+pub fn define_var(mut cx: Rt, mut s: Parser, fd: u64, name: u32, var_def_type: u8) -> i32 needs { Host } fails { Throw } {
+    if var_def_type == VD_WITH { return add_scope_var(mut cx, mut s, fd, name, VK_NORMAL)? }
+    if var_def_type == VD_CATCH { return add_scope_var(mut cx, mut s, fd, name, VK_CATCH)? }
+    if var_def_type == VD_VAR {
+        if find_lexical_decl(s, fd, name, s.fds[fd].scope_first, false) >= 0 {
+            fail js_parse_error(mut cx, mut s, "invalid redefinition of lexical identifier")
+        }
+        if s.fds[fd].is_global_var {
+            let g = find_global_var(s, fd, name)
+            if g >= 0 && s.fds[fd].global_vars[g.to_u64()].is_lexical && s.fds[fd].global_vars[g.to_u64()].scope_level == s.fds[fd].scope_level && s.fds[fd].eval_type == EVAL_TYPE_MODULE {
+                fail js_parse_error(mut cx, mut s, "invalid redefinition of lexical identifier")
+            }
+            let _ = add_global_var(mut s, fd, name)
+            return GLOBAL_VAR_OFFSET
+        }
+        let found = find_var(s, fd, name)
+        if found >= 0 { return found }
+        let idx = add_var(mut cx, mut s, fd, name)?
+        if name == A_arguments && s.fds[fd].has_arguments_binding { s.fds[fd].arguments_var_idx = idx }
+        s.fds[fd].vars[idx.to_u64()].scope_next = s.fds[fd].scope_level
+        return idx
+    }
+    let level = s.fds[fd].scope_level
+    let at_body = level == s.fds[fd].body_scope
+    let old = find_lexical_decl(s, fd, name, s.fds[fd].scope_first, true)
+    if old >= 0 {
+        let redefined = false
+        if old < GLOBAL_VAR_OFFSET {
+            let vd = s.fds[fd].vars[old.to_u64()]
+            if vd.scope_level == level {
+                // In sloppy mode a function can be redefined in the same scope (annex B.3.3.4).
+                redefined = s.fds[fd].strict || var_def_type != VD_FUNCTION_DECL || vd.kind != VK_FUNCTION_DECL
+            } else if vd.kind == VK_CATCH && vd.scope_level + 2 == level {
+                redefined = true
+            }
+        } else if at_body {
+            redefined = true
+        }
+        if redefined { fail js_parse_error(mut cx, mut s, "invalid redefinition of lexical identifier") }
+    }
+    if var_def_type != VD_FUNCTION_DECL && var_def_type != VD_NEW_FUNCTION_DECL && at_body && find_arg(s, fd, name) >= 0 {
+        fail js_parse_error(mut cx, mut s, "invalid redefinition of parameter name")
+    }
+    if find_var_in_child_scope(s, fd, name, level) >= 0 {
+        fail js_parse_error(mut cx, mut s, "invalid redefinition of a variable")
+    }
+    if s.fds[fd].is_global_var {
+        let g = find_global_var(s, fd, name)
+        if g >= 0 && is_child_scope(s, fd, s.fds[fd].global_vars[g.to_u64()].scope_level, level) {
+            fail js_parse_error(mut cx, mut s, "invalid redefinition of global identifier")
+        }
+    }
+    let eval_type = s.fds[fd].eval_type
+    if s.fds[fd].is_eval && (eval_type == EVAL_TYPE_GLOBAL || eval_type == EVAL_TYPE_MODULE) && at_body && var_def_type != VD_USING {
+        let g = add_global_var(mut s, fd, name).to_u64()
+        s.fds[fd].global_vars[g].is_lexical = true
+        s.fds[fd].global_vars[g].is_const = var_def_type == VD_CONST
+        return GLOBAL_VAR_OFFSET
+    }
+    let kind = match var_def_type {
+        VD_FUNCTION_DECL => VK_FUNCTION_DECL
+        VD_NEW_FUNCTION_DECL => VK_NEW_FUNCTION_DECL
+        VD_USING => VK_USING
+        _ => VK_NORMAL
+    }
+    let idx = add_scope_var(mut cx, mut s, fd, name, kind)?
+    s.fds[fd].vars[idx.to_u64()].is_lexical = true
+    s.fds[fd].vars[idx.to_u64()].is_const = var_def_type == VD_CONST || var_def_type == VD_USING
+    idx
+}
+
+/// Adds a private field variable in the current scope.
+pub fn add_private_class_field(mut cx: Rt, mut s: Parser, fd: u64, name: u32, var_kind: u8, is_static: bool) -> i32 needs { Host } fails { Throw } {
+    let idx = add_scope_var(mut cx, mut s, fd, name, var_kind)?
+    let i = idx.to_u64()
+    s.fds[fd].vars[i].is_lexical = true
+    s.fds[fd].vars[i].is_const = true
+    s.fds[fd].vars[i].is_static_private = is_static
+    idx
+}

@@ -1,0 +1,39 @@
+namespace core
+
+/// Calls one function on a fresh system, for the tests of features without state. Invalid arguments answer "bad".
+priv fn ask_dock(name: str, args: str) -> str needs { platform.Dock } {
+    try { dock(Images {}, name, std.json.Cursor.new(args))? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "setDockBadge and setDockIconVisible reach the dock" {
+    let st = std.sync.Mutex.new(platform_fake.DockState {})
+    provide { platform_fake.Dock(st) } {
+        assert ask_dock("setDockBadge", "{\"text\":\"3\"}") == "null"
+        assert ask_dock("setDockIconVisible", "{\"visible\":false}") == "null"
+        assert ask_dock("isDockIconVisible", "{}") == "false"
+        assert ask_dock("closeWindow", "{}") == "none"
+    }
+    assert st.into_inner().badge == "3"
+}
+
+test "setDockMenu builds items whose clicks name the dock, and keeps the old menu when the new one is invalid" {
+    let st = std.sync.Mutex.new(platform_fake.DockState {})
+    provide { platform_fake.Dock(st) } {
+        assert ask_dock("setDockMenu", "{\"menuConfig\":${quoted("[{\"label\":\"A\",\"action\":\"go\"}]")}}") == "null"
+        assert ask_dock("setDockMenu", "{\"menuConfig\":\"{}\"}") == "{\"error\":\"invalid_argument\",\"message\":\"setDockMenu: invalid menu items\"}"
+    }
+    let menu = st.into_inner().menu
+    assert menu.len() == 1
+    assert menu[0].event == "{\"type\":\"dock-menu-clicked\",\"id\":0,\"action\":\"go\"}"
+}
+
+test "setDockProgress takes -1 and 0 to 1" {
+    let st = std.sync.Mutex.new(platform_fake.DockState {})
+    provide { platform_fake.Dock(st) } {
+        assert ask_dock("setDockProgress", "{\"progress\":0.5}") == "null"
+        for p in ["1.01", "-0.5", "-2"] { assert ask_dock("setDockProgress", "{\"progress\":$p}").contains("invalid_argument") }
+        assert st.with({ s => s.progress }) == 0.5
+        assert ask_dock("setDockProgress", "{\"progress\":-1}") == "null"
+    }
+    assert st.into_inner().progress == -1.0
+}

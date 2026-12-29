@@ -1,0 +1,579 @@
+/// The NSWindow subclass and the delegate every window shares, after Electrobun's nativeWrapper.mm, window_controls.h and
+/// window_input.h (MIT). What a window has to remember is in a dictionary attached to it.
+namespace platform_mac
+
+pub extern service WindowSys {
+    @objc_class("NSApplication") fn app_class() -> Class
+    @objc_class("NSWindow") fn window_class() -> Class
+    @objc_class("NSView") fn view_class() -> Class
+    @objc_class("NSScreen") fn screen_class() -> Class
+    @objc_class("NSColor") fn color_class() -> Class
+    @objc_class("NSEvent") fn event_class() -> Class
+    @objc_class("NSDate") fn date_class() -> Class
+    @objc_class("NSProcessInfo") fn process_class() -> Class
+    @objc_class("NSUserDefaults") fn defaults_class() -> Class
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Class
+    @objc_class("NSNumber") fn number_class() -> Class
+    fn attached(o: Id, key: Sel) -> Option<Id> = "objc_getAssociatedObject"
+    fn attach(o: Id, key: Sel, v: Option<Id>, policy: u64) = "objc_setAssociatedObject"
+    fn add_v0(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_b0(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_b1(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_window_yes") fn yes_ptr() -> std.ffi.CFn<fn(Id, Sel) -> bool>
+    @c_symbol("dm_window_send_event") fn send_event_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_close") fn close_ptr() -> std.ffi.CFn<fn(Id, Sel) -> ()>
+    @c_symbol("dm_window_resign_key") fn resign_key_ptr() -> std.ffi.CFn<fn(Id, Sel) -> ()>
+    @c_symbol("dm_window_should_close") fn should_close_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>
+    @c_symbol("dm_window_will_close") fn will_close_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_did_move") fn did_move_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_did_resize") fn did_resize_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_did_become_key") fn become_key_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_did_resign_key") fn did_resign_key_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_will") fn fs_will_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_did_enter") fn fs_did_enter_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_will_exit") fn fs_will_exit_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_did_exit") fn fs_did_exit_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_failed") fn fs_failed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_fs_settle") fn fs_settle_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_window_place_buttons") fn place_buttons_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc_super("sendEvent:") fn super_send_event(w: Id, c: Class, e: Option<Id>)
+    @objc_super("close") fn super_close(w: Id, c: Class)
+    @objc_super("resignKeyWindow") fn super_resign_key(w: Id, c: Class)
+    @objc("sharedApplication") fn shared(c: Class) -> Id
+    @objc("windows") fn windows(app: Id) -> Id
+    @objc("activateIgnoringOtherApps:") fn activate_app(app: Id, on: bool)
+    @objc("alloc") fn alloc(c: Class) -> Id
+    @objc("autorelease") fn autorelease(o: Id) -> Id
+    @objc("isEqual:") fn same(a: Id, b: Id) -> bool
+    @objc("performSelector:withObject:afterDelay:") fn later(o: Id, s: Sel, arg: Option<Id>, delay: f64)
+    @objc("performSelector:withObject:") fn perform(o: Id, s: Sel, arg: Option<Id>) -> Option<Id>
+    @objc("respondsToSelector:") fn responds(o: Id, s: Sel) -> bool
+    @objc("object") fn object_of(notification: Id) -> Id
+    @objc("setObject:forKey:") fn dict_set(d: Id, v: Id, key: Id)
+    @objc("removeObjectForKey:") fn dict_remove(d: Id, key: Id)
+    @objc("objectForKey:") fn dict_get(d: Id, key: Id) -> Option<Id>
+    @objc("numberWithDouble:") fn number(c: Class, v: f64) -> Id
+    @objc("doubleValue") fn number_of(n: Id) -> f64
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(w: Id, move r: objc.CgRect, style: u64, backing: u64, later: bool) -> Option<Id>
+    @objc("initWithFrame:") fn init_view(v: Id, move r: objc.CgRect) -> Id
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(w: Id, on: bool)
+    @objc("setDelegate:") fn set_delegate(w: Id, d: Id)
+    @objc("setContentView:") fn set_content(w: Id, v: Id)
+    @objc("contentView") fn content(w: Id) -> Option<Id>
+    @objc("setAutoresizingMask:") fn set_autoresizing(v: Id, mask: u64)
+    @objc("addSubview:") fn add_subview(v: Id, child: Id)
+    @objc("removeFromSuperview") fn remove_view(v: Id)
+    @objc("superview") fn parent_view(v: Id) -> Option<Id>
+    @objc("setAcceptsMouseMovedEvents:") fn accept_moves(w: Id, on: bool)
+    @objc("setTitle:") fn set_title(w: Id, s: Id)
+    @objc("title") fn title(w: Id) -> Id
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_title_bar(w: Id, on: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(w: Id, v: i64)
+    @objc("clearColor") fn clear_color(c: Class) -> Id
+    @objc("setBackgroundColor:") fn set_background(w: Id, c: Id)
+    @objc("setOpaque:") fn set_opaque(w: Id, on: bool)
+    @objc("isOpaque") fn opaque(w: Id) -> bool
+    @objc("setHasShadow:") fn set_shadow(w: Id, on: bool)
+    @objc("collectionBehavior") fn behavior(w: Id) -> u64
+    @objc("setCollectionBehavior:") fn set_behavior(w: Id, b: u64)
+    @objc("level") fn level(w: Id) -> i64
+    @objc("setLevel:") fn set_level(w: Id, l: i64)
+    @objc("styleMask") fn style(w: Id) -> u64
+    @objc("setStyleMask:") fn set_style(w: Id, s: u64)
+    @objc("frame") fn frame(o: Id) -> objc.CgRect
+    @objc("bounds") fn bounds(o: Id) -> objc.CgRect
+    @objc("setFrame:") fn set_view_frame(v: Id, move r: objc.CgRect)
+    @objc("setFrameOrigin:") fn set_origin(o: Id, move p: objc.CgPoint)
+    @objc("setFrameTopLeftPoint:") fn set_top_left(w: Id, move p: objc.CgPoint)
+    @objc("setFrame:display:animate:") fn set_frame(w: Id, move r: objc.CgRect, display: bool, animate: bool)
+    @objc("contentRectForFrameRect:") fn content_rect(w: Id, move r: objc.CgRect) -> objc.CgRect
+    @objc("frameRectForContentRect:") fn frame_rect(w: Id, move r: objc.CgRect) -> objc.CgRect
+    @objc("contentMinSize") fn min_size(w: Id) -> objc.CgSize
+    @objc("contentMaxSize") fn max_size(w: Id) -> objc.CgSize
+    @objc("setContentMinSize:") fn set_min_size(w: Id, move s: objc.CgSize)
+    @objc("setContentMaxSize:") fn set_max_size(w: Id, move s: objc.CgSize)
+    @objc("standardWindowButton:") fn button(w: Id, which: u64) -> Option<Id>
+    @objc("setHidden:") fn set_hidden(v: Id, on: bool)
+    @objc("isHidden") fn hidden(v: Id) -> bool
+    @objc("isVisible") fn visible(w: Id) -> bool
+    @objc("isKeyWindow") fn key(w: Id) -> bool
+    @objc("isMovable") fn movable(w: Id) -> bool
+    @objc("isMiniaturized") fn minimized(w: Id) -> bool
+    @objc("isZoomed") fn zoomed(w: Id) -> bool
+    @objc("zoom:") fn zoom(w: Id, sender: Option<Id>)
+    @objc("performZoom:") fn perform_zoom(w: Id, sender: Option<Id>)
+    @objc("miniaturize:") fn minimize(w: Id, sender: Option<Id>)
+    @objc("performMiniaturize:") fn perform_minimize(w: Id, sender: Option<Id>)
+    @objc("deminiaturize:") fn restore(w: Id, sender: Option<Id>)
+    @objc("toggleFullScreen:") fn toggle_full_screen(w: Id, sender: Option<Id>)
+    @objc("orderFront:") fn order_front(w: Id, sender: Option<Id>)
+    @objc("orderFrontRegardless") fn order_front_regardless(w: Id)
+    @objc("orderOut:") fn order_out(w: Id, sender: Option<Id>)
+    @objc("makeKeyAndOrderFront:") fn make_key_and_front(w: Id, sender: Option<Id>)
+    @objc("makeKeyWindow") fn make_key(w: Id)
+    @objc("close") fn close(w: Id)
+    @objc("performClose:") fn perform_close(w: Id, sender: Option<Id>)
+    @objc("firstResponder") fn responder(w: Id) -> Option<Id>
+    @objc("makeFirstResponder:") fn set_responder(w: Id, r: Option<Id>) -> bool
+    @objc("sheetParent") fn sheet_parent(w: Id) -> Option<Id>
+    @objc("parentWindow") fn parent_window(w: Id) -> Option<Id>
+    @objc("attachedSheet") fn attached_sheet(w: Id) -> Option<Id>
+    @objc("beginSheet:completionHandler:") fn begin_sheet(w: Id, child: Id, done: Option<Id>)
+    @objc("endSheet:") fn end_sheet(w: Id, child: Id)
+    @objc("addChildWindow:ordered:") fn add_child(w: Id, child: Id, order: i64)
+    @objc("removeChildWindow:") fn remove_child(w: Id, child: Id)
+    @objc("screens") fn screens(c: Class) -> Id
+    @objc("mainScreen") fn main_screen(c: Class) -> Option<Id>
+    @objc("visibleFrame") fn visible_frame(screen: Id) -> objc.CgRect
+    @objc("sendEvent:") fn send_event(w: Id, e: Id)
+    @objc("windowNumber") fn number_in_server(o: Id) -> i64
+    @objc("type") fn event_kind(e: Id) -> u64
+    @objc("modifierFlags") fn modifiers(e: Id) -> u64
+    @objc("clickCount") fn clicks(e: Id) -> i64
+    @objc("timestamp") fn event_time(e: Id) -> f64
+    @objc("locationInWindow") fn event_at(e: Id) -> objc.CgPoint
+    @objc("pressedMouseButtons") fn pressed(c: Class) -> u64
+    @objc("doubleClickInterval") fn double_click(c: Class) -> f64
+    @objc("performWindowDragWithEvent:") fn drag(w: Id, e: Id)
+    @objc("date") fn date_now(c: Class) -> Id
+    @objc("timeIntervalSince1970") fn unix_time(d: Id) -> f64
+    @objc("processInfo") fn process(c: Class) -> Id
+    @objc("systemUptime") fn uptime(p: Id) -> f64
+    @objc("standardUserDefaults") fn defaults(c: Class) -> Id
+    @objc("stringForKey:") fn default_string(d: Id, key: Id) -> Option<Id>
+}
+
+// What a window remembers.
+
+/// None for a window that isn't ours.
+priv fn memory(w: Id) -> Option<Id> needs { Rt, WindowSys } { WindowSys.attached(w, Rt.sel(c"dm_window_state")) }
+
+pub fn remember(w: Id, key: str, v: Option<Id>) needs { Rt, WindowSys } {
+    let Option.Some(d) = memory(w) else { return }
+    match v { .Some(o) => WindowSys.dict_set(d, o, nsstring(key)), .None => WindowSys.dict_remove(d, nsstring(key)) }
+}
+pub fn recall(w: Id, key: str) -> Option<Id> needs { Rt, WindowSys } {
+    match memory(w) { .Some(d) => WindowSys.dict_get(d, nsstring(key)), .None => .None }
+}
+pub fn remember_number(w: Id, key: str, v: f64) needs { Rt, WindowSys } { remember(w, key, .Some(WindowSys.number(WindowSys.number_class(), v))) }
+/// 0 when it was never set.
+pub fn recall_number(w: Id, key: str) -> f64 needs { Rt, WindowSys } { match recall(w, key) { .Some(n) => WindowSys.number_of(n), .None => 0.0 } }
+priv fn is_set(w: Id, key: str) -> bool needs { Rt, WindowSys } { recall_number(w, key) != 0.0 }
+priv fn set_on(w: Id, key: str, on: bool) needs { Rt, WindowSys } { remember_number(w, key, if on { 1.0 } else { 0.0 }) }
+
+/// Core's id, or 0 for a window that isn't ours.
+pub fn id_of(w: Id) -> u32 needs { Rt, WindowSys } { recall_number(w, "id").to_u32() }
+
+// Geometry. AppKit counts from the bottom left of the primary display.
+
+/// The height of the primary display, which turns global coordinates upside down.
+pub fn primary_height() -> f64 needs { Rt, WindowSys } {
+    let all = WindowSys.screens(WindowSys.screen_class())
+    if Rt.array_count(all) == 0 { 0.0 } else { WindowSys.frame(Rt.array_at(all, 0)).size.height }
+}
+
+/// Global coordinates from the top left, either way.
+pub fn flipped(r: objc.CgRect) -> objc.CgRect needs { Rt, WindowSys } {
+    objc.CgRect.new(r.origin.x, primary_height() - r.origin.y - r.size.height, r.size.width, r.size.height)
+}
+
+priv fn post_frame(kind: str, w: Id, sized: bool) needs { Rt, WindowSys } {
+    let raw = WindowSys.frame(w)
+    let r = flipped(raw)
+    let e = "{\"type\":\"$kind\",\"id\":${id_of(w)},\"x\":${std.json.encode(r.origin.x)},\"y\":${std.json.encode(r.origin.y)}"
+    if sized {
+        let c = WindowSys.content_rect(w, raw)
+        e.push(",\"width\":${std.json.encode(c.size.width)},\"height\":${std.json.encode(c.size.height)}")
+    }
+    e.push("}")
+    post(e)
+}
+
+priv fn post_id(kind: str, w: Id) needs { Rt, WindowSys } { post("{\"type\":\"$kind\",\"id\":${id_of(w)}}") }
+
+// The three window buttons.
+
+pub fn hide_buttons(w: Id, on: bool) needs { WindowSys } { for i in 0..3 { if WindowSys.button(w, i) is .Some(b) { WindowSys.set_hidden(b, on) } } }
+
+/// Where the close button is, from the top left of the window.
+pub fn buttons_at(w: Id) -> objc.CgPoint needs { WindowSys } {
+    let Option.Some(close) = WindowSys.button(w, 0) else { return objc.CgPoint.zero() }
+    let Option.Some(bar) = WindowSys.parent_view(close) else { return objc.CgPoint.zero() }
+    let f = WindowSys.frame(close)
+    objc.CgPoint.new(f.origin.x, WindowSys.bounds(bar).size.height - f.origin.y - f.size.height)
+}
+
+/// Makes the title bar tall enough and moves the buttons in it.
+priv fn move_buttons(w: Id, x: f64, y: f64) needs { WindowSys } {
+    let (Option.Some(close), Option.Some(mini), Option.Some(zoom)) = (WindowSys.button(w, 0), WindowSys.button(w, 1), WindowSys.button(w, 2)) else { return }
+    let Option.Some(bar) = WindowSys.parent_view(close) else { return }
+    let Option.Some(holder) = WindowSys.parent_view(bar) else { return }
+    let left = std.f64.max(0.0, x)
+    let top = std.f64.max(0.0, y)
+    let tall = WindowSys.frame(close).size.height
+    let bar_frame = WindowSys.frame(bar)
+    let height = std.f64.max(bar_frame.size.height, top + tall)
+    let h = WindowSys.frame(holder)
+    WindowSys.set_view_frame(holder, objc.CgRect.new(h.origin.x, h.origin.y + h.size.height - height, h.size.width, height))
+    WindowSys.set_view_frame(bar, objc.CgRect.new(bar_frame.origin.x, 0.0, bar_frame.size.width, height))
+    let at = height - top - tall
+    WindowSys.set_origin(close, objc.CgPoint.new(left, at))
+    WindowSys.set_origin(mini, objc.CgPoint.new(left + 20.0, at))
+    WindowSys.set_origin(zoom, objc.CgPoint.new(left + 40.0, at))
+}
+
+pub fn set_buttons(w: Id, x: f64, y: f64) needs { Rt, WindowSys } {
+    remember_number(w, "buttons_x", x)
+    remember_number(w, "buttons_y", y)
+    set_on(w, "buttons", true)
+    move_buttons(w, x, y)
+}
+
+/// AppKit puts the buttons back when a window is resized, shown or leaves full screen.
+pub fn place_buttons(w: Id) needs { Rt, WindowSys } {
+    if is_set(w, "buttons") { move_buttons(w, recall_number(w, "buttons_x"), recall_number(w, "buttons_y")); return }
+    let (dx, dy) = (recall_number(w, "offset_x"), recall_number(w, "offset_y"))
+    if dx == 0.0 && dy == 0.0 { return }
+    if recall(w, "default_x") is .None {
+        let p = buttons_at(w)
+        remember_number(w, "default_x", p.x)
+        remember_number(w, "default_y", p.y)
+    }
+    move_buttons(w, recall_number(w, "default_x") + dx, recall_number(w, "default_y") + dy)
+}
+
+// Parents. AppKit shows a hidden child when it is attached, so a hidden window only remembers its parent.
+
+priv fn owner(w: Id) -> Option<Id> needs { Rt, WindowSys } {
+    let id = recall_number(w, "parent").to_u32()
+    if id == 0 { .None } else { window_of(id) }
+}
+
+priv fn is(a: Option<Id>, b: Id) -> bool needs { WindowSys } { match a { .Some(x) => WindowSys.same(x, b), .None => false } }
+
+pub fn suspend_child(w: Id) needs { Rt, WindowSys } {
+    let Option.Some(p) = owner(w) else { return }
+    if is(WindowSys.sheet_parent(w), p) { WindowSys.end_sheet(p, w) }
+    if is(WindowSys.parent_window(w), p) { WindowSys.remove_child(p, w) }
+}
+
+priv fn attach_child(w: Id) needs { Rt, WindowSys } {
+    let Option.Some(p) = owner(w) else { return }
+    if !WindowSys.visible(p) || !WindowSys.visible(w) || WindowSys.sheet_parent(w) is .Some(_) || WindowSys.parent_window(w) is .Some(_) { return }
+    if is_set(w, "modal") { WindowSys.begin_sheet(p, w, .None) } else { WindowSys.add_child(p, w, 1) }
+}
+
+priv fn children(w: Id) -> Vec<Id> needs { Rt, WindowSys } {
+    let id = id_of(w)
+    let all = WindowSys.windows(WindowSys.shared(WindowSys.app_class()))
+    let out: Vec<Id> = []
+    for i in 0..Rt.array_count(all) {
+        let c = Rt.array_at(all, i)
+        if id != 0 && recall_number(c, "parent").to_u32() == id { out.push(c) }
+    }
+    out
+}
+
+pub fn attach_shown(w: Id) needs { Rt, WindowSys } {
+    attach_child(w)
+    for c in children(w) { attach_child(c) }
+}
+
+/// Lets go of the parent. A window that was visible stays visible.
+priv fn drop_owner(w: Id) needs { Rt, WindowSys } {
+    let shown = WindowSys.visible(w)
+    suspend_child(w)
+    remember(w, "parent", .None)
+    if shown && !WindowSys.visible(w) { WindowSys.order_front(w, .None) }
+}
+
+pub fn set_owner(w: Id, parent: Option<Id>, modal: bool) -> platform.Outcome needs { Rt, WindowSys } {
+    let old = owner(w)
+    if parent is .Some(p) {
+        if is(old, p) && is_set(w, "modal") == modal { return .Ok }
+        if modal { if WindowSys.attached_sheet(p) is .Some(s) { if !WindowSys.same(s, w) { return .Busy } } }
+    }
+    for holder in [WindowSys.sheet_parent(w), WindowSys.parent_window(w)] {
+        if holder is .Some(h) { if !is(old, h) { return .Busy } }
+    }
+    drop_owner(w)
+    if parent is .Some(p) {
+        remember_number(w, "parent", id_of(p).to_f64())
+        set_on(w, "modal", modal)
+        attach_child(w)
+    }
+    .Ok
+}
+
+// Full screen. The change takes a while, and a reversal during it would be ignored, so it waits.
+
+pub fn changing_full_screen(w: Id) -> bool needs { Rt, WindowSys } { is_set(w, "fs_busy") }
+
+pub fn request_full_screen(w: Id, on: bool) needs { Rt, WindowSys } {
+    if changing_full_screen(w) { remember_number(w, "fs_next", if on { 1.0 } else { 2.0 }); return }
+    if (WindowSys.style(w) & 16384 != 0) != on { WindowSys.toggle_full_screen(w, .None) }
+}
+
+/// The delegate is still inside the change when it hears of its end, so what waits starts on the next turn.
+priv fn settle_full_screen(delegate: Id, w: Id) needs { Rt, WindowSys } { WindowSys.later(delegate, Rt.sel(c"dmFullScreenSettled:"), .Some(w), 0.0) }
+
+// Dragging by a part of the page. The page decides after the press, so the press is kept until then.
+
+priv fn forget_press(w: Id) needs { Rt, WindowSys } {
+    remember(w, "press", .None)
+    for k in ["press_time", "released", "double", "dragged"] { remember(w, k, .None) }
+}
+
+priv fn button_down() -> bool needs { WindowSys } { WindowSys.pressed(WindowSys.event_class()) & 1 != 0 }
+priv fn uptime() -> f64 needs { WindowSys } { WindowSys.uptime(WindowSys.process(WindowSys.process_class())) }
+
+/// What the user chose for a double click on a title bar.
+priv fn title_bar_double_click(w: Id) needs { Rt, WindowSys } {
+    if WindowSys.attached_sheet(w) is .Some(_) { return }
+    let chosen = match WindowSys.default_string(WindowSys.defaults(WindowSys.defaults_class()), nsstring("AppleActionOnDoubleClick")) {
+        .Some(s) => Rt.utf8(s) ?? "", .None => "Zoom"
+    }
+    let style = WindowSys.style(w)
+    match chosen {
+        "Minimize" => { if style & 4 != 0 { WindowSys.perform_minimize(w, .None) } }
+        "Maximize" | "Zoom" => { if style & 8 != 0 { WindowSys.perform_zoom(w, .None) } }
+        // Not public. Without it, nothing happens.
+        "Fill" => {
+            let fill = Rt.sel(c"_zoomFill:")
+            if style & 8 != 0 && WindowSys.responds(w, fill) { let _ = WindowSys.perform(w, fill, .None) }
+        }
+        _ => {}
+    }
+}
+
+priv fn record_mouse(w: Id, e: Id) needs { Rt, WindowSys } {
+    let kind = WindowSys.event_kind(e)
+    if kind != 1 && kind != 2 && kind != 6 || WindowSys.number_in_server(e) != WindowSys.number_in_server(w) { return }
+    if kind == 1 {
+        forget_press(w)
+        // Control and a click open a menu.
+        if WindowSys.modifiers(e) & 262144 != 0 { return }
+        remember(w, "press", .Some(e))
+        // A page counts its event times in milliseconds since 1970.
+        let now = WindowSys.unix_time(WindowSys.date_now(WindowSys.date_class()))
+        remember_number(w, "press_time", (now - uptime() + WindowSys.event_time(e)) * 1000.0)
+        return
+    }
+    let Option.Some(first) = recall(w, "press") else { return }
+    if kind == 6 {
+        let (a, b) = (WindowSys.event_at(first), WindowSys.event_at(e))
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        if dx * dx + dy * dy <= 16.0 { return }
+        set_on(w, "dragged", true)
+        if is_set(w, "double") { start_drag(w, first) }
+        return
+    }
+    set_on(w, "released", true)
+    if is_set(w, "double") {
+        let act = !is_set(w, "dragged") && WindowSys.clicks(e) == 2
+        forget_press(w)
+        if act { title_bar_double_click(w) }
+    } else if WindowSys.clicks(first) != 2 { forget_press(w) }
+}
+
+priv fn start_drag(w: Id, first: Id) needs { Rt, WindowSys } {
+    let e = Rt.retain(first)
+    let released = is_set(w, "released")
+    forget_press(w)
+    if !released && button_down() { WindowSys.drag(w, e) }
+    Rt.release(e)
+}
+
+/// Drags the window with the press it keeps. `press` must match it: a request that waited behind other work must not
+/// move the window with a newer press.
+pub fn begin_drag(w: Id, press: Option<(f64, u32)>) needs { Rt, WindowSys } {
+    let Option.Some(first) = recall(w, "press") else { return }
+    if press is .Some(p) {
+        let off = p.0 - recall_number(w, "press_time")
+        if off > 20.0 || off < -20.0 || p.1.to_i64() != WindowSys.clicks(first) { return }
+    }
+    if !WindowSys.movable(w) || WindowSys.attached_sheet(w) is .Some(_) { forget_press(w); return }
+    if WindowSys.clicks(first) != 2 || is_set(w, "dragged") { start_drag(w, first); return }
+    // A double click acts on release. The page may only tell us after that.
+    if !is_set(w, "released") { set_on(w, "double", true); return }
+    let recent = uptime() - WindowSys.event_time(first) <= WindowSys.double_click(WindowSys.event_class())
+    forget_press(w)
+    if recent { title_bar_double_click(w) }
+}
+
+// Methods of the window class.
+
+@c_fn("dm_window_yes") pub fn on_yes(_this: Id, _cmd: Sel) -> bool { true }
+
+@c_fn("dm_window_send_event")
+pub fn on_send_event(this: Id, _cmd: Sel, e: Option<Id>) {
+    provide { Rt, WindowSys } {
+        if e is .Some(event) { record_mouse(this, event) }
+        WindowSys.super_send_event(this, window_subclass(), e)
+    }
+}
+
+@c_fn("dm_window_close")
+pub fn on_close(this: Id, _cmd: Sel) { provide { Rt, WindowSys } { forget_press(this); WindowSys.super_close(this, window_subclass()) } }
+
+@c_fn("dm_window_resign_key")
+pub fn on_resign_key(this: Id, _cmd: Sel) { provide { Rt, WindowSys } { forget_press(this); WindowSys.super_resign_key(this, window_subclass()) } }
+
+// Methods of the delegate. The argument is a notification, except where noted.
+
+/// The argument is the window.
+@c_fn("dm_window_should_close")
+pub fn on_should_close(_this: Id, _cmd: Sel, w: Option<Id>) -> bool {
+    provide { Rt, WindowSys } {
+        let Option.Some(window) = w else { return true }
+        if !is_set(window, "ask") { return true }
+        post_id("windowShouldClose", window)
+        false
+    }
+}
+
+@c_fn("dm_window_will_close")
+pub fn on_will_close(_this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, WindowSys } {
+        let Option.Some(note) = n else { return }
+        let w = WindowSys.object_of(note)
+        let id = id_of(w)
+        if id == 0 || window_of(id) is .None { return }
+        // AppKit goes on using it after this.
+        let _ = WindowSys.autorelease(Rt.retain(w))
+        remember(w, "fs_next", .None)
+        let parent = owner(w)
+        let was_key = WindowSys.key(w)
+        drop_owner(w)
+        for c in children(w) { drop_owner(c) }
+        if parent is .Some(p) {
+            if was_key && WindowSys.visible(p) && !WindowSys.minimized(p) && WindowSys.attached_sheet(p) is .None { WindowSys.make_key(p) }
+        }
+        set_window(id, .None)
+        post_id("windowClose", w)
+    }
+}
+
+@c_fn("dm_window_did_move")
+pub fn on_did_move(_this: Id, _cmd: Sel, n: Option<Id>) { provide { Rt, WindowSys } { if n is .Some(note) { post_frame("windowMove", WindowSys.object_of(note), false) } } }
+
+@c_fn("dm_window_did_resize")
+pub fn on_did_resize(_this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, WindowSys } {
+        let Option.Some(note) = n else { return }
+        let w = WindowSys.object_of(note)
+        post_frame("windowResize", w, true)
+        place_buttons(w)
+    }
+}
+
+@c_fn("dm_window_did_become_key")
+pub fn on_become_key(_this: Id, _cmd: Sel, n: Option<Id>) { provide { Rt, WindowSys } { if n is .Some(note) { post_id("windowFocus", WindowSys.object_of(note)) } } }
+
+@c_fn("dm_window_did_resign_key")
+pub fn on_did_resign_key(_this: Id, _cmd: Sel, n: Option<Id>) { provide { Rt, WindowSys } { if n is .Some(note) { post_id("windowBlur", WindowSys.object_of(note)) } } }
+
+@c_fn("dm_window_fs_will")
+pub fn on_fs_will(_this: Id, _cmd: Sel, n: Option<Id>) { provide { Rt, WindowSys } { if n is .Some(note) { set_on(WindowSys.object_of(note), "fs_busy", true) } } }
+
+@c_fn("dm_window_fs_did_enter")
+pub fn on_fs_did_enter(this: Id, _cmd: Sel, n: Option<Id>) { provide { Rt, WindowSys } { if n is .Some(note) { settle_full_screen(this, WindowSys.object_of(note)) } } }
+
+/// Moved buttons would jump during the change, so they are hidden for it.
+@c_fn("dm_window_fs_will_exit")
+pub fn on_fs_will_exit(_this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, WindowSys } {
+        let Option.Some(note) = n else { return }
+        let w = WindowSys.object_of(note)
+        set_on(w, "fs_busy", true)
+        if is_set(w, "buttons") { hide_buttons(w, true) }
+    }
+}
+
+@c_fn("dm_window_fs_did_exit")
+pub fn on_fs_did_exit(this: Id, _cmd: Sel, n: Option<Id>) {
+    provide { Rt, WindowSys } {
+        let Option.Some(note) = n else { return }
+        let w = WindowSys.object_of(note)
+        place_buttons(w)
+        if is_set(w, "buttons") && !is_set(w, "bare") { hide_buttons(w, false) }
+        settle_full_screen(this, w)
+    }
+}
+
+/// The argument is the window.
+@c_fn("dm_window_fs_failed")
+pub fn on_fs_failed(_this: Id, _cmd: Sel, w: Option<Id>) {
+    provide { Rt, WindowSys } { if w is .Some(window) { set_on(window, "fs_busy", false); remember(window, "fs_next", .None) } }
+}
+
+/// The argument is the window.
+@c_fn("dm_window_fs_settle")
+pub fn on_fs_settle(_this: Id, _cmd: Sel, w: Option<Id>) {
+    provide { Rt, WindowSys } {
+        let Option.Some(window) = w else { return }
+        set_on(window, "fs_busy", false)
+        let next = recall_number(window, "fs_next")
+        remember(window, "fs_next", .None)
+        if next != 0.0 { request_full_screen(window, next == 1.0) }
+    }
+}
+
+/// The argument is the window.
+@c_fn("dm_window_place_buttons")
+pub fn on_place_buttons(_this: Id, _cmd: Sel, w: Option<Id>) { provide { Rt, WindowSys } { if w is .Some(window) { place_buttons(window) } } }
+
+/// Made once. The name can't be taken: the process has no other code that defines it.
+pub fn window_subclass() -> Class needs { Rt, WindowSys } {
+    if Rt.class_named(c"DmWindow") is .Some(c) { return c }
+    let c = Rt.allocate(WindowSys.window_class(), c"DmWindow", std.ffi.CSize.from_u64(0)) ?? WindowSys.window_class()
+    let _ = WindowSys.add_b0(c, Rt.sel(c"canBecomeKeyWindow"), WindowSys.yes_ptr(), c"B@:")
+    let _ = WindowSys.add_b0(c, Rt.sel(c"canBecomeMainWindow"), WindowSys.yes_ptr(), c"B@:")
+    let _ = Rt.add_method(c, Rt.sel(c"sendEvent:"), WindowSys.send_event_ptr(), c"v@:@")
+    let _ = WindowSys.add_v0(c, Rt.sel(c"close"), WindowSys.close_ptr(), c"v@:")
+    let _ = WindowSys.add_v0(c, Rt.sel(c"resignKeyWindow"), WindowSys.resign_key_ptr(), c"v@:")
+    Rt.register(c)
+    c
+}
+
+/// The content of every window: a view that counts from the top left.
+priv fn content_class() -> Class needs { Rt, WindowSys } {
+    if Rt.class_named(c"DmContentView") is .Some(c) { return c }
+    let c = Rt.allocate(WindowSys.view_class(), c"DmContentView", std.ffi.CSize.from_u64(0)) ?? WindowSys.view_class()
+    let _ = WindowSys.add_b0(c, Rt.sel(c"isFlipped"), WindowSys.yes_ptr(), c"B@:")
+    Rt.register(c)
+    c
+}
+
+pub fn new_content(w: Id) needs { Rt, WindowSys } {
+    let v = WindowSys.init_view(WindowSys.alloc(content_class()), WindowSys.bounds(WindowSys.content(w) ?? w))
+    WindowSys.set_autoresizing(v, 18)
+    WindowSys.set_content(w, v)
+    Rt.release(v)
+}
+
+/// The one delegate. It lives as long as the process.
+pub fn window_delegate() -> Id needs { Rt, WindowSys } {
+    let key = Rt.sel(c"dm_window_delegate")
+    if Rt.associated(Rt.object_class(), key) is .Some(d) { return d }
+    let c = Rt.allocate(Rt.object_class(), c"DmWindowDelegate", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = WindowSys.add_b1(c, Rt.sel(c"windowShouldClose:"), WindowSys.should_close_ptr(), c"B@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowWillClose:"), WindowSys.will_close_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidMove:"), WindowSys.did_move_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidResize:"), WindowSys.did_resize_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidBecomeKey:"), WindowSys.become_key_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidResignKey:"), WindowSys.did_resign_key_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowWillEnterFullScreen:"), WindowSys.fs_will_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidEnterFullScreen:"), WindowSys.fs_did_enter_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowWillExitFullScreen:"), WindowSys.fs_will_exit_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidExitFullScreen:"), WindowSys.fs_did_exit_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidFailToEnterFullScreen:"), WindowSys.fs_failed_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"windowDidFailToExitFullScreen:"), WindowSys.fs_failed_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmFullScreenSettled:"), WindowSys.fs_settle_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmPlaceButtons:"), WindowSys.place_buttons_ptr(), c"v@:@")
+    Rt.register(c)
+    let d = Rt.new_of(c)
+    Rt.set_associated(Rt.object_class(), key, .Some(d), 1)
+    Rt.release(d)
+    d
+}

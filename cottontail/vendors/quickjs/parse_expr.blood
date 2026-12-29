@@ -1,0 +1,1537 @@
+namespace quickjs
+
+/// What js_parse_property_name found. PROP_TYPE_PRIVATE is a flag.
+pub const PROP_TYPE_IDENT: i32 = 0
+pub const PROP_TYPE_VAR: i32 = 1
+pub const PROP_TYPE_GET: i32 = 2
+pub const PROP_TYPE_SET: i32 = 3
+pub const PROP_TYPE_STAR: i32 = 4
+pub const PROP_TYPE_ASYNC: i32 = 5
+pub const PROP_TYPE_ASYNC_STAR: i32 = 6
+pub const PROP_TYPE_PRIVATE: i32 = 16
+
+/// Flags from js_parse_skip_parens_token.
+pub const SKIP_HAS_SEMI: i32 = 1
+pub const SKIP_HAS_ELLIPSIS: i32 = 2
+pub const SKIP_HAS_ASSIGNMENT: i32 = 4
+
+const FUNC_CALL_NORMAL: u8 = 0
+const FUNC_CALL_NEW: u8 = 1
+const FUNC_CALL_SUPER_CTOR: u8 = 2
+const FUNC_CALL_TEMPLATE: u8 = 3
+
+// An opcode with its operand.
+priv fn emit_with_u8(mut s: Parser, op: u8, val: u8) {
+    emit_op(mut s, op)
+    emit_u8(mut s, val)
+}
+priv fn emit_with_u16(mut s: Parser, op: u8, val: u32) {
+    emit_op(mut s, op)
+    emit_u16(mut s, val)
+}
+priv fn emit_with_u32(mut s: Parser, op: u8, val: u32) {
+    emit_op(mut s, op)
+    emit_u32(mut s, val)
+}
+priv fn emit_with_scope(mut s: Parser, op: u8, name: u32, scope: i32) {
+    emit_op(mut s, op)
+    emit_u32(mut s, name)
+    emit_u16(mut s, scope.to_u32())
+}
+/// Removes the last opcode emitted in `fd`.
+priv fn drop_last_opcode(mut s: Parser, fd: u64) {
+    s.fds[fd].code.truncate(s.fds[fd].last_opcode_pos.to_u64())
+    s.fds[fd].last_opcode_pos = -1
+}
+/// Replaces the last opcode emitted in `fd` by one with the same operands.
+priv fn patch_last_opcode(mut s: Parser, fd: u64, op: u8) {
+    let p = s.fds[fd].last_opcode_pos.to_u64()
+    s.fds[fd].code[p] = op
+}
+
+/// Freezes an array whose elements are frozen already.
+fn seal_template_obj(mut cx: Rt, o: u32) {
+    let i = find_own_property(cx, o, A_length)
+    if i != NO_PROP {
+        js_shape_prepare_update(mut cx, o)
+        let sh = cx.objs[o].shape
+        cx.shapes[sh].props[i].flags = cx.shapes[sh].props[i].flags & ~(PF_CONFIGURABLE | PF_WRITABLE)
+    }
+    cx.objs[o].flags = cx.objs[o].flags & ~OF_EXTENSIBLE
+}
+/// An empty array that is not a fast array, for `add_template_element`.
+priv fn new_template_array(mut cx: Rt) -> u32 {
+    let o = js_new_array(mut cx).obj()
+    cx.objs[o].flags = cx.objs[o].flags & ~OF_FAST_ARRAY
+    o
+}
+priv fn add_template_element(mut cx: Rt, o: u32, i: u32, v: Val) {
+    add_property(mut cx, o, atom_from_u32(i), PF_ENUMERABLE, v)
+    set_prop_value(mut cx, o, 0, mk_u32(i + 1))
+}
+
+/// Parses a template literal. For a tagged one (`call`) pushes the template object and the values,
+/// and returns the number of arguments.
+pub fn js_parse_template(mut cx: Rt, mut s: Parser, call: bool) -> i32 needs { Host } fails { Throw } {
+    let raw_array: u32 = 0
+    let template_object: u32 = 0
+    if call {
+        template_object = new_template_array(mut cx)
+        emit_push_const(mut cx, mut s, mk_obj(template_object), false)
+        raw_array = new_template_array(mut cx)
+        add_property(mut cx, template_object, A_raw, 0, mk_obj(raw_array))
+    }
+    let depth: u32 = 0
+    while s.token.val == TOK_TEMPLATE {
+        let p = s.token.ptr + 1
+        if call {
+            add_template_element(mut cx, raw_array, depth, s.token.v)
+            // Invalid escapes give undefined here, not an error.
+            let cooked = try { js_parse_string(mut cx, mut s, '`', false, p)?.0 } catch { Throw {} => UNDEFINED }
+            add_template_element(mut cx, template_object, depth, cooked)
+        } else {
+            let (cooked, _) = js_parse_string(mut cx, mut s, '`', true, p)?
+            if cx.str_len(cooked) != 0 || depth == 0 {
+                emit_push_const(mut cx, mut s, cooked, true)
+                if depth == 0 {
+                    if s.token.sep == '`' {
+                        next_token(mut cx, mut s)?
+                        return 0
+                    }
+                } else {
+                    emit_op(mut s, OP_add)
+                }
+                depth += 1
+            }
+        }
+        if s.token.sep == '`' {
+            if call {
+                seal_template_obj(mut cx, raw_array)
+                seal_template_obj(mut cx, template_object)
+            }
+            next_token(mut cx, mut s)?
+            return depth.to_i32() + 1
+        }
+        next_token(mut cx, mut s)?
+        js_parse_expr(mut cx, mut s)?
+        if !call {
+            // ToString before the next substitution is evaluated. A symbol stays, and OP_add
+            // rejects it.
+            emit_op(mut s, OP_to_propkey)
+            emit_op(mut s, OP_add)
+        }
+        depth += 1
+        if s.token.val != '}' { fail js_parse_error(mut cx, mut s, "expected '}' after template expression") }
+        s.got_lf = false
+        let at = s.at
+        js_parse_template_part(mut cx, mut s, at)?
+    }
+    js_parse_expect(mut cx, mut s, TOK_TEMPLATE)?
+    0
+}
+
+/// The atom of a string or number token used as a property name.
+priv fn token_value_atom(mut cx: Rt, v: Val) -> u32 {
+    if v.is_str() { return cx.atom_of(v) }
+    if v.is_int() && v.as_int() >= 0 { return atom_from_u32(v.as_int().to_u32()) }
+    let t = if v.is_bigint() { js_bigint_to_string(mut cx, v, 10) } else { js_dtoa2(mut cx, v.num(), 10, 0, JS_DTOA_FORMAT_FREE) }
+    cx.atom_of(t)
+}
+
+/// Parses a property name. Returns a `PROP_TYPE_*` and the name's atom, 0 for a computed name (left
+/// on the stack).
+pub fn js_parse_property_name(mut cx: Rt, mut s: Parser, allow_method: bool, allow_var: bool, allow_private: bool) -> (i32, u32) needs { Host } fails { Throw } {
+    let is_private: i32 = 0
+    let prop_type = PROP_TYPE_IDENT
+    let name: u32 = 0
+    let ident = false
+    let non_reserved = false
+    if allow_method {
+        if token_is_pseudo_keyword(s, A_get) || token_is_pseudo_keyword(s, A_set) {
+            name = s.token.atom
+            next_token(mut cx, mut s)?
+            let t = s.token.val
+            if t == ':' || t == ',' || t == '}' || t == '(' || t == '=' || ((t == ';' || t == '*') && allow_private) {
+                ident = true
+                non_reserved = true
+            } else {
+                prop_type = if name == A_set { PROP_TYPE_SET } else { PROP_TYPE_GET }
+            }
+        } else if s.token.val == '*' {
+            next_token(mut cx, mut s)?
+            prop_type = PROP_TYPE_STAR
+        } else if token_is_pseudo_keyword(s, A_async) && peek_token(s, true) != '\n' {
+            name = s.token.atom
+            next_token(mut cx, mut s)?
+            let t = s.token.val
+            if t == ':' || t == ',' || t == '}' || t == '(' || t == '=' {
+                ident = true
+                non_reserved = true
+            } else if t == '*' {
+                next_token(mut cx, mut s)?
+                prop_type = PROP_TYPE_ASYNC_STAR
+            } else {
+                prop_type = PROP_TYPE_ASYNC
+            }
+        }
+    }
+    if !ident {
+        let t = s.token.val
+        if token_is_ident(t) {
+            ident = true
+            non_reserved = t == TOK_IDENT && !s.token.is_reserved
+            name = s.token.atom
+            next_token(mut cx, mut s)?
+        } else if t == TOK_STRING || t == TOK_NUMBER {
+            name = token_value_atom(mut cx, s.token.v)
+            next_token(mut cx, mut s)?
+        } else if t == '[' {
+            next_token(mut cx, mut s)?
+            js_parse_assign_expr(mut cx, mut s)?
+            js_parse_expect(mut cx, mut s, ']')?
+            name = 0
+        } else if t == TOK_PRIVATE_NAME && allow_private {
+            name = s.token.atom
+            next_token(mut cx, mut s)?
+            is_private = PROP_TYPE_PRIVATE
+        } else {
+            fail js_parse_error(mut cx, mut s, "invalid property name")
+        }
+    }
+    if ident && non_reserved && prop_type == PROP_TYPE_IDENT && allow_var {
+        if s.token.val != ':' && !(s.token.val == '(' && allow_method) { prop_type = PROP_TYPE_VAR }
+    }
+    if prop_type != PROP_TYPE_IDENT && prop_type != PROP_TYPE_VAR && s.token.val != '(' {
+        fail js_parse_error(mut cx, mut s, "invalid property name")
+    }
+    (prop_type | is_private, name)
+}
+
+@derive(Copy)
+pub struct ParsePos { pub got_lf: bool, pub ptr: u32 }
+pub fn js_parse_get_pos(s: Parser) -> ParsePos { ParsePos { got_lf: s.got_lf, ptr: s.token.ptr } }
+/// Goes back to a position and reads its token again.
+pub fn js_parse_seek_token(mut cx: Rt, mut s: Parser, pos: ParsePos) needs { Host } fails { Throw } {
+    s.at = pos.ptr
+    s.got_lf = pos.got_lf
+    next_token(mut cx, mut s)?
+}
+
+/// Whether a slash after this token starts a regular expression.
+priv fn is_regexp_allowed(tok: i32) -> bool {
+    match tok {
+        TOK_NUMBER | TOK_STRING | TOK_REGEXP | TOK_DEC | TOK_INC | TOK_NULL | TOK_FALSE | TOK_TRUE | TOK_THIS | TOK_PRIVATE_NAME | ')' | ']' | '}' | TOK_TEMPLATE | TOK_IDENT => false
+        _ => true
+    }
+}
+pub fn has_lf_in_range(s: Parser, p1: u32, p2: u32) -> bool {
+    let (from, to) = if p1 > p2 { (p2, p1) } else { (p1, p2) }
+    for i in from..to {
+        if s.src[i] == '\n' { return true }
+    }
+    false
+}
+
+/// Looks past a bracketed group (or one token) without consuming it. Returns the token after it
+/// ('\n' for a line break when `no_line_terminator`) and `SKIP_*` flags.
+pub fn js_parse_skip_parens_token(mut cx: Rt, mut s: Parser, no_line_terminator: bool) -> (i32, i32) needs { Host } fails { Throw } {
+    let pos = js_parse_get_pos(s)
+    let r = skip_parens(mut cx, mut s, no_line_terminator)
+    // Errors found while looking ahead are found again when the text is parsed.
+    cx.exc = UNINIT
+    js_parse_seek_token(mut cx, mut s, pos)?
+    r
+}
+priv fn skip_parens(mut cx: Rt, mut s: Parser, no_line_terminator: bool) -> (i32, i32) needs { Host } {
+    let state: Vec<i32> = [0]
+    let bits: i32 = 0
+    let last_tok: i32 = 0
+    while true {
+        let t = s.token.val
+        let template = t == TOK_TEMPLATE
+        match t {
+            '(' | '[' | '{' => {
+                if state.len() >= 256 { break }
+                state.push(t)
+            }
+            ')' => if skip_close(mut state) != '(' { break }
+            ']' => if skip_close(mut state) != '[' { break }
+            '}' => {
+                let c = skip_close(mut state)
+                if c == '`' {
+                    s.got_lf = false
+                    let at = s.at
+                    let ok = try {
+                        js_parse_template_part(mut cx, mut s, at)?
+                        true
+                    } catch { Throw {} => false }
+                    if !ok { break }
+                    template = true
+                } else if c != '{' {
+                    break
+                }
+            }
+            TOK_EOF => break
+            ';' => if state.len() == 2 { bits = bits | SKIP_HAS_SEMI }
+            TOK_ELLIPSIS => if state.len() == 2 { bits = bits | SKIP_HAS_ELLIPSIS }
+            '=' => { bits = bits | SKIP_HAS_ASSIGNMENT }
+            TOK_DIV_ASSIGN | '/' => {
+                if is_regexp_allowed(last_tok) {
+                    s.at -= if t == '/' { 1 } else { 2 }
+                    let ok = try {
+                        js_parse_regexp(mut cx, mut s)?
+                        true
+                    } catch { Throw {} => false }
+                    if !ok { break }
+                }
+            }
+            _ => {}
+        }
+        if template && s.token.sep != '`' {
+            // `${`: the closing brace continues the template.
+            if state.len() >= 256 { break }
+            state.push('`')
+        }
+        last_tok = if token_is_pseudo_keyword(s, A_of) || token_is_pseudo_keyword(s, A_yield) { TOK_OF } else { s.token.val }
+        let last_ptr = s.token.ptr
+        let ok = try {
+            next_token(mut cx, mut s)?
+            true
+        } catch { Throw {} => false }
+        if !ok { break }
+        if state.len() <= 1 {
+            let tok = if token_is_pseudo_keyword(s, A_of) { TOK_OF } else { s.token.val }
+            if no_line_terminator && has_lf_in_range(s, last_ptr, s.token.ptr) { tok = '\n' }
+            return (tok, bits)
+        }
+    }
+    (TOK_EOF, bits)
+}
+/// Pops the innermost open bracket; 0 when there is none.
+priv fn skip_close(mut state: Vec<i32>) -> i32 {
+    if state.len() <= 1 { return 0 }
+    let c = state[state.len() - 1]
+    state.truncate(state.len() - 1)
+    c
+}
+
+/// The position of the OP_define_class that the OP_set_class_name just emitted refers to.
+priv fn define_class_pos(s: Parser, fd: u64) -> i32 {
+    let last = s.fds[fd].last_opcode_pos
+    last + 1 - fd_u32(s, fd, last + 1).to_i32()
+}
+/// Names the function or class whose code was just emitted, if it has no name.
+pub fn set_object_name(mut s: Parser, name: u32) {
+    let fd = s.fd
+    let opcode = get_prev_opcode(s, fd)
+    if opcode == OP_set_name {
+        drop_last_opcode(mut s, fd)
+        emit_with_u32(mut s, OP_set_name, name)
+    } else if opcode == OP_set_class_name {
+        let p = define_class_pos(s, fd)
+        fd_put_u32(mut s, fd, p + 1, name)
+        s.fds[fd].last_opcode_pos = -1
+    }
+}
+/// `set_object_name` for a name on the stack.
+pub fn set_object_name_computed(mut s: Parser) {
+    let fd = s.fd
+    let opcode = get_prev_opcode(s, fd)
+    if opcode == OP_set_name {
+        drop_last_opcode(mut s, fd)
+        emit_op(mut s, OP_set_name_computed)
+    } else if opcode == OP_set_class_name {
+        let p = define_class_pos(s, fd).to_u64()
+        s.fds[fd].code[p] = OP_define_class_computed
+        s.fds[fd].last_opcode_pos = -1
+    }
+}
+
+pub fn js_parse_object_literal(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    next_token(mut cx, mut s)?
+    emit_op(mut s, OP_object)
+    let has_proto = false
+    while s.token.val != '}' {
+        let start_ptr = s.token.ptr
+        if s.token.val == TOK_ELLIPSIS {
+            next_token(mut cx, mut s)?
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_op(mut s, OP_null) // no excluded names
+            emit_with_u8(mut s, OP_copy_data_properties, 2 | (1 << 2))
+            emit_op(mut s, OP_drop)
+            emit_op(mut s, OP_drop)
+        } else {
+            let (prop_type, name) = js_parse_property_name(mut cx, mut s, true, true, false)?
+            if prop_type == PROP_TYPE_VAR {
+                let scope = s.fds[s.fd].scope_level
+                emit_with_scope(mut s, OP_scope_get_var, name, scope)
+                emit_with_u32(mut s, OP_define_field, name)
+            } else if s.token.val == '(' {
+                let func_type = match prop_type {
+                    PROP_TYPE_GET => PFT_GETTER
+                    PROP_TYPE_SET => PFT_SETTER
+                    _ => PFT_METHOD
+                }
+                let func_kind = match prop_type {
+                    PROP_TYPE_STAR => FK_GENERATOR
+                    PROP_TYPE_ASYNC => FK_ASYNC
+                    PROP_TYPE_ASYNC_STAR => FK_ASYNC_GENERATOR
+                    _ => FK_NORMAL
+                }
+                js_parse_function_decl(mut cx, mut s, func_type, func_kind, 0, start_ptr)?
+                if name == 0 { emit_op(mut s, OP_define_method_computed) } else { emit_with_u32(mut s, OP_define_method, name) }
+                let flags = match prop_type {
+                    PROP_TYPE_GET => OP_DEFINE_METHOD_GETTER
+                    PROP_TYPE_SET => OP_DEFINE_METHOD_SETTER
+                    _ => OP_DEFINE_METHOD_METHOD
+                }
+                emit_u8(mut s, flags | OP_DEFINE_METHOD_ENUMERABLE)
+            } else {
+                // The name is converted before the value is evaluated.
+                if name == 0 { emit_op(mut s, OP_to_propkey) }
+                js_parse_expect(mut cx, mut s, ':')?
+                js_parse_assign_expr(mut cx, mut s)?
+                if name == 0 {
+                    set_object_name_computed(mut s)
+                    emit_op(mut s, OP_define_array_el)
+                    emit_op(mut s, OP_drop)
+                } else if name == A___proto__ {
+                    if has_proto { fail js_parse_error(mut cx, mut s, "duplicate __proto__ property name") }
+                    emit_op(mut s, OP_set_proto)
+                    has_proto = true
+                } else {
+                    set_object_name(mut s, name)
+                    emit_with_u32(mut s, OP_define_field, name)
+                }
+            }
+        }
+        if s.token.val != ',' { break }
+        next_token(mut cx, mut s)?
+    }
+    js_parse_expect(mut cx, mut s, '}')?
+}
+
+pub fn js_parse_left_hand_side_expr(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let depth = cx.depth
+    try { js_parse_postfix_expr(mut cx, mut s, PE_POSTFIX_CALL)? } catch {
+        Throw {} => {
+            cx.depth = depth
+            fail Throw {}
+        }
+    }
+}
+
+pub fn js_parse_array_literal(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    next_token(mut cx, mut s)?
+    // Small regular arrays are created on the stack.
+    let idx: u32 = 0
+    while s.token.val != ']' && idx < 32 {
+        if s.token.val == ',' || s.token.val == TOK_ELLIPSIS { break }
+        js_parse_assign_expr(mut cx, mut s)?
+        idx += 1
+        if s.token.val == ',' {
+            next_token(mut cx, mut s)?
+        } else if s.token.val != ']' {
+            js_parse_expect(mut cx, mut s, ']')?
+            return
+        }
+    }
+    emit_with_u16(mut s, OP_array_from, idx)
+    // Larger arrays and holes use explicit indexes.
+    let need_length = false
+    while s.token.val != ']' && idx < 0x7fff_ffff {
+        if s.token.val == TOK_ELLIPSIS { break }
+        need_length = true
+        if s.token.val != ',' {
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_with_u32(mut s, OP_define_field, atom_from_u32(idx))
+            need_length = false
+        }
+        idx += 1
+        if s.token.val == ',' {
+            next_token(mut cx, mut s)?
+        } else if s.token.val != ']' {
+            js_parse_expect(mut cx, mut s, ']')?
+            return
+        }
+    }
+    if s.token.val == ']' {
+        if need_length {
+            emit_op(mut s, OP_dup)
+            emit_with_u32(mut s, OP_push_i32, idx)
+            emit_with_u32(mut s, OP_put_field, A_length)
+        }
+        js_parse_expect(mut cx, mut s, ']')?
+        return
+    }
+    // Spread elements need the index on the stack: array idx
+    emit_with_u32(mut s, OP_push_i32, idx)
+    while s.token.val != ']' {
+        if s.token.val == TOK_ELLIPSIS {
+            next_token(mut cx, mut s)?
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_op(mut s, OP_append)
+        } else {
+            need_length = true
+            if s.token.val != ',' {
+                js_parse_assign_expr(mut cx, mut s)?
+                emit_op(mut s, OP_define_array_el)
+                need_length = false
+            }
+            emit_op(mut s, OP_inc)
+        }
+        if s.token.val != ',' { break }
+        next_token(mut cx, mut s)?
+    }
+    if need_length {
+        emit_op(mut s, OP_dup1) // array length - array array length
+        emit_with_u32(mut s, OP_put_field, A_length)
+    } else {
+        emit_op(mut s, OP_drop)
+    }
+    js_parse_expect(mut cx, mut s, ']')?
+}
+
+/// Whether `scope_level` of `fd` is inside a `with` statement.
+pub fn has_with_scope(s: Parser, fd: u64, scope_level: i32) -> bool {
+    let f = fd
+    let level = scope_level
+    while true {
+        if !s.fds[f].strict {
+            let i = s.fds[f].scopes[level.to_u64()].first
+            while i >= 0 {
+                let vd = s.fds[f].vars[i.to_u64()]
+                if vd.name == A__with_ { return true }
+                i = vd.scope_next
+            }
+        }
+        level = s.fds[f].parent_scope_level
+        if s.fds[f].parent < 0 { break }
+        f = s.fds[f].parent.to_u64()
+    }
+    false
+}
+
+priv fn invalid_lvalue(mut cx: Rt, mut s: Parser, tok: i32) -> Throw {
+    let msg = match tok {
+        TOK_FOR => "invalid for in/of left hand-side"
+        TOK_INC | TOK_DEC => "invalid increment/decrement operand"
+        '[' | '{' => "invalid destructuring target"
+        _ => "invalid assignment left-hand side"
+    }
+    js_parse_error(mut cx, mut s, msg)
+}
+/// Turns the expression just emitted into an assignment target. With `keep`, its value is left on
+/// the stack above the target. `tok` is the assignment operator, or selects the error message.
+pub fn get_lvalue(mut cx: Rt, mut s: Parser, keep: bool, tok: i32) -> LValue needs { Host } fails { Throw } {
+    let fd = s.fd
+    let last = s.fds[fd].last_opcode_pos
+    let strict = s.fds[fd].strict
+    let lv = LValue { opcode: get_prev_opcode(s, fd) }
+    match lv.opcode {
+        OP_scope_get_var => {
+            lv.name = fd_u32(s, fd, last + 1)
+            lv.scope = fd_u16(s, fd, last + 5).to_i32()
+            if (lv.name == A_arguments || lv.name == A_eval) && strict {
+                fail js_parse_error(mut cx, mut s, "invalid lvalue in strict mode")
+            }
+            if lv.name == A_this || lv.name == A_new_target { fail invalid_lvalue(mut cx, mut s, tok) }
+            if has_with_scope(s, fd, lv.scope) { lv.depth = 2 }
+        }
+        OP_get_field => {
+            lv.name = fd_u32(s, fd, last + 1)
+            lv.depth = 1
+        }
+        OP_scope_get_private_field => {
+            lv.name = fd_u32(s, fd, last + 1)
+            lv.scope = fd_u16(s, fd, last + 5).to_i32()
+            lv.depth = 1
+        }
+        OP_get_array_el => { lv.depth = 2 }
+        OP_get_super_value => { lv.depth = 3 }
+        OP_call | OP_call_method => {
+            // Annex B: a call is accepted as a target in sloppy mode and throws when it runs.
+            if strict || tok == TOK_LAND_ASSIGN || tok == TOK_LOR_ASSIGN || tok == TOK_DOUBLE_QUESTION_MARK_ASSIGN || tok == '[' || tok == '{' {
+                fail invalid_lvalue(mut cx, mut s, tok)
+            }
+            emit_with_u32(mut s, OP_throw_error, 0)
+            emit_u8(mut s, JS_THROW_ERROR_INVALID_LVALUE_CALL)
+            lv.opcode = OP_call
+            return lv
+        }
+        _ => fail invalid_lvalue(mut cx, mut s, tok)
+    }
+    drop_last_opcode(mut s, fd)
+    if lv.opcode == OP_scope_get_var && lv.depth != 0 {
+        lv.label = new_label(mut s)
+        emit_with_u32(mut s, OP_scope_make_ref, lv.name)
+        emit_u32(mut s, lv.label.to_u32())
+        emit_u16(mut s, lv.scope.to_u32())
+        let _ = update_label(mut s, fd, lv.label, 1)
+        if keep { emit_op(mut s, OP_get_ref_value) }
+        lv.opcode = OP_get_ref_value
+        return lv
+    }
+    if keep {
+        match lv.opcode {
+            OP_scope_get_var => emit_with_scope(mut s, OP_scope_get_var, lv.name, lv.scope)
+            OP_get_field => emit_with_u32(mut s, OP_get_field2, lv.name)
+            OP_scope_get_private_field => emit_with_scope(mut s, OP_scope_get_private_field2, lv.name, lv.scope)
+            OP_get_array_el => emit_op(mut s, OP_get_array_el3)
+            _ => {
+                emit_op(mut s, OP_to_propkey)
+                emit_op(mut s, OP_dup3)
+                emit_op(mut s, OP_get_super_value)
+            }
+        }
+    }
+    lv
+}
+
+/// Stores the value on the stack into a target. `special` is a `PLV_*`: what stays on the stack.
+/// `is_let` initializes a lexical variable; get_lvalue never gives such a target.
+pub fn put_lvalue(mut s: Parser, lv: LValue, special: u8, is_let: bool) {
+    match lv.opcode {
+        OP_scope_get_var => if special == PLV_KEEP_TOP { emit_op(mut s, OP_dup) }
+        OP_get_field | OP_scope_get_private_field => match special {
+            PLV_KEEP_TOP => emit_op(mut s, OP_insert2) // obj v -> v obj v
+            PLV_KEEP_SECOND => emit_op(mut s, OP_perm3) // obj v0 v -> v0 obj v
+            PLV_NOKEEP_BOTTOM => emit_op(mut s, OP_swap)
+            _ => {}
+        }
+        OP_get_array_el | OP_get_ref_value => {
+            if lv.opcode == OP_get_ref_value { let _ = emit_label(mut s, lv.label) }
+            match special {
+                PLV_NOKEEP => emit_op(mut s, OP_nop) // lets a later pass optimize
+                PLV_KEEP_TOP => emit_op(mut s, OP_insert3) // obj prop v -> v obj prop v
+                PLV_KEEP_SECOND => emit_op(mut s, OP_perm4) // obj prop v0 v -> v0 obj prop v
+                PLV_NOKEEP_BOTTOM => emit_op(mut s, OP_rot3l)
+                _ => {}
+            }
+        }
+        OP_get_super_value => match special {
+            PLV_KEEP_TOP => emit_op(mut s, OP_insert4) // this obj prop v -> v this obj prop v
+            PLV_KEEP_SECOND => emit_op(mut s, OP_perm5) // this obj prop v0 v -> v0 this obj prop v
+            PLV_NOKEEP_BOTTOM => emit_op(mut s, OP_rot4l)
+            _ => {}
+        }
+        _ => {}
+    }
+    match lv.opcode {
+        OP_scope_get_var => emit_with_scope(mut s, if is_let { OP_scope_put_var_init } else { OP_scope_put_var }, lv.name, lv.scope)
+        OP_get_field => emit_with_u32(mut s, OP_put_field, lv.name)
+        OP_scope_get_private_field => emit_with_scope(mut s, OP_scope_put_private_field, lv.name, lv.scope)
+        OP_get_array_el => emit_op(mut s, OP_put_array_el)
+        OP_get_ref_value => emit_op(mut s, OP_put_ref_value)
+        OP_get_super_value => emit_op(mut s, OP_put_super_value)
+        _ => {}
+    }
+}
+
+pub fn js_parse_expr_paren(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    js_parse_expect(mut cx, mut s, '(')?
+    js_parse_expr(mut cx, mut s)?
+    js_parse_expect(mut cx, mut s, ')')?
+}
+pub fn js_unsupported_keyword(mut cx: Rt, mut s: Parser, atom: u32) -> Throw {
+    let n = js_atom_get_str(mut cx, atom)
+    js_parse_error(mut cx, mut s, "unsupported keyword: $n")
+}
+
+/// Leaves the chain with undefined, dropping `drop_count` values, when the value on the stack is
+/// null or undefined. `chain_label` is the chain's end, -1 before its first test.
+priv fn optional_chain_test(mut s: Parser, mut chain_label: i32, drop_count: u32) {
+    if chain_label < 0 { chain_label = new_label(mut s) }
+    emit_op(mut s, OP_dup)
+    emit_op(mut s, OP_is_undefined_or_null)
+    let label_next = emit_goto(mut s, OP_if_false, -1)
+    for _ in 0..drop_count { emit_op(mut s, OP_drop) }
+    emit_op(mut s, OP_undefined)
+    let _ = emit_goto(mut s, OP_goto, chain_label)
+    let _ = emit_label(mut s, label_next)
+}
+
+/// Pushes a constant number.
+priv fn emit_number(mut cx: Rt, mut s: Parser, v: Val) {
+    if v.is_int() {
+        emit_with_u32(mut s, OP_push_i32, v.payload())
+    } else if v.is_bigint() && (v.bits & (1u64 << 32)) != 0 {
+        emit_with_u32(mut s, OP_push_bigint_i32, v.payload())
+    } else {
+        emit_push_const(mut cx, mut s, v, false)
+    }
+}
+
+/// Parses a primary expression and what follows it: properties, calls, templates.
+/// `parse_flags`: PE_POSTFIX_CALL.
+pub fn js_parse_postfix_expr(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let call_type = FUNC_CALL_NORMAL
+    let accept_lparen = (parse_flags & PE_POSTFIX_CALL) != 0
+    match s.token.val {
+        TOK_NUMBER => {
+            emit_number(mut cx, mut s, s.token.v)
+            next_token(mut cx, mut s)?
+        }
+        TOK_TEMPLATE => { let _ = js_parse_template(mut cx, mut s, false)? }
+        TOK_STRING => {
+            emit_push_const(mut cx, mut s, s.token.v, true)
+            next_token(mut cx, mut s)?
+        }
+        TOK_DIV_ASSIGN | '/' => {
+            s.at -= if s.token.val == '/' { 1 } else { 2 }
+            js_parse_regexp(mut cx, mut s)?
+            let body = s.token.v
+            emit_push_const(mut cx, mut s, body, false)
+            let code = try { js_compile_regexp(mut cx, body, s.token.flags)? } catch {
+                Throw {} => {
+                    parse_error_position(mut cx, s, s.token.ptr)
+                    fail Throw {}
+                }
+            }
+            emit_push_const(mut cx, mut s, code, false)
+            emit_op(mut s, OP_regexp)
+            next_token(mut cx, mut s)?
+        }
+        '(' => js_parse_expr_paren(mut cx, mut s)?
+        TOK_FUNCTION => {
+            let ptr = s.token.ptr
+            js_parse_function_decl(mut cx, mut s, PFT_EXPR, FK_NORMAL, 0, ptr)?
+        }
+        TOK_CLASS => js_parse_class(mut cx, mut s, true, EXPORT_NONE)?
+        TOK_NULL => {
+            next_token(mut cx, mut s)?
+            emit_op(mut s, OP_null)
+        }
+        TOK_THIS => {
+            next_token(mut cx, mut s)?
+            emit_with_scope(mut s, OP_scope_get_var, A_this, 0)
+        }
+        TOK_FALSE => {
+            next_token(mut cx, mut s)?
+            emit_op(mut s, OP_push_false)
+        }
+        TOK_TRUE => {
+            next_token(mut cx, mut s)?
+            emit_op(mut s, OP_push_true)
+        }
+        TOK_IDENT => {
+            if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+            let source_ptr = s.token.ptr
+            let name = s.token.atom
+            let is_async = token_is_pseudo_keyword(s, A_async) && peek_token(s, true) != '\n'
+            if !is_async && name == A_arguments && !s.fds[fd].arguments_allowed {
+                fail js_parse_error(mut cx, mut s, "'arguments' identifier is not allowed in class field initializer")
+            }
+            next_token(mut cx, mut s)?
+            if is_async && s.token.val == TOK_FUNCTION {
+                js_parse_function_decl(mut cx, mut s, PFT_EXPR, FK_ASYNC, 0, source_ptr)?
+            } else {
+                emit_source_pos(mut s, source_ptr)
+                let scope = s.fds[fd].scope_level
+                emit_with_scope(mut s, OP_scope_get_var, name, scope)
+            }
+        }
+        '{' => js_parse_object_literal(mut cx, mut s)?
+        '[' => js_parse_array_literal(mut cx, mut s)?
+        TOK_NEW => {
+            next_token(mut cx, mut s)?
+            if s.token.val == '.' {
+                next_token(mut cx, mut s)?
+                if !token_is_pseudo_keyword(s, A_target) { fail js_parse_error(mut cx, mut s, "expecting target") }
+                if !s.fds[fd].new_target_allowed { fail js_parse_error(mut cx, mut s, "new.target only allowed within functions") }
+                next_token(mut cx, mut s)?
+                emit_with_scope(mut s, OP_scope_get_var, A_new_target, 0)
+            } else {
+                cx.depth += 1
+                js_parse_postfix_expr(mut cx, mut s, 0)?
+                cx.depth -= 1
+                accept_lparen = true
+                if s.token.val != '(' {
+                    // `new` without arguments
+                    let ptr = s.token.ptr
+                    emit_source_pos(mut s, ptr)
+                    emit_op(mut s, OP_dup)
+                    emit_with_u16(mut s, OP_call_constructor, 0)
+                } else {
+                    call_type = FUNC_CALL_NEW
+                }
+            }
+        }
+        TOK_SUPER => {
+            next_token(mut cx, mut s)?
+            if s.token.val == '(' {
+                if !s.fds[fd].super_call_allowed { fail js_parse_error(mut cx, mut s, "super() is only valid in a derived class constructor") }
+                call_type = FUNC_CALL_SUPER_CTOR
+            } else if s.token.val == '.' || s.token.val == '[' {
+                if !s.fds[fd].super_allowed { fail js_parse_error(mut cx, mut s, "'super' is only valid in a method") }
+                emit_with_scope(mut s, OP_scope_get_var, A_this, 0)
+                emit_with_scope(mut s, OP_scope_get_var, A_home_object, 0)
+                emit_op(mut s, OP_get_super)
+            } else {
+                fail js_parse_error(mut cx, mut s, "invalid use of 'super'")
+            }
+        }
+        TOK_IMPORT => js_parse_import_expr(mut cx, mut s, accept_lparen)?
+        _ => {
+            let t = src_text(s, s.token.ptr, s.at)
+            fail js_parse_error(mut cx, mut s, "unexpected token in expression: '${until_nul(t)}'")
+        }
+    }
+
+    let chain_label: i32 = -1
+    while true {
+        let op_ptr = s.token.ptr
+        let in_chain = false
+        if s.token.val == TOK_QUESTION_MARK_DOT {
+            if (parse_flags & PE_POSTFIX_CALL) == 0 { fail js_parse_error(mut cx, mut s, "new keyword cannot be used with an optional chain") }
+            next_token(mut cx, mut s)?
+            in_chain = true
+        }
+        if s.token.val == TOK_TEMPLATE && !in_chain && call_type == FUNC_CALL_NORMAL {
+            if chain_label >= 0 { fail js_parse_error(mut cx, mut s, "template literal cannot appear in an optional chain") }
+            js_parse_call(mut cx, mut s, FUNC_CALL_TEMPLATE, false, mut chain_label)?
+        } else if s.token.val == '(' && accept_lparen {
+            js_parse_call(mut cx, mut s, call_type, in_chain, mut chain_label)?
+            call_type = FUNC_CALL_NORMAL
+        } else if s.token.val == '[' {
+            let prev_op = get_prev_opcode(s, fd)
+            if in_chain { optional_chain_test(mut s, mut chain_label, 1) }
+            next_token(mut cx, mut s)?
+            js_parse_expr(mut cx, mut s)?
+            js_parse_expect(mut cx, mut s, ']')?
+            emit_source_pos(mut s, op_ptr)
+            emit_op(mut s, if prev_op == OP_get_super { OP_get_super_value } else { OP_get_array_el })
+        } else if in_chain || s.token.val == '.' {
+            if !in_chain { next_token(mut cx, mut s)? }
+            emit_source_pos(mut s, op_ptr)
+            let name = s.token.atom
+            if s.token.val == TOK_PRIVATE_NAME {
+                if get_prev_opcode(s, fd) == OP_get_super { fail js_parse_error(mut cx, mut s, "private class field forbidden after super") }
+                if in_chain { optional_chain_test(mut s, mut chain_label, 1) }
+                let scope = s.fds[fd].scope_level
+                emit_with_scope(mut s, OP_scope_get_private_field, name, scope)
+            } else {
+                if !token_is_ident(s.token.val) { fail js_parse_error(mut cx, mut s, "expecting field name") }
+                if get_prev_opcode(s, fd) == OP_get_super {
+                    let v = cx.atom_value(name)
+                    emit_push_const(mut cx, mut s, v, true)
+                    emit_op(mut s, OP_get_super_value)
+                } else {
+                    if in_chain { optional_chain_test(mut s, mut chain_label, 1) }
+                    emit_with_u32(mut s, OP_get_field, name)
+                }
+            }
+            next_token(mut cx, mut s)?
+        } else {
+            break
+        }
+    }
+    if chain_label >= 0 {
+        emit_label_raw(mut s, chain_label)
+        // Marks the last opcode as the end of an optional chain.
+        match get_prev_opcode(s, fd) {
+            OP_get_field => patch_last_opcode(mut s, fd, OP_get_field_opt_chain)
+            OP_get_array_el => patch_last_opcode(mut s, fd, OP_get_array_el_opt_chain)
+            _ => { s.fds[fd].last_opcode_pos = -1 }
+        }
+    }
+}
+
+/// `import.meta` or `import(..)`, from the `import` token on.
+priv fn js_parse_import_expr(mut cx: Rt, mut s: Parser, accept_lparen: bool) needs { Host } fails { Throw } {
+    next_token(mut cx, mut s)?
+    if s.token.val == '.' {
+        next_token(mut cx, mut s)?
+        if !token_is_pseudo_keyword(s, A_meta) { fail js_parse_error(mut cx, mut s, "meta expected") }
+        if !s.is_module { fail js_parse_error(mut cx, mut s, "import.meta only valid in module code") }
+        next_token(mut cx, mut s)?
+        emit_with_u8(mut s, OP_special_object, OP_SPECIAL_OBJECT_IMPORT_META)
+        return
+    }
+    js_parse_expect(mut cx, mut s, '(')?
+    if !accept_lparen { fail js_parse_error(mut cx, mut s, "invalid use of 'import()'") }
+    js_parse_assign_expr(mut cx, mut s)?
+    if s.token.val == ',' {
+        next_token(mut cx, mut s)?
+        if s.token.val != ')' {
+            js_parse_assign_expr(mut cx, mut s)?
+            if s.token.val == ',' { next_token(mut cx, mut s)? }
+        } else {
+            emit_op(mut s, OP_undefined)
+        }
+    } else {
+        emit_op(mut s, OP_undefined)
+    }
+    js_parse_expect(mut cx, mut s, ')')?
+    emit_op(mut s, OP_import)
+}
+
+/// Makes the function expression just emitted leave `this` on the stack too, when it is a property.
+/// Returns the kind of call, as the opcode that fetched the function (OP_eval: a direct eval), and
+/// the number of values on the stack.
+priv fn js_call_target(mut s: Parser, call_type: u8, in_chain: bool) -> (u8, u32) {
+    let fd = s.fd
+    let last = s.fds[fd].last_opcode_pos
+    let opcode = get_prev_opcode(s, fd)
+    match opcode {
+        OP_get_field => {
+            patch_last_opcode(mut s, fd, OP_get_field2)
+            (OP_get_field, 2)
+        }
+        OP_get_field_opt_chain => {
+            let chain_end = fd_u32(s, fd, last + 6).to_i32()
+            patch_last_opcode(mut s, fd, OP_get_field2)
+            js_call_chain_end(mut s, last + 5, chain_end)
+            (OP_get_field, 2)
+        }
+        OP_scope_get_private_field => {
+            patch_last_opcode(mut s, fd, OP_scope_get_private_field2)
+            (opcode, 2)
+        }
+        OP_get_array_el => {
+            patch_last_opcode(mut s, fd, OP_get_array_el2)
+            (opcode, 2)
+        }
+        OP_get_array_el_opt_chain => {
+            let chain_end = fd_u32(s, fd, last + 2).to_i32()
+            patch_last_opcode(mut s, fd, OP_get_array_el2)
+            js_call_chain_end(mut s, last + 1, chain_end)
+            (OP_get_array_el, 2)
+        }
+        OP_scope_get_var => {
+            let name = fd_u32(s, fd, last + 1)
+            let scope = fd_u16(s, fd, last + 5).to_i32()
+            if name == A_eval && call_type == FUNC_CALL_NORMAL && !in_chain { return (OP_eval, 1) }
+            // In a `with` statement the function can be a method of its object.
+            if has_with_scope(s, fd, scope) {
+                patch_last_opcode(mut s, fd, OP_scope_get_ref)
+                return (OP_scope_get_ref, 2)
+            }
+            (opcode, 1)
+        }
+        OP_get_super_value => {
+            patch_last_opcode(mut s, fd, OP_get_array_el) // this func
+            (OP_get_array_el, 2)
+        }
+        _ => (OP_invalid, 1)
+    }
+}
+/// Moves the end of an optional chain, a label at `size`, so that it leaves two values.
+priv fn js_call_chain_end(mut s: Parser, size: i32, chain_end: i32) {
+    let fd = s.fd
+    s.fds[fd].code.truncate(size.to_u64())
+    let label_next = emit_goto(mut s, OP_goto, -1)
+    let _ = emit_label(mut s, chain_end)
+    emit_op(mut s, OP_undefined)
+    let _ = emit_label(mut s, label_next)
+}
+
+/// Parses the arguments and emits the call of the function on the stack.
+priv fn js_parse_call(mut cx: Rt, mut s: Parser, call_type: u8, in_chain: bool, mut chain_label: i32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let op_ptr = s.token.ptr
+    if call_type != FUNC_CALL_TEMPLATE { next_token(mut cx, mut s)? }
+    let opcode = OP_invalid
+    if call_type == FUNC_CALL_NORMAL || call_type == FUNC_CALL_TEMPLATE {
+        let (op, drop_count) = js_call_target(mut s, call_type, in_chain)
+        opcode = op
+        if in_chain { optional_chain_test(mut s, mut chain_label, drop_count) }
+    }
+    if call_type == FUNC_CALL_TEMPLATE {
+        let n = js_parse_template(mut cx, mut s, true)?
+        emit_call(mut s, call_type, opcode, op_ptr, n.to_u32())
+        // Annex B: a syntax error as an assignment target.
+        s.fds[fd].last_opcode_pos = -1
+        return
+    }
+    if call_type == FUNC_CALL_SUPER_CTOR {
+        emit_with_scope(mut s, OP_scope_get_var, A_this_active_func, 0)
+        emit_op(mut s, OP_get_super)
+        emit_with_scope(mut s, OP_scope_get_var, A_new_target, 0)
+    } else if call_type == FUNC_CALL_NEW {
+        emit_op(mut s, OP_dup) // new.target
+    }
+    let arg_count: u32 = 0
+    while s.token.val != ')' {
+        if arg_count >= 65535 { fail js_parse_error(mut cx, mut s, "Too many call arguments") }
+        if s.token.val == TOK_ELLIPSIS { break }
+        js_parse_assign_expr(mut cx, mut s)?
+        arg_count += 1
+        if s.token.val == ')' { break }
+        js_parse_expect(mut cx, mut s, ',')?
+    }
+    if s.token.val != TOK_ELLIPSIS {
+        next_token(mut cx, mut s)?
+        emit_call(mut s, call_type, opcode, op_ptr, arg_count)
+        return
+    }
+    emit_with_u16(mut s, OP_array_from, arg_count)
+    emit_with_u32(mut s, OP_push_i32, arg_count)
+    while s.token.val != ')' {
+        if s.token.val == TOK_ELLIPSIS {
+            next_token(mut cx, mut s)?
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_op(mut s, OP_append)
+        } else {
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_op(mut s, OP_define_array_el)
+            emit_op(mut s, OP_inc)
+        }
+        if s.token.val == ')' { break }
+        js_parse_expect(mut cx, mut s, ',')?
+    }
+    next_token(mut cx, mut s)?
+    emit_op(mut s, OP_drop) // the index
+    emit_source_pos(mut s, op_ptr)
+    match opcode {
+        OP_get_field | OP_scope_get_private_field | OP_get_array_el | OP_scope_get_ref => {
+            emit_op(mut s, OP_perm3) // obj func array -> func obj array
+            emit_with_u16(mut s, OP_apply, 0)
+        }
+        OP_eval => {
+            emit_with_u16(mut s, OP_apply_eval, s.fds[fd].scope_level.to_u32())
+            s.fds[fd].has_eval_call = true
+        }
+        _ => {
+            if call_type == FUNC_CALL_SUPER_CTOR {
+                emit_with_u16(mut s, OP_apply, 1)
+                emit_super_result(mut s)
+            } else if call_type == FUNC_CALL_NEW {
+                emit_op(mut s, OP_perm3) // obj func array -> func obj array
+                emit_with_u16(mut s, OP_apply, 1)
+            } else {
+                emit_op(mut s, OP_undefined) // func array -> func undef array
+                emit_op(mut s, OP_swap)
+                emit_with_u16(mut s, OP_apply, 0)
+            }
+        }
+    }
+}
+priv fn emit_call(mut s: Parser, call_type: u8, opcode: u8, op_ptr: u32, arg_count: u32) {
+    let fd = s.fd
+    emit_source_pos(mut s, op_ptr)
+    match opcode {
+        OP_get_field | OP_scope_get_private_field | OP_get_array_el | OP_scope_get_ref => emit_with_u16(mut s, OP_call_method, arg_count)
+        OP_eval => {
+            emit_with_u16(mut s, OP_eval, arg_count)
+            emit_u16(mut s, s.fds[fd].scope_level.to_u32())
+            s.fds[fd].has_eval_call = true
+        }
+        _ => {
+            if call_type == FUNC_CALL_SUPER_CTOR {
+                emit_with_u16(mut s, OP_call_constructor, arg_count)
+                emit_super_result(mut s)
+            } else if call_type == FUNC_CALL_NEW {
+                emit_with_u16(mut s, OP_call_constructor, arg_count)
+            } else {
+                emit_with_u16(mut s, OP_call, arg_count)
+            }
+        }
+    }
+}
+/// Sets `this` to the result of `super(..)` and initializes the fields.
+priv fn emit_super_result(mut s: Parser) {
+    emit_op(mut s, OP_dup)
+    emit_with_scope(mut s, OP_scope_put_var_init, A_this, 0)
+    emit_class_field_init(mut s)
+}
+
+/// Emits the end of a chain in `delete a?.b`: a chain that stops early gives true.
+priv fn emit_delete_chain_end(mut s: Parser, chain_end: i32) {
+    let label_next = emit_goto(mut s, OP_goto, -1)
+    let _ = emit_label(mut s, chain_end)
+    emit_op(mut s, OP_drop)
+    emit_op(mut s, OP_push_true)
+    let _ = emit_label(mut s, label_next)
+}
+priv fn js_parse_delete(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    js_parse_unary(mut cx, mut s, PE_POW_FORBIDDEN)?
+    let last = s.fds[fd].last_opcode_pos
+    let opcode = get_prev_opcode(s, fd)
+    match opcode {
+        OP_get_field | OP_get_field_opt_chain => {
+            let chain_end: i32 = if opcode == OP_get_field_opt_chain { fd_u32(s, fd, last + 6).to_i32() } else { -1 }
+            let name = fd_u32(s, fd, last + 1)
+            s.fds[fd].code.truncate(last.to_u64())
+            let v = cx.atom_value(name)
+            emit_push_const(mut cx, mut s, v, true)
+            emit_op(mut s, OP_delete)
+            if chain_end >= 0 { emit_delete_chain_end(mut s, chain_end) }
+            s.fds[fd].last_opcode_pos = -1
+        }
+        OP_get_array_el => {
+            drop_last_opcode(mut s, fd)
+            emit_op(mut s, OP_delete)
+        }
+        OP_get_array_el_opt_chain => {
+            let chain_end = fd_u32(s, fd, last + 2).to_i32()
+            s.fds[fd].code.truncate(last.to_u64())
+            emit_op(mut s, OP_delete)
+            emit_delete_chain_end(mut s, chain_end)
+            s.fds[fd].last_opcode_pos = -1
+        }
+        OP_scope_get_var => {
+            let name = fd_u32(s, fd, last + 1)
+            if name == A_this || name == A_new_target {
+                emit_op(mut s, OP_drop)
+                emit_op(mut s, OP_push_true)
+            } else if s.fds[fd].strict {
+                fail js_parse_error(mut cx, mut s, "cannot delete a direct reference in strict mode")
+            } else {
+                patch_last_opcode(mut s, fd, OP_scope_delete_var)
+            }
+        }
+        OP_scope_get_private_field => fail js_parse_error(mut cx, mut s, "cannot delete a private class field")
+        OP_get_super_value => {
+            drop_last_opcode(mut s, fd)
+            emit_with_u32(mut s, OP_throw_error, 0)
+            emit_u8(mut s, JS_THROW_ERROR_DELETE_SUPER)
+        }
+        _ => {
+            emit_op(mut s, OP_drop)
+            emit_op(mut s, OP_push_true)
+        }
+    }
+}
+
+/// Parses a unary expression, and the `**` after it when `parse_flags` has PE_POW_ALLOWED; with
+/// PE_POW_FORBIDDEN `**` is an error.
+pub fn js_parse_unary(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let flags = parse_flags
+    let op = s.token.val
+    let op_ptr = s.token.ptr
+    match op {
+        '+' | '-' | '!' | '~' | TOK_VOID => {
+            next_token(mut cx, mut s)?
+            js_parse_unary_nested(mut cx, mut s, PE_POW_FORBIDDEN)?
+            match op {
+                '-' => {
+                    emit_source_pos(mut s, op_ptr)
+                    emit_op(mut s, OP_neg)
+                }
+                '+' => {
+                    emit_source_pos(mut s, op_ptr)
+                    emit_op(mut s, OP_plus)
+                }
+                '!' => emit_op(mut s, OP_lnot)
+                '~' => {
+                    emit_source_pos(mut s, op_ptr)
+                    emit_op(mut s, OP_not)
+                }
+                _ => {
+                    emit_op(mut s, OP_drop)
+                    emit_op(mut s, OP_undefined)
+                }
+            }
+            flags = 0
+        }
+        TOK_DEC | TOK_INC => {
+            next_token(mut cx, mut s)?
+            js_parse_unary_nested(mut cx, mut s, 0)?
+            let lv = get_lvalue(mut cx, mut s, true, op)?
+            emit_source_pos(mut s, op_ptr)
+            emit_op(mut s, if op == TOK_DEC { OP_dec } else { OP_inc })
+            put_lvalue(mut s, lv, PLV_KEEP_TOP, false)
+        }
+        TOK_TYPEOF => {
+            next_token(mut cx, mut s)?
+            js_parse_unary_nested(mut cx, mut s, PE_POW_FORBIDDEN)?
+            // An undefined variable is no error here.
+            let fd = s.fd
+            if get_prev_opcode(s, fd) == OP_scope_get_var { patch_last_opcode(mut s, fd, OP_scope_get_var_undef) }
+            emit_op(mut s, OP_typeof)
+            flags = 0
+        }
+        TOK_DELETE => {
+            cx.depth += 1
+            js_parse_delete(mut cx, mut s)?
+            cx.depth -= 1
+            flags = 0
+        }
+        TOK_AWAIT => {
+            let fd = s.fd
+            if (s.fds[fd].func_kind & FK_ASYNC) == 0 { fail js_parse_error(mut cx, mut s, "unexpected 'await' keyword") }
+            if !s.fds[fd].in_function_body { fail js_parse_error(mut cx, mut s, "await in default expression") }
+            next_token(mut cx, mut s)?
+            js_parse_unary_nested(mut cx, mut s, PE_POW_FORBIDDEN)?
+            s.fds[fd].has_await = true
+            emit_op(mut s, OP_await)
+            flags = 0
+        }
+        _ => {
+            js_parse_postfix_expr(mut cx, mut s, PE_POSTFIX_CALL)?
+            if !s.got_lf && (s.token.val == TOK_DEC || s.token.val == TOK_INC) {
+                let post = s.token.val
+                let post_ptr = s.token.ptr
+                let lv = get_lvalue(mut cx, mut s, true, post)?
+                emit_source_pos(mut s, post_ptr)
+                emit_op(mut s, if post == TOK_DEC { OP_post_dec } else { OP_post_inc })
+                put_lvalue(mut s, lv, PLV_KEEP_SECOND, false)
+                next_token(mut cx, mut s)?
+            }
+        }
+    }
+    if (flags & (PE_POW_ALLOWED | PE_POW_FORBIDDEN)) != 0 && s.token.val == TOK_POW {
+        if (flags & PE_POW_FORBIDDEN) != 0 {
+            fail cx.syntax_error("unparenthesized unary expression can't appear on the left-hand side of '**'")
+        }
+        let pow_ptr = s.token.ptr
+        next_token(mut cx, mut s)?
+        js_parse_unary_nested(mut cx, mut s, PE_POW_ALLOWED)?
+        emit_source_pos(mut s, pow_ptr)
+        emit_op(mut s, OP_pow)
+    }
+}
+/// `js_parse_unary`, counted as one level of nesting. `cx.depth` is not restored on failure: see
+/// `js_parse_assign_expr2`.
+priv fn js_parse_unary_nested(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    cx.depth += 1
+    js_parse_unary(mut cx, mut s, parse_flags)?
+    cx.depth -= 1
+}
+
+/// The opcode of binary operator `op` at precedence `level`, or OP_invalid.
+priv fn binary_opcode(level: i32, op: i32, parse_flags: u32) -> u8 {
+    match level {
+        1 => match op {
+            '*' => OP_mul
+            '/' => OP_div
+            '%' => OP_mod
+            _ => OP_invalid
+        }
+        2 => match op {
+            '+' => OP_add
+            '-' => OP_sub
+            _ => OP_invalid
+        }
+        3 => match op {
+            TOK_SHL => OP_shl
+            TOK_SAR => OP_sar
+            TOK_SHR => OP_shr
+            _ => OP_invalid
+        }
+        4 => match op {
+            '<' => OP_lt
+            '>' => OP_gt
+            TOK_LTE => OP_lte
+            TOK_GTE => OP_gte
+            TOK_INSTANCEOF => OP_instanceof
+            TOK_IN => if (parse_flags & PE_IN_ACCEPTED) != 0 { OP_in } else { OP_invalid }
+            _ => OP_invalid
+        }
+        5 => match op {
+            TOK_EQ => OP_eq
+            TOK_NEQ => OP_neq
+            TOK_STRICT_EQ => OP_strict_eq
+            TOK_STRICT_NEQ => OP_strict_neq
+            _ => OP_invalid
+        }
+        6 => if op == '&' { OP_and } else { OP_invalid }
+        7 => if op == '^' { OP_xor } else { OP_invalid }
+        _ => if op == '|' { OP_or } else { OP_invalid }
+    }
+}
+/// Parses binary operators up to precedence `level` (1 to 8). `parse_flags`: PE_IN_ACCEPTED.
+priv fn js_parse_expr_binary(mut cx: Rt, mut s: Parser, level: i32, parse_flags: u32) needs { Host } fails { Throw } {
+    if level == 0 {
+        js_parse_unary(mut cx, mut s, PE_POW_ALLOWED)?
+        return
+    }
+    if s.token.val == TOK_PRIVATE_NAME && (parse_flags & PE_IN_ACCEPTED) != 0 && level == 4 && peek_token(s, false) == TOK_IN {
+        let atom = s.token.atom
+        next_token(mut cx, mut s)?
+        js_parse_expect(mut cx, mut s, TOK_IN)?
+        js_parse_expr_binary(mut cx, mut s, level - 1, parse_flags)?
+        let scope = s.fds[s.fd].scope_level
+        emit_with_scope(mut s, OP_scope_in_private_field, atom, scope)
+        return
+    }
+    js_parse_expr_binary(mut cx, mut s, level - 1, parse_flags)?
+    while true {
+        let op_ptr = s.token.ptr
+        let opcode = binary_opcode(level, s.token.val, parse_flags)
+        if opcode == OP_invalid { return }
+        next_token(mut cx, mut s)?
+        js_parse_expr_binary(mut cx, mut s, level - 1, parse_flags)?
+        emit_source_pos(mut s, op_ptr)
+        emit_op(mut s, opcode)
+    }
+}
+
+/// `op`: TOK_LAND or TOK_LOR.
+priv fn js_parse_logical_and_or(mut cx: Rt, mut s: Parser, op: i32, parse_flags: u32) needs { Host } fails { Throw } {
+    if op == TOK_LAND {
+        js_parse_expr_binary(mut cx, mut s, 8, parse_flags)?
+    } else {
+        js_parse_logical_and_or(mut cx, mut s, TOK_LAND, parse_flags)?
+    }
+    if s.token.val != op { return }
+    let label1 = new_label(mut s)
+    while true {
+        next_token(mut cx, mut s)?
+        emit_op(mut s, OP_dup)
+        let _ = emit_goto(mut s, if op == TOK_LAND { OP_if_false } else { OP_if_true }, label1)
+        emit_op(mut s, OP_drop)
+        if op == TOK_LAND {
+            js_parse_expr_binary(mut cx, mut s, 8, parse_flags)?
+        } else {
+            js_parse_logical_and_or(mut cx, mut s, TOK_LAND, parse_flags)?
+        }
+        if s.token.val != op {
+            if s.token.val == TOK_DOUBLE_QUESTION_MARK { fail js_parse_error(mut cx, mut s, "cannot mix ?? with && or ||") }
+            break
+        }
+    }
+    let _ = emit_label(mut s, label1)
+}
+
+priv fn js_parse_coalesce_expr(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    js_parse_logical_and_or(mut cx, mut s, TOK_LOR, parse_flags)?
+    if s.token.val != TOK_DOUBLE_QUESTION_MARK { return }
+    let label1 = new_label(mut s)
+    while s.token.val == TOK_DOUBLE_QUESTION_MARK {
+        next_token(mut cx, mut s)?
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_is_undefined_or_null)
+        let _ = emit_goto(mut s, OP_if_false, label1)
+        emit_op(mut s, OP_drop)
+        js_parse_expr_binary(mut cx, mut s, 8, parse_flags)?
+    }
+    let _ = emit_label(mut s, label1)
+}
+
+priv fn js_parse_cond_expr(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    js_parse_coalesce_expr(mut cx, mut s, parse_flags)?
+    if s.token.val != '?' { return }
+    next_token(mut cx, mut s)?
+    let label1 = emit_goto(mut s, OP_if_false, -1)
+    js_parse_assign_expr(mut cx, mut s)?
+    js_parse_expect(mut cx, mut s, ':')?
+    let label2 = emit_goto(mut s, OP_goto, -1)
+    let _ = emit_label(mut s, label1)
+    js_parse_assign_expr2(mut cx, mut s, parse_flags & PE_IN_ACCEPTED)?
+    let _ = emit_label(mut s, label2)
+}
+
+priv fn js_parse_yield(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    if (s.fds[fd].func_kind & FK_GENERATOR) == 0 { fail js_parse_error(mut cx, mut s, "unexpected 'yield' keyword") }
+    if !s.fds[fd].in_function_body { fail js_parse_error(mut cx, mut s, "yield in default expression") }
+    next_token(mut cx, mut s)?
+    let is_star = false
+    let t = s.token.val
+    if t != ';' && t != ')' && t != ']' && t != '}' && t != ',' && t != ':' && !s.got_lf {
+        if t == '*' {
+            is_star = true
+            next_token(mut cx, mut s)?
+        }
+        js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+    } else {
+        emit_op(mut s, OP_undefined)
+    }
+    let is_async = s.fds[fd].func_kind == FK_ASYNC_GENERATOR
+    if !is_star {
+        if is_async { emit_op(mut s, OP_await) }
+        emit_op(mut s, OP_yield)
+        let label_next = emit_goto(mut s, OP_if_false, -1)
+        emit_return(mut s, true)
+        let _ = emit_label(mut s, label_next)
+        return
+    }
+    let label_loop = new_label(mut s)
+    let label_yield = new_label(mut s)
+    emit_op(mut s, if is_async { OP_for_await_of_start } else { OP_for_of_start })
+    // The catch offset is not needed.
+    emit_op(mut s, OP_drop)
+    emit_op(mut s, OP_undefined)
+    emit_op(mut s, OP_undefined) // initial value
+
+    let _ = emit_label(mut s, label_loop)
+    emit_op(mut s, OP_iterator_next)
+    if is_async { emit_op(mut s, OP_await) }
+    emit_op(mut s, OP_iterator_check_object)
+    emit_with_u32(mut s, OP_get_field2, A_done)
+    let label_next = emit_goto(mut s, OP_if_true, -1) // end of loop
+    let _ = emit_label(mut s, label_yield)
+    if is_async {
+        emit_with_u32(mut s, OP_get_field, A_value)
+        emit_op(mut s, OP_async_yield_star)
+    } else {
+        // takes { value, done }
+        emit_op(mut s, OP_yield_star)
+    }
+    emit_op(mut s, OP_dup)
+    let label_return = emit_goto(mut s, OP_if_true, -1)
+    emit_op(mut s, OP_drop)
+    let _ = emit_goto(mut s, OP_goto, label_loop)
+
+    let _ = emit_label(mut s, label_return)
+    emit_with_u32(mut s, OP_push_i32, 2)
+    emit_op(mut s, OP_strict_eq)
+    let label_throw = emit_goto(mut s, OP_if_true, -1)
+
+    // return
+    if is_async { emit_op(mut s, OP_await) }
+    emit_with_u8(mut s, OP_iterator_call, 0)
+    let label_return1 = emit_goto(mut s, OP_if_true, -1)
+    if is_async { emit_op(mut s, OP_await) }
+    emit_op(mut s, OP_iterator_check_object)
+    emit_with_u32(mut s, OP_get_field2, A_done)
+    let _ = emit_goto(mut s, OP_if_false, label_yield)
+    emit_with_u32(mut s, OP_get_field, A_value)
+    let _ = emit_label(mut s, label_return1)
+    emit_op(mut s, OP_nip)
+    emit_op(mut s, OP_nip)
+    emit_op(mut s, OP_nip)
+    emit_return(mut s, true)
+
+    // throw
+    let _ = emit_label(mut s, label_throw)
+    emit_with_u8(mut s, OP_iterator_call, 1)
+    let label_throw1 = emit_goto(mut s, OP_if_true, -1)
+    if is_async { emit_op(mut s, OP_await) }
+    emit_op(mut s, OP_iterator_check_object)
+    emit_with_u32(mut s, OP_get_field2, A_done)
+    let _ = emit_goto(mut s, OP_if_false, label_yield)
+    let _ = emit_goto(mut s, OP_goto, label_next)
+    // No throw method: close the iterator and throw a TypeError.
+    let _ = emit_label(mut s, label_throw1)
+    emit_with_u8(mut s, OP_iterator_call, 2)
+    let label_throw2 = emit_goto(mut s, OP_if_true, -1)
+    if is_async { emit_op(mut s, OP_await) }
+    let _ = emit_label(mut s, label_throw2)
+    emit_with_u32(mut s, OP_throw_error, 0)
+    emit_u8(mut s, JS_THROW_ERROR_ITERATOR_THROW)
+
+    let _ = emit_label(mut s, label_next)
+    emit_with_u32(mut s, OP_get_field, A_value)
+    // Keep only the value.
+    emit_op(mut s, OP_nip)
+    emit_op(mut s, OP_nip)
+    emit_op(mut s, OP_nip)
+}
+
+/// Parses an assignment expression. `parse_flags`: PE_IN_ACCEPTED. Each level adds one to
+/// `cx.depth`, which next_token limits.
+pub fn js_parse_assign_expr2(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let depth = cx.depth
+    cx.depth = depth + 1
+    try { js_parse_assign_expr_in(mut cx, mut s, parse_flags)? } catch {
+        Throw {} => {
+            cx.depth = depth
+            fail Throw {}
+        }
+    }
+    cx.depth = depth
+}
+priv fn js_parse_assign_expr_in(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let t = s.token.val
+    if t == TOK_YIELD {
+        js_parse_yield(mut cx, mut s, parse_flags)?
+        return
+    }
+    if t == '(' || t == TOK_IDENT {
+        let ptr = s.token.ptr
+        if t == '(' {
+            if js_parse_skip_parens_token(mut cx, mut s, true)?.0 == TOK_ARROW {
+                js_parse_function_decl(mut cx, mut s, PFT_ARROW, FK_NORMAL, 0, ptr)?
+                return
+            }
+        } else if token_is_pseudo_keyword(s, A_async) {
+            let tok = peek_token(s, true)
+            if tok != TOK_FUNCTION && tok != '\n' {
+                let pos = js_parse_get_pos(s)
+                next_token(mut cx, mut s)?
+                if (s.token.val == '(' && js_parse_skip_parens_token(mut cx, mut s, true)?.0 == TOK_ARROW) || (s.token.val == TOK_IDENT && !s.token.is_reserved && peek_token(s, true) == TOK_ARROW) {
+                    js_parse_function_decl(mut cx, mut s, PFT_ARROW, FK_ASYNC, 0, ptr)?
+                    return
+                }
+                js_parse_seek_token(mut cx, mut s, pos)?
+            }
+        } else if peek_token(s, true) == TOK_ARROW {
+            js_parse_function_decl(mut cx, mut s, PFT_ARROW, FK_NORMAL, 0, ptr)?
+            return
+        }
+    } else if t == '{' || t == '[' {
+        let (tok, bits) = js_parse_skip_parens_token(mut cx, mut s, false)?
+        if tok == '=' {
+            let _ = js_parse_destructuring_element(mut cx, mut s, 0, false, false, bits & SKIP_HAS_ELLIPSIS, true, false)?
+            return
+        }
+    }
+    // For naming anonymous functions.
+    let name0: u32 = if s.token.val == TOK_IDENT { s.token.atom } else { 0 }
+    js_parse_cond_expr(mut cx, mut s, parse_flags)?
+
+    let op = s.token.val
+    let op_ptr = s.token.ptr
+    if op == '=' || (op >= TOK_MUL_ASSIGN && op <= TOK_POW_ASSIGN) {
+        next_token(mut cx, mut s)?
+        let lv = get_lvalue(mut cx, mut s, op != '=', op)?
+        js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+        if op == '=' {
+            if (lv.opcode == OP_get_ref_value || lv.opcode == OP_scope_get_var) && lv.name == name0 { set_object_name(mut s, lv.name) }
+        } else {
+            let opcode = match op {
+                TOK_MUL_ASSIGN => OP_mul
+                TOK_DIV_ASSIGN => OP_div
+                TOK_MOD_ASSIGN => OP_mod
+                TOK_PLUS_ASSIGN => OP_add
+                TOK_MINUS_ASSIGN => OP_sub
+                TOK_SHL_ASSIGN => OP_shl
+                TOK_SAR_ASSIGN => OP_sar
+                TOK_SHR_ASSIGN => OP_shr
+                TOK_AND_ASSIGN => OP_and
+                TOK_XOR_ASSIGN => OP_xor
+                TOK_OR_ASSIGN => OP_or
+                _ => OP_pow
+            }
+            emit_source_pos(mut s, op_ptr)
+            emit_op(mut s, opcode)
+        }
+        put_lvalue(mut s, lv, PLV_KEEP_TOP, false)
+    } else if op >= TOK_LAND_ASSIGN && op <= TOK_DOUBLE_QUESTION_MARK_ASSIGN {
+        next_token(mut cx, mut s)?
+        let lv = get_lvalue(mut cx, mut s, true, op)?
+        emit_op(mut s, OP_dup)
+        if op == TOK_DOUBLE_QUESTION_MARK_ASSIGN { emit_op(mut s, OP_is_undefined_or_null) }
+        let label1 = emit_goto(mut s, if op == TOK_LOR_ASSIGN { OP_if_true } else { OP_if_false }, -1)
+        emit_op(mut s, OP_drop)
+        js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+        if (lv.opcode == OP_get_ref_value || lv.opcode == OP_scope_get_var) && lv.name == name0 { set_object_name(mut s, lv.name) }
+        emit_op(mut s, match lv.depth {
+            0 => OP_dup
+            1 => OP_insert2
+            2 => OP_insert3
+            _ => OP_insert4
+        })
+        put_lvalue(mut s, lv, PLV_NOKEEP_DEPTH, false)
+        let label2 = emit_goto(mut s, OP_goto, -1)
+        let _ = emit_label(mut s, label1)
+        // Remove the target from the stack.
+        for _ in 0..lv.depth { emit_op(mut s, OP_nip) }
+        let _ = emit_label(mut s, label2)
+    }
+}
+pub fn js_parse_assign_expr(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } { js_parse_assign_expr2(mut cx, mut s, PE_IN_ACCEPTED)? }
+
+/// Parses expressions separated by commas. `parse_flags`: PE_IN_ACCEPTED.
+pub fn js_parse_expr2(mut cx: Rt, mut s: Parser, parse_flags: u32) needs { Host } fails { Throw } {
+    let comma = false
+    while true {
+        js_parse_assign_expr2(mut cx, mut s, parse_flags)?
+        if comma {
+            // The last expression is not an assignment target, nor a method for a call.
+            let fd = s.fd
+            s.fds[fd].last_opcode_pos = -1
+        }
+        if s.token.val != ',' { break }
+        comma = true
+        next_token(mut cx, mut s)?
+        emit_op(mut s, OP_drop)
+    }
+}
+pub fn js_parse_expr(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } { js_parse_expr2(mut cx, mut s, PE_IN_ACCEPTED)? }

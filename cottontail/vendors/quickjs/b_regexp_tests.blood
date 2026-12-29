@@ -1,0 +1,731 @@
+namespace quickjs
+
+/// Lines of `operation TAB arguments.. TAB => result`; the results are those of the C engine.
+priv const REGEXP_JSON_CASES: str = r#"exec	"a"	""	""	=> "[null,0,null,0,null,0]"
+replace	"a"	""	"a, b ,c"	"\u0024"	=> "\u0024, b ,c"
+toString	"a"	"g"	"abab"	=> "/a/g"
+exec	"a"	"y"	"abab"	=> "[[\u0022a\u0022],0,null,null,1,null,0,[\u0022a\u0022],0,null,null,1]"
+replace	"a"	"y"	"xxxaXaxbA"	"-"	=> "xxxaXaxbA"
+toString	"a"	"gi"	"a/b/c"	=> "/a/gi"
+exec	"a"	"u"	"a, b ,c"	=> "[[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0]"
+replace	"a"	"u"	"xxxaXaxbA"	"\u0024<y>\u0024<x>"	=> "xxx\u0024<y>\u0024<x>XaxbA"
+test	"a"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	=> false
+exec	"a"	"gu"	"xxxaXaxbA"	=> "[[\u0022a\u0022],3,null,null,4,[\u0022a\u0022],5,null,null,6,null,0]"
+replace	"a"	"d"	"2024-01-02, 2023-05"	"\u0024"	=> "2024-01-02, 2023-05"
+split	"a"	"dg"	""	2	=> "[\u0022\u0022]"
+exec	"a"	"dg"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"a"	"dg"	"line1\u000aline2\u000d\u000a"	"\u00241\u00242"	=> "line1\u000aline2\u000d\u000a"
+source	"a"	"v"	"a, b ,c"	=> "a"
+exec	"a"	"gy"	"abab"	=> "[[\u0022a\u0022],0,null,null,1,null,0,[\u0022a\u0022],0,null,null,1]"
+replace	"a"	"gy"	"x\ud83d\ude00y\ud83d\ude00"	"\u00241\u00242"	=> "x\ud83d\ude00y\ud83d\ude00"
+match	"a"	"s"	"a/b/c"	=> "[\u0022a\u0022]"
+exec	"a"	"m"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"a"	"m"	"a/b/c"	"-"	=> "-/b/c"
+match	"(a)(b)?"	""	"a, b ,c"	=> "[\u0022a\u0022,\u0022a\u0022,null]"
+exec	"(a)(b)?"	"g"	"abab"	=> "[[\u0022ab\u0022,\u0022a\u0022,\u0022b\u0022],0,null,null,2,[\u0022ab\u0022,\u0022a\u0022,\u0022b\u0022],2,null,null,4,null,0]"
+replace	"(a)(b)?"	"g"	"xxxaXaxbA"	"\u0024`|\u0024'"	=> "xxxxxx|XaxbAXxxxaX|xbAxbA"
+toString	"(a)(b)?"	"gi"	"2024-01-02, 2023-05"	=> "/(a)(b)?/gi"
+exec	"(a)(b)?"	"u"	"xxxaXaxbA"	=> "[[\u0022a\u0022,\u0022a\u0022,null],3,null,null,0,[\u0022a\u0022,\u0022a\u0022,null],3,null,null,0,[\u0022a\u0022,\u0022a\u0022,null],3,null,null,0]"
+replace	"(a)(b)?"	"gu"	"caf\u00e9 \u20ac"	"-"	=> "c-f\u00e9 \u20ac"
+split	"(a)(b)?"	"dg"	""	undefined	=> "[\u0022\u0022]"
+exec	"(a)(b)?"	"dg"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"(a)(b)?"	"v"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "x\ud83d\ude00y\ud83d\ude00"
+matchAll	"(a)(b)?"	"s"	""	=> "[]"
+exec	"(a)(b)?"	"m"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"(a)(b)?"	"m"	"a/b/c"	"\u0024\u00241"	=> "\u00241/b/c"
+test	"(?<x>a)|(?<x>b)"	""	"a, b ,c"	=> true
+exec	"(?<x>a)|(?<x>b)"	"g"	"abab"	=> "[[\u0022a\u0022,\u0022a\u0022,null],0,{\u0022x\u0022:\u0022a\u0022},null,1,[\u0022b\u0022,null,\u0022b\u0022],1,{\u0022x\u0022:\u0022b\u0022},null,2,[\u0022a\u0022,\u0022a\u0022,null],2,{\u0022x\u0022:\u0022a\u0022},null,3]"
+replace	"(?<x>a)|(?<x>b)"	"g"	"caf\u00e9 \u20ac"	"\u0024\u00241"	=> "c\u00241f\u00e9 \u20ac"
+split	"(?<x>a)|(?<x>b)"	"y"	"2024-01-02, 2023-05"	-1	=> "[\u00222024-01-02, 2023-05\u0022]"
+exec	"(?<x>a)|(?<x>b)"	"gi"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"(?<x>a)|(?<x>b)"	"u"	"a"	"\u0024`|\u0024'"	=> "|"
+match	"(?<x>a)|(?<x>b)"	"u"	"line1\u000aline2\u000d\u000a"	=> "null"
+exec	"(?<x>a)|(?<x>b)"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"(?<x>a)|(?<x>b)"	"d"	""	"\u0024`|\u0024'"	=> ""
+source	"(?<x>a)|(?<x>b)"	"d"	"2024-01-02, 2023-05"	=> "(?<x>a)|(?<x>b)"
+exec	"(?<x>a)|(?<x>b)"	"dg"	""	=> "[null,0,null,0,null,0]"
+replace	"(?<x>a)|(?<x>b)"	"dg"	"a, b ,c"	"-"	=> "-, - ,c"
+match	"(?<x>a)|(?<x>b)"	"dg"	"line1\u000aline2\u000d\u000a"	=> "null"
+exec	"(?<x>a)|(?<x>b)"	"v"	"a, b ,c"	=> "[[\u0022a\u0022,\u0022a\u0022,null],0,{\u0022x\u0022:\u0022a\u0022},null,0,[\u0022a\u0022,\u0022a\u0022,null],0,{\u0022x\u0022:\u0022a\u0022},null,0,[\u0022a\u0022,\u0022a\u0022,null],0,{\u0022x\u0022:\u0022a\u0022},null,0]"
+replace	"(?<x>a)|(?<x>b)"	"v"	"xxxaXaxbA"	"\u0024\u00241"	=> "xxx\u00241XaxbA"
+split	"(?<x>a)|(?<x>b)"	"gy"	"caf\u00e9 \u20ac"	-1	=> "[\u0022c\u0022,\u0022a\u0022,null,\u0022f\u00e9 \u20ac\u0022]"
+exec	"(?<x>a)|(?<x>b)"	"s"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"(?<x>a)|(?<x>b)"	"s"	"a/b/c"	"\u0024"	=> "\u0024/b/c"
+split	"(?<x>a)|(?<x>b)"	"m"	"2024-01-02, 2023-05"	-1	=> "[\u00222024-01-02, 2023-05\u0022]"
+exec	"(?<x>a)|(?<x>b)"	"m"	"xxxaXaxbA"	=> "[[\u0022a\u0022,\u0022a\u0022,null],3,{\u0022x\u0022:\u0022a\u0022},null,0,[\u0022a\u0022,\u0022a\u0022,null],3,{\u0022x\u0022:\u0022a\u0022},null,0,[\u0022a\u0022,\u0022a\u0022,null],3,{\u0022x\u0022:\u0022a\u0022},null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	""	"abab"	"\u0024\u00241"	=> "abab"
+source	"(?<y>\u005cd+)-(?<m>\u005cd+)"	""	"line1\u000aline2\u000d\u000a"	=> "(?<y>\u005cd+)-(?<m>\u005cd+)"
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"g"	"2024-01-02, 2023-05"	=> "[[\u00222024-01\u0022,\u00222024\u0022,\u002201\u0022],0,{\u0022y\u0022:\u00222024\u0022,\u0022m\u0022:\u002201\u0022},null,7,[\u00222023-05\u0022,\u00222023\u0022,\u002205\u0022],12,{\u0022y\u0022:\u00222023\u0022,\u0022m\u0022:\u002205\u0022},null,19,null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"g"	"caf\u00e9 \u20ac"	"\u0024"	=> "caf\u00e9 \u20ac"
+matchAll	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"y"	"2024-01-02, 2023-05"	=> "[[\u00222024-01\u0022,\u00222024\u0022,\u002201\u0022]]"
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"gi"	"a"	=> "[null,0,null,0,null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"gi"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "x\ud83d\ude00y\ud83d\ude00"
+split	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"u"	"x\ud83d\ude00y\ud83d\ude00"	undefined	=> "[\u0022x\ud83d\ude00y\ud83d\ude00\u0022]"
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"gu"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"d"	"a"	"\u0024\u00241"	=> "a"
+legacy	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"d"	"line1\u000aline2\u000d\u000a"	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"dg"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"v"	"abab"	"\u0024`|\u0024'"	=> "abab"
+search	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"v"	"xxxaXaxbA"	=> -1
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"gy"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"s"	"a"	"\u0024`|\u0024'"	=> "a"
+test	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"s"	"line1\u000aline2\u000d\u000a"	=> false
+exec	"(?<y>\u005cd+)-(?<m>\u005cd+)"	"m"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	""	""	"x\ud83d\ude00y\ud83d\ude00"	"-"	=> "-x\ud83d\ude00y\ud83d\ude00"
+toString	""	"g"	"2024-01-02, 2023-05"	=> "/(?:)/g"
+exec	""	"y"	"a/b/c"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	""	"gi"	"a, b ,c"	"\u0024"	=> "\u0024a\u0024,\u0024 \u0024b\u0024 \u0024,\u0024c\u0024"
+split	""	"gu"	""	2	=> "[]"
+exec	""	"d"	"a"	=> "[[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0]"
+replace	""	"d"	"line1\u000aline2\u000d\u000a"	""	=> "line1\u000aline2\u000d\u000a"
+matchAll	""	"dg"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022\u0022],[\u0022\u0022],[\u0022\u0022],[\u0022\u0022],[\u0022\u0022],[\u0022\u0022],[\u0022\u0022]]"
+exec	""	"v"	"abcd"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	""	"v"	"a/b/c"	""	=> "a/b/c"
+legacy	""	"gy"	"a, b ,c"	=> "[\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022a, b ,c\u0022,\u0022\u0022,\u0022a, b ,c\u0022]"
+exec	""	"s"	"abab"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	""	"s"	"line1\u000aline2\u000d\u000a"	"[\u0024&]"	=> "[]line1\u000aline2\u000d\u000a"
+legacy	""	"m"	"abab"	=> "[\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022abab\u0022,\u0022\u0022,\u0022abab\u0022]"
+exec	""	"m"	"xxxaXaxbA"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	""	"2024-01-02, 2023-05"	"[\u0024&]"	=> "[]2024-01-02, 2023-05"
+toString	"\u005cb"	"g"	""	=> "/\u005cb/g"
+exec	"\u005cb"	"g"	"2024-01-02, 2023-05"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	"g"	"line1\u000aline2\u000d\u000a"	"\u0024`|\u0024'"	=> "|line1\u000aline2\u000d\u000aline1line1|\u000aline2\u000d\u000a\u000aline1\u000a|line2\u000d\u000aline2line1\u000aline2|\u000d\u000a\u000d\u000a"
+matchAll	"\u005cb"	"y"	"a, b ,c"	=> "[[\u0022\u0022]]"
+exec	"\u005cb"	"y"	"line1\u000aline2\u000d\u000a"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	"gi"	"abcd"	""	=> "abcd"
+toString	"\u005cb"	"u"	""	=> "/\u005cb/u"
+exec	"\u005cb"	"u"	"a/b/c"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	"gu"	"a, b ,c"	"\u0024`|\u0024'"	=> "|a, b ,caa|, b ,c, a, |b ,cba, b| ,c ,a, b ,|cca, b ,c|"
+legacy	"\u005cb"	"d"	"a, b ,c"	=> "[\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022a, b ,c\u0022,\u0022\u0022,\u0022a, b ,c\u0022]"
+exec	"\u005cb"	"dg"	"abab"	=> "[[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0]"
+replace	"\u005cb"	"dg"	"caf\u00e9 \u20ac"	"[\u0024&]"	=> "[]caf[]\u00e9 \u20ac"
+test	"\u005cb"	"v"	"2024-01-02, 2023-05"	=> true
+exec	"\u005cb"	"v"	"a/b/c"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	"gy"	"abab"	""	=> "abab"
+split	"\u005cb"	"gy"	"line1\u000aline2\u000d\u000a"	-1	=> "[\u0022line1\u0022,\u0022\u005cn\u0022,\u0022line2\u0022,\u0022\u005cr\u005cn\u0022]"
+exec	"\u005cb"	"s"	"abab"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"\u005cb"	"s"	"caf\u00e9 \u20ac"	"\u0024\u00241"	=> "\u00241caf\u00e9 \u20ac"
+source	"\u005cb"	"m"	"abcd"	=> "\u005cb"
+exec	"[^a]*?"	""	""	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"[^a]*?"	""	"2024-01-02, 2023-05"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>2024-01-02, 2023-05"
+test	"[^a]*?"	"g"	"a"	=> true
+exec	"[^a]*?"	"g"	"line1\u000aline2\u000d\u000a"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"[^a]*?"	"y"	"a, b ,c"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249a, b ,c"
+toString	"[^a]*?"	"gi"	"abab"	=> "/[^a]*?/gi"
+exec	"[^a]*?"	"gi"	"xxxaXaxbA"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"[^a]*?"	"u"	"2024-01-02, 2023-05"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u002492024-01-02, 2023-05"
+match	"[^a]*?"	"gu"	"a, b ,c"	=> "[\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022]"
+exec	"[^a]*?"	"d"	"xxxaXaxbA"	=> "[[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0]"
+replace	"[^a]*?"	"v"	"2024-01-02, 2023-05"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u002492024-01-02, 2023-05"
+toString	"[^a]*?"	"gy"	"abab"	=> "/[^a]*?/gy"
+exec	"[^a]*?"	"s"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"[^a]*?"	"m"	"abcd"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249abcd"
+matchAll	"."	""	"2024-01-02, 2023-05"	=> "[[\u00222\u0022]]"
+exec	"."	"g"	"a, b ,c"	=> "[[\u0022a\u0022],0,null,null,1,[\u0022,\u0022],1,null,null,2,[\u0022 \u0022],2,null,null,3]"
+replace	"."	"g"	"line1\u000aline2\u000d\u000a"	"\u0024\u00241"	=> "\u00241\u00241\u00241\u00241\u00241\u000a\u00241\u00241\u00241\u00241\u00241\u000d\u000a"
+matchAll	"."	"y"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022x\u0022]]"
+exec	"."	"gi"	"abcd"	=> "[[\u0022a\u0022],0,null,null,1,[\u0022b\u0022],1,null,null,2,[\u0022c\u0022],2,null,null,3]"
+replace	"."	"gi"	"a/b/c"	"\u0024\u00241"	=> "\u00241\u00241\u00241\u00241\u00241"
+source	"."	"u"	"a, b ,c"	=> "."
+exec	"."	"gu"	"abab"	=> "[[\u0022a\u0022],0,null,null,1,[\u0022b\u0022],1,null,null,2,[\u0022a\u0022],2,null,null,3]"
+replace	"."	"gu"	"line1\u000aline2\u000d\u000a"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u000a\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u000d\u000a"
+source	"."	"d"	"caf\u00e9 \u20ac"	=> "."
+exec	"."	"dg"	"caf\u00e9 \u20ac"	=> "[[\u0022c\u0022],0,null,[[0,1]],null,1,[\u0022a\u0022],1,null,[[1,2]],null,2,[\u0022f\u0022],2,null,[[2,3]],null,3]"
+replace	"."	"v"	"a"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>"
+toString	"."	"v"	"line1\u000aline2\u000d\u000a"	=> "/./v"
+exec	"."	"gy"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022x\u0022],0,null,null,1,[\u0022\u005cud83d\u0022],1,null,null,2,[\u0022\u005cude00\u0022],2,null,null,3]"
+replace	"."	"gy"	"line1\u000aline2\u000d\u000a"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u0024<y>\u0024<x>\u000aline2\u000d\u000a"
+search	"."	"s"	"2024-01-02, 2023-05"	=> 0
+exec	"."	"m"	""	=> "[null,0,null,0,null,0]"
+replace	"."	"m"	"a/b/c"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249/b/c"
+toString	"(.)(.)"	""	"a/b/c"	=> "/(.)(.)/"
+exec	"(.)(.)"	"g"	"a, b ,c"	=> "[[\u0022a,\u0022,\u0022a\u0022,\u0022,\u0022],0,null,null,2,[\u0022 b\u0022,\u0022 \u0022,\u0022b\u0022],2,null,null,4,[\u0022 ,\u0022,\u0022 \u0022,\u0022,\u0022],4,null,null,6]"
+replace	"(.)(.)"	"g"	"xxxaXaxbA"	"\u00241\u00242"	=> "xxxaXaxbA"
+split	"(.)(.)"	"y"	"caf\u00e9 \u20ac"	-1	=> "[\u0022\u0022,\u0022c\u0022,\u0022a\u0022,\u0022\u0022,\u0022f\u0022,\u0022\u00e9\u0022,\u0022\u0022,\u0022 \u0022,\u0022\u20ac\u0022,\u0022\u0022]"
+exec	"(.)(.)"	"gi"	""	=> "[null,0,null,0,null,0]"
+replace	"(.)(.)"	"gi"	"a, b ,c"	"[\u0024&]"	=> "[a,][ b][ ,]c"
+source	"(.)(.)"	"u"	"a"	=> "(.)(.)"
+exec	"(.)(.)"	"u"	"a, b ,c"	=> "[[\u0022a,\u0022,\u0022a\u0022,\u0022,\u0022],0,null,null,0,[\u0022a,\u0022,\u0022a\u0022,\u0022,\u0022],0,null,null,0,[\u0022a,\u0022,\u0022a\u0022,\u0022,\u0022],0,null,null,0]"
+replace	"(.)(.)"	"u"	"xxxaXaxbA"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>xaXaxbA"
+match	"(.)(.)"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	=> "[\u0022x\ud83d\ude00\u0022,\u0022y\ud83d\ude00\u0022]"
+exec	"(.)(.)"	"d"	"abcd"	=> "[[\u0022ab\u0022,\u0022a\u0022,\u0022b\u0022],0,null,[[0,2],[0,1],[1,2]],null,0,[\u0022ab\u0022,\u0022a\u0022,\u0022b\u0022],0,null,[[0,2],[0,1],[1,2]],null,0,[\u0022ab\u0022,\u0022a\u0022,\u0022b\u0022],0,null,[[0,2],[0,1],[1,2]],null,0]"
+replace	"(.)(.)"	"d"	"caf\u00e9 \u20ac"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>f\u00e9 \u20ac"
+split	"(.)(.)"	"dg"	"2024-01-02, 2023-05"	-1	=> "[\u0022\u0022,\u00222\u0022,\u00220\u0022,\u0022\u0022,\u00222\u0022,\u00224\u0022,\u0022\u0022,\u0022-\u0022,\u00220\u0022,\u0022\u0022,\u00221\u0022,\u0022-\u0022,\u0022\u0022,\u00220\u0022,\u00222\u0022,\u0022\u0022,\u0022,\u0022,\u0022 \u0022,\u0022\u0022,\u00222\u0022,\u00220\u0022,\u0022\u0022,\u00222\u0022,\u00223\u0022,\u0022\u0022,\u0022-\u0022,\u00220\u0022,\u00225\u0022]"
+exec	"(.)(.)"	"v"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022x\ud83d\ude00\u0022,\u0022x\u0022,\u0022\ud83d\ude00\u0022],0,null,null,0,[\u0022x\ud83d\ude00\u0022,\u0022x\u0022,\u0022\ud83d\ude00\u0022],0,null,null,0,[\u0022x\ud83d\ude00\u0022,\u0022x\u0022,\u0022\ud83d\ude00\u0022],0,null,null,0]"
+replace	"(.)(.)"	"v"	"xxxaXaxbA"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>xaXaxbA"
+legacy	"(.)(.)"	"gy"	"caf\u00e9 \u20ac"	=> "[\u0022c\u0022,\u0022a\u0022,\u0022ca\u0022,\u0022\u0022,\u0022f\u00e9 \u20ac\u0022,\u0022a\u0022,\u0022caf\u00e9 \u20ac\u0022]"
+exec	"(.)(.)"	"s"	"2024-01-02, 2023-05"	=> "[[\u002220\u0022,\u00222\u0022,\u00220\u0022],0,null,null,0,[\u002220\u0022,\u00222\u0022,\u00220\u0022],0,null,null,0,[\u002220\u0022,\u00222\u0022,\u00220\u0022],0,null,null,0]"
+replace	"(.)(.)"	"m"	""	""	=> ""
+split	"\u005cud83d"	""	"a"	2	=> "[\u0022a\u0022]"
+exec	"\u005cud83d"	"g"	"xxxaXaxbA"	=> "[null,0,null,0,null,0]"
+replace	"\u005cud83d"	"y"	"caf\u00e9 \u20ac"	""	=> "caf\u00e9 \u20ac"
+match	"\u005cud83d"	"gi"	"a, b ,c"	=> "null"
+exec	"\u005cud83d"	"u"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"\u005cud83d"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	"\u002410\u002401\u002400\u00249"	=> "x\ud83d\ude00y\ud83d\ude00"
+toString	"\u005cud83d"	"d"	"2024-01-02, 2023-05"	=> "/\u005cud83d/d"
+exec	"\u005cud83d"	"v"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"\u005cud83d"	"gy"	"abcd"	"-"	=> "abcd"
+matchAll	"\u005cud83d"	"s"	"2024-01-02, 2023-05"	=> "[]"
+exec	"\u005cud83d"	"m"	""	=> "[null,0,null,0,null,0]"
+replace	"\u005cud83d"	"m"	"a, b ,c"	"\u0024"	=> "a, b ,c"
+test	"\ud83d\ude00"	""	"a, b ,c"	=> false
+exec	"\ud83d\ude00"	"g"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"\ud83d\ude00"	"y"	""	"\u0024<y>\u0024<x>"	=> ""
+split	"\ud83d\ude00"	"y"	"a/b/c"	2	=> "[\u0022a/b/c\u0022]"
+exec	"\ud83d\ude00"	"gi"	"a, b ,c"	=> "[null,0,null,0,null,0]"
+replace	"\ud83d\ude00"	"gi"	"xxxaXaxbA"	"\u0024<y>\u0024<x>"	=> "xxxaXaxbA"
+legacy	"\ud83d\ude00"	"u"	"x\ud83d\ude00y\ud83d\ude00"	=> "[\u0022\u0022,\u0022\u0022,\u0022\ud83d\ude00\u0022,\u0022x\u0022,\u0022y\ud83d\ude00\u0022,\u0022\u0022,\u0022x\ud83d\ude00y\ud83d\ude00\u0022]"
+exec	"\ud83d\ude00"	"u"	"xxxaXaxbA"	=> "[null,0,null,0,null,0]"
+replace	"\ud83d\ude00"	"gu"	"2024-01-02, 2023-05"	"\u0024"	=> "2024-01-02, 2023-05"
+test	"\ud83d\ude00"	"d"	""	=> false
+exec	"\ud83d\ude00"	"d"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"\ud83d\ude00"	"d"	"line1\u000aline2\u000d\u000a"	"\u00241\u00242"	=> "line1\u000aline2\u000d\u000a"
+search	"\ud83d\ude00"	"dg"	"x\ud83d\ude00y\ud83d\ude00"	=> 1
+exec	"\ud83d\ude00"	"v"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022\ud83d\ude00\u0022],1,null,null,0,[\u0022\ud83d\ude00\u0022],1,null,null,0,[\u0022\ud83d\ude00\u0022],1,null,null,0]"
+replace	"\ud83d\ude00"	"gy"	"abcd"	"\u0024<y>\u0024<x>"	=> "abcd"
+search	"\ud83d\ude00"	"s"	"a"	=> -1
+exec	"\ud83d\ude00"	"s"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"\ud83d\ude00"	"m"	"abab"	"\u0024`|\u0024'"	=> "abab"
+search	"\ud83d\ude00"	"m"	"line1\u000aline2\u000d\u000a"	=> -1
+exec	"[/\u005c]/]+"	""	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"[/\u005c]/]+"	""	"xxxaXaxbA"	"\u002410\u002401\u002400\u00249"	=> "xxxaXaxbA"
+source	"[/\u005c]/]+"	"g"	"caf\u00e9 \u20ac"	=> "[/\u005c]/]+"
+exec	"[/\u005c]/]+"	"y"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"[/\u005c]/]+"	"gi"	"abab"	"\u0024`|\u0024'"	=> "abab"
+test	"[/\u005c]/]+"	"gi"	"xxxaXaxbA"	=> false
+exec	"[/\u005c]/]+"	"u"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"[/\u005c]/]+"	"gu"	"abcd"	"\u0024"	=> "abcd"
+toString	"[/\u005c]/]+"	"d"	""	=> "/[/\u005c]/]+/d"
+exec	"[/\u005c]/]+"	"d"	"a/b/c"	=> "[[\u0022/\u0022],1,null,[[1,2]],null,0,[\u0022/\u0022],1,null,[[1,2]],null,0,[\u0022/\u0022],1,null,[[1,2]],null,0]"
+replace	"[/\u005c]/]+"	"dg"	"abab"	"\u0024"	=> "abab"
+matchAll	"[/\u005c]/]+"	"dg"	"xxxaXaxbA"	=> "[]"
+exec	"[/\u005c]/]+"	"gy"	""	=> "[null,0,null,0,null,0]"
+replace	"[/\u005c]/]+"	"gy"	"a/b/c"	"\u0024<y>\u0024<x>"	=> "a/b/c"
+toString	"[/\u005c]/]+"	"m"	"abab"	=> "/[/\u005c]/]+/m"
+exec	"/"	""	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"/"	"g"	"2024-01-02, 2023-05"	"\u0024`|\u0024'"	=> "2024-01-02, 2023-05"
+match	"/"	"gi"	"abab"	=> "null"
+exec	"/"	"u"	"abcd"	=> "[null,0,null,0,null,0]"
+replace	"/"	"u"	"caf\u00e9 \u20ac"	"\u0024\u00241"	=> "caf\u00e9 \u20ac"
+matchAll	"/"	"gu"	"2024-01-02, 2023-05"	=> "[]"
+exec	"/"	"d"	"a"	=> "[null,0,null,0,null,0]"
+replace	"/"	"d"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024\u00241"	=> "x\ud83d\ude00y\ud83d\ude00"
+legacy	"/"	"dg"	"abcd"	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"/"	"v"	""	=> "[null,0,null,0,null,0]"
+replace	"/"	"v"	"caf\u00e9 \u20ac"	"\u0024`|\u0024'"	=> "caf\u00e9 \u20ac"
+source	"/"	"gy"	"a, b ,c"	=> "\u005c/"
+exec	"/"	"s"	"a, b ,c"	=> "[null,0,null,0,null,0]"
+replace	"/"	"m"	"a"	"-"	=> "a"
+source	"/"	"m"	"caf\u00e9 \u20ac"	=> "\u005c/"
+exec	"\u005c/a"	""	"abcd"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	""	"x\ud83d\ude00y\ud83d\ude00"	"\u0024\u00241"	=> "x\ud83d\ude00y\ud83d\ude00"
+matchAll	"\u005c/a"	"g"	"a"	=> "[]"
+exec	"\u005c/a"	"g"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	"y"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "x\ud83d\ude00y\ud83d\ude00"
+toString	"\u005c/a"	"gi"	"x\ud83d\ude00y\ud83d\ude00"	=> "/\u005c/a/gi"
+exec	"\u005c/a"	"u"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	"gu"	""	"-"	=> ""
+test	"\u005c/a"	"gu"	"a/b/c"	=> false
+exec	"\u005c/a"	"d"	"abcd"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	"d"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "x\ud83d\ude00y\ud83d\ude00"
+split	"\u005c/a"	"dg"	"abab"	0	=> "[]"
+exec	"\u005c/a"	"dg"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	"v"	""	"[\u0024&]"	=> ""
+source	"\u005c/a"	"v"	"caf\u00e9 \u20ac"	=> "\u005c/a"
+exec	"\u005c/a"	"gy"	"abab"	=> "[null,0,null,0,null,0]"
+replace	"\u005c/a"	"gy"	"line1\u000aline2\u000d\u000a"	"\u0024"	=> "line1\u000aline2\u000d\u000a"
+split	"\u005c/a"	"s"	"caf\u00e9 \u20ac"	-1	=> "[\u0022caf\u00e9 \u20ac\u0022]"
+exec	"\u005c/a"	"m"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"\u000a"	""	""	"\u0024`|\u0024'"	=> ""
+matchAll	"\u000a"	""	"a/b/c"	=> "[]"
+exec	"\u000a"	"g"	"a, b ,c"	=> "[null,0,null,0,null,0]"
+replace	"\u000a"	"g"	"line1\u000aline2\u000d\u000a"	"-"	=> "line1-line2\u000d-"
+matchAll	"\u000a"	"y"	"xxxaXaxbA"	=> "[]"
+exec	"\u000a"	"u"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"\u000a"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024\u00241"	=> "x\ud83d\ude00y\ud83d\ude00"
+legacy	"\u000a"	"d"	"xxxaXaxbA"	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"\u000a"	"dg"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"\u000a"	"v"	"a, b ,c"	"[\u0024&]"	=> "a, b ,c"
+split	"\u000a"	"gy"	"line1\u000aline2\u000d\u000a"	0	=> "[]"
+exec	"\u000a"	"m"	"abcd"	=> "[null,0,null,0,null,0]"
+replace	"\u000a"	"m"	"caf\u00e9 \u20ac"	"\u0024"	=> "caf\u00e9 \u20ac"
+matchAll	"\u000d\u005cn"	""	"2024-01-02, 2023-05"	=> "[]"
+exec	"\u000d\u005cn"	"g"	"a"	=> "[null,0,null,0,null,0]"
+replace	"\u000d\u005cn"	"g"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "x\ud83d\ude00y\ud83d\ude00"
+source	"\u000d\u005cn"	"y"	"abcd"	=> "\u005cr\u005cn"
+exec	"\u000d\u005cn"	"gi"	""	=> "[null,0,null,0,null,0]"
+replace	"\u000d\u005cn"	"gi"	"a/b/c"	"\u0024\u00241"	=> "a/b/c"
+split	"\u000d\u005cn"	"u"	"a/b/c"	-1	=> "[\u0022a/b/c\u0022]"
+exec	"\u000d\u005cn"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"\u000d\u005cn"	"d"	"abab"	"\u0024`|\u0024'"	=> "abab"
+match	"\u000d\u005cn"	"d"	"a/b/c"	=> "null"
+exec	"\u000d\u005cn"	"dg"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"\u000d\u005cn"	"dg"	"caf\u00e9 \u20ac"	""	=> "caf\u00e9 \u20ac"
+search	"\u000d\u005cn"	"v"	"abab"	=> -1
+exec	"\u000d\u005cn"	"v"	"line1\u000aline2\u000d\u000a"	=> "[[\u0022\u005cr\u005cn\u0022],11,null,null,0,[\u0022\u005cr\u005cn\u0022],11,null,null,0,[\u0022\u005cr\u005cn\u0022],11,null,null,0]"
+replace	"\u000d\u005cn"	"gy"	"a"	"\u0024\u00241"	=> "a"
+toString	"\u000d\u005cn"	"gy"	"caf\u00e9 \u20ac"	=> "/\u005cr\u005cn/gy"
+exec	"\u000d\u005cn"	"s"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"\u000d\u005cn"	"m"	""	"\u0024`|\u0024'"	=> ""
+legacy	"\u000d\u005cn"	"m"	"a/b/c"	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"["	""	"a"	=> SyntaxError: unexpected end
+replace	"["	""	"x\ud83d\ude00y\ud83d\ude00"	"\u0024\u00241"	=> SyntaxError: unexpected end
+test	"["	"g"	"abab"	=> SyntaxError: unexpected end
+exec	"["	"g"	"x\ud83d\ude00y\ud83d\ude00"	=> SyntaxError: unexpected end
+replace	"["	"y"	""	"\u002410\u002401\u002400\u00249"	=> SyntaxError: unexpected end
+search	"["	"y"	"caf\u00e9 \u20ac"	=> SyntaxError: unexpected end
+exec	"["	"gi"	""	=> SyntaxError: unexpected end
+replace	"["	"gi"	"a, b ,c"	"[\u0024&]"	=> SyntaxError: unexpected end
+test	"["	"u"	"abab"	=> SyntaxError: unexpected end
+exec	"["	"gu"	"abab"	=> SyntaxError: unexpected end
+replace	"["	"gu"	"xxxaXaxbA"	"\u0024\u00241"	=> SyntaxError: unexpected end
+test	"["	"d"	"a/b/c"	=> SyntaxError: unexpected end
+exec	"["	"dg"	"a, b ,c"	=> SyntaxError: unexpected end
+replace	"["	"v"	"a"	""	=> SyntaxError: unexpected end
+toString	"["	"v"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: unexpected end
+exec	"["	"gy"	"x\ud83d\ude00y\ud83d\ude00"	=> SyntaxError: unexpected end
+replace	"["	"s"	""	""	=> SyntaxError: unexpected end
+matchAll	"["	"s"	"a/b/c"	=> SyntaxError: unexpected end
+exec	"["	"m"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: unexpected end
+replace	"("	""	"x\ud83d\ude00y\ud83d\ude00"	"\u002410\u002401\u002400\u00249"	=> SyntaxError: expecting ')'
+legacy	"("	"g"	"xxxaXaxbA"	=> SyntaxError: expecting ')'
+exec	"("	"y"	"a/b/c"	=> SyntaxError: expecting ')'
+replace	"("	"gi"	"a, b ,c"	"\u0024<y>\u0024<x>"	=> SyntaxError: expecting ')'
+legacy	"("	"u"	"xxxaXaxbA"	=> SyntaxError: expecting ')'
+exec	"("	"d"	"2024-01-02, 2023-05"	=> SyntaxError: expecting ')'
+replace	"("	"dg"	"a"	"\u0024<y>\u0024<x>"	=> SyntaxError: expecting ')'
+legacy	"("	"dg"	"xxxaXaxbA"	=> SyntaxError: expecting ')'
+exec	"("	"v"	"caf\u00e9 \u20ac"	=> SyntaxError: expecting ')'
+replace	"("	"gy"	"abcd"	"[\u0024&]"	=> SyntaxError: expecting ')'
+search	"("	"s"	""	=> SyntaxError: expecting ')'
+exec	"("	"s"	"a/b/c"	=> SyntaxError: expecting ')'
+replace	"("	"m"	""	"\u0024\u00241"	=> SyntaxError: expecting ')'
+search	"("	"m"	"a/b/c"	=> SyntaxError: expecting ')'
+exec	"a{2,1}"	""	"a, b ,c"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	""	"xxxaXaxbA"	"\u0024\u00241"	=> SyntaxError: invalid repetition count
+test	"a{2,1}"	"g"	"abcd"	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"g"	"xxxaXaxbA"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"y"	"2024-01-02, 2023-05"	"\u002410\u002401\u002400\u00249"	=> SyntaxError: invalid repetition count
+split	"a{2,1}"	"y"	"a/b/c"	undefined	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"gi"	"2024-01-02, 2023-05"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"gi"	"line1\u000aline2\u000d\u000a"	"[\u0024&]"	=> SyntaxError: invalid repetition count
+legacy	"a{2,1}"	"u"	"x\ud83d\ude00y\ud83d\ude00"	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"gu"	"abcd"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"gu"	"caf\u00e9 \u20ac"	"\u0024<y>\u0024<x>"	=> SyntaxError: invalid repetition count
+test	"a{2,1}"	"d"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"dg"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"v"	"abcd"	"\u002410\u002401\u002400\u00249"	=> SyntaxError: invalid repetition count
+test	"a{2,1}"	"gy"	""	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"gy"	"2024-01-02, 2023-05"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"gy"	"line1\u000aline2\u000d\u000a"	"\u0024<y>\u0024<x>"	=> SyntaxError: invalid repetition count
+split	"a{2,1}"	"s"	"a, b ,c"	-1	=> SyntaxError: invalid repetition count
+exec	"a{2,1}"	"s"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: invalid repetition count
+replace	"a{2,1}"	"m"	"a, b ,c"	"\u00241\u00242"	=> SyntaxError: invalid repetition count
+search	"(?<a"	""	"caf\u00e9 \u20ac"	=> SyntaxError: invalid group name
+exec	"(?<a"	"g"	"2024-01-02, 2023-05"	=> SyntaxError: invalid group name
+replace	"(?<a"	"g"	"a/b/c"	"\u00241\u00242"	=> SyntaxError: invalid group name
+legacy	"(?<a"	"y"	"a, b ,c"	=> SyntaxError: invalid group name
+exec	"(?<a"	"gi"	"abab"	=> SyntaxError: invalid group name
+replace	"(?<a"	"gi"	"line1\u000aline2\u000d\u000a"	"\u0024<y>\u0024<x>"	=> SyntaxError: invalid group name
+search	"(?<a"	"u"	"x\ud83d\ude00y\ud83d\ude00"	=> SyntaxError: invalid group name
+exec	"(?<a"	"gu"	"abcd"	=> SyntaxError: invalid group name
+replace	"(?<a"	"gu"	"a/b/c"	"\u0024<y>\u0024<x>"	=> SyntaxError: invalid group name
+toString	"(?<a"	"d"	"line1\u000aline2\u000d\u000a"	=> SyntaxError: invalid group name
+exec	"(?<a"	"gy"	""	=> SyntaxError: invalid group name
+replace	"(?<a"	"gy"	"a/b/c"	"\u0024<y>\u0024<x>"	=> SyntaxError: invalid group name
+search	"(?<a"	"s"	"x\ud83d\ude00y\ud83d\ude00"	=> SyntaxError: invalid group name
+exec	"\u005c1(a)"	""	"abcd"	=> "[[\u0022a\u0022,\u0022a\u0022],0,null,null,0,[\u0022a\u0022,\u0022a\u0022],0,null,null,0,[\u0022a\u0022,\u0022a\u0022],0,null,null,0]"
+replace	"\u005c1(a)"	"g"	""	"\u0024<y>\u0024<x>"	=> ""
+source	"\u005c1(a)"	"y"	"a"	=> "\u005c1(a)"
+exec	"\u005c1(a)"	"y"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"\u005c1(a)"	"gi"	"abab"	"-"	=> "-b-b"
+test	"\u005c1(a)"	"gi"	"xxxaXaxbA"	=> true
+exec	"\u005c1(a)"	"u"	"caf\u00e9 \u20ac"	=> "[[\u0022a\u0022,\u0022a\u0022],1,null,null,0,[\u0022a\u0022,\u0022a\u0022],1,null,null,0,[\u0022a\u0022,\u0022a\u0022],1,null,null,0]"
+replace	"\u005c1(a)"	"gu"	"a"	"-"	=> "-"
+split	"\u005c1(a)"	"gu"	"line1\u000aline2\u000d\u000a"	2	=> "[\u0022line1\u005cnline2\u005cr\u005cn\u0022]"
+exec	"\u005c1(a)"	"d"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"\u005c1(a)"	"dg"	"abcd"	"\u002410\u002401\u002400\u00249"	=> "a0a\u002400\u00249bcd"
+match	"\u005c1(a)"	"v"	"abcd"	=> "[\u0022a\u0022,\u0022a\u0022]"
+exec	"\u005c1(a)"	"gy"	""	=> "[null,0,null,0,null,0]"
+replace	"\u005c1(a)"	"gy"	"a, b ,c"	"\u00241\u00242"	=> "a\u00242, b ,c"
+search	"\u005c1(a)"	"s"	"abab"	=> 0
+exec	"\u005c1(a)"	"s"	"x\ud83d\ude00y\ud83d\ude00"	=> "[null,0,null,0,null,0]"
+replace	"\u005c1(a)"	"m"	"abab"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>bab"
+search	"\u005c1(a)"	"m"	"xxxaXaxbA"	=> 3
+exec	"(?=a)"	"g"	"a"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"(?=a)"	"g"	"a, b ,c"	"\u0024<y>\u0024<x>"	=> "\u0024<y>\u0024<x>a, b ,c"
+toString	"(?=a)"	"y"	"abab"	=> "/(?=a)/y"
+exec	"(?=a)"	"y"	"xxxaXaxbA"	=> "[null,0,null,0,null,0]"
+replace	"(?=a)"	"gi"	"2024-01-02, 2023-05"	"\u0024<y>\u0024<x>"	=> "2024-01-02, 2023-05"
+test	"(?=a)"	"u"	""	=> false
+exec	"(?=a)"	"u"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"(?=a)"	"u"	"line1\u000aline2\u000d\u000a"	"\u0024"	=> "line1\u000aline2\u000d\u000a"
+split	"(?=a)"	"gu"	"a, b ,c"	2	=> "[\u0022a, b ,c\u0022]"
+exec	"(?=a)"	"gu"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"(?=a)"	"d"	"abcd"	"\u00241\u00242"	=> "\u00241\u00242abcd"
+test	"(?=a)"	"dg"	""	=> false
+exec	"(?=a)"	"dg"	"a/b/c"	=> "[[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0,[\u0022\u0022],0,null,[[0,0]],null,0]"
+replace	"(?=a)"	"v"	"a, b ,c"	"\u0024"	=> "\u0024a, b ,c"
+source	"(?=a)"	"gy"	"a, b ,c"	=> "(?=a)"
+exec	"(?=a)"	"s"	"abab"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"(?=a)"	"s"	"caf\u00e9 \u20ac"	"\u0024<y>\u0024<x>"	=> "c\u0024<y>\u0024<x>af\u00e9 \u20ac"
+source	"(?=a)"	"m"	"caf\u00e9 \u20ac"	=> "(?=a)"
+exec	"(?:a|ab)(c|bcd)(d*)"	""	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"(?:a|ab)(c|bcd)(d*)"	"g"	"line1\u000aline2\u000d\u000a"	"-"	=> "line1\u000aline2\u000d\u000a"
+search	"(?:a|ab)(c|bcd)(d*)"	"gi"	"2024-01-02, 2023-05"	=> -1
+exec	"(?:a|ab)(c|bcd)(d*)"	"u"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"(?:a|ab)(c|bcd)(d*)"	"gu"	"a, b ,c"	"-"	=> "a, b ,c"
+matchAll	"(?:a|ab)(c|bcd)(d*)"	"d"	"abcd"	=> "[[\u0022abcd\u0022,\u0022bcd\u0022,\u0022\u0022]]"
+exec	"(?:a|ab)(c|bcd)(d*)"	"dg"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"(?:a|ab)(c|bcd)(d*)"	"gy"	"abab"	"\u0024<y>\u0024<x>"	=> "abab"
+search	"(?:a|ab)(c|bcd)(d*)"	"s"	"abcd"	=> 0
+exec	"(?:a|ab)(c|bcd)(d*)"	"m"	"2024-01-02, 2023-05"	=> "[null,0,null,0,null,0]"
+replace	"\u005cw+"	""	""	"-"	=> ""
+matchAll	"\u005cw+"	""	"a/b/c"	=> "[[\u0022a\u0022]]"
+exec	"\u005cw+"	"g"	"x\ud83d\ude00y\ud83d\ude00"	=> "[[\u0022x\u0022],0,null,null,1,[\u0022y\u0022],3,null,null,4,null,0]"
+replace	"\u005cw+"	"y"	"abcd"	"-"	=> "-"
+search	"\u005cw+"	"gi"	""	=> -1
+exec	"\u005cw+"	"gi"	"a/b/c"	=> "[[\u0022a\u0022],0,null,null,1,[\u0022b\u0022],2,null,null,3,[\u0022c\u0022],4,null,null,5]"
+replace	"\u005cw+"	"u"	"a"	"\u0024\u00241"	=> "\u00241"
+search	"\u005cw+"	"u"	"a/b/c"	=> 0
+exec	"\u005cw+"	"gu"	"abcd"	=> "[[\u0022abcd\u0022],0,null,null,4,null,0,[\u0022abcd\u0022],0,null,null,4]"
+replace	"\u005cw+"	"gu"	"x\ud83d\ude00y\ud83d\ude00"	"\u0024"	=> "\u0024\ud83d\ude00\u0024\ud83d\ude00"
+toString	"\u005cw+"	"d"	"abab"	=> "/\u005cw+/d"
+exec	"\u005cw+"	"d"	"a/b/c"	=> "[[\u0022a\u0022],0,null,[[0,1]],null,0,[\u0022a\u0022],0,null,[[0,1]],null,0,[\u0022a\u0022],0,null,[[0,1]],null,0]"
+replace	"\u005cw+"	"dg"	""	"\u00241\u00242"	=> ""
+search	"\u005cw+"	"dg"	"a/b/c"	=> 0
+exec	"\u005cw+"	"v"	"a, b ,c"	=> "[[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0]"
+replace	"\u005cw+"	"v"	"xxxaXaxbA"	"\u00241\u00242"	=> "\u00241\u00242"
+search	"\u005cw+"	"gy"	"xxxaXaxbA"	=> 0
+exec	"\u005cw+"	"s"	"a/b/c"	=> "[[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0,[\u0022a\u0022],0,null,null,0]"
+replace	"\u005cw+"	"m"	"a"	"-"	=> "-"
+source	"\u005cw+"	"m"	"a/b/c"	=> "\u005cw+"
+exec	"\u005cs*,\u005cs*"	""	"a"	=> "[null,0,null,0,null,0]"
+replace	"\u005cs*,\u005cs*"	""	"x\ud83d\ude00y\ud83d\ude00"	"\u0024\u00241"	=> "x\ud83d\ude00y\ud83d\ude00"
+split	"\u005cs*,\u005cs*"	"g"	"abcd"	undefined	=> "[\u0022abcd\u0022]"
+exec	"\u005cs*,\u005cs*"	"y"	""	=> "[null,0,null,0,null,0]"
+replace	"\u005cs*,\u005cs*"	"y"	"a/b/c"	"-"	=> "a/b/c"
+match	"\u005cs*,\u005cs*"	"gi"	"a/b/c"	=> "null"
+exec	"\u005cs*,\u005cs*"	"u"	"a, b ,c"	=> "[[\u0022, \u0022],1,null,null,0,[\u0022, \u0022],1,null,null,0,[\u0022, \u0022],1,null,null,0]"
+replace	"\u005cs*,\u005cs*"	"u"	"xxxaXaxbA"	"\u0024`|\u0024'"	=> "xxxaXaxbA"
+search	"\u005cs*,\u005cs*"	"gu"	"caf\u00e9 \u20ac"	=> -1
+exec	"\u005cs*,\u005cs*"	"d"	"2024-01-02, 2023-05"	=> "[[\u0022, \u0022],10,null,[[10,12]],null,0,[\u0022, \u0022],10,null,[[10,12]],null,0,[\u0022, \u0022],10,null,[[10,12]],null,0]"
+replace	"\u005cs*,\u005cs*"	"d"	"a/b/c"	"-"	=> "a/b/c"
+source	"\u005cs*,\u005cs*"	"dg"	"a, b ,c"	=> "\u005cs*,\u005cs*"
+exec	"\u005cs*,\u005cs*"	"v"	"abab"	=> "[null,0,null,0,null,0]"
+replace	"\u005cs*,\u005cs*"	"v"	"xxxaXaxbA"	"\u0024`|\u0024'"	=> "xxxaXaxbA"
+legacy	"\u005cs*,\u005cs*"	"s"	""	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"\u005cs*,\u005cs*"	"m"	"a"	=> "[null,0,null,0,null,0]"
+replace	"\u005cs*,\u005cs*"	"m"	"line1\u000aline2\u000d\u000a"	"\u0024`|\u0024'"	=> "line1\u000aline2\u000d\u000a"
+test	"\u00e9"	"g"	"abab"	=> false
+exec	"\u00e9"	"y"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"\u00e9"	"gi"	"line1\u000aline2\u000d\u000a"	"\u0024`|\u0024'"	=> "line1\u000aline2\u000d\u000a"
+source	"\u00e9"	"u"	"xxxaXaxbA"	=> "\u00e9"
+exec	"\u00e9"	"gu"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"\u00e9"	"d"	"2024-01-02, 2023-05"	"\u0024\u00241"	=> "2024-01-02, 2023-05"
+source	"\u00e9"	"dg"	"a"	=> "\u00e9"
+exec	"\u00e9"	"dg"	"line1\u000aline2\u000d\u000a"	=> "[null,0,null,0,null,0]"
+replace	"\u00e9"	"v"	"abab"	"\u0024"	=> "abab"
+test	"\u00e9"	"v"	"xxxaXaxbA"	=> false
+exec	"\u00e9"	"gy"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"\u00e9"	"s"	"2024-01-02, 2023-05"	"\u0024\u00241"	=> "2024-01-02, 2023-05"
+test	"\u00e9"	"m"	"a"	=> false
+exec	"\u00e9"	"m"	"a/b/c"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	""	"abab"	"[\u0024&]"	=> "abab"
+split	"(?<\u00e9>x)"	""	"x\ud83d\ude00y\ud83d\ude00"	2	=> "[\u0022\u0022,\u0022x\u0022]"
+exec	"(?<\u00e9>x)"	"g"	"abab"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"g"	"caf\u00e9 \u20ac"	"\u0024`|\u0024'"	=> "caf\u00e9 \u20ac"
+legacy	"(?<\u00e9>x)"	"y"	"2024-01-02, 2023-05"	=> "[\u0022\u0022,\u0022\u0022,\u0022q\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022,\u0022q\u0022]"
+exec	"(?<\u00e9>x)"	"gi"	"abab"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"gi"	"xxxaXaxbA"	"\u0024`|\u0024'"	=> "|xxaXaxbAx|xaXaxbAxx|aXaxbAaxxxa|axbAaxxxaXa|bAbA"
+legacy	"(?<\u00e9>x)"	"u"	"xxxaXaxbA"	=> "[\u0022x\u0022,\u0022\u0022,\u0022x\u0022,\u0022\u0022,\u0022xxaXaxbA\u0022,\u0022x\u0022,\u0022xxxaXaxbA\u0022]"
+exec	"(?<\u00e9>x)"	"gu"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"d"	"a"	"[\u0024&]"	=> "a"
+test	"(?<\u00e9>x)"	"d"	"line1\u000aline2\u000d\u000a"	=> false
+exec	"(?<\u00e9>x)"	"dg"	"abab"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"dg"	"caf\u00e9 \u20ac"	""	=> "caf\u00e9 \u20ac"
+split	"(?<\u00e9>x)"	"v"	"abcd"	undefined	=> "[\u0022abcd\u0022]"
+exec	"(?<\u00e9>x)"	"v"	"caf\u00e9 \u20ac"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"gy"	"a"	"\u0024\u00241"	=> "a"
+source	"(?<\u00e9>x)"	"gy"	"a/b/c"	=> "(?<\u00e9>x)"
+exec	"(?<\u00e9>x)"	"s"	"a, b ,c"	=> "[null,0,null,0,null,0]"
+replace	"(?<\u00e9>x)"	"s"	"line1\u000aline2\u000d\u000a"	"\u0024\u00241"	=> "line1\u000aline2\u000d\u000a"
+test	"(?<\u00e9>x)"	"m"	"x\ud83d\ude00y\ud83d\ude00"	=> true
+exec	"x*"	""	"abcd"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"x*"	""	"xxxaXaxbA"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249aXaxbA"
+toString	"x*"	"g"	"caf\u00e9 \u20ac"	=> "/x*/g"
+exec	"x*"	"y"	"2024-01-02, 2023-05"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"x*"	"y"	"line1\u000aline2\u000d\u000a"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249line1\u000aline2\u000d\u000a"
+match	"x*"	"gi"	"xxxaXaxbA"	=> "[\u0022xxx\u0022,\u0022\u0022,\u0022X\u0022,\u0022\u0022,\u0022x\u0022,\u0022\u0022,\u0022\u0022,\u0022\u0022]"
+exec	"x*"	"gu"	"2024-01-02, 2023-05"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"x*"	"d"	"abab"	""	=> "abab"
+legacy	"x*"	"dg"	"x\ud83d\ude00y\ud83d\ude00"	=> "[\u0022\u0022,\u0022\u0022,\u0022x\u0022,\u0022\u0022,\u0022\ud83d\ude00y\ud83d\ude00\u0022,\u0022\u0022,\u0022x\ud83d\ude00y\ud83d\ude00\u0022]"
+exec	"x*"	"v"	"2024-01-02, 2023-05"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"x*"	"gy"	"a"	"\u002410\u002401\u002400\u00249"	=> "\u002410\u002401\u002400\u00249a\u002410\u002401\u002400\u00249"
+split	"x*"	"s"	"a, b ,c"	2	=> "[\u0022a\u0022,\u0022,\u0022]"
+exec	"x*"	"m"	"abcd"	=> "[[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0,[\u0022\u0022],0,null,null,0]"
+replace	"x*"	"m"	"xxxaXaxbA"	"\u0024\u00241"	=> "\u00241aXaxbA"
+parse	"1"	=> "1"
+pretty	"1"	2	=> "1"
+pretty	"1"	"--"	=> "1"
+parse	"-0"	=> "0"
+pretty	"-0"	2	=> "0"
+pretty	"-0"	"--"	=> "0"
+parse	"1.5e300"	=> "1.5e+300"
+pretty	"1.5e300"	2	=> "1.5e+300"
+pretty	"1.5e300"	"--"	=> "1.5e+300"
+parse	"1e999"	=> "null"
+pretty	"1e999"	2	=> "null"
+pretty	"1e999"	"--"	=> "null"
+parse	"\u0022a\u005cu0041\u005cn\u005c\u0022\u005c\u005c/\u005c/\u0022"	=> "\u0022aA\u005cn\u005c\u0022\u005c\u005c//\u0022"
+pretty	"\u0022a\u005cu0041\u005cn\u005c\u0022\u005c\u005c/\u005c/\u0022"	2	=> "\u0022aA\u005cn\u005c\u0022\u005c\u005c//\u0022"
+pretty	"\u0022a\u005cu0041\u005cn\u005c\u0022\u005c\u005c/\u005c/\u0022"	"--"	=> "\u0022aA\u005cn\u005c\u0022\u005c\u005c//\u0022"
+parse	"\u0022\u005cud83d\u005cude00\u005cud800\u0022"	=> "\u0022\ud83d\ude00\u005cud800\u0022"
+pretty	"\u0022\u005cud83d\u005cude00\u005cud800\u0022"	2	=> "\u0022\ud83d\ude00\u005cud800\u0022"
+pretty	"\u0022\u005cud83d\u005cude00\u005cud800\u0022"	"--"	=> "\u0022\ud83d\ude00\u005cud800\u0022"
+parse	"[1,2,[3,[]],{}]"	=> "[1,2,[3,[]],{}]"
+pretty	"[1,2,[3,[]],{}]"	2	=> "[\u000a  1,\u000a  2,\u000a  [\u000a    3,\u000a    []\u000a  ],\u000a  {}\u000a]"
+pretty	"[1,2,[3,[]],{}]"	"--"	=> "[\u000a--1,\u000a--2,\u000a--[\u000a----3,\u000a----[]\u000a--],\u000a--{}\u000a]"
+parse	"{\u0022b\u0022:1,\u0022a\u0022:{\u0022c\u0022:[null,true,false]},\u00222\u0022:3,\u00221\u0022:4,\u0022b\u0022:5}"	=> "{\u00221\u0022:4,\u00222\u0022:3,\u0022b\u0022:5,\u0022a\u0022:{\u0022c\u0022:[null,true,false]}}"
+pretty	"{\u0022b\u0022:1,\u0022a\u0022:{\u0022c\u0022:[null,true,false]},\u00222\u0022:3,\u00221\u0022:4,\u0022b\u0022:5}"	2	=> "{\u000a  \u00221\u0022: 4,\u000a  \u00222\u0022: 3,\u000a  \u0022b\u0022: 5,\u000a  \u0022a\u0022: {\u000a    \u0022c\u0022: [\u000a      null,\u000a      true,\u000a      false\u000a    ]\u000a  }\u000a}"
+pretty	"{\u0022b\u0022:1,\u0022a\u0022:{\u0022c\u0022:[null,true,false]},\u00222\u0022:3,\u00221\u0022:4,\u0022b\u0022:5}"	"--"	=> "{\u000a--\u00221\u0022: 4,\u000a--\u00222\u0022: 3,\u000a--\u0022b\u0022: 5,\u000a--\u0022a\u0022: {\u000a----\u0022c\u0022: [\u000a------null,\u000a------true,\u000a------false\u000a----]\u000a--}\u000a}"
+parse	"{\u0022__proto__\u0022:1}"	=> "{\u0022__proto__\u0022:1}"
+pretty	"{\u0022__proto__\u0022:1}"	2	=> "{\u000a  \u0022__proto__\u0022: 1\u000a}"
+pretty	"{\u0022__proto__\u0022:1}"	"--"	=> "{\u000a--\u0022__proto__\u0022: 1\u000a}"
+parse	""	=> SyntaxError: Unexpected end of JSON input
+pretty	""	2	=> SyntaxError: Unexpected end of JSON input
+pretty	""	"--"	=> SyntaxError: Unexpected end of JSON input
+parse	"  "	=> SyntaxError: Unexpected end of JSON input
+pretty	"  "	2	=> SyntaxError: Unexpected end of JSON input
+pretty	"  "	"--"	=> SyntaxError: Unexpected end of JSON input
+parse	"[1,]"	=> SyntaxError: unexpected token: ']'
+pretty	"[1,]"	2	=> SyntaxError: unexpected token: ']'
+pretty	"[1,]"	"--"	=> SyntaxError: unexpected token: ']'
+parse	"{a:1}"	=> SyntaxError: expecting property name
+pretty	"{a:1}"	2	=> SyntaxError: expecting property name
+pretty	"{a:1}"	"--"	=> SyntaxError: expecting property name
+parse	"{\u0022a\u0022 1}"	=> SyntaxError: expecting ':'
+pretty	"{\u0022a\u0022 1}"	2	=> SyntaxError: expecting ':'
+pretty	"{\u0022a\u0022 1}"	"--"	=> SyntaxError: expecting ':'
+parse	"{\u0022a\u0022:1,}"	=> SyntaxError: expecting property name
+pretty	"{\u0022a\u0022:1,}"	2	=> SyntaxError: expecting property name
+pretty	"{\u0022a\u0022:1,}"	"--"	=> SyntaxError: expecting property name
+parse	"[1 2]"	=> SyntaxError: expecting ']'
+pretty	"[1 2]"	2	=> SyntaxError: expecting ']'
+pretty	"[1 2]"	"--"	=> SyntaxError: expecting ']'
+parse	"nul"	=> SyntaxError: unexpected token: 'nul'
+pretty	"nul"	2	=> SyntaxError: unexpected token: 'nul'
+pretty	"nul"	"--"	=> SyntaxError: unexpected token: 'nul'
+parse	"nullx"	=> SyntaxError: unexpected token: 'nullx'
+pretty	"nullx"	2	=> SyntaxError: unexpected token: 'nullx'
+pretty	"nullx"	"--"	=> SyntaxError: unexpected token: 'nullx'
+parse	"tru"	=> SyntaxError: unexpected token: 'tru'
+pretty	"tru"	2	=> SyntaxError: unexpected token: 'tru'
+pretty	"tru"	"--"	=> SyntaxError: unexpected token: 'tru'
+parse	"01"	=> SyntaxError: Unexpected number
+pretty	"01"	2	=> SyntaxError: Unexpected number
+pretty	"01"	"--"	=> SyntaxError: Unexpected number
+parse	"1."	=> SyntaxError: Unterminated fractional number
+pretty	"1."	2	=> SyntaxError: Unterminated fractional number
+pretty	"1."	"--"	=> SyntaxError: Unterminated fractional number
+parse	".5"	=> SyntaxError: unexpected token: '.'
+pretty	".5"	2	=> SyntaxError: unexpected token: '.'
+pretty	".5"	"--"	=> SyntaxError: unexpected token: '.'
+parse	"+1"	=> SyntaxError: unexpected token: '+'
+pretty	"+1"	2	=> SyntaxError: unexpected token: '+'
+pretty	"+1"	"--"	=> SyntaxError: unexpected token: '+'
+parse	"-"	=> SyntaxError: Unexpected token '
+pretty	"-"	2	=> SyntaxError: Unexpected token '
+pretty	"-"	"--"	=> SyntaxError: Unexpected token '
+parse	"\u0022abc"	=> SyntaxError: Unexpected end of JSON input
+pretty	"\u0022abc"	2	=> SyntaxError: Unexpected end of JSON input
+pretty	"\u0022abc"	"--"	=> SyntaxError: Unexpected end of JSON input
+parse	"\u0022a\u0009b\u0022"	=> SyntaxError: Bad control character in string literal
+pretty	"\u0022a\u0009b\u0022"	2	=> SyntaxError: Bad control character in string literal
+pretty	"\u0022a\u0009b\u0022"	"--"	=> SyntaxError: Bad control character in string literal
+parse	"\u0022\u005cx\u0022"	=> SyntaxError: Bad escaped character
+pretty	"\u0022\u005cx\u0022"	2	=> SyntaxError: Bad escaped character
+pretty	"\u0022\u005cx\u0022"	"--"	=> SyntaxError: Bad escaped character
+parse	"\u0022\u005cu12g4\u0022"	=> SyntaxError: Bad Unicode escape
+pretty	"\u0022\u005cu12g4\u0022"	2	=> SyntaxError: Bad Unicode escape
+pretty	"\u0022\u005cu12g4\u0022"	"--"	=> SyntaxError: Bad Unicode escape
+parse	"'a'"	=> SyntaxError: unexpected token: '''
+pretty	"'a'"	2	=> SyntaxError: unexpected token: '''
+pretty	"'a'"	"--"	=> SyntaxError: unexpected token: '''
+parse	"[1] x"	=> SyntaxError: unexpected data at the end
+pretty	"[1] x"	2	=> SyntaxError: unexpected data at the end
+pretty	"[1] x"	"--"	=> SyntaxError: unexpected data at the end
+parse	"\u00a01"	=> SyntaxError: unexpected character
+pretty	"\u00a01"	2	=> SyntaxError: unexpected character
+pretty	"\u00a01"	"--"	=> SyntaxError: unexpected character
+parse	"\ufeff1"	=> SyntaxError: unexpected character
+pretty	"\ufeff1"	2	=> SyntaxError: unexpected character
+pretty	"\ufeff1"	"--"	=> SyntaxError: unexpected character
+parse	"1e5"	=> "100000"
+pretty	"1e5"	2	=> "100000"
+pretty	"1e5"	"--"	=> "100000"
+parse	"123456789012345678901234567890"	=> "1.2345678901234568e+29"
+pretty	"123456789012345678901234567890"	2	=> "1.2345678901234568e+29"
+pretty	"123456789012345678901234567890"	"--"	=> "1.2345678901234568e+29"
+parse	"0.1"	=> "0.1"
+pretty	"0.1"	2	=> "0.1"
+pretty	"0.1"	"--"	=> "0.1"
+parse	"-1e-7"	=> "-1e-7"
+pretty	"-1e-7"	2	=> "-1e-7"
+pretty	"-1e-7"	"--"	=> "-1e-7"
+parse	"\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"	=> "\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"
+pretty	"\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"	2	=> "\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"
+pretty	"\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"	"--"	=> "\u0022\u20ac\ud83d\ude00\u007f\u2028\u0022"
+parse	"{\u0022a\u0022:[{\u0022b\u0022:{}}],\u0022c\u0022:\u0022\u0022}"	=> "{\u0022a\u0022:[{\u0022b\u0022:{}}],\u0022c\u0022:\u0022\u0022}"
+pretty	"{\u0022a\u0022:[{\u0022b\u0022:{}}],\u0022c\u0022:\u0022\u0022}"	2	=> "{\u000a  \u0022a\u0022: [\u000a    {\u000a      \u0022b\u0022: {}\u000a    }\u000a  ],\u000a  \u0022c\u0022: \u0022\u0022\u000a}"
+pretty	"{\u0022a\u0022:[{\u0022b\u0022:{}}],\u0022c\u0022:\u0022\u0022}"	"--"	=> "{\u000a--\u0022a\u0022: [\u000a----{\u000a------\u0022b\u0022: {}\u000a----}\u000a--],\u000a--\u0022c\u0022: \u0022\u0022\u000a}"
+parse	"//x"	=> SyntaxError: unexpected token: '/'
+pretty	"//x"	2	=> SyntaxError: unexpected token: '/'
+pretty	"//x"	"--"	=> SyntaxError: unexpected token: '/'
+parse	"[1,/**/2]"	=> SyntaxError: unexpected token: '/'
+pretty	"[1,/**/2]"	2	=> SyntaxError: unexpected token: '/'
+pretty	"[1,/**/2]"	"--"	=> SyntaxError: unexpected token: '/'
+parse	"NaN"	=> SyntaxError: unexpected token: 'NaN'
+pretty	"NaN"	2	=> SyntaxError: unexpected token: 'NaN'
+pretty	"NaN"	"--"	=> SyntaxError: unexpected token: 'NaN'
+parse	"Infinity"	=> SyntaxError: unexpected token: 'Infinity'
+pretty	"Infinity"	2	=> SyntaxError: unexpected token: 'Infinity'
+pretty	"Infinity"	"--"	=> SyntaxError: unexpected token: 'Infinity'
+parse	"}"	=> SyntaxError: unexpected token: '}'
+pretty	"}"	2	=> SyntaxError: unexpected token: '}'
+pretty	"}"	"--"	=> SyntaxError: unexpected token: '}'
+parse	"]"	=> SyntaxError: unexpected token: ']'
+pretty	"]"	2	=> SyntaxError: unexpected token: ']'
+pretty	"]"	"--"	=> SyntaxError: unexpected token: ']'
+parse	","	=> SyntaxError: unexpected token: ','
+pretty	","	2	=> SyntaxError: unexpected token: ','
+pretty	","	"--"	=> SyntaxError: unexpected token: ','
+parse	":"	=> SyntaxError: unexpected token: ':'
+pretty	":"	2	=> SyntaxError: unexpected token: ':'
+pretty	":"	"--"	=> SyntaxError: unexpected token: ':'
+parse	"{\u0022a\u0022:}"	=> SyntaxError: unexpected token: '}'
+pretty	"{\u0022a\u0022:}"	2	=> SyntaxError: unexpected token: '}'
+pretty	"{\u0022a\u0022:}"	"--"	=> SyntaxError: unexpected token: '}'
+parse	"[,]"	=> SyntaxError: unexpected token: ','
+pretty	"[,]"	2	=> SyntaxError: unexpected token: ','
+pretty	"[,]"	"--"	=> SyntaxError: unexpected token: ','
+parse	"@"	=> SyntaxError: unexpected token: '@'
+pretty	"@"	2	=> SyntaxError: unexpected token: '@'
+pretty	"@"	"--"	=> SyntaxError: unexpected token: '@'
+parse	" #"	=> SyntaxError: unexpected token: '#'
+pretty	" #"	2	=> SyntaxError: unexpected token: '#'
+pretty	" #"	"--"	=> SyntaxError: unexpected token: '#'
+parse	"\u20ac"	=> SyntaxError: unexpected character
+pretty	"\u20ac"	2	=> SyntaxError: unexpected character
+pretty	"\u20ac"	"--"	=> SyntaxError: unexpected character
+pretty	"[1,{\u0022a\u0022:[]}]"	20	=> "[\u000a          1,\u000a          {\u000a                    \u0022a\u0022: []\u000a          }\u000a]"
+pretty	"[1,{\u0022a\u0022:[]}]"	"0123456789abcdef"	=> "[\u000a01234567891,\u000a0123456789{\u000a01234567890123456789\u0022a\u0022: []\u000a0123456789}\u000a]"
+pretty	"[1,{\u0022a\u0022:[]}]"	-1	=> "[1,{\u0022a\u0022:[]}]"
+pretty	"[1,{\u0022a\u0022:[]}]"	1.9	=> "[\u000a 1,\u000a {\u000a  \u0022a\u0022: []\u000a }\u000a]"
+pretty	"[1,{\u0022a\u0022:[]}]"	null	=> "[1,{\u0022a\u0022:[]}]"
+parse	"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"	=> "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]""#
+
+fn re_method(mut cx: Rt, re: Val, name: str, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let a = def_atom(mut cx, name)
+    let f = js_get_property(mut cx, re, a)?
+    js_call(mut cx, f, re, args)?
+}
+fn json_of(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } { js_json_stringify(mut cx, v, UNDEFINED, UNDEFINED)? }
+
+fn regexp_case(mut cx: Rt, op: str, a: [Val]) -> Val needs { Host } fails { Throw } {
+    if op == "parse" || op == "pretty" {
+        let v = js_json_parse(mut cx, a[0], UNDEFINED)?
+        return js_json_stringify(mut cx, v, NULL, if op == "pretty" { a[1] } else { UNDEFINED })?
+    }
+    let ctor = cx.realms[cx.realm].regexp_ctor
+    let re = js_call_constructor(mut cx, ctor, [a[0], a[1]])?
+    let s = a[2]
+    if op == "exec" {
+        let r: Vec<Val> = []
+        for _ in 0u32..3 {
+            let m = re_method(mut cx, re, "exec", [s])?
+            r.push(m)
+            if m.is_obj() {
+                r.push(js_get_property(mut cx, m, A_index)?)
+                r.push(js_get_property(mut cx, m, A_groups)?)
+                let ind = js_get_property(mut cx, m, A_indices)?
+                r.push(ind)
+                if ind.is_obj() { r.push(js_get_property(mut cx, ind, A_groups)?) }
+            }
+            r.push(js_get_property(mut cx, re, A_lastIndex)?)
+        }
+        let arr = js_create_array(mut cx, move r)
+        return json_of(mut cx, arr)?
+    }
+    if op == "test" { return re_method(mut cx, re, "test", [s])? }
+    if op == "match" {
+        let m = re_method(mut cx, re, "[Symbol.match]", [s])?
+        return json_of(mut cx, m)?
+    }
+    if op == "matchAll" {
+        let it = re_method(mut cx, re, "[Symbol.matchAll]", [s])?
+        let next = js_get_property(mut cx, it, A_next)?
+        let r: Vec<Val> = []
+        for _ in 0u32..20 {
+            let x = js_iterator_next(mut cx, it, next)?
+            if x.1 { break }
+            r.push(x.0)
+        }
+        let arr = js_create_array(mut cx, move r)
+        return json_of(mut cx, arr)?
+    }
+    if op == "replace" { return re_method(mut cx, re, "[Symbol.replace]", [s, a[3]])? }
+    if op == "split" {
+        let m = re_method(mut cx, re, "[Symbol.split]", [s, a[3]])?
+        return json_of(mut cx, m)?
+    }
+    if op == "search" { return re_method(mut cx, re, "[Symbol.search]", [s])? }
+    if op == "source" { return js_get_property(mut cx, re, A_source)? }
+    if op == "toString" { return re_method(mut cx, re, "toString", [])? }
+    // A pattern that does not match leaves the values of the match before.
+    let q = cx.str("q")
+    let q_re = js_call_constructor(mut cx, ctor, [q])?
+    let _ = re_method(mut cx, q_re, "test", [q])?
+    let _ = re_method(mut cx, re, "test", [s])?
+    let r: Vec<Val> = []
+    for n in ["$$1", "$$2", "$$&", "$$`", "$$'", "$$+", "input"] {
+        let x = cx.atom(n)
+        r.push(js_get_property(mut cx, ctor, x)?)
+    }
+    let arr = js_create_array(mut cx, move r)
+    json_of(mut cx, arr)?
+}
+
+test "RegExp and JSON built-ins give the results of the C engine" {
+    let bad: Vec<str> = []
+    let run: u64 = 0
+    provide { Host.Null } {
+        let cx = test_rt()
+        for line in REGEXP_JSON_CASES.lines() {
+            if line.is_empty() { continue }
+            run += 1
+            let f = line.split("\t")
+            let n = f.len()
+            let got = try {
+                let args: Vec<Val> = []
+                for i in 1..n - 1 { args.push(case_value(mut cx, f[i])?) }
+                let r = regexp_case(mut cx, f[0], args)?
+                case_show(mut cx, r)
+            } catch {
+                Throw {} => {
+                    let e = cx.take_exc()
+                    let name = try { js_get_property(mut cx, e, A_name)? } catch { Throw {} => UNDEFINED }
+                    let msg = try { js_get_property(mut cx, e, A_message)? } catch { Throw {} => UNDEFINED }
+                    "${if name.is_str() { cx.text(name) } else { "?" }}: ${if msg.is_str() { cx.text(msg) } else { "?" }}"
+                }
+            }
+            if "=> $got" != f[n - 1] {
+                bad.push("$line   GOT $got")
+                if bad.len() < 30 { let _ = dbg("$line   GOT $got") }
+            }
+            cx.tmp.clear()
+        }
+    }
+    let _ = dbg("$run cases, ${bad.len()} different")
+    assert bad.len() == 0
+}

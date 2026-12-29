@@ -1,0 +1,56 @@
+namespace quickjs
+
+/// Runs a program and its jobs, normally and with a collection at every safepoint; what the
+/// global array `log` has then.
+fn run_with_jobs(src: str) -> str {
+    let out = ""
+    for stress in [false, true] {
+        let cx = test_rt()
+        cx.gc_stress = stress
+        provide { Host.Null } {
+            let log = js_new_array(mut cx)
+            let a = cx.atom("log")
+            js_init_property(mut cx, cx.realms[1].global_obj, a, log, PF_C_W_E)
+            cx.tmp.clear()
+            let r = try {
+                let _ = eval_body(mut cx, src)?
+                while js_execute_pending_job(mut cx)? { cx.release(0) }
+                cx.text(js_get_property_str(mut cx, log, "text")?)
+            }
+            out = if r is .Ok(t) { t } else { "failed" }
+            assert js_pending_job_count(cx) == 0
+            assert cx.sp == 0 && cx.frames.len() == 0 && cx.depth == 0
+        }
+        if stress { return out }
+    }
+    out
+}
+
+test "promise jobs run in order" {
+    let src = "log.text = \"\"; var say = function(x) { log.text = log.text + x + \";\"; return x + 1 };
+        var p = Promise.resolve(1); p.then(say).then(say).then(function(x) { throw x }).catch(say);
+        var q = new Promise(function(a, b) { b(20); a(21) }); q.then(say, function(x) { say(x); return p }).then(say);
+        q.finally(function() { say(30) }).catch(say); say(0);"
+    assert run_with_jobs(src) == "0;1;20;30;2;3;1;20;"
+}
+
+test "a promise the host settles" {
+    let cx = test_rt()
+    provide { Host.Null } {
+        let c = js_new_promise_capability(mut cx, UNDEFINED)?
+        let root = cx.root(c.0)
+        let resolve = cx.root(c.1)
+        assert js_promise_state(cx, c.0) == PROMISE_PENDING
+        assert js_promise_state(cx, UNDEFINED) == -1
+        cx.release(0)
+        js_run_gc(mut cx)
+        let d = js_promise_then(mut cx, cx.rooted(root), [UNDEFINED, UNDEFINED])?
+        let _ = js_call(mut cx, cx.rooted(resolve), UNDEFINED, [mk_int(5)])?
+        assert js_promise_state(cx, cx.rooted(root)) == PROMISE_FULFILLED
+        assert js_promise_result(cx, cx.rooted(root)) == mk_int(5)
+        assert js_pending_job_count(cx) == 1
+        assert js_execute_pending_job(mut cx)?
+        assert !js_execute_pending_job(mut cx)?
+        assert js_promise_result(cx, d) == mk_int(5)
+    }
+}

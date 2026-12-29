@@ -1,0 +1,16 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "symbol 1" {
+    same_as_c("var s = Symbol(\"d\"); log(s.toString(), s.description, Symbol().description, Symbol(\"\").description === \"\", Symbol().toString(), Symbol(undefined).description, Object(s) == s, typeof Object(s), Object(s).valueOf() === s, tr(() => s + \"\"), tr(() => +s), tr(() => new Symbol()), tr(() => Symbol({ toString() { throw new Error(\"t\") } })));",
+        "Symbol(d) d undefined true Symbol() undefined true object true TypeError: cannot convert symbol to string TypeError: cannot convert symbol to number TypeError: Symbol is not a constructor Error: t")
+}
+test "symbol 2" {
+    same_as_c("log(Symbol.for(\"k\") === Symbol.for(\"k\"), Symbol.keyFor(Symbol.for(\"k\")), Symbol.keyFor(Symbol.iterator), tr(() => Symbol.keyFor(\"k\")), Symbol.for(\"\").description === \"\", Symbol.for().description); log(Object.getOwnPropertyNames(Symbol).join(), Object.getOwnPropertyNames(Symbol.prototype).join()); log(tr(() => Symbol.prototype.toString.call(1)), tr(() => Symbol.prototype.description), Symbol.prototype[Symbol.toStringTag], Symbol.prototype[Symbol.toPrimitive].call(Object(s = Symbol(\"w\"))) === s);",
+        "true k undefined TypeError: not a symbol true undefined\nlength,name,for,keyFor,toPrimitive,iterator,match,matchAll,replace,search,split,toStringTag,isConcatSpreadable,hasInstance,species,unscopables,asyncIterator,dispose,asyncDispose,prototype toString,valueOf,description,constructor\nTypeError: not a symbol TypeError: not a symbol Symbol true")
+}
+test "symbol 3" {
+    same_as_c("var o = {}; for (var i = 0; i < 50; i++) { o[Symbol(\"s\" + i)] = i } var t = 0; for (var k of Object.getOwnPropertySymbols(o)) { t += o[k]; Symbol.for(\"g\" + t) } log(t, Object.getOwnPropertySymbols(o).length, Symbol.for(\"g1\").toString()); log(J(Object.getOwnPropertyDescriptor(Symbol, \"iterator\")), String(Symbol(\"\\u0100x\")));",
+        "1225 50 Symbol(g1)\n{\"writable\":false,\"enumerable\":false,\"configurable\":false} Symbol(Āx)")
+}

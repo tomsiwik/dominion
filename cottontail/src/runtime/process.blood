@@ -1,0 +1,352 @@
+namespace cottontail
+
+/// Our end of a child's stdio pipe. The descriptor travels with the states that have one, and the promise with those that
+/// someone waits in.
+@derive(Eq)
+enum Pipe {
+    /// Closed, or not a pipe.
+    Closed
+    /// Open, and nobody waits.
+    Open(i32)
+    /// A read waits, with its promise.
+    Reading(i32, u32)
+    /// A write waits, with its promise, its bytes, and how many of them the pipe has taken.
+    Writing(i32, u32, Vec<u8>, u64)
+}
+/// What happens to a pipe.
+enum Flow {
+    /// A read is asked for, with this promise.
+    Read(u32)
+    /// A write is asked for, with this promise and these bytes.
+    Write(u32, Vec<u8>)
+    /// The pipe took so many bytes.
+    Wrote(u64)
+    /// The read or write got its answer.
+    Answered
+    Close
+}
+/// The one place that says which step belongs to which state. Any other pair changes nothing: a pipe that is closed stays
+/// so, and one read or write waits at a time.
+fn Pipe.after(move p: Pipe, move e: Flow) -> Pipe {
+    match (move p, move e) {
+        (.Open(fd), .Read(op)) => .Reading(fd, op)
+        (.Open(fd), .Write(op, data)) => .Writing(fd, op, data, 0)
+        (.Writing(fd, op, data, at), .Wrote(n)) => .Writing(fd, op, data, at + n)
+        (.Reading(fd, _), .Answered) => .Open(fd)
+        (.Writing(fd, _, _, _), .Answered) => .Open(fd)
+        (_, .Close) => .Closed
+        (same, _) => same
+    }
+}
+/// The descriptor; none when it is closed.
+fn Pipe.fd(p: Pipe) -> Option<i32> {
+    match p { .Closed => .None, .Open(fd) => .Some(fd), .Reading(fd, _) => .Some(fd), .Writing(fd, _, _, _) => .Some(fd) }
+}
+/// The promise of the read or write that waits.
+fn Pipe.waiting(p: Pipe) -> Option<u32> {
+    match p { .Reading(_, op) => .Some(op), .Writing(_, op, _, _) => .Some(op), _ => .None }
+}
+fn State.step_pipe(mut s: State, c: u64, which: u64, move e: Flow) {
+    let was = std.mem.replace(mut s.children[c].pipes[which], Pipe.Closed)
+    s.children[c].pipes[which] = was.after(move e)
+}
+struct Child {
+    id: u32
+    pid: i32
+    /// stdin, stdout, stderr.
+    pipes: Vec<Pipe>
+    fate: Fate = .Runs
+}
+/// Where a child stands, and who knows. A wait status of none: it has ended, and the system did not say how.
+@derive(Copy, Eq)
+enum Fate {
+    Runs
+    /// It runs, and `childWait` waits for its end with this promise.
+    Awaited(u32)
+    /// It has ended with this wait status, and nobody has asked.
+    Ended(Option<i32>)
+    /// It has ended, and `childWait` was told.
+    Told(Option<i32>)
+}
+/// What happens to a child.
+@derive(Copy, Eq)
+enum Turned { Wait(u32), Exit(Option<i32>) }
+/// The one place that says what belongs to which state. Any other pair changes nothing: a child ends once, and is waited
+/// for once.
+fn Fate.after(f: Fate, t: Turned) -> Fate {
+    match (f, t) {
+        (.Runs, .Wait(op)) => .Awaited(op)
+        (.Runs, .Exit(status)) => .Ended(status)
+        (.Awaited(_), .Exit(status)) => .Told(status)
+        (.Ended(status), .Wait(_)) => .Told(status)
+        (same, _) => same
+    }
+}
+fn Fate.ended(f: Fate) -> bool { f is .Ended(_) || f is .Told(_) }
+
+/// macOS: a write to a pipe that nobody reads fails instead of raising SIGPIPE.
+const F_SETNOSIGPIPE: i32 = 73
+const F_SETFL: i32 = 4
+const F_SETFD: i32 = 2
+/// The child gets no descriptors but those that the actions name.
+const SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000
+const SIGPIPE: i32 = 13
+
+const SIGNALS: [str; 31] = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "URG",
+    "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"]
+
+/// The place of child `id` in the list.
+fn State.child_at(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.children.len() { if s.children[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The environment of this process.
+fn read_env() -> Vec<EnvVar> needs { Sys } {
+    let out: Vec<EnvVar> = []
+    let list = word_at(Sys.environ_at())
+    while list != 0 {
+        let at = word_at(list)
+        if at == 0 { break }
+        let n = Sys.strlen(at)
+        let b = Vec.filled<u8>(n, 0)
+        if n > 0 { let _ = Sys.copy_out(mut b, at, n) }
+        let t = lossy(move b)
+        if (try t.find("=")).ok() is .Some(i) { out.push(EnvVar { name: t[0..i].clone(), value: t[i + 1..t.len()].clone() }) }
+        list += 8
+    }
+    out
+}
+
+/// `spawn({ cmd, cwd, env, stdin, stdout, stderr })`: `{ id, pid }`. Without `env` the child gets ours.
+fn spawn(mut s: State, o: engine.Value) -> engine.Reply needs { Sys } fails { engine.JsError } {
+    let argv: Vec<str> = []
+    if o.get("cmd") is .List(items) { for x in items { argv.push(x.to_text()) } }
+    if argv.is_empty() { fail engine.type_error("spawn: cmd must be a non-empty array") }
+    let cwd = o.get("cwd")
+    let dir = if cwd.is_nullish() { "" } else { cwd.to_text() }
+    let modes: Vec<str> = []
+    for name in ["stdin", "stdout", "stderr"] {
+        let m = o.get(name)
+        let t = if m.is_nullish() { "" } else { m.to_text() }
+        modes.push(if t == "pipe" || t == "inherit" || t == "ignore" { t } else if name == "stdin" { "ignore" } else { "pipe" })
+    }
+    let env: Vec<str> = []
+    if o.get("env") is .Object(fields) {
+        for f in fields { if !f.value.is_nullish() { env.push("${f.name}=${f.value.to_text()}") } }
+    } else { for e in s.env { env.push("${e.name}=${e.value}") } }
+    let ours: Vec<i32> = [-1, -1, -1]
+    let theirs: Vec<i32> = [-1, -1, -1]
+    let started: Result<i32, i32> = spawn_with(argv, env, dir, modes, mut ours, mut theirs)
+    for fd in theirs { if fd >= 0 { close_quiet(fd) } }
+    match started {
+        .Err(e) => {
+            for fd in ours { if fd >= 0 { close_quiet(fd) } }
+            fail failed(if e == 8 { "InvalidExe" } else { error_name(e) }, argv[0])
+        }
+        .Ok(pid) => {
+            let id = s.next_child
+            s.next_child += 1
+            let pipes: Vec<Pipe> = []
+            for fd in ours { pipes.push(if fd >= 0 { Pipe.Open(fd) } else { Pipe.Closed }) }
+            s.children.push(Child { id, pid, pipes: move pipes })
+            // One that has ended already cannot be watched.
+            if (try watch(s.kq, Kev { ident: pid.to_u64(), filter: EVFILT_PROC, flags: EV_ADD | EV_ONESHOT, fflags: NOTE_EXIT })).is_err() { s.reap(pid) }
+            answer(.Object([engine.field("id", engine.number(id.to_u64())), engine.field("pid", engine.number(pid.to_u64()))]))
+        }
+    }
+}
+/// Makes the pipes and starts the process: its number, or the error's.
+fn spawn_with(argv: Vec<str>, env: Vec<str>, dir: str, modes: Vec<str>, mut ours: Vec<i32>, mut theirs: Vec<i32>) -> Result<i32, i32> needs { Sys } {
+    for i in 0..modes.len() {
+        if modes[i] != "pipe" { continue }
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        if (try Sys.pipe(mut pair)) is .Err(e) { return .Err(e.code) }
+        ours[i] = if i == 0 { pair.write } else { pair.read }
+        theirs[i] = if i == 0 { pair.read } else { pair.write }
+        for fd in [pair.read, pair.write] { let _ = try Sys.fcntl(fd, F_SETFD, 1) }
+        let _ = try Sys.fcntl(ours[i], F_SETFL, O_NONBLOCK)
+        let _ = try Sys.fcntl(ours[i], F_SETNOSIGPIPE, 1)
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = Sys.actions_init(mut actions)
+    let _ = Sys.attrs_init(mut attrs)
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1u64 << (SIGPIPE - 1).to_u64()
+    let _ = Sys.attrs_sigdefault(mut attrs, mut set)
+    let _ = Sys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF | SPAWN_CLOEXEC_DEFAULT)
+    for i in 0..modes.len() {
+        let fd = i.to_i32()
+        if theirs[i] >= 0 { let _ = Sys.actions_dup(mut actions, theirs[i], fd) }
+        else if modes[i] == "inherit" { let _ = Sys.actions_dup(mut actions, fd, fd) }
+        else { let _ = Sys.actions_open(mut actions, fd, z("/dev/null"), O_RDWR, 0) }
+    }
+    let e: i32 = if dir.is_empty() { 0 } else { Sys.actions_dir(mut actions, z(dir)) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    if e == 0 {
+        let list: Vec<u64> = []
+        for a in argv { list.push(Sys.strdup(z(a))) }
+        list.push(0)
+        let vars: Vec<u64> = []
+        for v in env { vars.push(Sys.strdup(z(v))) }
+        vars.push(0)
+        e = Sys.posix_spawnp(mut pid, z(argv[0]), .Some(actions), .Some(attrs), list, vars)
+        for p in list { if p != 0 { Sys.free(p) } }
+        for p in vars { if p != 0 { Sys.free(p) } }
+    }
+    let _ = Sys.actions_destroy(mut actions)
+    let _ = Sys.attrs_destroy(mut attrs)
+    if e != 0 { .Err(e) } else { .Ok(pid.value) }
+}
+
+fn child_read(mut s: State, id: u32, which: u64) -> engine.Reply needs { Sys } fails { engine.JsError } {
+    // A child that is gone has ended, and its pipes are closed.
+    let .Some(c) = s.child_at(id) else { return s.resolved(.Null) }
+    if s.children[c].pipes[which].waiting().is_some() { fail engine.type_error("a read is already in progress") }
+    let .Some(fd) = s.children[c].pipes[which].fd() else { return s.resolved(.Null) }
+    let op = s.new_op()
+    if (try watch(s.kq, Kev { ident: fd.to_u64(), filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT })) is .Err(e) { s.settle(op, .Err(os_failed(e, "read"))) }
+    else { s.step_pipe(c, which, .Read(op)) }
+    .Value(.Later(op))
+}
+fn child_write(mut s: State, id: u32, move data: Vec<u8>) -> engine.Reply needs { Sys } fails { engine.JsError } {
+    let c = s.child_at(id) ?? fail engine.type_error("unknown subprocess")
+    if s.children[c].pipes[0] == Pipe.Closed { fail engine.coded("ERR_STREAM_CLOSED", "subprocess stdin is not a pipe or is closed") }
+    if s.children[c].pipes[0].waiting().is_some() { fail engine.type_error("a write is already in progress") }
+    let op = s.new_op()
+    s.step_pipe(c, 0, .Write(op, move data))
+    s.write_more(c)
+    .Value(.Later(op))
+}
+/// Writes what the pipe takes now, and watches for room for the rest.
+fn State.write_more(mut s: State, c: u64) needs { Sys } {
+    let .Some(op) = s.children[c].pipes[0].waiting() else { return }
+    let result: Option<Result<engine.Value, engine.JsError>> = .None
+    loop {
+        let .Writing(fd, _, data, at) = s.children[c].pipes[0] else { return }
+        if at >= data.len() { result = .Some(.Ok(.Undefined)); break }
+        let r = try Sys.write(fd, data[at..data.len()])
+        match r {
+            .Ok(k) => s.step_pipe(c, 0, .Wrote(k.to_u64()))
+            .Err(e) => {
+                if e.code == 4 { continue }
+                if e.code == 35 {
+                    let w = try watch(s.kq, Kev { ident: fd.to_u64(), filter: EVFILT_WRITE, flags: EV_ADD | EV_ONESHOT })
+                    if w is .Err(we) { result = .Some(.Err(os_failed(we, "write"))) }
+                } else { result = .Some(.Err(os_failed(e, "write"))) }
+                break
+            }
+        }
+    }
+    if result is .Some(r) {
+        s.step_pipe(c, 0, .Answered)
+        s.settle(op, r)
+    }
+}
+/// Closing takes the descriptor off the queue, so a waiting read or write ends here.
+fn State.close_pipe(mut s: State, c: u64, which: u64) needs { Sys } {
+    let fd = s.children[c].pipes[which].fd()
+    let waits = s.children[c].pipes[which].waiting()
+    if fd is .Some(open) { close_quiet(open) }
+    s.step_pipe(c, which, .Close)
+    if waits is .Some(op) { s.settle(op, if which == 0 { .Err(failed("Canceled", "write")) } else { .Ok(.Null) }) }
+}
+/// Forgets the child once it has ended and its output is closed. Output that is still in a pipe can be read until then.
+fn State.release_child(mut s: State, c: u64) needs { Sys } {
+    if !s.children[c].fate.ended() { return }
+    s.close_pipe(c, 0)
+    if s.children[c].pipes[1] != Pipe.Closed || s.children[c].pipes[2] != Pipe.Closed || !(s.children[c].fate is .Told(_)) { return }
+    let _ = try s.children.remove(c)
+}
+fn child_close(mut s: State, id: u32, which: i64) needs { Sys } fails { engine.JsError } {
+    let .Some(c) = s.child_at(id) else { return }
+    if which < 0 || which > 2 { fail engine.type_error("invalid pipe $which") }
+    s.close_pipe(c, which.to_u64())
+    s.release_child(c)
+}
+
+fn child_wait(mut s: State, id: u32) -> engine.Reply needs { Sys } fails { engine.JsError } {
+    let c = s.child_at(id) ?? fail engine.type_error("unknown subprocess")
+    let was = s.children[c].fate
+    if was is .Awaited(_) || was is .Told(_) { fail engine.type_error("subprocess is already being awaited") }
+    let op = s.new_op()
+    s.children[c].fate = was.after(.Wait(op))
+    if was is .Ended(status) {
+        s.settle(op, .Ok(status_value(status)))
+        s.release_child(c)
+    }
+    .Value(.Later(op))
+}
+fn status_value(known: Option<i32>) -> engine.Value {
+    // Neither a code nor a signal: not a success, and not a failure that the child chose.
+    let .Some(status) = known else { return .Object([engine.field("code", .Null), engine.field("signal", .Null)]) }
+    let sig = status & 127
+    let code: engine.Value = if sig == 0 { .Number(((status >> 8) & 255).to_f64()) } else { .Null }
+    let name: engine.Value = if sig == 0 { .Null } else if sig <= 31 { .Text("SIG${SIGNALS[(sig - 1).to_u64()]}") } else { .Text("SIGUNKNOWN") }
+    .Object([engine.field("code", move code), engine.field("signal", move name)])
+}
+/// Takes the status of process `pid`, which has ended.
+fn State.reap(mut s: State, pid: i32) needs { Sys } {
+    for c in 0..s.children.len() {
+        let was = s.children[c].fate
+        if s.children[c].pid != pid || was.ended() { continue }
+        let st = std.sys.SpawnStatus { value: 0 }
+        // The status is only known when the system gives it: a 0 that nobody wrote would read as success.
+        let status: Option<i32> = .None
+        loop {
+            match (try Sys.waitpid(pid, mut st, 0)) {
+                .Ok(_) => { status = .Some(st.value) }
+                .Err(e) => { if e.code == 4 { continue } }
+            }
+            break
+        }
+        s.children[c].fate = was.after(.Exit(status))
+        if was is .Awaited(op) { s.settle(op, .Ok(status_value(status))) }
+        s.release_child(c)
+        return
+    }
+}
+
+fn child_kill(s: State, id: u32, name: engine.Value) -> bool needs { Sys } fails { engine.JsError } {
+    let .Some(c) = s.child_at(id) else { return false }
+    if s.children[c].fate.ended() { return false }
+    let sig: i32 = 15
+    if name is .Text(t) {
+        let short = if t.starts_with("SIG") { t[3..t.len()].clone() } else { t.clone() }
+        sig = 0
+        for i in 0..SIGNALS.len() { if SIGNALS[i] == short { sig = i.to_i32() + 1 } }
+        if sig == 0 { fail engine.type_error("unknown signal $t") }
+    }
+    Sys.kill(s.children[c].pid, sig) == 0
+}
+
+/// A child's pipe is ready.
+fn State.pipe_ready(mut s: State, fd: i32, k: Kev) needs { Sys } {
+    for c in 0..s.children.len() {
+        for which in 0u64..3 {
+            if s.children[c].pipes[which].fd() != .Some(fd) { continue }
+            let .Some(op) = s.children[c].pipes[which].waiting() else { continue }
+            if which == 0 { s.write_more(c); return }
+            // `data` is what waits in the pipe.
+            let size = if k.data < 1 { 1 } else { std.num.min(k.data.to_u64(), 65536) }
+            let r = try read_some(fd, size)
+            s.step_pipe(c, which, .Answered)
+            match move r {
+                .Ok(b) => {
+                    if b.is_empty() {
+                        s.settle(op, .Ok(.Null))
+                        s.close_pipe(c, which)
+                        s.release_child(c)
+                    } else { s.settle(op, .Ok(.Bytes(move b))) }
+                }
+                .Err(e) => {
+                    s.settle(op, .Err(os_failed(e, "read")))
+                    s.close_pipe(c, which)
+                    s.release_child(c)
+                }
+            }
+            return
+        }
+    }
+}

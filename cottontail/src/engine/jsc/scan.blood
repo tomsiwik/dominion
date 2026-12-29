@@ -1,0 +1,401 @@
+namespace engine
+
+// Finds the module syntax in JavaScript text: JavaScriptCore can load modules, but resolves names as URLs only, so the
+// names have to be replaced before it sees the text. This reads words, strings and brackets, not the whole grammar.
+
+@derive(Copy, Eq)
+enum Form {
+    /// `import .. from "x"`, `import "x"`: `from..to` is the statement up to its string.
+    Import
+    /// `export .. from "x"`.
+    Reexport
+    /// `export { .. }` without `from`.
+    ExportList
+    /// `export default`.
+    ExportDefault
+    /// `export const x`, `export function x`: `inner..inner_end` is `x`.
+    ExportName
+    /// `import(`: `from..to` is the word.
+    Dynamic
+    /// `import.meta`.
+    Meta
+    /// A method called `import`.
+    Method
+}
+struct Found {
+    form: Form
+    from: u64
+    to: u64
+    /// The text between `import` or `export` and `from`, or the exported name.
+    inner: u64 = 0
+    inner_end: u64 = 0
+    /// The string with its quotes; 0..0 for none.
+    name: u64 = 0
+    name_end: u64 = 0
+    /// `with { .. }` after the string; 0..0 for none.
+    with_from: u64 = 0
+    with_to: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum Tok { None, Word, Number, Text, Template, Regex, Punct, End }
+
+@derive(Copy)
+struct Open {
+    byte: u8
+    /// `if (`, `while (`, `for (`, `with (`; for `{`: it opens a block, or a template's expression.
+    special: bool
+    template: bool = false
+}
+
+struct Scan {
+    at: u64 = 0
+    /// The last token.
+    kind: Tok = .None
+    from: u64 = 0
+    to: u64 = 0
+    /// Whether the last token leaves an operand behind, so that `/` divides.
+    operand: bool = false
+    open: Vec<Open> = []
+}
+
+fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '\\' || c == '#' || c >= 128 }
+fn at_byte(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+/// After these words an expression starts.
+fn wants_operand(w: str) -> bool {
+    match w {
+        "return" | "typeof" | "case" | "do" | "else" | "in" | "instanceof" | "new" | "void" | "delete" | "throw" | "await" | "yield" | "extends" | "default" => true
+        _ => false
+    }
+}
+
+/// Skips blanks and comments.
+fn skip_blank(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || (c >= 9 && c <= 13) { i += 1; continue }
+        if c == '/' && at_byte(s, i + 1) == '/' { while i < n && s.byte(i) != '\n' { i += 1 }; continue }
+        if c == '/' && at_byte(s, i + 1) == '*' {
+            i += 2
+            while i < n && !(s.byte(i) == '*' && at_byte(s, i + 1) == '/') { i += 1 }
+            i = std.num.min(i + 2, n)
+            continue
+        }
+        break
+    }
+    i
+}
+fn skip_text(s: str, start: u64) -> u64 {
+    let quote = s.byte(start)
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == quote { return i + 1 }
+        if c == '\n' { return i }
+        i += 1
+    }
+    s.len()
+}
+fn skip_regex(s: str, start: u64) -> u64 {
+    let i = start + 1
+    let in_class = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '\n' { return i }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        i += 1
+        if c == '/' && !in_class { break }
+    }
+    while i < s.len() && is_word_byte(s.byte(i)) { i += 1 }
+    std.num.min(i, s.len())
+}
+
+fn Scan.word(m: Scan, s: str) -> view str from { s } { s[m.from..m.to] }
+
+/// Goes over a template's text, up to its end or the next `${`.
+fn Scan.template(mut m: Scan, s: str) {
+    while m.at < s.len() {
+        let c = s.byte(m.at)
+        if c == '\\' { m.at += 2; continue }
+        m.at += 1
+        if c == '`' { m.kind = .Template; m.operand = true; return }
+        if c == '$' && at_byte(s, m.at) == '{' {
+            m.at += 1
+            m.open.push(Open { byte: '{', special: false, template: true })
+            m.kind = .Punct
+            m.operand = false
+            return
+        }
+    }
+    m.at = s.len()
+    m.kind = .Template
+}
+
+/// Reads the next token.
+fn Scan.next(mut m: Scan, s: str) {
+    m.at = skip_blank(s, m.at)
+    if m.at >= s.len() { m.kind = .End; m.from = s.len(); m.to = s.len(); return }
+    let before = m.kind
+    let before_word = if before == .Word { s[m.from..m.to].clone() } else { "" }
+    let before_byte = if before == .Punct && m.to > 0 { s.byte(m.to - 1) } else { 0 }
+    let before_arrow = before_byte == '>' && m.to > 1 && s.byte(m.to - 2) == '='
+    let after_dot = before == .Punct && before_byte == '.'
+    m.from = m.at
+    let c = s.byte(m.at)
+    if (c >= '0' && c <= '9') || (c == '.' && at_byte(s, m.at + 1) >= '0' && at_byte(s, m.at + 1) <= '9') {
+        while m.at < s.len() && (is_word_byte(s.byte(m.at)) || s.byte(m.at) == '.') { m.at += 1 }
+        m.kind = .Number
+        m.operand = true
+    } else if is_word_byte(c) {
+        while m.at < s.len() && is_word_byte(s.byte(m.at)) { m.at += 1 }
+        m.kind = .Word
+        m.operand = after_dot || !wants_operand(s[m.from..m.at])
+    } else if c == '"' || c == '\'' {
+        m.at = skip_text(s, m.at)
+        m.kind = .Text
+        m.operand = true
+    } else if c == '`' {
+        m.at += 1
+        m.template(s)
+    } else if c == '/' && !m.operand {
+        m.at = skip_regex(s, m.at)
+        m.kind = .Regex
+        m.operand = true
+    } else {
+        m.at += 1
+        m.kind = .Punct
+        match c {
+            '(' => {
+                let special = before_word == "if" || before_word == "while" || before_word == "for" || before_word == "with"
+                m.open.push(Open { byte: c, special })
+                m.operand = false
+            }
+            '[' => { m.open.push(Open { byte: c, special: false }); m.operand = false }
+            '{' => {
+                // A block, unless it stands where an expression does.
+                let block = match before {
+                    .Punct => before_arrow || before_byte == ';' || before_byte == '{' || before_byte == '}' || before_byte == ')'
+                    .Word => !(before_word == "return" || before_word == "typeof" || before_word == "case" || before_word == "in" || before_word == "new" || before_word == "void" || before_word == "throw" || before_word == "await" || before_word == "yield" || before_word == "default")
+                    _ => true
+                }
+                m.open.push(Open { byte: c, special: block })
+                m.operand = false
+            }
+            ')' | ']' | '}' => {
+                let top = try m.open.pop()
+                m.operand = c != '}'
+                if top is .Ok(o) {
+                    if o.template && c == '}' { m.template(s); m.to = m.at; return }
+                    if o.special { m.operand = false } else { m.operand = true }
+                }
+            }
+            '+' | '-' => {
+                // `a++ / b` divides.
+                if at_byte(s, m.at) == c { m.at += 1 } else { m.operand = false }
+            }
+            _ => { m.operand = false }
+        }
+    }
+    m.at = std.num.min(m.at, s.len())
+    m.to = m.at
+}
+
+/// Reads on to the string after `from`. False: there is none.
+fn Scan.until_name(mut m: Scan, s: str, mut f: Found) -> bool {
+    f.inner = m.at
+    let from_at: u64 = 0
+    let after_from = false
+    loop {
+        m.next(s)
+        match m.kind {
+            .Text => if after_from { break } else { after_from = false }
+            .Word => { after_from = m.word(s) == "from"; from_at = m.from }
+            .End => { return false }
+            .Punct => {
+                let c = s.byte(m.from)
+                if c != '{' && c != '}' && c != ',' && c != '*' { return false }
+                after_from = false
+            }
+            _ => { return false }
+        }
+    }
+    f.inner_end = from_at
+    m.name_here(s, mut f)
+    true
+}
+/// The last token is the module's name.
+fn Scan.name_here(mut m: Scan, s: str, mut f: Found) {
+    f.name = m.from
+    f.name_end = m.to
+    f.to = m.to
+    let i = skip_blank(s, m.at)
+    if i + 4 <= s.len() && s.is_char_boundary(i + 4) && s[i..i + 4] == "with" && at_byte(s, skip_blank(s, i + 4)) == '{' {
+        f.with_from = i
+        while i < s.len() && s.byte(i) != '}' { i += 1 }
+        f.with_to = std.num.min(i + 1, s.len())
+        m.at = f.with_to
+        f.to = f.with_to
+        m.kind = .Punct
+        m.operand = false
+    }
+}
+
+fn find_syntax(s: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let m = Scan {}
+    // The open `import(`s: how deep, and which of `out`.
+    let calls: Vec<(u64, u64)> = []
+    if s.starts_with("#!") { while m.at < s.len() && s.byte(m.at) != '\n' { m.at += 1 } }
+    loop {
+        let after_dot = m.kind == .Punct && m.to > 0 && s.byte(m.to - 1) == '.' && !(m.to > 1 && s.byte(m.to - 2) == '.')
+        m.next(s)
+        if m.kind == .End { break }
+        if m.kind == .Punct && s.byte(m.from) == ')' && calls.len() > 0 && calls[calls.len() - 1].0 == m.open.len() {
+            let (_, i) = calls[calls.len() - 1]
+            calls.truncate(calls.len() - 1)
+            if at_byte(s, skip_blank(s, m.at)) == '{' { out[i].form = .Method }
+        }
+        if m.kind != .Word || after_dot { continue }
+        let start = m.from
+        if m.word(s) == "import" {
+            let f = Found { form: .Import, from: start, to: m.to }
+            let next = at_byte(s, skip_blank(s, m.at))
+            if next == '(' {
+                f.form = .Dynamic
+                calls.push((m.open.len(), out.len()))
+                out.push(move f)
+            } else if next == '.' {
+                m.next(s)
+                m.next(s)
+                if m.kind == .Word && m.word(s) == "meta" { f.form = .Meta; f.to = m.to; out.push(move f) }
+            } else if !m.open.is_empty() {
+                continue
+            } else if next == '"' || next == '\'' {
+                m.next(s)
+                m.name_here(s, mut f)
+                out.push(move f)
+            } else if next != ':' && next != '=' && next != ',' && next != ';' && m.until_name(s, mut f) {
+                out.push(move f)
+            }
+        } else if m.word(s) == "export" && m.open.is_empty() {
+            let f = Found { form: .ExportName, from: start, to: m.to }
+            let i = skip_blank(s, m.at)
+            let next = at_byte(s, i)
+            if next == '*' {
+                f.form = .Reexport
+                if m.until_name(s, mut f) { out.push(move f) }
+            } else if next == '{' {
+                f.inner = i + 1
+                loop { m.next(s); if m.kind == .End || (m.kind == .Punct && s.byte(m.from) == '}') { break } }
+                f.form = .ExportList
+                f.inner_end = m.from
+                f.to = m.to
+                let k = skip_blank(s, m.at)
+                if k + 4 < s.len() && s.is_char_boundary(k + 4) && s[k..k + 4] == "from" && !is_word_byte(s.byte(k + 4)) {
+                    m.next(s)
+                    m.next(s)
+                    if m.kind == .Text { f.form = .Reexport; m.name_here(s, mut f) }
+                }
+                out.push(move f)
+            } else {
+                m.next(s)
+                if m.kind != .Word { continue }
+                if m.word(s) == "default" { f.form = .ExportDefault; f.to = m.to; out.push(move f); continue }
+                if m.word(s) == "async" { m.next(s) }
+                m.next(s)
+                if m.kind == .Punct && s.byte(m.from) == '*' { m.next(s) }
+                f.inner = m.from
+                f.inner_end = m.to
+                out.push(move f)
+            }
+        }
+    }
+    out
+}
+
+/// The value of a string literal.
+fn unquote(q: str) -> str {
+    let s = q[1..std.num.max(q.len(), 2) - 1]
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != '\\' { out.push_byte(c); i += 1; continue }
+        let e = at_byte(s, i + 1)
+        i += 2
+        if e == 'x' || e == 'u' {
+            let code: u32 = 0
+            if at_byte(s, i) == '{' {
+                i += 1
+                while i < s.len() && s.byte(i) != '}' { code = (code & 0xffffff) * 16 + hex_digit(s.byte(i)); i += 1 }
+                i += 1
+            } else {
+                let count: u64 = if e == 'x' { 2 } else { 4 }
+                for _ in 0..count { code = code * 16 + hex_digit(at_byte(s, i)); i += 1 }
+            }
+            push_utf8(mut out, code)
+        } else {
+            out.push_byte(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', '0' => 0, _ => e })
+        }
+    }
+    out.to_str() ?? ""
+}
+fn hex_digit(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    0
+}
+fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xc0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 { out.push_byte((0xe0 | (c >> 12)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else { out.push_byte((0xf0 | ((c >> 18) & 7)).to_u8()); out.push_byte((0x80 | ((c >> 12) & 63)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+}
+
+/// A built-in module as the text of a function `($require, $define)`, so that it can run at once and without a loader.
+/// Only what built-in modules use: imports of lists, exports of lists and declarations.
+fn as_function(s: str) -> str {
+    let list = find_syntax(s)
+    let names = ""
+    let body = ""
+    let at: u64 = 0
+    for f in list {
+        if f.form == .Dynamic || f.form == .Meta || f.form == .Method { continue }
+        body.push(s[at..f.from])
+        at = f.to
+        match f.form {
+            .Import => {
+                let whole = s[f.inner..f.inner_end].clone()
+                let inner = whole.trim()
+                if f.inner_end > f.inner {
+                    let to = if inner.starts_with("*") { inner.replace("* as ", "") } else { inner.replace(" as ", ": ") }
+                    body.push("const $to = ")
+                }
+                body.push("$$require(${s[f.name..f.name_end]})")
+            }
+            .ExportList => {
+                let whole = s[f.inner..f.inner_end].clone()
+                for part in whole.split(",") {
+                    let p = part.trim()
+                    if p.is_empty() { continue }
+                    let k = p.find(" as ") ?? p.len()
+                    let local = p[0..k].trim()
+                    let outer = if k < p.len() { p[k + 4..p.len()].trim() } else { local.clone() }
+                    names.push("$outer:()=>$local,")
+                }
+            }
+            .ExportName => { let n = s[f.inner..f.inner_end]; names.push("$n:()=>$n,"); at = f.from + 6 }
+            _ => {}
+        }
+    }
+    body.push(s[at..s.len()])
+    "(function($$require,$$define){\"use strict\";$$define({$names});$body\n})"
+}

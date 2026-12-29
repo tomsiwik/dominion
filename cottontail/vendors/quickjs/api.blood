@@ -1,0 +1,469 @@
+namespace quickjs
+
+// The embedding API: what a host application needs on top of the functions of the other files.
+// docs/EMBEDDING.md explains it with examples.
+
+/// Limits of a runtime. The defaults allow about 8 MB of values on the VM stack.
+@derive(Copy)
+pub struct Limits {
+    /// Bytes of JavaScript memory, approximately; 0: no limit. More is a catchable InternalError
+    /// "out of memory".
+    pub memory: u64 = 0
+    /// Values on the VM stack.
+    pub stack: u32 = 1000000
+    /// Nested JavaScript calls. More is a catchable InternalError "stack overflow".
+    pub frames: u32 = 20000
+    /// Nested calls through built-in functions, getters, host functions and the parser. Each uses
+    /// the stack of the host's thread: the default needs 8 MB.
+    pub depth: u32 = 1200
+}
+/// A runtime with one realm, ready to run code.
+pub fn js_new_engine(limits: Limits) -> Rt {
+    let cx = js_new_runtime()
+    js_set_limits(mut cx, limits)
+    let _ = js_new_context(mut cx)
+    cx
+}
+/// The global object of the current realm.
+pub fn js_get_global_object(cx: Rt) -> Val { cx.realms[cx.realm].global_obj }
+pub fn js_set_limits(mut cx: Rt, limits: Limits) {
+    cx.mem_limit = limits.memory
+    cx.max_stack = limits.stack
+    cx.max_frames = limits.frames
+    cx.max_depth = limits.depth
+}
+/// Stops JavaScript that still runs when `Host.now_ns()` reaches `ns`; 0: never. JavaScript cannot
+/// catch the exception.
+pub fn js_set_deadline(mut cx: Rt, ns: u64) { cx.deadline = ns }
+
+// Values that live as long as the host wants.
+
+/// Keeps a value alive between calls, until `js_free_handle`.
+@derive(Copy, Eq)
+pub struct Handle {
+    slot: u32
+    turn: u32
+}
+pub fn js_new_handle(mut cx: Rt, v: Val) -> Handle {
+    let slot = cx.root(v)
+    while cx.ext.embed.root_turns.len() <= slot.to_u64() { cx.ext.embed.root_turns.push(0) }
+    Handle { slot, turn: cx.ext.embed.root_turns[slot] }
+}
+fn handle_is_live(cx: Rt, h: Handle) -> bool {
+    h.slot.to_u64() < cx.ext.embed.root_turns.len() && cx.ext.embed.root_turns[h.slot] == h.turn
+}
+/// The value; undefined for a handle that was freed.
+pub fn js_handle_value(cx: Rt, h: Handle) -> Val { if handle_is_live(cx, h) { cx.rooted(h.slot) } else { UNDEFINED } }
+/// Lets go of the value. Freeing a handle again does nothing.
+pub fn js_free_handle(mut cx: Rt, h: Handle) {
+    if !handle_is_live(cx, h) { return }
+    let t = cx.ext.embed.root_turns[h.slot]
+    cx.ext.embed.root_turns[h.slot] = if t == std.u32.MAX { 0 } else { t + 1 }
+    cx.unroot(h.slot)
+}
+
+// Running code.
+
+/// How a call that the host started ended, when it did not throw.
+@derive(Copy)
+pub enum Outcome {
+    Done(Val)
+    /// A host function called `js_suspend_call`: the call goes on with `js_resume`.
+    Suspended(Suspension)
+}
+/// Calls in progress that wait for the host.
+@derive(Copy, Eq)
+pub struct Suspension {
+    slot: u32
+    turn: u32
+}
+
+@derive(Copy)
+struct EntryState {
+    entry: u64
+    entry_async: bool
+    site: HostSite
+}
+/// Lets the frame that is pushed next be suspended (`on`), or nothing.
+fn entry_begin(mut cx: Rt, on: bool, only_async: bool) -> EntryState {
+    let old = EntryState { entry: cx.ext.embed.entry, entry_async: cx.ext.embed.entry_async, site: cx.ext.embed.site }
+    cx.ext.embed.entry = if on { cx.frames.len() + 1 } else { 0 }
+    cx.ext.embed.entry_async = only_async
+    cx.ext.embed.site = HostSite {}
+    old
+}
+/// Gives the outcome of the call that `entry_begin` prepared.
+fn entry_end(mut cx: Rt, old: EntryState, r: Result<Val, Throw>) -> Outcome fails { Throw } {
+    cx.ext.embed.entry = old.entry
+    cx.ext.embed.entry_async = old.entry_async
+    cx.ext.embed.site = old.site
+    let c = cx.ext.embed.leaving
+    if r.is_err() && c != 0 {
+        cx.ext.embed.leaving = 0
+        return .Suspended(Suspension { slot: c, turn: cx.ext.embed.conts[c].turn })
+    }
+    .Done(r?)
+}
+
+/// Calls a function. Host functions that it calls can wait (`js_suspend_call`). `js_call` is the simpler
+/// form where none does.
+pub fn js_call_start(mut cx: Rt, f: Val, this: Val, args: [Val]) -> Outcome needs { Host } fails { Throw } {
+    let g = f
+    while cx.class_of(g) == CL_BOUND_FUNCTION { g = cx.objs[g.payload()].vals[0] }
+    let class = cx.class_of(g)
+    let old = entry_begin(mut cx, class == CL_BYTECODE_FUNCTION || class == CL_ASYNC_FUNCTION, false)
+    let r = try js_call(mut cx, f, this, args)
+    entry_end(mut cx, old, r)?
+}
+/// Runs a script, whose host functions can wait. `js_eval` is the simpler form where none does.
+/// The result is the value of the last expression statement.
+pub fn js_eval_start(mut cx: Rt, src: str, filename: str) -> Outcome needs { Host } fails { Throw } {
+    let code = js_eval(mut cx, src, filename, EVAL_TYPE_GLOBAL | EVAL_COMPILE_ONLY)?
+    let f = js_closure(mut cx, code, true)?
+    js_call_start(mut cx, f, cx.realms[cx.realm].global_obj, [])?
+}
+/// Runs the text of a module. The result is a promise that settles when the module, with its
+/// top-level `await`s, has ended: run the pending jobs. A module that does not parse or link
+/// throws.
+pub fn js_eval_module(mut cx: Rt, src: str, filename: str) -> Val needs { Host } fails { Throw } {
+    let m = js_eval(mut cx, src, filename, EVAL_TYPE_MODULE | EVAL_COMPILE_ONLY)?
+    js_module_set_import_meta(mut cx, m.payload(), true)?
+    js_eval_function(mut cx, m)?
+}
+/// Loads and runs a module through `Host.module_name` and `Host.module_source`. The result is a
+/// promise of its namespace object.
+pub fn js_import(mut cx: Rt, name: str) -> Val needs { Host } fails { Throw } { js_load_module(mut cx, "", name)? }
+
+/// Runs the next pending job (a promise reaction, a dynamic import). False: there was none. In an
+/// async function that goes on here, host functions can wait. It throws what the job throws, such as
+/// an interrupt; the jobs after it can still run.
+pub fn js_run_job(mut cx: Rt) -> bool needs { Host } fails { Throw } {
+    let old = entry_begin(mut cx, true, true)
+    let r = try js_execute_pending_job(mut cx)
+    let _ = entry_end(mut cx, old, .Ok(UNDEFINED))?
+    r?
+}
+/// [[js_run_job]] for one whose context is a number from `low` up to and without `high`; see [[js_execute_job_in]].
+pub fn js_run_job_in(mut cx: Rt, low: f64, high: f64) -> bool needs { Host } fails { Throw } {
+    let old = entry_begin(mut cx, true, true)
+    let r = try js_execute_job_in(mut cx, low, high)
+    let _ = entry_end(mut cx, old, .Ok(UNDEFINED))?
+    r?
+}
+/// Runs jobs until none is left.
+pub fn js_run_jobs(mut cx: Rt) needs { Host } fails { Throw } {
+    while js_run_job(mut cx)? {}
+}
+
+/// Takes the exception after a call that failed. The runtime can be used again, also after an
+/// interrupt.
+pub fn js_take_error(mut cx: Rt) -> Val {
+    cx.exc_uncatchable = false
+    cx.interrupted = false
+    cx.take_exc()
+}
+/// The pending exception is the end of the time limit or an interrupt.
+pub fn js_error_is_interrupt(cx: Rt) -> bool { js_has_exception(cx) && cx.exc_uncatchable }
+/// An exception as text: for an error object the message, then the stack with files and lines.
+/// Runs no JavaScript.
+pub fn js_error_text(mut cx: Rt, e: Val) -> str needs { Host } {
+    let b = js_print_value(mut cx, e, PrintOptions {})
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// Waiting host functions.
+
+/// Called by a host function that has to wait. The function must then return `SUSPENDED`, and
+/// `js_call_start` returns to the host. Throws a TypeError when the calls in progress cannot be put
+/// aside: a built-in function such as `Array.prototype.map`, a getter or another host function is
+/// between, or the host started the call with `js_call`.
+pub fn js_suspend_call(mut cx: Rt) -> Suspension fails { Throw } {
+    let slot = cont_new(mut cx)?
+    Suspension { slot, turn: cx.ext.embed.conts[slot].turn }
+}
+/// The calls still wait: they were not resumed or dropped.
+pub fn js_is_suspended(cx: Rt, s: Suspension) -> bool {
+    s.slot.to_u64() < cx.ext.embed.conts.len() && cx.ext.embed.conts[s.slot].turn == s.turn && cx.ext.embed.conts[s.slot].state == CONT_WAITING
+}
+/// Goes on with the calls: the host function returns `v`. The outcome is that of the call the host
+/// started; undefined for an async function, whose promise the host has had.
+pub fn js_resume(mut cx: Rt, s: Suspension, v: Val) -> Outcome needs { Host } fails { Throw } { resume(mut cx, s, v, false)? }
+/// The same where the host function throws `e`.
+pub fn js_resume_throw(mut cx: Rt, s: Suspension, e: Val) -> Outcome needs { Host } fails { Throw } { resume(mut cx, s, e, true)? }
+
+fn resume(mut cx: Rt, s: Suspension, v: Val, throwing: bool) -> Outcome needs { Host } fails { Throw } {
+    if !js_is_suspended(cx, s) { fail cx.type_error("the call does not wait") }
+    let sp = cx.sp
+    let pc = cx.pc
+    let realm = cx.realm
+    let gen = cx.ext.embed.conts[s.slot].frames[0].gen
+    if gen != 0 { cx.tmp.push(mk_cell(CELL_ASYNC, gen)) }
+    let old = entry_begin(mut cx, true, false)
+    let r = try js_reattach(mut cx, s.slot, v, throwing)
+    if gen != 0 { r = try resume_async(mut cx, gen, r) }
+    cx.sp = sp
+    cx.pc = pc
+    cx.realm = realm
+    if r is .Ok(x) { let _ = cx.keep(x) }
+    entry_end(mut cx, old, r)?
+}
+fn resume_async(mut cx: Rt, gen: u32, r: Result<Val, Throw>) -> Val needs { Host } fails { Throw } {
+    if r.is_err() && cx.ext.embed.leaving == 0 {
+        cx.ext.gen.states[gen].is_completed = true
+        cx.ext.gen.states[gen].stack.clear()
+    }
+    js_async_function_step(mut cx, gen, r)?
+    UNDEFINED
+}
+/// Forgets the calls: no `finally` block runs. Does nothing when they no longer wait.
+pub fn js_drop_suspension(mut cx: Rt, s: Suspension) {
+    if js_is_suspended(cx, s) { cont_free(mut cx, s.slot) }
+}
+
+// Host functions and classes.
+
+/// A function that runs `Host.call(id, ..)`, which reads `data` with `cx.func_data(args, i)`.
+/// `id` is below 65536.
+pub fn js_new_host_function_data(mut cx: Rt, id: u32, name: str, len: u8, data: [Val]) -> Val {
+    let f = js_new_host_function(mut cx, id, name, len)
+    for v in data { cx.objs[f.payload()].vals.push(v) }
+    f
+}
+
+pub struct HostClassDef {
+    /// `Symbol.toStringTag` of the prototype.
+    pub name: str
+    /// `Host.object_get` and its companions define properties of the objects.
+    pub intercept: bool = false
+    /// `js_take_freed` reports the objects that were collected.
+    pub finalize: bool = false
+}
+/// Defines a class of host objects in the current realm.
+pub fn js_new_host_class(mut cx: Rt, def: HostClassDef) -> u32 {
+    let proto = js_new_object(mut cx)
+    let tag = cx.str(def.name)
+    js_init_property(mut cx, proto, A_Symbol_toStringTag, tag, PF_CONFIGURABLE)
+    cx.ext.embed.classes.push(HostClass { proto, intercept: def.intercept, finalize: def.finalize })
+    (cx.ext.embed.classes.len() - 1).to_u32()
+}
+/// The prototype of the class's objects, for its methods and accessors.
+pub fn js_host_class_proto(cx: Rt, class: u32) -> Val { cx.ext.embed.classes[class].proto }
+/// A constructor for the class: `new name(..)` runs `Host.call(id, ..)`, whose `this` is new.target
+/// for `js_new_host_object_for`.
+pub fn js_new_host_constructor(mut cx: Rt, class: u32, id: u32, name: str, len: u8) -> Val {
+    let f = js_new_cfunction(mut cx, (MOD_HOST << 16) | id, name, len, CF_CTOR, 0)
+    js_set_constructor(mut cx, f, js_host_class_proto(cx, class))
+    f
+}
+/// An object of the class that stands for the host's `handle`.
+pub fn js_new_host_object(mut cx: Rt, class: u32, handle: u32) -> Val { host_object_with(mut cx, class, handle, js_host_class_proto(cx, class)) }
+fn host_object_with(mut cx: Rt, class: u32, handle: u32, proto: Val) -> Val {
+    let o = js_new_object_proto_class(mut cx, proto.obj(), CL_HOST_OBJECT)
+    cx.objs[o.payload()].a = handle
+    cx.objs[o.payload()].b = class
+    o
+}
+/// The same in a constructor: JavaScript classes that extend the host's get their own prototype.
+pub fn js_new_host_object_for(mut cx: Rt, class: u32, handle: u32, new_target: Val) -> Val needs { Host } fails { Throw } {
+    let proto = js_get_property(mut cx, new_target, A_prototype)?
+    host_object_with(mut cx, class, handle, if proto.is_obj() { proto } else { js_host_class_proto(cx, class) })
+}
+/// The host object that `v` is, if it is one.
+pub fn js_host_object(cx: Rt, v: Val) -> Option<HostObject> {
+    if cx.class_of(v) == CL_HOST_OBJECT { .Some(host_object(cx, v.payload())) } else { .None }
+}
+/// The host's handle in `v`; throws a TypeError when `v` is not an object of the class.
+pub fn js_host_handle(mut cx: Rt, v: Val, class: u32) -> u32 fails { Throw } {
+    if js_host_object(cx, v) is .Some(o) && o.class == class { return o.handle }
+    let name = get_prop_string_val(cx, js_host_class_proto(cx, class), A_Symbol_toStringTag) ?? cx.empty()
+    let t = cx.text(name)
+    fail cx.type_error("$t object expected")
+}
+/// Keeps `v` alive as long as host object `obj`: entry `i` of its own list.
+pub fn js_host_object_store(mut cx: Rt, obj: Val, i: u32, v: Val) {
+    if cx.class_of(obj) != CL_HOST_OBJECT { return }
+    let o = obj.payload()
+    while cx.objs[o].vals.len() <= i.to_u64() {
+        cx.objs[o].vals.push(UNDEFINED)
+        cx.alloc += 8
+    }
+    cx.objs[o].vals[i] = v
+}
+/// What `js_host_object_store` put there, else undefined.
+pub fn js_host_object_stored(cx: Rt, obj: Val, i: u32) -> Val {
+    if cx.class_of(obj) != CL_HOST_OBJECT || i.to_u64() >= cx.objs[obj.payload()].vals.len() { return UNDEFINED }
+    cx.objs[obj.payload()].vals[i]
+}
+/// The objects of classes with `finalize` that were collected since the last call. Their handles
+/// are the host's again.
+pub fn js_take_freed(mut cx: Rt) -> Vec<FreedObject> { std.mem.take(mut cx.ext.embed.freed) }
+
+// Promises.
+
+/// A promise that the host settles, with `js_resolve` or `js_reject`.
+@derive(Copy, Eq)
+pub struct Deferred {
+    /// An array: the promise and its two resolving functions.
+    all: Handle
+}
+pub fn js_new_deferred(mut cx: Rt) -> Deferred needs { Host } fails { Throw } {
+    let c = js_new_promise_capability(mut cx, UNDEFINED)?
+    let a = js_create_array(mut cx, [c.0, c.1, c.2])
+    Deferred { all: js_new_handle(mut cx, a) }
+}
+/// The promise; undefined once it is settled.
+pub fn js_deferred_promise(cx: Rt, d: Deferred) -> Val { deferred_part(cx, d, 0) }
+fn deferred_part(cx: Rt, d: Deferred, i: u64) -> Val {
+    let a = js_handle_value(cx, d.all)
+    if a.is_obj() { cx.objs[a.payload()].vals[i] } else { UNDEFINED }
+}
+/// Fulfills the promise, or makes it follow `v` when that is a promise. Its reactions are pending
+/// jobs. A second call does nothing.
+pub fn js_resolve(mut cx: Rt, d: Deferred, v: Val) needs { Host } fails { Throw } { settle(mut cx, d, 1, v)? }
+pub fn js_reject(mut cx: Rt, d: Deferred, reason: Val) needs { Host } fails { Throw } { settle(mut cx, d, 2, reason)? }
+fn settle(mut cx: Rt, d: Deferred, which: u64, v: Val) needs { Host } fails { Throw } {
+    let f = cx.keep(deferred_part(cx, d, which))
+    if f.is_undef() { return }
+    js_free_handle(mut cx, d.all)
+    let _ = js_call(mut cx, f, UNDEFINED, [v])?
+}
+
+@derive(Copy)
+pub enum PromiseStatus {
+    NotPromise
+    Pending
+    Fulfilled(Val)
+    Rejected(Val)
+}
+pub fn js_promise_status(cx: Rt, v: Val) -> PromiseStatus {
+    match js_promise_state(cx, v) {
+        PROMISE_PENDING => .Pending,
+        PROMISE_FULFILLED => .Fulfilled(js_promise_result(cx, v)),
+        PROMISE_REJECTED => .Rejected(js_promise_result(cx, v)),
+        _ => .NotPromise,
+    }
+}
+/// Starts recording rejected promises that have no handler.
+pub fn js_track_rejections(mut cx: Rt) { cx.ext.rejection.on = true }
+/// The reasons of the promises that were rejected and still have no handler. Ask when no job is
+/// left.
+pub fn js_take_rejections(mut cx: Rt) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for r in std.mem.take(mut cx.ext.rejection.list) {
+        out.push(cx.keep(cx.rooted(r.reason)))
+        cx.unroot(r.promise)
+        cx.unroot(r.reason)
+    }
+    out
+}
+
+// Values.
+
+/// `String(v)` as UTF-8. Zero characters stay; an unpaired surrogate becomes U+FFFD.
+pub fn js_to_text(mut cx: Rt, v: Val) -> str needs { Host } fails { Throw } {
+    let s = js_to_string(mut cx, v)?
+    cx.text(s)
+}
+/// A string from UTF-16 code units, which need not be well formed.
+pub fn js_new_string16(mut cx: Rt, units: [u16]) -> Val {
+    let b = StrBuf {}
+    for u in units { b.put16(u.to_u32()) }
+    b.end(mut cx)
+}
+/// The UTF-16 code units of a string value; empty for other values.
+pub fn js_string_units(mut cx: Rt, v: Val) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if !v.is_str() { return out }
+    let _ = cx.flat(v)
+    let s = cx.sv(v)
+    for i in 0..s.len() { out.push(s.at(i).to_u16()) }
+    out
+}
+/// The elements of an array, or of an object with `length`.
+pub fn js_array_values(mut cx: Rt, v: Val) -> Vec<Val> needs { Host } fails { Throw } {
+    let n = js_get_length64(mut cx, v)?
+    let out: Vec<Val> = []
+    for i in 0..n {
+        js_poll_native(mut cx, 16)?
+        cx.charge(16)
+        out.push(js_get_property_int64(mut cx, v, i)?)
+    }
+    out
+}
+/// The enumerable own string keys of an object, as `Object.keys`.
+pub fn js_object_keys(mut cx: Rt, obj: Val) -> Vec<str> needs { Host } fails { Throw } {
+    let out: Vec<str> = []
+    for e in js_get_own_property_names(mut cx, obj, GPN_STRING_MASK | GPN_ENUM_ONLY)? { out.push(cx.atom_text(e.atom)) }
+    out
+}
+/// `JSON.stringify(v)`; none for undefined and functions.
+pub fn js_to_json(mut cx: Rt, v: Val) -> Option<str> needs { Host } fails { Throw } {
+    let s = js_json_stringify(mut cx, v, UNDEFINED, UNDEFINED)?
+    if s.is_str() { .Some(cx.text(s)) } else { .None }
+}
+
+// Memory.
+
+@derive(Copy, Show)
+pub struct MemoryUsage {
+    /// Bytes in use, approximately: live after the last collection, and allocated since.
+    pub bytes: u64
+    pub live_bytes: u64
+    pub limit: u64
+    pub objects: u64
+    pub strings: u64
+    pub atoms: u64
+    pub shapes: u64
+    pub functions: u64
+    pub code_bytes: u64
+    /// Handles and other roots the host holds.
+    pub handles: u64
+    pub suspensions: u64
+    /// Pending jobs.
+    pub jobs: u64
+    pub collections: u64
+}
+/// Memory in use now. `js_run_gc` first gives what is really reachable.
+pub fn js_memory_usage(cx: Rt) -> MemoryUsage {
+    let waiting: u64 = 0
+    for c in cx.ext.embed.conts { if c.state == CONT_WAITING { waiting += 1 } }
+    MemoryUsage {
+        bytes: cx.live_bytes + cx.alloc
+        live_bytes: cx.live_bytes
+        limit: cx.mem_limit
+        objects: cx.objs.len() - cx.objs_free.len() - 1
+        strings: cx.strs.len() - cx.strs_free.len() - 1
+        atoms: cx.atoms.len() - cx.atoms_free.len()
+        shapes: cx.shapes.len() - cx.shapes_free.len() - 1
+        functions: cx.funcs.len() - cx.funcs_free.len() - 1
+        code_bytes: cx.code.len() - cx.code_dead.to_u64()
+        handles: cx.roots.len() - cx.roots_free.len()
+        suspensions: waiting
+        jobs: js_pending_job_count(cx)
+        collections: cx.gc_count
+    }
+}
+
+// Bytes.
+
+/// A new Uint8Array with a copy of `bytes`.
+pub fn js_new_bytes(mut cx: Rt, bytes: [u8]) -> Val fails { Throw } { js_new_uint8_array_copy2(mut cx, bytes, false)? }
+/// A copy of the bytes that a typed array or an ArrayBuffer covers. Throws for other
+/// values and for detached buffers.
+pub fn js_to_bytes(mut cx: Rt, v: Val) -> Vec<u8> needs { Host } fails { Throw } {
+    let m = cx.mark()
+    let buffer = v
+    let start: u64 = 0
+    let n: u64 = 0
+    if is_typed_array_class(cx.class_of(v)) {
+        let r = js_get_typed_array_buffer(mut cx, v)?
+        buffer = r.0
+        start = r.1
+        n = r.2
+    } else {
+        n = js_array_buffer_size(mut cx, v)?
+    }
+    let out = js_array_buffer_get(mut cx, buffer, start, n)?
+    cx.release(m)
+    out
+}

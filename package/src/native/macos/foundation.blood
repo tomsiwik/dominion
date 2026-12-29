@@ -1,0 +1,73 @@
+/// The Foundation calls that the menu, tray, clipboard and other desktop files share.
+namespace platform_mac
+
+pub extern service DeskSys {
+    @objc_class("NSApplication") fn app_class() -> Class
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> Class
+    @objc_class("NSNumber") fn number_class() -> Class
+    @objc_class("NSMutableData") fn data_class() -> Class
+    @objc_class("NSURL") fn url_class() -> Class
+    @objc_class("NSImage") fn image_class() -> Class
+    @objc_class("NSView") fn view_class() -> Class
+    @objc_class("NSScreen") fn screen_class() -> Class
+    @objc_class("NSEvent") fn event_class() -> Class
+    @objc_class("NSBundle") fn bundle_class() -> Class
+    @objc_class("NSWorkspace") fn workspace_class() -> Class
+    @objc_class("NSNotificationCenter") fn center_class() -> Class
+    fn attached(o: Id, key: Sel) -> Option<Id> = "objc_getAssociatedObject"
+    fn attach(o: Id, key: Sel, v: Option<Id>, policy: u64) = "objc_setAssociatedObject"
+    @objc("sharedApplication") fn shared(c: Class) -> Id
+    @objc("currentEvent") fn current_event(app: Id) -> Option<Id>
+    @objc("alloc") fn alloc(c: Class) -> Id
+    @objc("autorelease") fn autorelease(o: Id) -> Id
+    @objc("isEqual:") fn same(a: Id, b: Id) -> bool
+    @objc("performSelector:withObject:afterDelay:") fn later(o: Id, s: Sel, arg: Option<Id>, delay: f64)
+    @objc("setObject:forKey:") fn dict_set(d: Id, v: Id, key: Id)
+    @objc("objectForKey:") fn dict_get(d: Id, key: Id) -> Option<Id>
+    @objc("removeObjectForKey:") fn dict_remove(d: Id, key: Id)
+    @objc("dictionary") fn dictionary(c: Class) -> Id
+    @objc("array") fn array(c: Class) -> Id
+    @objc("numberWithDouble:") fn double(c: Class, v: f64) -> Id
+    @objc("numberWithBool:") fn truth(c: Class, v: bool) -> Id
+    @objc("numberWithUnsignedLongLong:") fn whole(c: Class, v: u64) -> Id
+    @objc("doubleValue") fn as_double(n: Id) -> f64
+    @objc("boolValue") fn as_bool(n: Id) -> bool
+    @objc("unsignedLongLongValue") fn as_whole(n: Id) -> u64
+    @objc("dataWithBytes:length:") fn data(c: Class, bytes: [u8]) -> Id
+    @objc("length") fn data_length(d: Id) -> u64
+    @objc("getBytes:length:") fn data_bytes(d: Id, @ptr mut out: [u8], n: u64)
+    @objc("fileURLWithPath:") fn file_url(c: Class, path: Id) -> Id
+    @objc("URLWithString:") fn url(c: Class, text: Id) -> Option<Id>
+    @objc("isFileURL") fn is_file(url: Id) -> bool
+    @objc("path") fn url_path(url: Id) -> Option<Id>
+    @objc("absoluteString") fn url_text(url: Id) -> Option<Id>
+    @objc("mainBundle") fn main_bundle(c: Class) -> Id
+    @objc("bundleIdentifier") fn bundle_id(b: Id) -> Option<Id>
+    @objc("bundlePath") fn bundle_path(b: Id) -> Id
+    @objc("sharedWorkspace") fn workspace(c: Class) -> Id
+    @objc("notificationCenter") fn workspace_center(w: Id) -> Id
+    @objc("defaultCenter") fn default_center(c: Class) -> Id
+    @objc("addObserver:selector:name:object:") fn observe(center: Id, target: Id, s: Sel, name: Id, object: Option<Id>)
+    @objc("removeObserver:") fn unobserve(center: Id, target: Id)
+}
+
+/// The bytes of an NSData.
+pub fn bytes_of(d: Id) -> Vec<u8> needs { DeskSys } {
+    let n = DeskSys.data_length(d)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { DeskSys.data_bytes(d, mut out.view_of_mut(), n) }
+    out
+}
+pub fn data_of(b: [u8]) -> Id needs { DeskSys } { DeskSys.data(DeskSys.data_class(), b) }
+
+/// An object kept for the life of the program under `name`, or until it is replaced. Main thread only.
+pub fn kept_object(name: std.ffi.CStr) -> Option<Id> needs { Rt } { Rt.associated(Rt.object_class(), Rt.sel(name)) }
+pub fn keep_object(name: std.ffi.CStr, o: Option<Id>) needs { Rt } { Rt.set_associated(Rt.object_class(), Rt.sel(name), o, 1) }
+
+/// The same, one for every id.
+pub fn numbered(kind: str, id: u64) -> Option<Id> needs { Rt } {
+    provide { std.mem.Arena } { kept_object(std.ffi.CStr.from_str("dm_${kind}_$id") ?? c"dm_none") }
+}
+pub fn set_numbered(kind: str, id: u64, o: Option<Id>) needs { Rt } {
+    provide { std.mem.Arena } { keep_object(std.ffi.CStr.from_str("dm_${kind}_$id") ?? c"dm_none", o) }
+}

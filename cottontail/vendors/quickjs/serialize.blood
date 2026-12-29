@@ -1,0 +1,814 @@
+namespace quickjs
+
+// Values and compiled code as bytes, in the format of the C engine. Values without code are byte
+// for byte the same as in C; compiled code can only be read by the engine that wrote it.
+
+pub const WRITE_OBJ_BYTECODE: u32 = 1
+/// Allows SharedArrayBuffer. The bytes refer to the memory. If the host shares memory between
+/// threads, read them once, in any runtime; else in the same runtime, while the buffer is alive.
+pub const WRITE_OBJ_SAB: u32 = 4
+/// Allows objects that occur more than once, and cycles.
+pub const WRITE_OBJ_REFERENCE: u32 = 8
+pub const READ_OBJ_BYTECODE: u32 = 1
+pub const READ_OBJ_SAB: u32 = 4
+pub const READ_OBJ_REFERENCE: u32 = 8
+
+const BC_TAG_NULL: u8 = 1
+const BC_TAG_UNDEFINED: u8 = 2
+const BC_TAG_BOOL_FALSE: u8 = 3
+const BC_TAG_BOOL_TRUE: u8 = 4
+const BC_TAG_INT32: u8 = 5
+const BC_TAG_FLOAT64: u8 = 6
+const BC_TAG_STRING: u8 = 7
+const BC_TAG_OBJECT: u8 = 8
+const BC_TAG_ARRAY: u8 = 9
+const BC_TAG_BIG_INT: u8 = 10
+const BC_TAG_TEMPLATE_OBJECT: u8 = 11
+const BC_TAG_FUNCTION_BYTECODE: u8 = 12
+const BC_TAG_MODULE: u8 = 13
+const BC_TAG_TYPED_ARRAY: u8 = 14
+const BC_TAG_ARRAY_BUFFER: u8 = 15
+const BC_TAG_SHARED_ARRAY_BUFFER: u8 = 16
+const BC_TAG_DATE: u8 = 17
+const BC_TAG_OBJECT_VALUE: u8 = 18
+const BC_TAG_OBJECT_REFERENCE: u8 = 19
+
+const BC_VERSION: u8 = 5
+/// Marks the ticket of a block of shared memory; else the number is an index in `bufs`.
+const SHARED_TICKET: u64 = 1u64 << 63
+
+struct BCWriter {
+    out: Vec<u8> = []
+    allow_bytecode: bool = false
+    allow_sab: bool = false
+    allow_reference: bool = false
+    /// Atoms below this are written as they are.
+    first_atom: u32 = 1
+    atom_to_idx: Map<u32, u32> = Map.new()
+    idx_to_atom: Vec<u32> = []
+    /// Numbers of the objects written so far, with `allow_reference`.
+    objects: Map<u32, u32> = Map.new()
+    /// The objects being written, without it.
+    path: Vec<u32> = []
+    level: u32 = 0
+    /// Where the blocks of shared memory are in `out`, and their buffers.
+    shared: Vec<(u64, u32)> = []
+}
+
+fn BCWriter.leb128(mut s: BCWriter, v: u32) {
+    let x = v
+    while x >= 0x80 {
+        s.out.push((x & 0x7f).to_u8() | 0x80)
+        x = x >> 7
+    }
+    s.out.push(x.to_u8())
+}
+fn BCWriter.sleb128(mut s: BCWriter, v: i32) { s.leb128((v.to_u32() << 1) ^ (v >> 31).to_u32()) }
+fn BCWriter.atom_idx(mut s: BCWriter, atom: u32) -> u32 {
+    if atom < s.first_atom || atom_is_int(atom) { return atom }
+    if s.atom_to_idx.lookup(atom) is .Some(i) { return i }
+    let v = s.idx_to_atom.len().to_u32() + s.first_atom
+    s.idx_to_atom.push(atom)
+    s.atom_to_idx.insert(atom, v)
+    v
+}
+fn BCWriter.atom(mut s: BCWriter, atom: u32) {
+    if atom_is_int(atom) { s.leb128((atom_to_u32(atom) << 1) | 1) } else { s.leb128(s.atom_idx(atom) << 1) }
+}
+/// Collects bits from the lowest up.
+struct BCFlags {
+    bits: u32 = 0
+    n: u32 = 0
+}
+fn BCFlags.put(mut f: BCFlags, v: u32, n: u32) {
+    f.bits |= v << f.n
+    f.n += n
+}
+fn BCFlags.flag(mut f: BCFlags, b: bool) { f.put(if b { 1 } else { 0 }, 1) }
+fn BCFlags.get(mut f: BCFlags, n: u32) -> u32 {
+    let v = (f.bits >> f.n) & ((1u32 << n) - 1)
+    f.n += n
+    v
+}
+fn BCFlags.get_flag(mut f: BCFlags) -> bool { f.get(1) != 0 }
+
+fn bytecode_has_atom(op: u8) -> bool {
+    match OPI_FMT[op] {
+        FMT_atom | FMT_atom_u8 | FMT_atom_u16 | FMT_atom_label_u8 | FMT_atom_label_u16 => true,
+        _ => false,
+    }
+}
+fn js_write_function_bytecode(cx: Rt, mut s: BCWriter, start: u64, len: u64) {
+    let base = s.out.len()
+    s.out.push_bytes(cx.code.view_range(start, start + len))
+    let pos = base
+    while pos < base + len {
+        let op = s.out[pos]
+        if bytecode_has_atom(op) { s.out.put_u32_le(pos + 1, s.atom_idx(bc_u32(s.out, pos + 1))) }
+        pos += OPI_SIZE[op].to_u64()
+    }
+}
+/// `v` is a flat string.
+fn js_write_string(cx: Rt, mut s: BCWriter, v: Val) {
+    let t = cx.sv(v)
+    s.leb128((t.len().to_u32() << 1) | (if t.wide { 1 } else { 0 }))
+    s.out.push_bytes(t.b)
+}
+fn js_write_big_int(cx: Rt, mut s: BCWriter, v: Val) {
+    s.out.push(BC_TAG_BIG_INT)
+    let tab = big_limbs(cx, v)
+    if tab.len() == 1 && tab[0] == 0 {
+        s.leb128(0)
+        return
+    }
+    let b: Vec<u8> = []
+    for x in tab { b.push_u32_le(x) }
+    // the shortest two's complement form
+    let n = b.len()
+    while n > 1 && ((b[n - 1] == 0 && b[n - 2] < 0x80) || (b[n - 1] == 0xff && b[n - 2] >= 0x80)) { n -= 1 }
+    s.leb128(n.to_u32())
+    s.out.push_bytes(b.view_range(0, n))
+}
+
+fn js_write_function_tag(mut cx: Rt, mut s: BCWriter, h: u32) fails { Throw } {
+    s.out.push(BC_TAG_FUNCTION_BYTECODE)
+    let f = BCFlags {}
+    f.flag(cx.funcs[h].has_prototype)
+    f.flag(cx.funcs[h].simple_params)
+    f.flag(cx.funcs[h].derived_ctor)
+    f.flag(cx.funcs[h].need_home_object)
+    f.put(cx.funcs[h].kind.to_u32(), 2)
+    f.flag(cx.funcs[h].new_target_allowed)
+    f.flag(cx.funcs[h].super_call_allowed)
+    f.flag(cx.funcs[h].super_allowed)
+    f.flag(cx.funcs[h].arguments_allowed)
+    f.flag(true) // has debug information
+    f.flag(cx.funcs[h].is_eval)
+    s.out.push_u16_le(f.bits.to_u16())
+    s.out.push(if cx.funcs[h].strict { 1 } else { 0 })
+    s.atom(cx.funcs[h].name)
+    s.leb128(cx.funcs[h].arg_count)
+    s.leb128(cx.funcs[h].var_count)
+    s.leb128(cx.funcs[h].defined_arg_count)
+    s.leb128(cx.funcs[h].stack_size)
+    s.leb128(cx.funcs[h].captured.len().to_u32())
+    s.leb128(cx.funcs[h].closure.len().to_u32())
+    s.leb128(cx.funcs[h].cpool.len().to_u32())
+    s.leb128(cx.funcs[h].code_len)
+    s.leb128(cx.funcs[h].vardefs.len().to_u32())
+    let refs: u32 = 0
+    for i in 0..cx.funcs[h].vardefs.len() {
+        let vd = cx.funcs[h].vardefs[i]
+        s.atom(vd.name)
+        s.leb128((vd.scope_next + 1).to_u32())
+        s.leb128(if vd.is_captured { refs } else { 0 })
+        if vd.is_captured { refs += 1 }
+        let g = BCFlags {}
+        g.put(vd.kind.to_u32(), 4)
+        g.flag(vd.is_const)
+        g.flag(vd.is_lexical)
+        g.flag(vd.is_captured)
+        g.flag(vd.has_scope)
+        s.out.push(g.bits.to_u8())
+    }
+    for i in 0..cx.funcs[h].closure.len() {
+        let cv = cx.funcs[h].closure[i]
+        s.atom(cv.name)
+        s.leb128(cv.idx.to_u32())
+        let g = BCFlags {}
+        g.put(cv.ctype.to_u32(), 3)
+        g.flag(cv.is_const)
+        g.flag(cv.is_lexical)
+        g.put(cv.kind.to_u32(), 4)
+        s.out.push_u16_le(g.bits.to_u16())
+    }
+    js_write_function_bytecode(cx, mut s, cx.funcs[h].code.to_u64(), cx.funcs[h].code_len.to_u64())
+    s.atom(cx.funcs[h].filename)
+    s.leb128(cx.funcs[h].pc2line.len().to_u32())
+    s.out.push_bytes(cx.funcs[h].pc2line)
+    let src = cx.funcs[h].source
+    if src != 0 {
+        let from = cx.funcs[h].source_start.to_u64()
+        let to = cx.funcs[h].source_end.to_u64()
+        s.leb128((to - from).to_u32())
+        s.out.push_bytes(cx.sources[src].view_range(from, to))
+    } else {
+        s.leb128(0)
+    }
+    for i in 0..cx.funcs[h].cpool.len() { js_write_object_rec(mut cx, mut s, cx.funcs[h].cpool[i])? }
+}
+
+fn js_write_module(mut cx: Rt, mut s: BCWriter, m: u32) fails { Throw } {
+    s.out.push(BC_TAG_MODULE)
+    s.atom(cx.modules[m].name)
+    s.leb128(cx.modules[m].reqs.len().to_u32())
+    for i in 0..cx.modules[m].reqs.len() {
+        s.atom(cx.modules[m].reqs[i].name)
+        js_write_object_rec(mut cx, mut s, cx.modules[m].reqs[i].attributes)?
+    }
+    s.leb128(cx.modules[m].exports.len().to_u32())
+    for me in cx.modules[m].exports {
+        s.out.push(me.kind)
+        s.leb128(me.idx.to_u32())
+        if me.kind != EXP_LOCAL { s.atom(me.local_name) }
+        s.atom(me.export_name)
+    }
+    s.leb128(cx.modules[m].star_exports.len().to_u32())
+    for i in cx.modules[m].star_exports { s.leb128(i.to_u32()) }
+    s.leb128(cx.modules[m].imports.len().to_u32())
+    for mi in cx.modules[m].imports {
+        s.leb128(mi.var_idx.to_u32())
+        s.out.push(if mi.is_star { 1 } else { 0 })
+        s.atom(mi.import_name)
+        s.leb128(mi.req_module_idx.to_u32())
+    }
+    s.out.push(if cx.modules[m].has_tla { 1 } else { 0 })
+    js_write_object_rec(mut cx, mut s, cx.modules[m].func_obj)?
+}
+
+/// The value of own property `atom` of `o`; undefined when it is missing, or hidden and
+/// `need_enumerable`.
+fn write_own_value(mut cx: Rt, o: u32, atom: u32, need_enumerable: bool) -> Val fails { Throw } {
+    let i = find_own_property(cx, o, atom)
+    if i == NO_PROP { return UNDEFINED }
+    let flags = cx.shapes[cx.objs[o].shape].props[i].flags
+    if need_enumerable && (flags & PF_ENUMERABLE) == 0 { return UNDEFINED }
+    if (flags & PF_TMASK) != 0 { fail cx.type_error("only value properties are supported") }
+    prop_value(cx, o, i)
+}
+fn js_write_array(mut cx: Rt, mut s: BCWriter, o: u32) fails { Throw } {
+    // with bytecode, an array that is not extensible is a template object
+    let is_template = s.allow_bytecode && (cx.objs[o].flags & OF_EXTENSIBLE) == 0
+    s.out.push(if is_template { BC_TAG_TEMPLATE_OBJECT } else { BC_TAG_ARRAY })
+    let len = prop_value(cx, o, 0).num().to_u32()
+    s.leb128(len)
+    if (cx.objs[o].flags & OF_FAST_ARRAY) != 0 {
+        for i in 0..len {
+            let v = if i.to_u64() < cx.objs[o].vals.len() { cx.objs[o].vals[i] } else { UNDEFINED }
+            js_write_object_rec(mut cx, mut s, v)?
+        }
+    } else {
+        for i in 0..len {
+            let atom = cx.atom_u32(i)
+            let v = write_own_value(mut cx, o, atom, true)?
+            js_write_object_rec(mut cx, mut s, v)?
+            check_output(mut cx, s)?
+        }
+    }
+    if is_template {
+        let raw = write_own_value(mut cx, o, A_raw, false)?
+        js_write_object_rec(mut cx, mut s, raw)?
+    }
+}
+/// Long sparse arrays make output much larger than the value.
+fn check_output(mut cx: Rt, s: BCWriter) fails { Throw } {
+    if (s.out.len() & 0xfff) < 8 { js_buffer_check_memory(mut cx, s.out.len())? }
+}
+fn js_write_object_tag(mut cx: Rt, mut s: BCWriter, o: u32) fails { Throw } {
+    s.out.push(BC_TAG_OBJECT)
+    let sh = cx.objs[o].shape
+    let list: Vec<u32> = []
+    for i in 0..cx.shapes[sh].props.len() {
+        let pr = cx.shapes[sh].props[i]
+        if pr.atom == 0 || cx.atom_is_symbol(pr.atom) || (pr.flags & PF_ENUMERABLE) == 0 { continue }
+        if (pr.flags & PF_TMASK) != 0 { fail cx.type_error("only value properties are supported") }
+        list.push(i.to_u32())
+    }
+    s.leb128(list.len().to_u32())
+    for i in list {
+        s.atom(cx.shapes[sh].props[i].atom)
+        js_write_object_rec(mut cx, mut s, prop_value(cx, o, i))?
+    }
+}
+fn js_write_typed_array(mut cx: Rt, mut s: BCWriter, o: u32) fails { Throw } {
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    s.out.push(BC_TAG_TYPED_ARRAY)
+    s.out.push((cx.objs[o].class - CL_UINT8C_ARRAY).to_u8())
+    s.leb128(js_typed_array_count(cx, o))
+    s.leb128(v.offset)
+    js_write_object_rec(mut cx, mut s, mk_obj(cx.objs[o].b))?
+}
+fn write_buffer_sizes(cx: Rt, mut s: BCWriter, b: u32) {
+    s.leb128(abuf_len(cx, b).to_u32())
+    s.leb128(cx.ext.buf.bufs[b].max_len.to_u32())
+}
+fn js_write_array_buffer(mut cx: Rt, mut s: BCWriter, o: u32) fails { Throw } {
+    let b = abuf_of(cx, o)
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    js_buffer_check_memory(mut cx, s.out.len() + abuf_len(cx, b))?
+    s.out.push(BC_TAG_ARRAY_BUFFER)
+    write_buffer_sizes(cx, mut s, b)
+    s.out.push_bytes(cx.ext.buf.bufs[b].data)
+}
+fn js_write_shared_array_buffer(cx: Rt, mut s: BCWriter, o: u32) {
+    // a block of shared memory gets its ticket at the end, when nothing can fail any more
+    if cx.ext.buf.bufs[abuf_of(cx, o)].shm != 0 { s.shared.push((s.out.len(), abuf_of(cx, o))) }
+    let b = abuf_of(cx, o)
+    s.out.push(BC_TAG_SHARED_ARRAY_BUFFER)
+    write_buffer_sizes(cx, mut s, b)
+    s.out.push_u64_le(b.to_u64())
+}
+
+fn js_write_object_rec(mut cx: Rt, mut s: BCWriter, v: Val) fails { Throw } {
+    json_enter(mut cx, s.level)?
+    s.level += 1
+    js_write_value(mut cx, mut s, v)?
+    s.level -= 1
+    json_leave(mut cx, s.level)
+}
+fn unsupported_tag(mut cx: Rt, tag: i32) -> Throw { cx.internal_error("unsupported tag ($tag)") }
+fn js_write_value(mut cx: Rt, mut s: BCWriter, v: Val) fails { Throw } {
+    if v.is_int() {
+        s.out.push(BC_TAG_INT32)
+        s.sleb128(v.as_int())
+        return
+    }
+    if v.is_f64() {
+        s.out.push(BC_TAG_FLOAT64)
+        // C writes NaN with the sign bit set
+        s.out.push_u64_le(if v.bits == NAN_BITS { 0xfff8_0000_0000_0000 } else { v.bits })
+        return
+    }
+    if v.is_str() {
+        let t = cx.flat(v)
+        s.out.push(BC_TAG_STRING)
+        js_write_string(cx, mut s, t)
+        return
+    }
+    if v.is_obj() {
+        js_write_object_value(mut cx, mut s, v.payload())?
+        return
+    }
+    if v.is_bigint() {
+        js_write_big_int(cx, mut s, v)
+        return
+    }
+    if v.is_symbol() { fail unsupported_tag(mut cx, -6) }
+    if v.is_cell() {
+        let kind = v.cell_kind()
+        if kind == CELL_FUNCB {
+            if !s.allow_bytecode { fail unsupported_tag(mut cx, -2) }
+            js_write_function_tag(mut cx, mut s, v.payload())?
+            return
+        }
+        if kind == CELL_MODULE {
+            if !s.allow_bytecode { fail unsupported_tag(mut cx, -3) }
+            js_write_module(mut cx, mut s, v.payload())?
+            return
+        }
+        fail unsupported_tag(mut cx, 0)
+    }
+    s.out.push(if v.is_null() { BC_TAG_NULL } else if v == TRUE { BC_TAG_BOOL_TRUE } else if v == FALSE { BC_TAG_BOOL_FALSE } else { BC_TAG_UNDEFINED })
+}
+fn js_write_object_value(mut cx: Rt, mut s: BCWriter, o: u32) fails { Throw } {
+    if s.allow_reference {
+        if s.objects.lookup(o) is .Some(i) {
+            s.out.push(BC_TAG_OBJECT_REFERENCE)
+            s.leb128(i)
+            return
+        }
+        s.objects.insert(o, s.objects.len().to_u32())
+    } else {
+        if s.path.contains(o) { fail cx.type_error("circular reference") }
+        s.path.push(o)
+    }
+    let class = cx.objs[o].class
+    match class {
+        CL_ARRAY => { js_write_array(mut cx, mut s, o)? },
+        CL_OBJECT => { js_write_object_tag(mut cx, mut s, o)? },
+        CL_ARRAY_BUFFER => { js_write_array_buffer(mut cx, mut s, o)? },
+        CL_SHARED_ARRAY_BUFFER => {
+            if !s.allow_sab { fail unsupported_tag(mut cx, -1) }
+            js_write_shared_array_buffer(cx, mut s, o)
+        },
+        CL_DATE | CL_NUMBER | CL_STRING | CL_BOOLEAN | CL_BIG_INT => {
+            s.out.push(if class == CL_DATE { BC_TAG_DATE } else { BC_TAG_OBJECT_VALUE })
+            js_write_object_rec(mut cx, mut s, cx.objs[o].vals[0])?
+        },
+        _ => {
+            if !is_typed_array_class(class) { fail cx.type_error("unsupported object class") }
+            js_write_typed_array(mut cx, mut s, o)?
+        },
+    }
+    if !s.allow_reference { let _ = s.path.try_pop() }
+}
+
+/// The bytes of `obj`: a value, or with `WRITE_OBJ_BYTECODE` also the result of an
+/// `EVAL_COMPILE_ONLY` evaluation. `flags`: `WRITE_OBJ_*`. Runs no JavaScript.
+pub fn js_write_object(mut cx: Rt, obj: Val, flags: u32) -> Vec<u8> needs { Host } fails { Throw } {
+    let s = BCWriter {
+        allow_bytecode: (flags & WRITE_OBJ_BYTECODE) != 0,
+        allow_sab: (flags & WRITE_OBJ_SAB) != 0,
+        allow_reference: (flags & WRITE_OBJ_REFERENCE) != 0,
+    }
+    if s.allow_bytecode { s.first_atom = A_END }
+    let depth = cx.depth
+    let r = try js_write_object_rec(mut cx, mut s, obj)
+    cx.depth = depth
+    if r is .Err(_) { fail Throw {} }
+    for (from, b) in s.shared {
+        // after the tag and two numbers
+        let at = from + 1
+        for _ in 0..2 {
+            while s.out[at] >= 0x80 { at += 1 }
+            at += 1
+        }
+        s.out.put_u64_le(at, SHARED_TICKET | Host.shared(.Send { slot: cx.ext.buf.bufs[b].shm }))
+    }
+    // the table of atoms comes first
+    let body = std.mem.take(mut s.out)
+    s.out.push(BC_VERSION)
+    s.leb128(s.idx_to_atom.len().to_u32())
+    for a in s.idx_to_atom { js_write_string(cx, mut s, mk_str(if cx.atoms[a].str != 0 { cx.atoms[a].str } else { cx.empty().payload() })) }
+    s.out.push_bytes(body)
+    std.mem.take(mut s.out)
+}
+
+struct BCReader {
+    at: u64 = 0
+    first_atom: u32 = 1
+    idx_to_atom: Vec<u32> = []
+    allow_sab: bool = false
+    allow_bytecode: bool = false
+    allow_reference: bool = false
+    /// Objects by number; 0 while one is not complete.
+    objects: Vec<u32> = []
+    level: u32 = 0
+}
+
+fn bc_read_error_end(mut cx: Rt) -> Throw { cx.syntax_error("read after the end of the buffer") }
+/// Checks that `n` more bytes follow and skips them: returns where they start.
+fn bc_take(mut cx: Rt, buf: [u8], mut s: BCReader, n: u64) -> u64 fails { Throw } {
+    if buf.len - s.at < n { fail bc_read_error_end(mut cx) }
+    let at = s.at
+    s.at += n
+    at
+}
+fn bc_get_u8(mut cx: Rt, buf: [u8], mut s: BCReader) -> u8 fails { Throw } { buf[bc_take(mut cx, buf, mut s, 1)?] }
+fn bc_get_u16(mut cx: Rt, buf: [u8], mut s: BCReader) -> u16 fails { Throw } { std.bytes.load_u16_le(buf, bc_take(mut cx, buf, mut s, 2)?) }
+fn bc_get_u64(mut cx: Rt, buf: [u8], mut s: BCReader) -> u64 fails { Throw } { std.bytes.load_u64_le(buf, bc_take(mut cx, buf, mut s, 8)?) }
+fn bc_get_leb128(mut cx: Rt, buf: [u8], mut s: BCReader) -> u32 fails { Throw } {
+    let v: u32 = 0
+    for i in 0u32..5 {
+        let a = bc_get_u8(mut cx, buf, mut s)?.to_u32()
+        v |= (a & 0x7f) << (i * 7)
+        if (a & 0x80) == 0 { return v }
+    }
+    fail bc_read_error_end(mut cx)
+}
+fn bc_get_int(mut cx: Rt, buf: [u8], mut s: BCReader) -> i32 fails { Throw } { bc_get_leb128(mut cx, buf, mut s)?.to_i32() }
+fn bc_get_leb128_u16(mut cx: Rt, buf: [u8], mut s: BCReader) -> u16 fails { Throw } { bc_get_leb128(mut cx, buf, mut s)?.to_u16() }
+fn bc_idx_to_atom(mut cx: Rt, s: BCReader, idx: u32) -> u32 fails { Throw } {
+    if atom_is_int(idx) || idx < s.first_atom { return idx }
+    let i = (idx - s.first_atom).to_u64()
+    if i >= s.idx_to_atom.len() { fail cx.syntax_error("invalid atom index (pos=${s.at})") }
+    s.idx_to_atom[i]
+}
+fn bc_get_atom(mut cx: Rt, buf: [u8], mut s: BCReader) -> u32 fails { Throw } {
+    let v = bc_get_leb128(mut cx, buf, mut s)?
+    if (v & 1) != 0 { return atom_from_u32(v >> 1) }
+    bc_idx_to_atom(mut cx, s, v >> 1)?
+}
+fn js_read_string(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val fails { Throw } {
+    let n = bc_get_leb128(mut cx, buf, mut s)?
+    let wide = (n & 1) != 0
+    let len = (n >> 1).to_u64()
+    if len > STR_MAX_LEN { fail cx.internal_error("string too long") }
+    let size = if wide { len * 2 } else { len }
+    let at = bc_take(mut cx, buf, mut s, size)?
+    let b: Vec<u8> = []
+    b.push_bytes(buf[at..at + size])
+    if len == 0 { return cx.empty() }
+    if wide { cx.str16(move b) } else { cx.str8(move b) }
+}
+fn js_read_big_int(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val fails { Throw } {
+    let len = bc_get_leb128(mut cx, buf, mut s)?.to_u64()
+    if len == 0 { return mk_bigint32(0) }
+    if (len - 1) / 8 + 1 > BIGINT_MAX_SIZE { fail cx.range_error("BigInt is too large to allocate") }
+    let at = bc_take(mut cx, buf, mut s, len)?
+    let neg = buf[at + len - 1] >= 0x80
+    let b: Vec<u8> = []
+    b.push_bytes(buf[at..at + len])
+    while (b.len() & 3) != 0 { b.push(if neg { 0xff } else { 0 }) }
+    let tab: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        tab.push(std.bytes.load_u32_le(b, i))
+        i += 4
+    }
+    big_val(mut cx, move tab)
+}
+
+fn invalid_bytecode(mut cx: Rt) -> Throw { cx.syntax_error("invalid bytecode") }
+fn js_read_function_bytecode(mut cx: Rt, buf: [u8], mut s: BCReader, len: u64) -> Vec<u8> fails { Throw } {
+    let at = bc_take(mut cx, buf, mut s, len)?
+    let code: Vec<u8> = []
+    code.push_bytes(buf[at..at + len])
+    let pos: u64 = 0
+    while pos < len {
+        let op = code[pos]
+        let size = OPI_SIZE[op].to_u64()
+        if size == 0 || size > len - pos { fail invalid_bytecode(mut cx) }
+        if bytecode_has_atom(op) {
+            let a = bc_idx_to_atom(mut cx, s, bc_u32(code, pos + 1))?
+            code.put_u32_le(pos + 1, a)
+        }
+        pos += size
+    }
+    code
+}
+fn js_read_function_tag(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let f = BCFlags { bits: bc_get_u16(mut cx, buf, mut s)?.to_u32() }
+    let b = FuncB {}
+    b.has_prototype = f.get_flag()
+    b.simple_params = f.get_flag()
+    b.derived_ctor = f.get_flag()
+    b.need_home_object = f.get_flag()
+    b.kind = f.get(2).to_u8()
+    b.new_target_allowed = f.get_flag()
+    b.super_call_allowed = f.get_flag()
+    b.super_allowed = f.get_flag()
+    b.arguments_allowed = f.get_flag()
+    let has_debug = f.get_flag()
+    b.is_eval = f.get_flag()
+    b.strict = bc_get_u8(mut cx, buf, mut s)? != 0
+    b.name = bc_get_atom(mut cx, buf, mut s)?
+    b.arg_count = bc_get_leb128_u16(mut cx, buf, mut s)?.to_u32()
+    b.var_count = bc_get_leb128_u16(mut cx, buf, mut s)?.to_u32()
+    b.defined_arg_count = bc_get_leb128_u16(mut cx, buf, mut s)?.to_u32()
+    b.stack_size = bc_get_leb128_u16(mut cx, buf, mut s)?.to_u32()
+    let var_ref_count = bc_get_leb128_u16(mut cx, buf, mut s)?
+    let closure_var_count = bc_get_leb128(mut cx, buf, mut s)?
+    let cpool_count = bc_get_leb128(mut cx, buf, mut s)?
+    let code_len = bc_get_leb128(mut cx, buf, mut s)?
+    let local_count = bc_get_leb128(mut cx, buf, mut s)?
+    if local_count != b.arg_count + b.var_count { fail invalid_bytecode(mut cx) }
+    for i in 0..local_count {
+        let vd = VarDef { name: bc_get_atom(mut cx, buf, mut s)? }
+        // written as the number + 1; 0 is -1
+        vd.scope_next = (bc_get_leb128(mut cx, buf, mut s)?.to_i64() - 1).to_i32()
+        let _ = bc_get_leb128_u16(mut cx, buf, mut s)?
+        let g = BCFlags { bits: bc_get_u8(mut cx, buf, mut s)?.to_u32() }
+        vd.kind = g.get(4).to_u8()
+        vd.is_const = g.get_flag()
+        vd.is_lexical = g.get_flag()
+        vd.is_captured = g.get_flag()
+        vd.has_scope = g.get_flag()
+        if vd.is_captured { b.captured.push(i) }
+        b.vardefs.push(vd)
+    }
+    if b.captured.len() != var_ref_count.to_u64() { fail invalid_bytecode(mut cx) }
+    for _ in 0..closure_var_count {
+        let name = bc_get_atom(mut cx, buf, mut s)?
+        let idx = bc_get_leb128(mut cx, buf, mut s)?.to_u16()
+        let g = BCFlags { bits: bc_get_u16(mut cx, buf, mut s)?.to_u32() }
+        let ctype = g.get(3).to_u8()
+        let is_const = g.get_flag()
+        let is_lexical = g.get_flag()
+        b.closure.push(ClosureVar { ctype, is_const, is_lexical, kind: g.get(4).to_u8(), idx, name })
+    }
+    let code = js_read_function_bytecode(mut cx, buf, mut s, code_len.to_u64())?
+    b.atoms = code_atoms(code)
+    if has_debug {
+        b.filename = bc_get_atom(mut cx, buf, mut s)?
+        let n = bc_get_leb128(mut cx, buf, mut s)?.to_u64()
+        let at = bc_take(mut cx, buf, mut s, n)?
+        b.pc2line.push_bytes(buf[at..at + n])
+        let len = bc_get_leb128(mut cx, buf, mut s)?.to_u64()
+        if len > 0 {
+            let from = bc_take(mut cx, buf, mut s, len)?
+            b.source = new_source(mut cx)
+            b.source_end = len.to_u32()
+            cx.charge(len)
+            cx.sources[b.source].push_bytes(buf[from..from + len])
+        }
+    }
+    for _ in 0..cpool_count {
+        let v = js_read_object_rec(mut cx, buf, mut s)?
+        b.cpool.push(v)
+    }
+    let v = cx.new_func(move b, code)
+    let (line, col) = find_line_num(cx, v.payload(), -1)
+    cx.funcs[v.payload()].line = line.to_u32()
+    cx.funcs[v.payload()].col = col.to_u32()
+    v
+}
+
+fn js_read_module(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let name = bc_get_atom(mut cx, buf, mut s)?
+    let m = js_new_module_def(mut cx, name)
+    let r = try js_read_module1(mut cx, buf, mut s, m)
+    if r is .Err(_) {
+        js_free_module_def(mut cx, m)
+        fail Throw {}
+    }
+    mk_cell(CELL_MODULE, m)
+}
+fn js_read_module1(mut cx: Rt, buf: [u8], mut s: BCReader, m: u32) needs { Host } fails { Throw } {
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let name = bc_get_atom(mut cx, buf, mut s)?
+        let attributes = js_read_object_rec(mut cx, buf, mut s)?
+        let _ = add_req_module_entry(mut cx, m, name, attributes)
+    }
+    let n_reqs = cx.modules[m].reqs.len()
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let me = ExportEntry { kind: bc_get_u8(mut cx, buf, mut s)? }
+        me.idx = bc_get_int(mut cx, buf, mut s)?
+        if me.kind != EXP_LOCAL {
+            if me.idx.to_u32().to_u64() >= n_reqs { fail invalid_bytecode(mut cx) }
+            me.local_name = bc_get_atom(mut cx, buf, mut s)?
+        }
+        me.export_name = bc_get_atom(mut cx, buf, mut s)?
+        cx.modules[m].exports.push(me)
+    }
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let i = bc_get_int(mut cx, buf, mut s)?
+        if i.to_u32().to_u64() >= n_reqs { fail invalid_bytecode(mut cx) }
+        cx.modules[m].star_exports.push(i)
+    }
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let mi = ImportEntry { var_idx: bc_get_int(mut cx, buf, mut s)? }
+        mi.is_star = bc_get_u8(mut cx, buf, mut s)? != 0
+        mi.import_name = bc_get_atom(mut cx, buf, mut s)?
+        mi.req_module_idx = bc_get_int(mut cx, buf, mut s)?
+        if mi.req_module_idx.to_u32().to_u64() >= n_reqs { fail invalid_bytecode(mut cx) }
+        cx.modules[m].imports.push(mi)
+    }
+    cx.modules[m].has_tla = bc_get_u8(mut cx, buf, mut s)? != 0
+    let f = js_read_object_rec(mut cx, buf, mut s)?
+    if f.cell_kind() != CELL_FUNCB { fail invalid_bytecode(mut cx) }
+    cx.modules[m].func_obj = f
+}
+
+fn bc_add_object_ref(mut s: BCReader, o: u32) { if s.allow_reference { s.objects.push(o) } }
+fn js_read_object_tag(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let obj = js_new_object(mut cx)
+    bc_add_object_ref(mut s, obj.obj())
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let atom = bc_get_atom(mut cx, buf, mut s)?
+        let v = js_read_object_rec(mut cx, buf, mut s)?
+        let _ = js_define_property_value(mut cx, obj, atom, v, PF_C_W_E)?
+    }
+    obj
+}
+fn js_read_array(mut cx: Rt, buf: [u8], mut s: BCReader, is_template: bool) -> Val needs { Host } fails { Throw } {
+    let obj = js_new_array(mut cx)
+    bc_add_object_ref(mut s, obj.obj())
+    let flags = if is_template { PF_ENUMERABLE } else { PF_C_W_E }
+    for i in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let v = js_read_object_rec(mut cx, buf, mut s)?
+        let _ = js_define_property_value_uint32(mut cx, obj, i, v, flags)?
+    }
+    if is_template {
+        let v = js_read_object_rec(mut cx, buf, mut s)?
+        if !v.is_undef() { let _ = js_define_property_value(mut cx, obj, A_raw, v, 0)? }
+        seal_template_obj(mut cx, obj.obj())
+    }
+    obj
+}
+fn js_read_typed_array(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let class = bc_get_u8(mut cx, buf, mut s)?.to_u16() + CL_UINT8C_ARRAY
+    if !is_typed_array_class(class) { fail cx.type_error("invalid typed array") }
+    let len = bc_get_leb128(mut cx, buf, mut s)?
+    let offset = bc_get_leb128(mut cx, buf, mut s)?
+    let idx = s.objects.len()
+    bc_add_object_ref(mut s, 0)
+    let buffer = js_read_object_rec(mut cx, buf, mut s)?
+    let _ = js_get_array_buffer(mut cx, buffer)?
+    let obj = js_typed_array_constructor(mut cx, UNDEFINED, [buffer, mk_u32(offset), mk_u32(len)], class)?
+    if s.allow_reference { s.objects[idx] = obj.obj() }
+    obj
+}
+/// Byte length and maximum length, -1 when the length is fixed.
+fn read_buffer_sizes(mut cx: Rt, buf: [u8], mut s: BCReader) -> (u64, i64) fails { Throw } {
+    let len = bc_get_leb128(mut cx, buf, mut s)?
+    let max = bc_get_leb128(mut cx, buf, mut s)?
+    if max < len { fail cx.type_error("invalid array buffer") }
+    (len.to_u64(), if max == std.u32.MAX { -1 } else { max.to_i64() })
+}
+fn js_read_array_buffer(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val fails { Throw } {
+    let (len, max) = read_buffer_sizes(mut cx, buf, mut s)?
+    if buf.len - s.at < len { fail bc_read_error_end(mut cx) }
+    check_buffer_length(mut cx, len, if max < 0 { .None } else { .Some(max.to_u64()) })?
+    let obj = js_new_array_buffer_copy(mut cx, buf[s.at..s.at + len])?
+    cx.ext.buf.bufs[abuf_of(cx, obj.obj())].max_len = max
+    bc_add_object_ref(mut s, obj.obj())
+    s.at += len
+    obj
+}
+fn js_read_shared_array_buffer(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let (len, max) = read_buffer_sizes(mut cx, buf, mut s)?
+    let b = bc_get_u64(mut cx, buf, mut s)?
+    if (b & SHARED_TICKET) != 0 {
+        let obj = js_shared_buffer_receive(mut cx, b & ~SHARED_TICKET, len, max)?
+        bc_add_object_ref(mut s, obj.obj())
+        return obj
+    }
+    // the object it was written from may be gone
+    if b == 0 || b >= cx.ext.buf.bufs.len() || cx.ext.buf.bufs[b].refs == 0 || !cx.ext.buf.bufs[b].shared || cx.ext.buf.bufs[b].max_len != max || abuf_len(cx, b.to_u32()) < len {
+        fail cx.type_error("invalid array buffer")
+    }
+    let obj = js_new_object_class(mut cx, CL_SHARED_ARRAY_BUFFER)
+    abuf_share(mut cx, obj.obj(), b.to_u32())
+    bc_add_object_ref(mut s, obj.obj())
+    obj
+}
+
+fn js_read_object_rec(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    json_enter(mut cx, s.level)?
+    s.level += 1
+    let v = js_read_value(mut cx, buf, mut s)?
+    s.level -= 1
+    json_leave(mut cx, s.level)
+    v
+}
+fn invalid_tag(mut cx: Rt, s: BCReader, tag: u8) -> Throw { cx.syntax_error("invalid tag (tag=$tag pos=${s.at})") }
+fn js_read_value(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    let tag = bc_get_u8(mut cx, buf, mut s)?
+    match tag {
+        BC_TAG_NULL => NULL,
+        BC_TAG_UNDEFINED => UNDEFINED,
+        BC_TAG_BOOL_FALSE => FALSE,
+        BC_TAG_BOOL_TRUE => TRUE,
+        BC_TAG_INT32 => {
+            let v = bc_get_leb128(mut cx, buf, mut s)?
+            mk_int((v >> 1).to_i32() ^ -(v & 1).to_i32())
+        },
+        BC_TAG_FLOAT64 => mk_f64(std.f64.from_bits(bc_get_u64(mut cx, buf, mut s)?)),
+        BC_TAG_STRING => js_read_string(mut cx, buf, mut s)?,
+        BC_TAG_FUNCTION_BYTECODE => {
+            if !s.allow_bytecode { fail invalid_tag(mut cx, s, tag) }
+            js_read_function_tag(mut cx, buf, mut s)?
+        },
+        BC_TAG_MODULE => {
+            if !s.allow_bytecode { fail invalid_tag(mut cx, s, tag) }
+            js_read_module(mut cx, buf, mut s)?
+        },
+        BC_TAG_OBJECT => js_read_object_tag(mut cx, buf, mut s)?,
+        BC_TAG_ARRAY => js_read_array(mut cx, buf, mut s, false)?,
+        BC_TAG_TEMPLATE_OBJECT => js_read_array(mut cx, buf, mut s, true)?,
+        BC_TAG_TYPED_ARRAY => js_read_typed_array(mut cx, buf, mut s)?,
+        BC_TAG_ARRAY_BUFFER => js_read_array_buffer(mut cx, buf, mut s)?,
+        BC_TAG_SHARED_ARRAY_BUFFER => {
+            if !s.allow_sab { fail invalid_tag(mut cx, s, tag) }
+            js_read_shared_array_buffer(mut cx, buf, mut s)?
+        },
+        BC_TAG_DATE => {
+            let v = js_read_object_rec(mut cx, buf, mut s)?
+            if !v.is_number() { fail cx.type_error("Number tag expected for date") }
+            let obj = js_new_object_class(mut cx, CL_DATE)
+            bc_add_object_ref(mut s, obj.obj())
+            js_set_object_data(mut cx, obj, v)?
+            obj
+        },
+        BC_TAG_OBJECT_VALUE => {
+            let v = js_read_object_rec(mut cx, buf, mut s)?
+            if v.is_cell() { fail invalid_bytecode(mut cx) }
+            let obj = js_to_object(mut cx, v)?
+            bc_add_object_ref(mut s, obj.obj())
+            obj
+        },
+        BC_TAG_BIG_INT => js_read_big_int(mut cx, buf, mut s)?,
+        BC_TAG_OBJECT_REFERENCE => {
+            if !s.allow_reference { fail cx.syntax_error("object references are not allowed") }
+            let i = bc_get_leb128(mut cx, buf, mut s)?
+            let n = s.objects.len()
+            if i.to_u64() >= n || s.objects[i] == 0 { fail cx.syntax_error("invalid object reference ($i >= $n)") }
+            mk_obj(s.objects[i])
+        },
+        _ => { fail invalid_tag(mut cx, s, tag) },
+    }
+}
+fn js_read_object_atoms(mut cx: Rt, buf: [u8], mut s: BCReader) fails { Throw } {
+    let v = bc_get_u8(mut cx, buf, mut s)?
+    if v != BC_VERSION { fail cx.syntax_error("invalid version ($v expected=$BC_VERSION)") }
+    for _ in 0..bc_get_leb128(mut cx, buf, mut s)? {
+        let t = js_read_string(mut cx, buf, mut s)?
+        s.idx_to_atom.push(cx.atom_of(t))
+    }
+}
+/// The value that `js_write_object` wrote. `flags`: `READ_OBJ_*`. Damaged data gives an exception,
+/// except with `READ_OBJ_BYTECODE`: read code only from a source you trust. Compiled code runs with
+/// `js_eval_function`; for a module call `js_resolve_module` first.
+pub fn js_read_object(mut cx: Rt, buf: [u8], flags: u32) -> Val needs { Host } fails { Throw } {
+    let s = BCReader {
+        allow_bytecode: (flags & READ_OBJ_BYTECODE) != 0,
+        allow_sab: (flags & READ_OBJ_SAB) != 0,
+        allow_reference: (flags & READ_OBJ_REFERENCE) != 0,
+    }
+    if s.allow_bytecode { s.first_atom = A_END }
+    let m = cx.mark()
+    let depth = cx.depth
+    // nothing here collects garbage, so the atoms stay
+    let r = try js_read_object1(mut cx, buf, mut s)
+    cx.depth = depth
+    cx.release(m)
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+fn js_read_object1(mut cx: Rt, buf: [u8], mut s: BCReader) -> Val needs { Host } fails { Throw } {
+    js_read_object_atoms(mut cx, buf, mut s)?
+    js_read_object_rec(mut cx, buf, mut s)?
+}

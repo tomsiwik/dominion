@@ -1,0 +1,535 @@
+namespace quickjs
+
+/// The opcodes of `Rt.xcode`. It has the same instructions at the same offsets as `Rt.code`, but:
+/// opcodes that `js_loop` leaves to others are `XOP_slow`, and the operand of a property access is
+/// the number of its inline cache instead of an atom. When `js_loop` stops, `Rt.code` tells at what.
+/// Numbers of opcodes that become `XOP_slow` are free for other uses.
+pub const XOP_slow: u8 = 255
+
+/// 1: `js_loop` runs the simple cases of this opcode of `Rt.code`.
+const XOP_FAST: [u8; 256] = [0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+
+/// The last result of a property lookup at one place in the bytecode.
+/// It holds for objects whose shape is `shape`. Shapes and prototypes that a cache relies on are
+/// marked (`IC_*`), so whoever changes them gets the object another shape or starts a new epoch.
+@derive(Copy)
+pub struct Ic {
+    pub atom: u32 = 0
+    /// 0: empty.
+    pub shape: u32 = 0
+    /// Index of the property in the object, or in `holder`.
+    pub slot: u32 = 0
+    /// Reads: the prototype that has the property; 0: the object itself.
+    pub holder: u32 = 0
+    /// Writes: the shape with the property, when the write adds it; else 0.
+    pub next: u32 = 0
+    /// With a `holder`, and for assignments with `next`: `Rt.ic_epoch` at that time.
+    pub epoch: u32 = 0
+}
+/// A cache has the index of a property of objects with this shape.
+pub const IC_OWN: u8 = 1
+/// A cache relies on what the shape does not have.
+pub const IC_ABSENT: u8 = 2
+/// The shape of a prototype that a cache looked through; it is unlisted.
+pub const IC_PROTO: u8 = 4
+
+/// Superinstructions: sequences that begin with a push of a variable or small number, which cannot
+/// fail. `quicken` writes their operands over the bytes of the sequence, unless something jumps
+/// into it. When they need less room, `XOP_skip_1` to `XOP_skip_4` come first: one more dispatch, but
+/// a length that depends on the opcode would make the position wait for it. The name tells the operands: `v` is a variable
+/// (`x_var`), `k` an int of 8 bits (`k16`, `k32`: more).
+/// Push two variables.
+pub const XOP_skip_1: u8 = 74
+const XOP_skip_2: u8 = 75
+const XOP_skip_3: u8 = 76
+const XOP_skip_4: u8 = 77
+pub const XOP_to_propkey: u8 = 78
+pub const XOP_for_of_next: u8 = 79
+pub const XOP_v_v: u8 = 108
+/// `v.name`. The number of the cache follows.
+pub const XOP_v_field: u8 = 109
+/// The same, and keeps the object below the result.
+pub const XOP_v_field2: u8 = 110
+/// `x + v.name`, with x on the stack. OP_add stays behind the number of the cache, for operands that
+/// are not numbers.
+pub const XOP_v_field_add: u8 = 250
+/// Operations with a variable on the right.
+pub const XOP_v_lt: u8 = 111
+pub const XOP_v_add: u8 = 112
+pub const XOP_v_sub: u8 = 113
+pub const XOP_v_mul: u8 = 114
+/// `v[v]`
+pub const XOP_v_v_el: u8 = 115
+/// `v < v`
+pub const XOP_v_v_lt: u8 = 116
+/// `v < k`
+pub const XOP_v_k_lt: u8 = 117
+pub const XOP_v_k16_lt: u8 = 136
+pub const XOP_v_k32_lt: u8 = 118
+/// Operations with a number on the right. `_3`: the length with OP_push_i8.
+pub const XOP_k_add: u8 = 119
+const XOP_k_add_3: u8 = 107
+pub const XOP_k_sub: u8 = 120
+const XOP_k_sub_3: u8 = 130
+pub const XOP_k_mod: u8 = 121
+const XOP_k_mod_3: u8 = 131
+pub const XOP_k_and: u8 = 122
+const XOP_k_and_3: u8 = 132
+pub const XOP_k_lt: u8 = 123
+const XOP_k_lt_3: u8 = 133
+pub const XOP_k_mul: u8 = 124
+const XOP_k_mul_3: u8 = 134
+pub const XOP_k_sar: u8 = 125
+const XOP_k_sar_3: u8 = 135
+pub const XOP_k16_and: u8 = 126
+/// `v++` without its value: get_loc, post_inc, put_loc, drop, by the size of the first (1 to 3 bytes). What
+/// follows post_inc stays as it is.
+pub const XOP_inc: u8 = 127
+pub const XOP_inc_2: u8 = 128
+pub const XOP_inc_3: u8 = 129
+
+/// Position on the VM stack of the variable in an operand byte: arguments have the high bit.
+@inline(always)
+@overflow(wrap)
+fn x_var(ap: u64, bp: u64, b: u8) -> u64 {
+    if b < 128 { bp + b.to_u64() } else { ap + (b & 127).to_u64() }
+}
+/// The operand byte of the variable that the instruction pushes; 255: none, or one with a large
+/// number.
+fn quick_var(code: [u8], pc: u64) -> u8 {
+    let op = code[pc]
+    if op >= OP_get_loc0 && op <= OP_get_loc3 { return op - OP_get_loc0 }
+    if op >= OP_get_arg0 && op <= OP_get_arg3 { return op - OP_get_arg0 + 128 }
+    if op == OP_get_loc8 && code[pc + 1] < 128 { return code[pc + 1] }
+    if op == OP_get_loc && op_u16(code, pc + 1) < 128 { return code[pc + 1] }
+    255
+}
+/// The number of the local variable that the instruction pops into; 255 as above.
+fn quick_put(code: [u8], pc: u64) -> u8 {
+    let op = code[pc]
+    if op >= OP_put_loc0 && op <= OP_put_loc3 { return op - OP_put_loc0 }
+    if op == OP_put_loc8 && code[pc + 1] < 128 { return code[pc + 1] }
+    if op == OP_put_loc && op_u16(code, pc + 1) < 128 { return code[pc + 1] }
+    255
+}
+/// The int that the instruction pushes.
+fn quick_int(code: [u8], pc: u64) -> Option<i32> {
+    let op = code[pc]
+    if op >= OP_push_minus1 && op <= OP_push_7 { return .Some(op.to_i32() - OP_push_0.to_i32()) }
+    if op == OP_push_i8 { return .Some(op_i8(code, pc + 1)) }
+    if op == OP_push_i16 { return .Some(op_u16(code, pc + 1).to_u16().to_i16().to_i32()) }
+    if op == OP_push_i32 { return .Some(op_u32(code, pc + 1).to_i32()) }
+    .None
+}
+fn quick_long(x: u8) -> u8 {
+    match x {
+        XOP_k_add => XOP_k_add_3,
+        XOP_k_sub => XOP_k_sub_3,
+        XOP_k_mod => XOP_k_mod_3,
+        XOP_k_and => XOP_k_and_3,
+        XOP_k_lt => XOP_k_lt_3,
+        XOP_k_mul => XOP_k_mul_3,
+        XOP_k_sar => XOP_k_sar_3,
+        _ => 0,
+    }
+}
+/// The superinstruction for the sequence at `pc` and the length of the sequence, 0: none. Puts its
+/// operands in `arg`. `code` goes on with zeros past its end.
+fn quick_sequence(code: [u8], pc: u64, mut arg: Vec<u8>) -> (u8, u64) {
+    let none: (u8, u64) = (0, 0)
+    arg.clear()
+    let n1 = OPI_SIZE[code[pc]].to_u64()
+    let v = quick_var(code, pc)
+    let p2 = pc + n1
+    let op2 = code[p2]
+    if v == 255 {
+        let .Some(k) = quick_int(code, pc) else { return none }
+        arg.push(k.to_u32().to_u8())
+        if op2 == OP_and && n1 == 3 {
+            arg.push((k >> 8).to_u32().to_u8())
+            return (XOP_k16_and, n1 + 1)
+        }
+        if k < -128 || k > 127 { return none }
+        let x = match op2 {
+            OP_add => XOP_k_add,
+            OP_sub => XOP_k_sub,
+            OP_mul => XOP_k_mul,
+            OP_mod => XOP_k_mod,
+            OP_and => XOP_k_and,
+            OP_sar => XOP_k_sar,
+            OP_lt => XOP_k_lt,
+            _ => 0,
+        }
+        if x == 0 { return none }
+        if n1 == 2 {
+            arg.push(0)
+            x = quick_long(x)
+        }
+        return (x, n1 + 1)
+    }
+    arg.push(v)
+    let x = match op2 {
+        OP_get_field => XOP_v_field,
+        OP_get_field2 => XOP_v_field2,
+        OP_lt => XOP_v_lt,
+        OP_add => XOP_v_add,
+        OP_sub => XOP_v_sub,
+        OP_mul => XOP_v_mul,
+        _ => 0,
+    }
+    if x == XOP_v_field || x == XOP_v_field2 {
+        for i in 1..5 { arg.push(code[p2 + i]) }
+        if x == XOP_v_field && code[p2 + 5] == OP_add {
+            arg.push(OP_add)
+            return (XOP_v_field_add, n1 + 6)
+        }
+        return (x, n1 + 5)
+    }
+    if x != 0 { return (x, n1 + 1) }
+    if op2 == OP_post_inc {
+        let n3 = OPI_SIZE[code[p2 + 1]].to_u64()
+        if v < 128 && quick_put(code, p2 + 1) == v && code[p2 + 1 + n3] == OP_drop && n3 == n1 {
+            return (if n1 == 1 { XOP_inc } else if n1 == 2 { XOP_inc_2 } else { XOP_inc_3 }, 2 * n1 + 2)
+        }
+        return none
+    }
+    let n2 = OPI_SIZE[op2].to_u64()
+    let p3 = p2 + n2
+    let w = quick_var(code, p2)
+    if w != 255 {
+        if code[p3] == OP_get_array_el || code[p3] == OP_lt {
+            arg.push(w)
+            return (if code[p3] == OP_lt { XOP_v_v_lt } else { XOP_v_v_el }, n1 + n2 + 1)
+        }
+        // The second push goes with the property.
+        if code[p3] == OP_get_field { return none }
+        arg.clear()
+        arg.push((v & 3) | (v >> 7 << 2) | ((w & 3) << 3) | (w >> 7 << 5))
+        return if (v & 127) < 4 && (w & 127) < 4 { (XOP_v_v, n1 + n2) } else { none }
+    }
+    if code[p3] == OP_lt && quick_int(code, p2) is .Some(k) {
+        arg.push_u32_le(k.to_u32())
+        if k >= -128 && k <= 127 {
+            arg.truncate(2)
+            return (XOP_v_k_lt, n1 + n2 + 1)
+        }
+        if n2 == 3 {
+            // One byte is left with the shortest first instruction.
+            arg.truncate(3)
+            arg.push(0)
+            return (XOP_v_k16_lt, n1 + n2 + 1)
+        }
+        arg.push(0)
+        if n2 == 5 { return (XOP_v_k32_lt, n1 + n2 + 1) }
+    }
+    none
+}
+
+/// Where the jump of the instruction at `pc` goes, or -1.
+fn jump_target(code: [u8], pc: u64) -> i64 {
+    let at = pc.to_i64() + 1
+    let to = match OPI_FMT[code[pc]] {
+        FMT_label8 => at + op_i8(code, pc + 1).to_i64(),
+        FMT_label16 => at + op_u16(code, pc + 1).to_u16().to_i16().to_i64(),
+        FMT_label => at + op_u32(code, pc + 1).to_i32().to_i64(),
+        FMT_atom_label_u8 | FMT_atom_label_u16 => at + 4 + op_u32(code, pc + 5).to_i32().to_i64(),
+        _ => -1,
+    }
+    if to < code.len().to_i64() { to } else { -1 }
+}
+
+/// Replaces the checked accesses to local variables that are certainly initialized there.
+/// A forward analysis: `may[pc]` has a bit for each of the first 64 variables that may be
+/// uninitialized before the instruction at `pc`.
+fn drop_checks(mut code: Vec<u8>, len: u64) {
+    let may = Vec.filled<u64>(len + 1, 0)
+    let all: u64 = 0
+    let pc: u64 = 0
+    while pc < len {
+        if code[pc] == OP_set_loc_uninitialized && op_u16(code, pc + 1) < 64 { all |= 1u64 << op_u16(code, pc + 1) }
+        pc += OPI_SIZE[code[pc]].to_u64()
+    }
+    // The exception may come from anywhere, and `ret` goes back to any `gosub`.
+    pc = 0
+    while pc < len {
+        let op = code[pc]
+        let next = pc + OPI_SIZE[op].to_u64()
+        if op == OP_catch && jump_target(code, pc) >= 0 { may[jump_target(code, pc).to_u64()] = all }
+        if op == OP_gosub { may[next] = all }
+        pc = next
+    }
+    let again = true
+    while again {
+        again = false
+        pc = 0
+        while pc < len {
+            let op = code[pc]
+            let next = pc + OPI_SIZE[op].to_u64()
+            let m = may[pc]
+            let n: u64 = 64
+            match op {
+                OP_set_loc_uninitialized | OP_put_loc | OP_set_loc | OP_get_loc_check | OP_get_loc_checkthis | OP_put_loc_check
+                    | OP_set_loc_check | OP_put_loc_check_init => { n = op_u16(code, pc + 1) },
+                OP_put_loc8 | OP_set_loc8 => { n = code[pc + 1].to_u64() },
+                OP_put_loc0 | OP_put_loc1 | OP_put_loc2 | OP_put_loc3 => { n = (op - OP_put_loc0).to_u64() },
+                OP_set_loc0 | OP_set_loc1 | OP_set_loc2 | OP_set_loc3 => { n = (op - OP_set_loc0).to_u64() },
+                _ => {},
+            }
+            if n < 64 {
+                if op == OP_set_loc_uninitialized { m |= 1u64 << n } else { m &= ~(1u64 << n) }
+            }
+            let ends = match op {
+                OP_goto | OP_goto8 | OP_goto16 | OP_return | OP_return_undef | OP_return_async | OP_throw | OP_throw_error | OP_ret
+                    | OP_tail_call | OP_tail_call_method => true,
+                _ => false,
+            }
+            if !ends && next <= len { may[next] |= m }
+            let to = jump_target(code, pc)
+            if to >= 0 {
+                let t = to.to_u64()
+                if (may[t] | m) != may[t] {
+                    may[t] |= m
+                    if t <= pc { again = true }
+                }
+            }
+            pc = next
+        }
+    }
+    pc = 0
+    while pc < len {
+        let op = code[pc]
+        if op == OP_get_loc_check || op == OP_put_loc_check || op == OP_set_loc_check {
+            let n = op_u16(code, pc + 1)
+            if n < 64 && (may[pc] >> n & 1) == 0 {
+                code[pc] = if op == OP_get_loc_check { OP_get_loc } else if op == OP_put_loc_check { OP_put_loc } else { OP_set_loc }
+            }
+        }
+        pc += OPI_SIZE[op].to_u64()
+    }
+}
+
+/// Appends the code of a function, just added to `Rt.code`, to `Rt.xcode`.
+fn quicken(mut cx: Rt, code: [u8]) {
+    let len = code.len()
+    let w = Vec.with_capacity<u8>(len + 32)
+    push_slice(mut w, code)
+    // Looking for a sequence must not run past the end.
+    for _ in 0..32 { w.push(0) }
+    let targets = Vec.filled<bool>(len + 1, false)
+    let checks = false
+    let pc: u64 = 0
+    while pc < len {
+        let op = w[pc]
+        let to = jump_target(w, pc)
+        if to >= 0 && to <= len.to_i64() { targets[to.to_u64()] = true }
+        if op == OP_get_loc_check || op == OP_put_loc_check || op == OP_set_loc_check { checks = true }
+        if op == OP_get_field || op == OP_get_field2 || op == OP_put_field || op == OP_define_field {
+            let k = cx.ics.len().to_u32()
+            cx.ics.push(Ic { atom: op_u32(w, pc + 1) })
+            for i in 0..4 { w[pc + 1 + i] = (k >> (8 * i).to_u32()).to_u8() }
+        }
+        pc += OPI_SIZE[op].to_u64()
+    }
+    // Damaged code that ends inside of an instruction.
+    if pc > len { checks = false }
+    if checks { drop_checks(mut w, len) }
+    let arg: Vec<u8> = []
+    pc = 0
+    while pc < len {
+        let op = w[pc]
+        let q = quick_sequence(w, pc, mut arg)
+        let n = q.1
+        for i in 1..n { if pc + i >= len || targets[pc + i] { n = 0 } }
+        if n == 0 {
+            if op == OP_to_propkey { w[pc] = XOP_to_propkey } else if op == OP_for_of_next { w[pc] = XOP_for_of_next } else if XOP_FAST[op] == 0 { w[pc] = XOP_slow }
+            pc += OPI_SIZE[op].to_u64()
+            continue
+        }
+        if q.0 == XOP_inc || q.0 == XOP_inc_2 || q.0 == XOP_inc_3 {
+            w[pc] = q.0
+            w[pc + 1] = arg[0]
+        } else {
+            let gap = n - 1 - arg.len()
+            if gap > 0 { w[pc] = XOP_skip_1 + (gap - 1).to_u8() }
+            w[pc + gap] = q.0
+            for i in 0..arg.len() { w[pc + gap + 1 + i] = arg[i] }
+        }
+        pc += n
+    }
+    // `js_loop` reads 8 bytes at a time.
+    cx.xcode.truncate(cx.code.len() - len)
+    push_slice(mut cx.xcode, w[0..len + 8])
+}
+
+fn ic_new_epoch(mut cx: Rt) {
+    if cx.ic_epoch == 0xffff_ffff {
+        for i in 0..cx.ics.len() { cx.ics[i].shape = 0 }
+        cx.ic_epoch = 0
+    }
+    cx.ic_epoch += 1
+}
+/// Empties the caches of shapes that the collector has freed.
+fn gc_clear_ics(mut cx: Rt) {
+    for i in 0..cx.ics.len() {
+        let c = cx.ics[i]
+        if c.shape != 0 && (!cx.shapes[c.shape].live || !cx.shapes[c.next].live) { cx.ics[i].shape = 0 }
+    }
+}
+/// Makes caches rely on the objects from `p` up to `last` in the prototype chain; 0: all.
+fn ic_rely_on_protos(mut cx: Rt, p1: u32, last: u32) {
+    let p = p1
+    while p != 0 {
+        let s = cx.objs[p].shape
+        if (cx.shapes[s].ic & IC_PROTO) == 0 {
+            if cx.shapes[s].hashed {
+                js_shape_prepare_update(mut cx, p)
+                s = cx.objs[p].shape
+            }
+            cx.shapes[s].ic |= IC_PROTO
+        }
+        if p == last { return }
+        p = cx.shapes[s].proto
+    }
+}
+/// No property is found in the object other than through its shape and prototype. `atom` is not an
+/// array index.
+@inline(always)
+fn ic_plain(cx: Rt, o: u32) -> bool { (cx.objs[o].flags & OF_EXOTIC) == 0 || cx.objs[o].class == CL_ARRAY }
+
+/// The property of `v` that cache `k` knows, or UNINIT.
+@inline(always)
+@overflow(wrap)
+fn ic_get(cx: Rt, k: u32, v: Val) -> Val {
+    if !v.is_obj() { return UNINIT }
+    let o = v.payload()
+    if cx.objs[o].shape != cx.ics[k].shape { return UNINIT }
+    let h = cx.ics[k].holder
+    if h == 0 { return cx.slots[cx.objs[o].slots + cx.ics[k].slot] }
+    if cx.ics[k].epoch != cx.ic_epoch || !ic_plain(cx, o) { return UNINIT }
+    cx.slots[cx.objs[h].slots + cx.ics[k].slot]
+}
+/// Looks the property up and fills the cache. Undefined when there is none; UNINIT when it needs
+/// the general path.
+@inline(never)
+fn ic_get_miss(mut cx: Rt, k: u32, v: Val) -> Val {
+    let atom = cx.ics[k].atom
+    if atom_is_int(atom) { return UNINIT }
+    let p = v.obj()
+    if p == 0 {
+        if atom == A_length { return UNINIT }
+        p = js_get_prototype_primitive(cx, v).obj()
+        if p == 0 { return UNINIT }
+    }
+    let first = p
+    while p != 0 {
+        let s = cx.objs[p].shape
+        let i = shape_find(cx, s, atom)
+        if i != NO_PROP {
+            if (cx.shapes[s].props[i].flags & PF_TMASK) != 0 { return UNINIT }
+            let r = cx.slots[cx.objs[p].slots + i]
+            if !v.is_obj() { return r }
+            let holder: u32 = 0
+            s = cx.objs[first].shape
+            if p == first {
+                cx.shapes[s].ic |= IC_OWN
+            } else {
+                holder = p
+                ic_rely_on_protos(mut cx, cx.shapes[s].proto, p)
+                cx.shapes[s].ic |= IC_ABSENT
+            }
+            cx.ics[k] = Ic { atom, shape: s, slot: i, holder, epoch: cx.ic_epoch }
+            return r
+        }
+        if !ic_plain(cx, p) { return UNINIT }
+        p = cx.shapes[s].proto
+    }
+    UNDEFINED
+}
+
+/// Sets an own writable data property that cache `k` knows, or adds one. False: nothing happened.
+@inline(always)
+@overflow(wrap)
+fn ic_put(mut cx: Rt, k: u32, v: Val, x: Val) -> bool {
+    if !v.is_obj() { return false }
+    let o = v.payload()
+    if cx.objs[o].shape != cx.ics[k].shape { return false }
+    if cx.ics[k].next != 0 { return cx.ics[k].epoch == cx.ic_epoch && ic_add(mut cx, k, o, x) }
+    let at = cx.objs[o].slots + cx.ics[k].slot
+    cx.slots[at] = x
+    true
+}
+/// Adds the property of cache `k` to `o`, whose shape is the one in the cache.
+@inline(never)
+fn ic_add(mut cx: Rt, k: u32, o: u32, x: Val) -> bool {
+    if cx.objs[o].class != CL_OBJECT || (cx.objs[o].flags & OF_EXTENSIBLE) == 0 { return false }
+    let c = cx.ics[k]
+    cx.shapes[c.next].refs += 1
+    if cx.shapes[c.shape].refs > 1 { cx.shapes[c.shape].refs -= 1 } else { js_free_shape(mut cx, c.shape) }
+    cx.objs[o].shape = c.next
+    if c.slot.to_u64() >= (1u64 << cx.objs[o].cap.to_u64()) >> 1 { cx.grow_slots(o, c.slot.to_u64() + 1) }
+    let at = cx.objs[o].slots + c.slot
+    cx.slots[at] = x
+    true
+}
+/// Shapes with more properties are not cached when a property is added: that needs a copy.
+const IC_ADD_MAX: u64 = 64
+
+/// Adds a property that `o`, a plain object, does not have, and fills the cache.
+fn ic_add_miss(mut cx: Rt, k: u32, o: u32, x: Val) {
+    let atom = cx.ics[k].atom
+    let s = cx.objs[o].shape
+    let n = cx.shapes[s].props.len()
+    let keep = cx.shapes[s].hashed && n < IC_ADD_MAX && !atom_is_int(atom)
+    // The object then leaves the shape as it is.
+    if keep { cx.shapes[s].ic |= IC_ABSENT }
+    add_property(mut cx, o, atom, PF_C_W_E, x)
+    if keep {
+        let next = cx.objs[o].shape
+        cx.shapes[next].ic |= IC_ABSENT
+        cx.ics[k] = Ic { atom, shape: s, slot: n.to_u32(), next, epoch: cx.ic_epoch }
+    }
+}
+@inline(never)
+fn ic_put_miss(mut cx: Rt, k: u32, v: Val, x: Val) -> bool {
+    let atom = cx.ics[k].atom
+    let o = v.obj()
+    if o == 0 { return false }
+    let s = cx.objs[o].shape
+    let i = shape_find(cx, s, atom)
+    if i != NO_PROP {
+        let f = cx.shapes[s].props[i].flags
+        if (f & (PF_TMASK | PF_WRITABLE | PF_LENGTH)) == (PF_WRITABLE | PF_LENGTH) {
+            if (cx.objs[o].flags & OF_FAST_ARRAY) == 0 || !x.is_int() || x.as_int() < 0 { return false }
+            let n = x.as_int().to_u64()
+            if n < cx.objs[o].vals.len() { cx.objs[o].vals.truncate(n) }
+            set_prop_value(mut cx, o, i, x)
+            return true
+        }
+        if (f & (PF_TMASK | PF_WRITABLE | PF_LENGTH)) != PF_WRITABLE { return false }
+        cx.shapes[s].ic |= IC_OWN
+        cx.ics[k] = Ic { atom, shape: s, slot: i }
+        set_prop_value(mut cx, o, i, x)
+        return true
+    }
+    if cx.objs[o].class != CL_OBJECT || (cx.objs[o].flags & (OF_EXTENSIBLE | OF_EXOTIC)) != OF_EXTENSIBLE || atom_is_int(atom) { return false }
+    let p = cx.shapes[s].proto
+    while p != 0 {
+        if !ic_plain(cx, p) || find_own_property(cx, p, atom) != NO_PROP { return false }
+        p = cx.proto(p)
+    }
+    ic_rely_on_protos(mut cx, cx.shapes[s].proto, 0)
+    ic_add_miss(mut cx, k, o, x)
+    true
+}
+/// Adds a property of an object literal or a class field to a plain object that has none of that
+/// name. False: use the general path.
+@inline(never)
+fn ic_define(mut cx: Rt, k: u32, v: Val, x: Val) -> bool {
+    let o = v.obj()
+    if o == 0 { return false }
+    if cx.objs[o].shape == cx.ics[k].shape { return ic_add(mut cx, k, o, x) }
+    if cx.objs[o].class != CL_OBJECT || (cx.objs[o].flags & (OF_EXTENSIBLE | OF_EXOTIC)) != OF_EXTENSIBLE
+        || find_own_property(cx, o, cx.ics[k].atom) != NO_PROP { return false }
+    ic_add_miss(mut cx, k, o, x)
+    true
+}

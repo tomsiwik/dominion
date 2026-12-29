@@ -1,0 +1,83 @@
+namespace quickjs
+
+const BIGINT_ID: u32 = MOD_BIGINT << 16
+
+fn js_to_big_int_ctor(mut cx: Rt, v1: Val) -> Val needs { Host } fails { Throw } {
+    let v = if v1.is_obj() { js_to_primitive(mut cx, v1, HINT_NUMBER)? } else { v1 }
+    if v.is_int() { return mk_bigint32(v.as_int()) }
+    if v.is_bool() { return mk_bigint32(if v == TRUE { 1 } else { 0 }) }
+    if v.is_bigint() { return v }
+    if v.is_number() {
+        let (r, code) = js_bigint_from_float64(mut cx, v.num())
+        if code == BIG_NOT_INTEGER { fail cx.range_error("cannot convert to BigInt: not an integer") }
+        if code == BIG_NOT_FINITE { fail cx.range_error("cannot convert NaN or Infinity to BigInt") }
+        return r
+    }
+    if v.is_str() { return js_string_to_big_int_err(mut cx, v)? }
+    fail cx.type_error("cannot convert to BigInt")
+}
+fn js_bigint_constructor(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_undef() { fail cx.not_a_constructor(this) }
+    js_to_big_int_ctor(mut cx, cx.arg(args, 0))?
+}
+pub fn js_this_bigint_value(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let v = this_data(cx, this, CL_BIG_INT)
+    if !v.is_bigint() { fail cx.type_error("not a BigInt") }
+    v
+}
+fn js_bigint_to_string_method(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_this_bigint_value(mut cx, this)?
+    let base: i32 = 10
+    if !cx.arg(args, 0).is_undef() { base = js_get_radix(mut cx, cx.arg(args, 0))? }
+    js_bigint_to_string(mut cx, v, base)
+}
+/// asUintN, or asIntN with magic number 1.
+fn js_bigint_as_uint_n(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let signed = args.magic != 0
+    let bits = js_to_index(mut cx, cx.arg(args, 0))?
+    let v = js_to_big_int(mut cx, cx.arg(args, 1))?
+    if bits == 0 { return mk_bigint32(0) }
+    let a = big_limbs(cx, v)
+    let neg = big_neg_sign(a)
+    if bits >= a.len() * 32 && (signed || !neg) { return v }
+    big_check(mut cx, (bits + 63) / 64)?
+    let len = (bits + 31) / 32
+    while a.len() < len { a.push(if neg { 0xffff_ffff } else { 0 }) }
+    a.truncate(len)
+    let used = ((bits - 1) % 32 + 1).to_u32()
+    if used < 32 {
+        let top = a[len - 1] & ((1u32 << used) - 1)
+        if signed && (top >> (used - 1)) != 0 { top |= ~((1u32 << used) - 1) }
+        a[len - 1] = top
+    }
+    if !signed { a.push(0) }
+    big_val(mut cx, move a)
+}
+
+priv const JS_BIGINT_FUNCS: [Def; 2] = [
+    Def { name: "asUintN", id: BIGINT_ID + 1, len: 2 },
+    Def { name: "asIntN", id: BIGINT_ID + 2, len: 2, magic: 1 },
+]
+priv const JS_BIGINT_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "toString", id: BIGINT_ID + 3 },
+    Def { name: "toLocaleString", id: BIGINT_ID + 4 },
+    Def { name: "valueOf", id: BIGINT_ID + 5 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "BigInt" },
+]
+
+/// Functions of BigInt.
+pub fn b_bigint_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_bigint_constructor(mut cx, this, args)?,
+        1 | 2 => js_bigint_as_uint_n(mut cx, this, args)?,
+        3 => js_bigint_to_string_method(mut cx, this, args)?,
+        4 => js_bigint_to_string(mut cx, js_this_bigint_value(mut cx, this)?, 10),
+        5 => js_this_bigint_value(mut cx, this)?,
+        _ => { fail cx.internal_error("unknown native function") },
+    }
+}
+
+pub fn b_bigint_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_BIG_INT, "BigInt", BIGINT_ID, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED,
+        JS_BIGINT_FUNCS, JS_BIGINT_PROTO_FUNCS, 0)
+}

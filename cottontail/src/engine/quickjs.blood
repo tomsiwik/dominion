@@ -1,0 +1,362 @@
+namespace engine
+
+/// The numbers of host functions: natives are below, this one fills the module `cottontail:internal`.
+priv const H_INIT: u32 = 0xffff
+
+/// What the adapter remembers besides the engine's own state.
+struct Side {
+    natives: Vec<Native>
+    /// The promises of `Value.Later`, by number.
+    waiting: Map<u32, quickjs.Deferred> = Map.new()
+    /// JSON that `module_load` read and `module_source` hands over.
+    json: Option<str> = .None
+}
+pub linear struct Engine {
+    rt: quickjs.Rt
+    side: std.sync.Mutex<Side>
+}
+/// The promise of a module's evaluation.
+@derive(Copy)
+pub struct Running { handle: quickjs.Handle }
+
+/// Answers the engine's questions with those of `Host`.
+layer Adapter(side: view std.sync.Mutex<Side>): quickjs.Host needs { Host } {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { Host.now_ms() }
+    fn now_ns() -> u64 { Host.now_ns() }
+    fn wall_ns() -> i64 { Host.wall_ns() }
+    fn tz_offset(ms: f64) -> i32 { Host.tz_offset(quickjs.zone_time(ms)) }
+    fn time_zone() -> str { Host.time_zone() }
+    fn random_seed() -> u64 { Host.random_seed() }
+    fn sleep_ns(ns: u64) { Host.sleep_ns(ns) }
+    fn extension(mut cx: quickjs.Rt, _id: u32, _this: quickjs.Val, _args: quickjs.Args) -> quickjs.Val fails { quickjs.Throw } { fail cx.type_error("no extensions") }
+    fn call(mut cx: quickjs.Rt, id: u32, this: quickjs.Val, args: quickjs.Args) -> quickjs.Val fails { quickjs.Throw } {
+        provide { Adapter(side) } { if id == H_INIT { init_internal(mut cx, side, this)? } else { native_call(mut cx, side, id, args)? } }
+    }
+    fn module_name(_base: str, _name: str) -> str fails { quickjs.NoModule } { fail quickjs.NoModule {} }
+    fn module_find(mut cx: quickjs.Rt, base: str, name: str) -> Option<str> fails { quickjs.Throw } {
+        let r = try Host.resolve(base, name)
+        match r {
+            .Ok(s) => .Some(s.clone())
+            .Err(e) => { fail provide { Adapter(side) } { throw(mut cx, e) } }
+        }
+    }
+    fn module_load(mut cx: quickjs.Rt, name: str) -> Option<str> fails { quickjs.Throw } {
+        let r = try Host.load(name)
+        match move r {
+            .Ok(s) => if name.ends_with(".json") { side.with { mut d => d.json = .Some(s.clone()) }; .None } else { .Some(move s) }
+            .Err(e) => { fail provide { Adapter(side) } { throw(mut cx, e) } }
+        }
+    }
+    fn module_source(_name: str) -> str fails { quickjs.NoModule } {
+        side.with({ mut d => std.mem.replace(mut d.json, Option<str>.None) }) ?? fail quickjs.NoModule {}
+    }
+    fn module_url(name: str) -> str { Host.meta(name).url }
+    fn module_meta(mut cx: quickjs.Rt, name: str, meta: quickjs.Val) fails { quickjs.Throw } {
+        let m = Host.meta(name)
+        provide { Adapter(side) } {
+            let f = cx.str(m.filename)
+            let _ = quickjs.js_set_property_str(mut cx, meta, "filename", f)?
+            let d = cx.str(m.dirname)
+            let _ = quickjs.js_set_property_str(mut cx, meta, "dirname", d)?
+        }
+    }
+}
+
+// Values.
+
+fn to_js(mut cx: quickjs.Rt, side: std.sync.Mutex<Side>, v: Value) -> quickjs.Val needs { quickjs.Host } fails { quickjs.Throw } {
+    match v {
+        .Undefined => quickjs.UNDEFINED
+        .Null => quickjs.NULL
+        .Bool(b) => quickjs.mk_bool(b)
+        .Number(n) => quickjs.mk_num(n)
+        .Text(s) => cx.str(s)
+        .Bytes(b) => quickjs.js_new_bytes(mut cx, b)?
+        .List(items) => {
+            let out: Vec<quickjs.Val> = []
+            for x in items { out.push(to_js(mut cx, side, x)?) }
+            quickjs.js_create_array(mut cx, move out)
+        }
+        .Object(fields) => {
+            let o = quickjs.js_new_object(mut cx)
+            for f in fields {
+                let x = to_js(mut cx, side, f.value)?
+                let _ = quickjs.js_define_property_value_str(mut cx, o, f.name, x, quickjs.PF_C_W_E)?
+            }
+            o
+        }
+        .Function(c) => quickjs.js_handle_value(cx, quickjs.Handle { slot: c.a, turn: c.b })
+        .Later(id) => {
+            let d = quickjs.js_new_deferred(mut cx)?
+            side.with { mut s => s.waiting.insert(id, d) }
+            quickjs.js_deferred_promise(cx, d)
+        }
+    }
+}
+
+/// The bytes that an ArrayBuffer or a view covers, as (buffer, offset, length). None: `v` is neither.
+fn byte_range(mut cx: quickjs.Rt, v: quickjs.Val) -> Option<(quickjs.Val, u64, u64)> fails { quickjs.Throw } {
+    if quickjs.js_is_array_buffer(cx, v) { return .Some((v, 0, quickjs.js_array_buffer_size(mut cx, v)?)) }
+    let class = cx.class_of(v)
+    if quickjs.is_typed_array_class(class) {
+        let r = quickjs.js_get_typed_array_buffer(mut cx, v)?
+        return .Some((r.0, r.1, r.2))
+    }
+    if class == quickjs.CL_DATAVIEW {
+        let buffer = quickjs.js_dataview_get_buffer(mut cx, v)?
+        let at = quickjs.js_dataview_get_byte_offset(mut cx, v)?.num().to_u64()
+        return .Some((buffer, at, quickjs.js_dataview_get_byte_length(mut cx, v)?.num().to_u64()))
+    }
+    .None
+}
+
+/// `depth`: how many more levels of arrays and objects to follow.
+fn from_js(mut cx: quickjs.Rt, v: quickjs.Val, depth: u32) -> Value needs { quickjs.Host } fails { quickjs.Throw } {
+    if v.is_undef() { return .Undefined }
+    if v.is_null() { return .Null }
+    if v.is_bool() { return .Bool(quickjs.js_to_bool(cx, v)) }
+    if v.is_number() { return .Number(v.num()) }
+    if v.is_str() { return .Text(cx.text(v)) }
+    if !v.is_obj() { return .Undefined }
+    if byte_range(mut cx, v)? is .Some(r) { return .Bytes(quickjs.js_array_buffer_get(mut cx, r.0, r.1, r.2)?) }
+    if depth == 0 || quickjs.js_is_function(cx, v) { return .Undefined }
+    if quickjs.js_is_array(mut cx, v)? {
+        let out: Vec<Value> = []
+        for x in quickjs.js_array_values(mut cx, v)? { out.push(from_js(mut cx, x, depth - 1)?) }
+        return .List(move out)
+    }
+    let out: Vec<Field> = []
+    for name in quickjs.js_object_keys(mut cx, v)? {
+        let x = quickjs.js_get_property_str(mut cx, v, name)?
+        out.push(Field { name: name.clone(), value: from_js(mut cx, x, depth - 1)? })
+    }
+    .Object(move out)
+}
+
+/// The error as an object.
+fn error_value(mut cx: quickjs.Rt, e: JsError) -> quickjs.Val needs { quickjs.Host } {
+    if e.name == "null" { return quickjs.NULL }
+    let o = quickjs.UNDEFINED
+    if e.name == "TypeError" {
+        let _ = cx.type_error("")
+        o = cx.take_exc()
+    } else {
+        o = quickjs.js_new_error(mut cx)
+    }
+    let _ = cx.keep(o)
+    let m = cx.str(e.message)
+    let _ = try quickjs.js_set_property_str(mut cx, o, "message", m)
+    if e.code != "" {
+        let c = cx.str(e.code)
+        let _ = try quickjs.js_set_property_str(mut cx, o, "code", c)
+    }
+    o
+}
+fn throw(mut cx: quickjs.Rt, e: JsError) -> quickjs.Throw needs { quickjs.Host } {
+    let v = error_value(mut cx, e)
+    cx.throw(v)
+}
+
+// Host functions.
+
+fn init_internal(mut cx: quickjs.Rt, side: std.sync.Mutex<Side>, module: quickjs.Val) -> quickjs.Val needs { quickjs.Host } fails { quickjs.Throw } {
+    let o = quickjs.js_new_object(mut cx)
+    let list = side.with { mut s => s.natives.clone() }
+    for n in list {
+        let f = quickjs.js_new_host_function(mut cx, n.id, n.name, n.len)
+        let _ = quickjs.js_define_property_value_str(mut cx, o, n.name, f, quickjs.PF_C_W_E)?
+    }
+    let _ = quickjs.js_set_module_export(mut cx, module.payload(), "native", o)
+    quickjs.UNDEFINED
+}
+
+fn native_call(mut cx: quickjs.Rt, side: std.sync.Mutex<Side>, id: u32, args: quickjs.Args) -> quickjs.Val needs { quickjs.Host, Host } fails { quickjs.Throw } {
+    let list: Vec<Value> = []
+    for i in 0..args.n {
+        let v = cx.arg(args, i)
+        if quickjs.js_is_function(cx, v) {
+            let h = quickjs.js_new_handle(mut cx, v)
+            list.push(.Function(Callback { a: h.slot, b: h.turn }))
+        } else {
+            list.push(from_js(mut cx, v, 4)?)
+        }
+    }
+    let r = try Host.native(id, move list)
+    match r {
+        .Err(e) => { fail throw(mut cx, e) }
+        .Ok(reply) => match reply {
+            .Value(v) => to_js(mut cx, side, v)?
+            .Filled(bytes) => {
+                let target = cx.arg(args, 0)
+                if byte_range(mut cx, target)? is .Some(range) { quickjs.js_array_buffer_set(mut cx, range.0, range.1, bytes)? }
+                target
+            }
+            .Module { name, source } => evaluate_text(mut cx, name, source)?
+            .Require(name) => require(mut cx, name)?
+            .Collect => { quickjs.js_run_gc(mut cx); quickjs.UNDEFINED }
+            .Stop => { fail cx.interrupted_error() }
+        }
+    }
+}
+
+fn evaluate_text(mut cx: quickjs.Rt, name: str, source: str) -> quickjs.Val needs { quickjs.Host } fails { quickjs.Throw } {
+    let m = quickjs.js_eval(mut cx, source, name, quickjs.EVAL_TYPE_MODULE | quickjs.EVAL_COMPILE_ONLY)?
+    quickjs.js_module_set_import_meta(mut cx, m.payload(), false)?
+    let promise = quickjs.js_eval_function(mut cx, m)?
+    let space = quickjs.js_get_module_namespace(mut cx, m.payload())?
+    let o = quickjs.js_new_object(mut cx)
+    let _ = quickjs.js_set_property_str(mut cx, o, "promise", promise)?
+    let _ = quickjs.js_set_property_str(mut cx, o, "namespace", space)?
+    o
+}
+
+fn require(mut cx: quickjs.Rt, name: str) -> quickjs.Val needs { quickjs.Host, Host } fails { quickjs.Throw } {
+    let atom = cx.atom(name)
+    let m: u32 = 0
+    for i in 1..cx.modules.len() { if cx.modules[i].name == atom { m = i.to_u32() } }
+    if m == 0 {
+        let _ = run_named(mut cx, name, false)?
+        for i in 1..cx.modules.len() { if cx.modules[i].name == atom { m = i.to_u32() } }
+    } else {
+        let _ = quickjs.js_eval_function(mut cx, quickjs.mk_cell(quickjs.CELL_MODULE, m))?
+    }
+    quickjs.js_get_module_namespace(mut cx, m)?
+}
+
+// The engine.
+
+pub fn Engine.new(move natives: Vec<Native>) -> Engine {
+    let rt = quickjs.js_new_engine(quickjs.Limits {})
+    quickjs.js_track_rejections(mut rt)
+    let m = quickjs.js_new_cmodule(mut rt, INTERNAL, (quickjs.MOD_HOST << 16) | H_INIT)
+    let _ = try quickjs.js_add_module_export(mut rt, m, "native")
+    Engine { rt: move rt, side: std.sync.Mutex.new(Side { natives: move natives }) }
+}
+pub fn Engine.close(move e: Engine) {
+    let Engine { rt, side } = move e
+    let _ = rt
+    let _ = std.sync.Mutex.into_inner(move side)
+}
+pub fn Engine.version() -> str { "quickjs-blood" }
+
+/// Runs the module `name`, whose text `Host.load` gives.
+pub fn Engine.run(mut e: Engine, name: str, is_main: bool) -> Running needs { Host } fails { Thrown } {
+    provide { Adapter(e.side) } {
+        let r = try run_named(mut e.rt, name, is_main)
+        finish_start(mut e.rt, r)?
+    }
+}
+/// Runs `source` as the main module called `name`.
+pub fn Engine.run_text(mut e: Engine, name: str, source: str) -> Running needs { Host } fails { Thrown } {
+    provide { Adapter(e.side) } {
+        let r = try quickjs.js_eval_module(mut e.rt, source, name)
+        finish_start(mut e.rt, r)?
+    }
+}
+fn finish_start(mut cx: quickjs.Rt, r: Result<quickjs.Val, quickjs.Throw>) -> Running needs { quickjs.Host } fails { Thrown } {
+    match r {
+        .Ok(p) => {
+            let handle = quickjs.js_new_handle(mut cx, p)
+            cx.release(0)
+            Running { handle }
+        }
+        .Err(_) => { fail caught(mut cx) }
+    }
+}
+fn run_named(mut cx: quickjs.Rt, name: str, is_main: bool) -> quickjs.Val needs { quickjs.Host, Host } fails { quickjs.Throw } {
+    if name.ends_with(".json") { return quickjs.js_load_module(mut cx, "", name)? }
+    let r = try Host.load(name)
+    match r {
+        .Err(e) => { fail throw(mut cx, e) }
+        .Ok(source) => {
+            let m = quickjs.js_eval(mut cx, source, name, quickjs.EVAL_TYPE_MODULE | quickjs.EVAL_COMPILE_ONLY)?
+            quickjs.js_module_set_import_meta(mut cx, m.payload(), is_main)?
+            quickjs.js_eval_function(mut cx, m)?
+        }
+    }
+}
+pub fn Engine.progress(mut e: Engine, r: Running) -> Progress needs { Host } {
+    match quickjs.js_promise_status(e.rt, quickjs.js_handle_value(e.rt, r.handle)) {
+        .Pending => .Pending
+        .Rejected(v) => provide { Adapter(e.side) } { Progress.Failed(describe(mut e.rt, v)) }
+        _ => .Done
+    }
+}
+
+/// The pending exception.
+fn caught(mut cx: quickjs.Rt) -> Thrown needs { quickjs.Host } {
+    let v = quickjs.js_take_error(mut cx)
+    let t = describe(mut cx, cx.keep(v))
+    cx.release(0)
+    t
+}
+fn describe(mut cx: quickjs.Rt, v: quickjs.Val) -> Thrown needs { quickjs.Host } {
+    let head = quickjs.js_to_text(mut cx, v) catch { quickjs.Throw {} => { let _ = quickjs.js_take_error(mut cx); "" } }
+    if !quickjs.js_is_error(cx, v) { return Thrown { text: "Uncaught $head", is_error: false } }
+    let stack = quickjs.js_get_property_str(mut cx, v, "stack") catch { quickjs.Throw {} => { let _ = quickjs.js_take_error(mut cx); quickjs.UNDEFINED } }
+    if stack.is_str() {
+        let s = cx.text(stack)
+        let end = s.len()
+        while end > 0 && s.byte(end - 1) == '\n' { end -= 1 }
+        if end > 0 { return Thrown { text: "$head\n${s[0..end]}", is_error: true } }
+    }
+    Thrown { text: head, is_error: true }
+}
+
+/// Runs one pending job. False: there was none.
+pub fn Engine.run_job(mut e: Engine) -> bool needs { Host } fails { Thrown } {
+    provide { Adapter(e.side) } {
+        let r = try quickjs.js_execute_pending_job(mut e.rt)
+        match r {
+            .Ok(more) => { e.rt.release(0); more }
+            .Err(_) => { fail caught(mut e.rt) }
+        }
+    }
+}
+/// The first promise that was rejected and has no handler. Ask when no job is left.
+pub fn Engine.rejection(mut e: Engine) -> Option<Thrown> needs { Host } {
+    let list = quickjs.js_take_rejections(mut e.rt)
+    if list.is_empty() { return .None }
+    provide { Adapter(e.side) } {
+        let t = describe(mut e.rt, list[0])
+        e.rt.release(0)
+        .Some(move t)
+    }
+}
+pub fn Engine.call(mut e: Engine, f: Callback, args: Vec<Value>) needs { Host } fails { Thrown } {
+    provide { Adapter(e.side) } {
+        let r = try call_with(mut e.rt, e.side, f, args)
+        if r.is_err() { fail caught(mut e.rt) }
+        e.rt.release(0)
+    }
+}
+fn call_with(mut cx: quickjs.Rt, side: std.sync.Mutex<Side>, f: Callback, args: Vec<Value>) needs { quickjs.Host } fails { quickjs.Throw } {
+    let list: Vec<quickjs.Val> = []
+    for a in args { list.push(to_js(mut cx, side, a)?) }
+    let g = quickjs.js_handle_value(cx, quickjs.Handle { slot: f.a, turn: f.b })
+    let _ = quickjs.js_call(mut cx, g, quickjs.UNDEFINED, list)?
+}
+pub fn Engine.release(mut e: Engine, f: Callback) { quickjs.js_free_handle(mut e.rt, quickjs.Handle { slot: f.a, turn: f.b }) }
+
+/// Settles the promise of `Value.Later(id)`. Its reactions are pending jobs afterwards.
+pub fn Engine.settle(mut e: Engine, id: u32, r: Result<Value, JsError>) needs { Host } {
+    let found = e.side.with { mut s => s.waiting.remove(id) }
+    let .Some(d) = found else { return }
+    provide { Adapter(e.side) } {
+        let done = match r {
+            .Ok(v) => try settle_ok(mut e.rt, e.side, d, v)
+            .Err(x) => {
+                let reason = error_value(mut e.rt, x)
+                try quickjs.js_reject(mut e.rt, d, reason)
+            }
+        }
+        if done.is_err() { let _ = quickjs.js_take_error(mut e.rt) }
+        e.rt.release(0)
+    }
+}
+fn settle_ok(mut cx: quickjs.Rt, side: std.sync.Mutex<Side>, d: quickjs.Deferred, v: Value) needs { quickjs.Host } fails { quickjs.Throw } {
+    let x = to_js(mut cx, side, v)?
+    quickjs.js_resolve(mut cx, d, x)?
+}
+pub fn Engine.collect(mut e: Engine) { quickjs.js_run_gc(mut e.rt) }

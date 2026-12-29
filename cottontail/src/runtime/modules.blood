@@ -1,0 +1,248 @@
+namespace cottontail
+
+/// Why a module name does not lead to a module.
+enum Unresolved { Internal, NodeBuiltin, NotFound, VirtualRelative, BadUrl }
+
+const NODE_NAMES: [str; 21] = ["fs", "fs/promises", "path", "os", "child_process", "crypto", "http", "https", "net", "url", "util", "events",
+    "stream", "buffer", "process", "readline", "zlib", "assert", "worker_threads", "tty", "dns"]
+
+fn is_builtin(name: str) -> bool { name.starts_with("cottontail:") || name.starts_with("dominion:") }
+
+fn resolve_module(s: State, base: str, name: str) -> str needs { Sys } fails { engine.JsError } {
+    let r = try resolve(s, base, name)
+    match move r {
+        .Ok(p) => move p
+        .Err(e) => {
+            let not_found = "ERR_MODULE_NOT_FOUND"
+            fail match e {
+                .Internal => engine.coded(not_found, "'$name' is internal to cottontail")
+                .VirtualRelative => engine.coded(not_found, "Cannot import '$name' from in-memory module $base: relative imports need a file location")
+                .NodeBuiltin => engine.coded(not_found, "Cannot import '$name': cottontail does not provide Node.js built-in modules (see cottontail:fs, cottontail:process, cottontail:path)")
+                .BadUrl => engine.coded("ERR_INVALID_FILE_URL", "Invalid file URL '$name'")
+                .NotFound => engine.coded(not_found, "Cannot find module '$name' imported from $base")
+            }
+        }
+    }
+}
+
+fn resolve(s: State, base: str, name: str) -> str needs { Sys } fails { Unresolved } {
+    if name.is_empty() { fail .NotFound }
+    let from_builtin = is_builtin(base)
+    if is_builtin(name) {
+        if name == "dominion:core" { if s.extended { return name.clone() }; fail .NotFound }
+        if name == engine.INTERNAL { if from_builtin { return name.clone() }; fail .Internal }
+        if builtin_source(name).is_none() { fail .NotFound }
+        if !from_builtin && (name.starts_with("cottontail:_") || name == "cottontail:bootstrap") { fail .Internal }
+        return name.clone()
+    }
+    if name.starts_with("node:") { fail .NodeBuiltin }
+    for n in NODE_NAMES { if n == name { fail .NodeBuiltin } }
+
+    let placeless = from_builtin || base.is_empty() || base.starts_with("<")
+    let dir = if placeless { s.cwd.clone() } else { dir_name(base) }
+    if dir.is_empty() { dir = s.cwd.clone() }
+    if name.len() >= 5 && name.is_char_boundary(5) && lower(name[0..5]) == "file:" {
+        let path = file_url_path(name) ?? fail .BadUrl
+        return resolve_file(s, path) ?? fail .NotFound
+    }
+    if name.starts_with("/") { return resolve_file(s, name) ?? fail .NotFound }
+    if name == "." || name == ".." || name.starts_with("./") || name.starts_with("../") {
+        if !placeless && !base.starts_with("/") { fail .VirtualRelative }
+        return resolve_file(s, join(dir, name)) ?? fail .NotFound
+    }
+    resolve_package(s, dir, name) ?? fail .NotFound
+}
+
+/// "file:///a%20b" for "/a b".
+fn file_url(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    let digits = "0123456789ABCDEF"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte((c >> 4).to_u64()))
+            out.push_byte(digits.byte((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+/// The path of a file URL without a host, query or fragment. An encoded `/` or a zero byte would change what it names.
+fn file_url_path(url: str) -> Option<str> {
+    if url.len() < 5 || !url.is_char_boundary(5) || lower(url[0..5]) != "file:" { return .None }
+    let at: u64 = 5
+    if url[at..url.len()].starts_with("//") {
+        at += 2
+        let start = at
+        while at < url.len() && url.byte(at) != '/' { at += 1 }
+        let host = lower(url[start..at])
+        if host != "" && host != "localhost" { return .None }
+    }
+    if at >= url.len() || url.byte(at) != '/' { return .None }
+    let out = std.bytes.Bytes.new()
+    while at < url.len() {
+        let c = url.byte(at)
+        if c < 32 || c == 127 || c == '?' || c == '#' { return .None }
+        if c == '%' {
+            if at + 2 >= url.len() { return .None }
+            let .Some(hi) = hex_value(url.byte(at + 1)) else { return .None }
+            let .Some(lo) = hex_value(url.byte(at + 2)) else { return .None }
+            c = hi * 16 + lo
+            if c == '/' || c == 0 { return .None }
+            at += 2
+        }
+        out.push_byte(c)
+        at += 1
+    }
+    match try out.to_str() { .Ok(s) => .Some(s.clone()), .Err(_) => .None }
+}
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+/// `b` seen from `a`, without `.` and `..`.
+fn join(a: str, b: str) -> str { std.path.normalize(if b.starts_with("/") { b.clone() } else { "$a/$b" }) }
+fn dir_name(p: str) -> str {
+    let i = p.len()
+    while i > 1 && p.byte(i - 1) == '/' { i -= 1 }
+    while i > 0 && p.byte(i - 1) != '/' { i -= 1 }
+    if i == 0 { return "" }
+    while i > 1 && p.byte(i - 1) == '/' { i -= 1 }
+    p[0..i].clone()
+}
+
+fn is_dir(path: str) -> bool needs { Sys } { match try stat_of(path, true) { .Ok(s) => s.mode & S_IFMT == S_IFDIR, .Err(_) => false } }
+fn is_file(path: str) -> bool needs { Sys } { match try stat_of(path, true) { .Ok(s) => s.mode & S_IFMT != S_IFDIR, .Err(_) => false } }
+
+fn resolve_file(s: State, path: str) -> Option<str> needs { Sys } {
+    if path.contains("\0") { return .None }
+    let dirs: Vec<str> = []
+    resolve_file_in(s, path, mut dirs)
+}
+/// `dirs`: the package directories being resolved. Manifests can name each other's directories.
+fn resolve_file_in(s: State, path: str, mut dirs: Vec<str>) -> Option<str> needs { Sys } {
+    let full = join(s.cwd, path)
+    if is_file(full) { return .Some(full) }
+    if is_dir(full) && resolve_dir(s, full, ".", mut dirs) is .Some(p) { return .Some(p) }
+    for ext in [".js", ".mjs", ".json"] { if is_file("$full$ext") { return .Some("$full$ext") } }
+    if s.extended {
+        for ext in [".ts", ".mts", ".tsx"] { if is_file("$full$ext") { return .Some("$full$ext") } }
+        // TypeScript imports a file by the name that its JavaScript would have.
+        if full.ends_with(".js") {
+            let stem = full[0..full.len() - 3]
+            for ext in [".ts", ".tsx"] { if is_file("$stem$ext") { return .Some("$stem$ext") } }
+        }
+    }
+    .None
+}
+
+fn resolve_package(s: State, start: str, name: str) -> Option<str> needs { Sys } {
+    if name.contains("\0") { return .None }
+    let end = name.find("/") ?? name.len()
+    if name.starts_with("@") && end < name.len() { end = name.find_from("/", end + 1) ?? name.len() }
+    let package = name[0..end].clone()
+    let sub = if end < name.len() { ".${name[end..name.len()]}" } else { "." }
+    let dir = start.clone()
+    loop {
+        let found = join(dir, "node_modules/$package")
+        if is_dir(found) {
+            let dirs: Vec<str> = []
+            return resolve_dir(s, found, sub, mut dirs)
+        }
+        let up = dir_name(dir)
+        if up == dir || up.is_empty() { return .None }
+        dir = up
+    }
+}
+
+/// `sub` ("." or "./x") inside the package directory `dir`.
+fn resolve_dir(s: State, dir: str, sub: str, mut dirs: Vec<str>) -> Option<str> needs { Sys } {
+    if dirs.contains(dir) {
+        for n in ["index.js", "index.mjs", "index.json"] { if is_file("$dir/$n") { return .Some("$dir/$n") } }
+        return .None
+    }
+    if dirs.len() >= 64 { return .None }
+    dirs.push(dir.clone())
+    let r = resolve_manifest(s, dir, sub, mut dirs)
+    dirs.truncate(dirs.len() - 1)
+    r
+}
+fn resolve_manifest(s: State, dir: str, sub: str, mut dirs: Vec<str>) -> Option<str> needs { Sys } {
+    let text = lossy(read_file("$dir/package.json") catch { std.os.Errno { .. } => [] })
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if root.is_object() {
+        if root.get_view("exports") is .Some(exports) {
+            let .Some(target) = match_exports(exports, sub) else { return .None }
+            return resolve_file_in(s, join(dir, target), mut dirs)
+        }
+        if sub == "." {
+            for key in ["module", "main"] {
+                if root.get_view(key) is .Some(v) && v.as_str() is .Some(target) {
+                    if resolve_file_in(s, join(dir, target), mut dirs) is .Some(p) { return .Some(p) }
+                }
+            }
+        }
+    }
+    resolve_file_in(s, join(dir, if sub == "." { "index" } else { sub }), mut dirs)
+}
+fn match_exports(exports: std.json.Value, sub: str) -> Option<str> {
+    match exports {
+        .Str { value } => if sub == "." { .Some(value.clone()) } else { .None }
+        .Object { keys, .. } => {
+            let by_path = false
+            for i in 0..keys.len() { if keys.get(i).starts_with(".") { by_path = true } }
+            if !by_path { return if sub == "." { pick_condition(exports) } else { .None } }
+            if exports.get_view(sub) is .Some(v) { pick_condition(v) } else { .None }
+        }
+        .List { items } => {
+            for i in 0..items.len() { if match_exports(items.get(i), sub) is .Some(t) { return .Some(t) } }
+            .None
+        }
+        _ => .None
+    }
+}
+fn pick_condition(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        .Object { .. } => {
+            for c in ["cottontail", "import", "module", "default"] {
+                if v.get_view(c) is .Some(x) { if pick_condition(x) is .Some(t) { return .Some(t) } }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..items.len() { if pick_condition(items.get(i)) is .Some(t) { return .Some(t) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn load_module(name: str) -> str needs { Sys, Extension } fails { engine.JsError } {
+    if name == "dominion:core" { return CORE_JS }
+    if is_builtin(name) { return builtin_source(name) ?? fail failed("FileNotFound", name) }
+    if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".tsx") {
+        return Extension.compiled(name) ?? fail failed("TypeScriptNotSupported", name)
+    }
+    let r = try read_file(name)
+    match move r {
+        .Ok(b) => lossy(move b)
+        .Err(e) => { fail os_failed(e, name) }
+    }
+}
+fn module_meta(cwd: str, name: str) -> engine.Meta {
+    let path = if name == "<eval>" { join(cwd, name) } else { name.clone() }
+    let dir = dir_name(path)
+    engine.Meta { url: if path.starts_with("/") { file_url(path) } else { path.clone() }, filename: path.clone(), dirname: if dir.is_empty() { "/" } else { dir } }
+}

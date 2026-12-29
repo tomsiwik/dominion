@@ -1,0 +1,42 @@
+namespace ui_gfx
+
+priv extern service Bare { @objc_class("CALayer") fn layer_class() -> Obj; @objc("new") fn new_(c: Obj) -> Obj }
+
+test "windows come and go, and a layer that is gone is forgotten" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall, Kept, Bare } {
+        let a = Jsc.context_new(0)
+        let b = Jsc.context_new(0)
+        for js in [a, b] { js_set(js, Jsc.global_object(js), c"__dominion", Jsc.object(js, 0, 0)) }
+        assert root_now() == 0
+        on_attach(1, .None) // before any window
+        install_with(FakeCall.cb_test_call(), 1, a.raw)
+        install_with(FakeCall.cb_test_call(), 2, b.raw)
+        install_with(FakeCall.cb_test_call(), 2, b.raw) // once is enough
+        let root = root_now()
+        assert root != 0 && table_count(get<Root>(root).windows) == 2 && get<Root>(root).observer != 0
+        assert run(Page { root, js: a }, "var c = __dominion.gfx.create(4, 4); __dominion.gfx.start2d(c, false); c") == "1"
+        assert run(Page { root, js: b }, "__dominion.gfx.create(4, 4)") == "2"
+        // A canvas of one window can't be reached from the other
+        assert run(Page { root, js: b }, "__dominion.gfx.resize(1, 9, 9); __dominion.gfx.free(1); __dominion.gfx.create(1, 1)") == "3"
+        assert get<Canvas>(table_get(get<Root>(root).canvases, 1)).w == 4
+        let pool = Cf.pool_push()
+        let l = Bare.new_(Bare.layer_class())
+        on_attach(1, .Some(l))
+        on_attach(99, .Some(l))
+        let at = get<Canvas>(table_get(get<Root>(root).canvases, 1)).layer
+        let found = Cf.weak_load(at)
+        assert found is .Some(_)
+        if found is .Some(o) { Cf.release(o) }
+        Cf.release(l)
+        Cf.pool_pop(pool)
+        assert Cf.weak_load(at) is .None
+        provide { FakeGl(root), FakeMetal(root) } { drop(1) }
+        assert table_count(get<Root>(root).windows) == 1 && table_count(get<Root>(root).canvases) == 2
+        assert run(Page { root, js: a }, "__dominion.gfx.create(4, 4)") == "null"
+        provide { FakeGl(root), FakeMetal(root) } { drop(2); drop(2) }
+        assert table_count(get<Root>(root).canvases) == 0
+        assert attach_hook() != 0
+        Jsc.context_release(a)
+        Jsc.context_release(b)
+    }
+}

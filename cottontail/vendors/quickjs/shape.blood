@@ -1,0 +1,381 @@
+namespace quickjs
+
+pub const PF_CONFIGURABLE: u32 = 1
+pub const PF_WRITABLE: u32 = 2
+pub const PF_ENUMERABLE: u32 = 4
+pub const PF_C_W_E: u32 = 7
+/// The `length` property of an array.
+pub const PF_LENGTH: u32 = 8
+pub const PF_TMASK: u32 = 0x30
+pub const PF_GETSET: u32 = 0x10
+pub const PF_VARREF: u32 = 0x20
+pub const PF_AUTOINIT: u32 = 0x30
+pub const PF_HAS_SHIFT: u32 = 8
+pub const PF_HAS_CONFIGURABLE: u32 = 0x100
+pub const PF_HAS_WRITABLE: u32 = 0x200
+pub const PF_HAS_ENUMERABLE: u32 = 0x400
+pub const PF_HAS_GET: u32 = 0x800
+pub const PF_HAS_SET: u32 = 0x1000
+pub const PF_HAS_VALUE: u32 = 0x2000
+/// Throw a TypeError instead of returning false.
+pub const PF_THROW: u32 = 0x4000
+/// The same, in strict mode code only.
+pub const PF_THROW_STRICT: u32 = 0x8000
+pub const PF_NO_EXOTIC: u32 = 0x10000
+
+/// "Not found" from property lookups.
+pub const NO_PROP: u32 = 0xffff_ffff
+
+@overflow(wrap)
+@inline(always)
+fn shape_mix(h: u32, v: u32) -> u32 { (h + v) * 0x9e37_0001 }
+fn shape_initial_hash(proto: u32) -> u32 { shape_mix(1, proto) }
+
+fn shape_bucket(cx: Rt, hash: u32) -> u64 {
+    // The high bits are the well-mixed ones.
+    (hash >> 8).to_u64() & (cx.shape_hash.len() - 1)
+}
+fn shape_link(mut cx: Rt, s: u32) {
+    if 2 * (cx.shape_count + 1).to_u64() > cx.shape_hash.len() {
+        let n = cx.shape_hash.len() * 2
+        cx.shape_hash = Vec.filled<u32>(n, 0)
+        for i in 1..cx.shapes.len() {
+            if cx.shapes[i].live && cx.shapes[i].hashed && i != s.to_u64() {
+                let b = shape_bucket(cx, cx.shapes[i].hash)
+                cx.shapes[i].next = cx.shape_hash[b]
+                cx.shape_hash[b] = i.to_u32()
+            }
+        }
+    }
+    let b = shape_bucket(cx, cx.shapes[s].hash)
+    cx.shapes[s].next = cx.shape_hash[b]
+    cx.shapes[s].hashed = true
+    cx.shape_hash[b] = s
+    cx.shape_count += 1
+}
+fn shape_unlink(mut cx: Rt, s: u32) {
+    let b = shape_bucket(cx, cx.shapes[s].hash)
+    let next = cx.shapes[s].next
+    if cx.shape_hash[b] == s {
+        cx.shape_hash[b] = next
+    } else {
+        let i = cx.shape_hash[b]
+        while cx.shapes[i].next != s { i = cx.shapes[i].next }
+        cx.shapes[i].next = next
+    }
+    cx.shapes[s].hashed = false
+    cx.shape_count -= 1
+}
+
+fn shape_alloc(mut cx: Rt, move s: Shape) -> u32 {
+    cx.alloc += 80 + s.props.len() * 12 + s.table.len() * 4
+    if cx.shapes_free.try_pop() is .Some(i) {
+        cx.shapes[i] = move s
+        return i
+    }
+    cx.shapes.push(move s)
+    (cx.shapes.len() - 1).to_u32()
+}
+
+/// A new empty shape that no table lists. The caller owns one reference (`refs` is 0 until an
+/// object adopts it: `new_obj` counts itself).
+pub fn js_new_shape_nohash(mut cx: Rt, proto: u32) -> u32 {
+    shape_alloc(mut cx, Shape { proto, table: Vec.filled<u32>(4, 0) })
+}
+/// The shared empty shape for `proto`, made when there is none.
+pub fn js_new_shape(mut cx: Rt, proto: u32) -> u32 {
+    let hash = shape_initial_hash(proto)
+    let i = cx.shape_hash[shape_bucket(cx, hash)]
+    while i != 0 {
+        if cx.shapes[i].hash == hash && cx.shapes[i].proto == proto && cx.shapes[i].props.len() == 0 { return i }
+        i = cx.shapes[i].next
+    }
+    let s = js_new_shape_nohash(mut cx, proto)
+    cx.shapes[s].hash = hash
+    shape_link(mut cx, s)
+    s
+}
+/// An unlisted copy with no references.
+pub fn js_clone_shape(mut cx: Rt, s: u32) -> u32 {
+    let c = Shape {
+        proto: cx.shapes[s].proto,
+        hash: cx.shapes[s].hash,
+        deleted: cx.shapes[s].deleted,
+        props: cx.shapes[s].props.clone(),
+        table: cx.shapes[s].table.clone(),
+    }
+    shape_alloc(mut cx, move c)
+}
+/// Drops one reference. A listed shape without references stays until the next collection:
+/// objects made the same way go through the same shapes again.
+pub fn js_free_shape(mut cx: Rt, s: u32) {
+    if cx.shapes[s].refs > 1 {
+        cx.shapes[s].refs -= 1
+        return
+    }
+    if cx.shapes[s].hashed {
+        cx.shapes[s].refs = 0
+        return
+    }
+    shape_release(mut cx, s)
+}
+/// Frees the shapes that have no references.
+fn gc_sweep_shapes(mut cx: Rt) {
+    for i in 1..cx.shapes.len() {
+        cx.shapes[i].mark = false
+        if cx.shapes[i].live && cx.shapes[i].refs == 0 { shape_release(mut cx, i.to_u32()) }
+    }
+}
+/// Properties of an object from which on doubling its storage is checked against the memory limit.
+const BIG_OBJECT: u64 = 4096
+/// Before a property is added to object `o`: is there room, if its storage has to double? Never
+/// collects: `o` is alive, so its own size decides.
+@inline(always)
+fn js_check_growth(mut cx: Rt, o: u32) fails { Throw } {
+    let n = cx.shapes[cx.objs[o].shape].props.len()
+    if n >= BIG_OBJECT && (n & (n - 1)) == 0 && cx.mem_limit != 0 && n * 72 > cx.mem_limit { fail cx.out_of_memory() }
+}
+fn shape_release(mut cx: Rt, s: u32) {
+    if cx.shapes[s].hashed { shape_unlink(mut cx, s) }
+    cx.shapes[s] = Shape { live: false }
+    cx.shapes_free.push(s)
+}
+
+/// A new shape with one reference more than its users have, for realm fields.
+pub fn js_new_shape_with(mut cx: Rt, proto: u32, props: [(u32, u32)]) -> u32 {
+    let s = js_new_shape_nohash(mut cx, proto)
+    let hash = shape_initial_hash(proto)
+    for p in props {
+        shape_push(mut cx, s, p.0, p.1)
+        hash = shape_mix(shape_mix(hash, p.0), p.1)
+    }
+    cx.shapes[s].hash = hash
+    shape_link(mut cx, s)
+    cx.shapes[s].refs = 1
+    s
+}
+
+/// Index of `atom` in the object's properties, or `NO_PROP`.
+@inline(always)
+pub fn find_own_property(cx: Rt, o: u32, atom: u32) -> u32 {
+    shape_find(cx, cx.objs[o].shape, atom)
+}
+@inline(always)
+pub fn shape_find(cx: Rt, s: u32, atom: u32) -> u32 {
+    shape_lookup(cx.shapes[s], atom)
+}
+@inline(always)
+@overflow(wrap)
+fn shape_lookup(s: Shape, atom: u32) -> u32 {
+    let h = s.table[atom.to_u64() & (s.table.len() - 1)]
+    while h != 0 {
+        let p = s.props[h - 1]
+        if p.atom == atom { return h - 1 }
+        h = p.next
+    }
+    NO_PROP
+}
+@inline(always)
+pub fn prop_flags(cx: Rt, o: u32, i: u32) -> u32 { cx.shapes[cx.objs[o].shape].props[i].flags }
+@inline(always)
+pub fn prop_value(cx: Rt, o: u32, i: u32) -> Val { cx.slots[cx.objs[o].slots + i] }
+@inline(always)
+pub fn set_prop_value(mut cx: Rt, o: u32, i: u32, v: Val) {
+    let at = cx.objs[o].slots + i
+    cx.slots[at] = v
+}
+@inline(always)
+pub fn Rt.proto(cx: Rt, o: u32) -> u32 { cx.shapes[cx.objs[o].shape].proto }
+
+fn shape_push(mut cx: Rt, s: u32, atom: u32, flags: u32) {
+    let n = cx.shapes[s].props.len()
+    if n >= cx.shapes[s].table.len() {
+        let size = cx.shapes[s].table.len() * 2
+        let t = Vec.filled<u32>(size, 0)
+        for i in 0..n {
+            let a = cx.shapes[s].props[i].atom
+            if a != 0 {
+                let b = a.to_u64() & (size - 1)
+                cx.shapes[s].props[i].next = t[b]
+                t[b] = (i + 1).to_u32()
+            }
+        }
+        cx.shapes[s].table = move t
+        // The table, and the room of `props`, which doubles too.
+        cx.alloc += size * 16
+    }
+    let b = atom.to_u64() & (cx.shapes[s].table.len() - 1)
+    let next = cx.shapes[s].table[b]
+    cx.shapes[s].props.push(ShapeProp { atom, next, flags })
+    cx.shapes[s].table[b] = (n + 1).to_u32()
+}
+
+/// Makes the object's shape its own and unlisted, so that it can be changed in place. A shape that
+/// inline caches know keeps its number and contents: the object gets another one.
+pub fn js_shape_prepare_update(mut cx: Rt, o: u32) {
+    let s = cx.objs[o].shape
+    if (cx.shapes[s].ic & IC_PROTO) != 0 { ic_new_epoch(mut cx) }
+    if !cx.shapes[s].hashed {
+        if (cx.shapes[s].ic & (IC_OWN | IC_ABSENT)) != 0 { shape_renumber(mut cx, o) }
+        return
+    }
+    if cx.shapes[s].refs != 1 || cx.shapes[s].ic != 0 {
+        let c = js_clone_shape(mut cx, s)
+        cx.shapes[c].refs = 1
+        cx.shapes[s].refs -= 1
+        cx.objs[o].shape = c
+    } else {
+        shape_unlink(mut cx, s)
+    }
+}
+
+/// Moves the object's unlisted shape to a number that no inline cache knows. The old number stays
+/// taken until the next collection, which also clears the caches that have it.
+fn shape_renumber(mut cx: Rt, o: u32) {
+    let s = cx.objs[o].shape
+    let c = std.mem.replace(mut cx.shapes[s], Shape {})
+    c.ic = 0
+    cx.objs[o].shape = shape_alloc(mut cx, move c)
+}
+
+/// Changes the flags of property `i`.
+pub fn js_update_property_flags(mut cx: Rt, o: u32, i: u32, flags: u32) {
+    if prop_flags(cx, o, i) == flags { return }
+    js_shape_prepare_update(mut cx, o)
+    let s = cx.objs[o].shape
+    cx.shapes[s].props[i].flags = flags
+}
+
+/// Removes property `i` and leaves a hole. The shape must be unlisted.
+fn shape_remove(mut cx: Rt, o: u32, i: u32) {
+    let s = cx.objs[o].shape
+    let atom = cx.shapes[s].props[i].atom
+    let next = cx.shapes[s].props[i].next
+    let b = atom.to_u64() & (cx.shapes[s].table.len() - 1)
+    let h = cx.shapes[s].table[b]
+    if h == i + 1 {
+        cx.shapes[s].table[b] = next
+    } else {
+        while cx.shapes[s].props[h - 1].next != i + 1 { h = cx.shapes[s].props[h - 1].next }
+        cx.shapes[s].props[h - 1].next = next
+    }
+    cx.shapes[s].deleted += 1
+    if (cx.shapes[s].props[i].flags & PF_TMASK) == PF_AUTOINIT { free_autoinit(mut cx, prop_value(cx, o, i).payload(), true) }
+    cx.shapes[s].props[i] = ShapeProp { atom: 0, next: 0, flags: 0 }
+    set_prop_value(mut cx, o, i, UNDEFINED)
+}
+
+/// Compacts the properties when many are deleted.
+fn compact_if_needed(mut cx: Rt, o: u32) {
+    let s = cx.objs[o].shape
+    let d = cx.shapes[s].deleted
+    if d >= 8 && d.to_u64() >= cx.shapes[s].props.len() / 2 { compact_properties(mut cx, o) }
+}
+fn compact_properties(mut cx: Rt, o: u32) {
+    let s = cx.objs[o].shape
+    let n = cx.shapes[s].props.len()
+    let left = n - cx.shapes[s].deleted.to_u64()
+    let size: u64 = 4
+    while size < left { size = size * 2 }
+    let table = Vec.filled<u32>(size, 0)
+    let props = Vec.with_capacity<ShapeProp>(left)
+    for i in 0..n {
+        let p = cx.shapes[s].props[i]
+        if p.atom != 0 {
+            let b = p.atom.to_u64() & (size - 1)
+            let j = props.len().to_u32()
+            props.push(ShapeProp { atom: p.atom, next: table[b], flags: p.flags })
+            table[b] = j + 1
+            let v = prop_value(cx, o, i.to_u32())
+            set_prop_value(mut cx, o, j, v)
+        }
+    }
+    cx.shapes[s].props = move props
+    cx.shapes[s].table = move table
+    cx.shapes[s].deleted = 0
+}
+
+/// Frees a delayed value's record; `with_func`: and the function record that it holds.
+fn free_autoinit(mut cx: Rt, a: u32, with_func: bool) {
+    if with_func && cx.autoinits[a].kind == AI_PROP {
+        let n = cx.autoinits[a].list
+        cx.nats[n].live = false
+        cx.nats_free.push(n)
+    }
+    cx.autoinits[a].live = false
+    cx.autoinits_free.push(a)
+}
+
+/// Adds a property that does not exist yet. `v` is the value, or the cell for a getter/setter
+/// pair, variable reference or delayed value.
+pub fn add_property(mut cx: Rt, o: u32, atom: u32, flags: u32, v: Val) {
+    if atom_is_int(atom) && (cx.objs[o].flags & (OF_STD_ARRAY_PROTO | OF_IMMUTABLE_PROTO)) != 0 {
+        array_proto_changed(mut cx, o)
+    }
+    let s = cx.objs[o].shape
+    let n = cx.shapes[s].props.len()
+    if (cx.shapes[s].ic & IC_PROTO) != 0 { ic_new_epoch(mut cx) }
+    if cx.shapes[s].hashed {
+        let hash = shape_mix(shape_mix(cx.shapes[s].hash, atom), flags)
+        let i = cx.shape_hash[shape_bucket(cx, hash)]
+        while i != 0 {
+            if cx.shapes[i].hash == hash && cx.shapes[i].props.len() == n + 1 && shape_extends(cx, i, s, atom, flags) {
+                cx.shapes[i].refs += 1
+                js_free_shape(mut cx, s)
+                cx.objs[o].shape = i
+                cx.grow_slots(o, n + 1)
+                set_prop_value(mut cx, o, n.to_u32(), v)
+                return
+            }
+            i = cx.shapes[i].next
+        }
+        if cx.shapes[s].refs != 1 || (cx.shapes[s].ic & IC_ABSENT) != 0 {
+            let c = js_clone_shape(mut cx, s)
+            cx.shapes[c].refs = 1
+            cx.shapes[s].refs -= 1
+            cx.objs[o].shape = c
+            s = c
+        } else {
+            shape_unlink(mut cx, s)
+        }
+        shape_push(mut cx, s, atom, flags)
+        cx.shapes[s].hash = hash
+        shape_link(mut cx, s)
+    } else {
+        if (cx.shapes[s].ic & IC_ABSENT) != 0 {
+            shape_renumber(mut cx, o)
+            s = cx.objs[o].shape
+        }
+        shape_push(mut cx, s, atom, flags)
+    }
+    cx.grow_slots(o, n + 1)
+    set_prop_value(mut cx, o, n.to_u32(), v)
+}
+
+fn shape_extends(cx: Rt, big: u32, small: u32, atom: u32, flags: u32) -> bool {
+    if cx.shapes[big].proto != cx.shapes[small].proto { return false }
+    let n = cx.shapes[small].props.len()
+    let last = cx.shapes[big].props[n]
+    if last.atom != atom || last.flags != flags { return false }
+    for i in 0..n {
+        let x = cx.shapes[big].props[i]
+        let y = cx.shapes[small].props[i]
+        if x.atom != y.atom || x.flags != y.flags { return false }
+    }
+    true
+}
+
+/// An integer property was added to an array prototype or to an Object.prototype: arrays can no
+/// longer skip the prototype chain for missing elements.
+fn array_proto_changed(mut cx: Rt, o: u32) {
+    if (cx.objs[o].flags & OF_STD_ARRAY_PROTO) != 0 {
+        cx.objs[o].flags &= ~OF_STD_ARRAY_PROTO
+        return
+    }
+    for r in 1..cx.realms.len() {
+        if cx.realms[r].live && cx.realms[r].class_proto.len() > CL_ARRAY.to_u64() && cx.realms[r].class_proto[CL_OBJECT].obj() == o {
+            let a = cx.realms[r].class_proto[CL_ARRAY].obj()
+            if a != 0 { cx.objs[a].flags &= ~OF_STD_ARRAY_PROTO }
+        }
+    }
+}

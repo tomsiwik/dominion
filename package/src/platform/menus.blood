@@ -1,0 +1,41 @@
+namespace platform
+
+/// RGBA, not premultiplied. `scale` is pixels per 1000 points.
+pub struct Pixels { pub rgba: Vec<u8> = [], pub width: u32 = 0, pub height: u32 = 0, pub scale: u32 = 1000, pub template: bool = false }
+
+/// One line of a menu, ready to build. Core has already looked up roles and parsed accelerators.
+pub struct MenuItem {
+    pub divider: bool = false
+    pub label: str = ""
+    /// The event to push when the user picks the item. Empty when picking does nothing here.
+    pub event: str = ""
+    /// An AppKit selector sent to whoever has the focus. Empty for an ordinary item.
+    pub selector: str = ""
+    pub key: str = ""
+    /// NSEventModifierFlags.
+    pub modifiers: u64 = 0
+    pub enabled: bool = false
+    pub checked: bool = false
+    pub hidden: bool = false
+    pub tooltip: str = ""
+    /// None is an ordinary item. An empty list is still a submenu.
+    pub submenu: Option<Vec<MenuItem>> = .None
+    /// A second, smaller line.
+    pub sublabel: str = ""
+    /// An image file, or pixels in its place.
+    pub icon: str = ""
+    pub pixels: Option<Pixels> = .None
+    /// The app's number for the submenu, for `menu-state`. 0 posts nothing.
+    pub menu: u64 = 0
+}
+
+/// Where a context menu opens, and the item to put there. `at` is from the top left of the window's content; without it, the mouse decides.
+pub struct MenuPlace { pub window: u32 = 0, pub at: Option<Point> = .None, pub item: Option<u64> = .None }
+
+/// Posts `menu-state` {menu, open} when a menu with a number opens and closes, and `menu-done` {menu} after a context menu
+/// with a number, even when it could not open.
+pub service Menus {
+    fn set_application(items: Vec<MenuItem>)
+    /// Opens the menu after the caller has returned.
+    fn show_context(items: Vec<MenuItem>, menu: u64, place: MenuPlace)
+}

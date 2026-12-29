@@ -1,0 +1,322 @@
+namespace quickjs
+
+/// Arguments of a native function: values on the VM stack.
+@derive(Copy)
+pub struct Args {
+    pub base: u32 = 0
+    /// Number of arguments passed.
+    pub n: u32 = 0
+    /// new.target, or undefined for a plain call.
+    pub nt: Val = UNDEFINED
+    pub magic: i32 = 0
+    /// The function object called.
+    pub func: Val = UNDEFINED
+}
+/// Argument `i`, or undefined.
+@inline(always)
+pub fn Rt.arg(cx: Rt, a: Args, i: u32) -> Val { if i < a.n { cx.stack[a.base + i] } else { UNDEFINED } }
+
+/// Kinds of native functions (JSCFunctionEnum).
+pub const CF_FUNC: u8 = 0
+/// Only callable with `new`; `this` is new.target.
+pub const CF_CTOR: u8 = 1
+/// Callable both ways; `this` is new.target, undefined for a plain call.
+pub const CF_CTOR_OR_FUNC: u8 = 2
+/// An iterator's `next`: sets `cx.iter_done` to an `ITER_*` value and returns the bare value. The
+/// call dispatcher builds the result object when JavaScript calls it.
+pub const CF_ITERATOR_NEXT: u8 = 3
+/// Callable both ways; `this` of a plain call is kept (JS_CFUNC_constructor_or_func_flags).
+pub const CF_CTOR_OR_FUNC_THIS: u8 = 4
+pub const ITER_VALUE: u8 = 0
+pub const ITER_DONE: u8 = 1
+/// The returned value is itself an iterator result object.
+pub const ITER_RESULT: u8 = 2
+
+/// Definition list entry kinds.
+pub const DEF_FUNC: u8 = 0
+pub const DEF_GETSET: u8 = 1
+pub const DEF_STR: u8 = 2
+pub const DEF_NUM: u8 = 3
+pub const DEF_UNDEFINED: u8 = 4
+pub const DEF_ALIAS: u8 = 5
+pub const DEF_ATOM: u8 = 6
+pub const DEF_BOOL: u8 = 7
+
+/// Where a `DEF_ALIAS` finds the property `s`.
+pub const ALIAS_SELF: u8 = 0
+pub const ALIAS_GLOBAL: u8 = 1
+pub const ALIAS_ARRAY_PROTO: u8 = 2
+
+/// One property of a built-in object (JSCFunctionListEntry). For an object value call
+/// `js_new_object_proto_list` and `js_init_property`.
+pub struct Def {
+    /// "name", or "[Symbol.name]".
+    pub name: str
+    /// `DEF_*`
+    pub kind: u8 = 0
+    pub flags: u32 = 3
+    pub len: u8 = 0
+    /// Native function id; the getter for `DEF_GETSET` (0: none); the atom for `DEF_ATOM`.
+    pub id: u32 = 0
+    /// Setter id (0: none).
+    pub set: u32 = 0
+    pub magic: i32 = 0
+    /// `CF_*`
+    pub cf: u8 = 0
+    /// Text of a `DEF_STR`, target of a `DEF_ALIAS`.
+    pub s: str = ""
+    /// `ALIAS_*`
+    pub base: u8 = 0
+    pub num: f64 = 0.0
+}
+
+/// Defines every entry of `defs` on object `o`. Functions are created when they are first used.
+pub fn js_set_property_function_list(mut cx: Rt, o: Val, defs: [Def]) {
+    let m = cx.mark()
+    for d in defs {
+        let atom = def_atom(mut cx, d.name)
+        let flags = d.flags
+        if d.kind == DEF_FUNC || d.kind == DEF_ALIAS {
+            if atom == A_Symbol_toPrimitive { flags = PF_CONFIGURABLE }
+            if atom == A_Symbol_hasInstance { flags = 0 }
+        }
+        match d.kind {
+            DEF_FUNC => {
+                let nat = cx.new_nat(NatInfo { id: d.id, realm: cx.realm, magic: d.magic, kind: d.cf, len: d.len })
+                js_define_auto_init_property(mut cx, o, atom, AutoInit { kind: AI_PROP, realm: cx.realm, list: nat }, flags)
+            },
+            DEF_GETSET => {
+                let g = if d.id == 0 { UNDEFINED } else { js_new_cfunction(mut cx, d.id, "get ${d.name}", 0, CF_FUNC, d.magic) }
+                let s = if d.set == 0 { UNDEFINED } else { js_new_cfunction(mut cx, d.set, "set ${d.name}", 1, CF_FUNC, d.magic) }
+                js_init_getset(mut cx, o, atom, g, s, flags)
+            },
+            DEF_ALIAS => {
+                let a = def_atom(mut cx, d.s)
+                let from = if d.base == ALIAS_GLOBAL { cx.realms[cx.realm].global_obj } else if d.base == ALIAS_ARRAY_PROTO { cx.class_proto(CL_ARRAY) } else { o }
+                let v = js_get_builtin(mut cx, from, a)
+                js_init_property(mut cx, o, atom, v, flags)
+            },
+            DEF_STR => {
+                let v = cx.str(d.s)
+                js_init_property(mut cx, o, atom, v, flags)
+            },
+            DEF_NUM => js_init_property(mut cx, o, atom, mk_num(d.num), flags),
+            DEF_BOOL => js_init_property(mut cx, o, atom, mk_bool(d.num != 0.0), flags),
+            DEF_ATOM => {
+                let v = cx.atom_value(d.id)
+                js_init_property(mut cx, o, atom, v, flags)
+            },
+            _ => js_init_property(mut cx, o, atom, UNDEFINED, flags),
+        }
+        cx.release(m)
+    }
+}
+/// The atom for a definition's name; "[Symbol.x]" is the symbol.
+pub fn def_atom(mut cx: Rt, name: str) -> u32 {
+    if name.starts_with("[Symbol.") {
+        for a in A_Symbol_toPrimitive..A_END {
+            if ATOM_INIT[a - 1] == name[1..name.len() - 1] { return a }
+        }
+    }
+    cx.atom(name)
+}
+/// The value of a data property of a built-in object or its prototypes; undefined when there is
+/// none. Runs no JavaScript.
+pub fn js_get_builtin(mut cx: Rt, obj: Val, atom: u32) -> Val {
+    let p = obj.obj()
+    while p != 0 {
+        let i = find_own_property(cx, p, atom)
+        if i != NO_PROP {
+            if (prop_flags(cx, p, i) & PF_TMASK) == PF_AUTOINIT {
+                js_auto_init_builtin(mut cx, p, i)
+                i = find_own_property(cx, p, atom)
+            }
+            let v = prop_value(cx, p, i)
+            let t = prop_flags(cx, p, i) & PF_TMASK
+            if t == PF_VARREF { return cx.keep(cx.vrefs[v.payload()].v) }
+            return if t == PF_GETSET { UNDEFINED } else { cx.keep(v) }
+        }
+        p = cx.proto(p)
+    }
+    UNDEFINED
+}
+/// Adds a property whose value is made when it is first used.
+pub fn js_define_auto_init_property(mut cx: Rt, obj: Val, atom: u32, init: AutoInit, flags: u32) {
+    let o = obj.payload()
+    let i = find_own_property(cx, o, atom)
+    let c = mk_cell(CELL_AUTOINIT, cx.new_autoinit(init))
+    let f = (flags & PF_C_W_E) | PF_AUTOINIT
+    if i == NO_PROP {
+        add_property(mut cx, o, atom, f, c)
+        return
+    }
+    if (prop_flags(cx, o, i) & PF_TMASK) == PF_AUTOINIT { free_autoinit(mut cx, prop_value(cx, o, i).payload(), true) }
+    js_update_property_flags(mut cx, o, i, f)
+    set_prop_value(mut cx, o, i, c)
+}
+/// A new ordinary object with the properties `defs`.
+pub fn js_new_object_proto_list(mut cx: Rt, proto: Val, defs: [Def]) -> Val {
+    let o = js_new_object_proto_class_alloc(mut cx, proto.obj(), CL_OBJECT)
+    js_set_property_function_list(mut cx, o, defs)
+    o
+}
+
+/// Declares every entry of `defs` as an export of native module `m`.
+pub fn js_add_module_export_list(mut cx: Rt, m: u32, defs: [Def]) fails { Throw } {
+    for d in defs { js_add_module_export(mut cx, m, d.name)? }
+}
+/// Sets the exports that `js_add_module_export_list` declared: functions, strings and numbers.
+pub fn js_set_module_export_list(mut cx: Rt, m: u32, defs: [Def]) {
+    for d in defs {
+        let v = match d.kind {
+            DEF_FUNC => js_new_cfunction(mut cx, d.id, d.name, d.len, d.cf, d.magic),
+            DEF_STR => cx.str(d.s),
+            DEF_NUM => mk_num(d.num),
+            _ => UNDEFINED,
+        }
+        let _ = js_set_module_export(mut cx, m, d.name, v)
+    }
+}
+
+/// The function that a delayed property named `atom` stands for; it takes over record `nat`.
+fn js_instantiate_function(mut cx: Rt, atom: u32, nat: u32) -> Val {
+    let name = js_get_function_name(mut cx, atom)
+    js_function_from_nat(mut cx, nat, name, cx.realms[cx.realm].function_proto)
+}
+fn js_function_from_nat(mut cx: Rt, nat: u32, name: Val, proto: Val) -> Val {
+    let f = js_new_object_proto_class(mut cx, proto.obj(), CL_C_FUNCTION)
+    let o = f.payload()
+    cx.objs[o].a = nat
+    let k = cx.nats[nat].kind
+    if k == CF_CTOR || k == CF_CTOR_OR_FUNC || k == CF_CTOR_OR_FUNC_THIS { cx.objs[o].flags |= OF_CONSTRUCTOR }
+    js_function_set_properties(mut cx, f, name, cx.nats[nat].len.to_u32())
+    f
+}
+/// A native function object with prototype `proto`.
+pub fn js_new_cfunction3(mut cx: Rt, id: u32, name: str, len: u8, kind: u8, magic: i32, proto: Val) -> Val {
+    let nat = cx.new_nat(NatInfo { id, realm: cx.realm, magic, kind, len })
+    let n = cx.str(name)
+    js_function_from_nat(mut cx, nat, n, proto)
+}
+/// A native function object. `kind`: `CF_*`.
+pub fn js_new_cfunction(mut cx: Rt, id: u32, name: str, len: u8, kind: u8, magic: i32) -> Val {
+    js_new_cfunction3(mut cx, id, name, len, kind, magic, cx.realms[cx.realm].function_proto)
+}
+/// A function that runs `Host.call(id, ..)`.
+pub fn js_new_host_function(mut cx: Rt, id: u32, name: str, len: u8) -> Val {
+    js_new_cfunction(mut cx, (MOD_HOST << 16) | id, name, len, CF_FUNC, 0)
+}
+
+/// Links a constructor and its prototype object.
+pub fn js_set_constructor2(mut cx: Rt, func_obj: Val, proto: Val, proto_flags: u32, ctor_flags: u32) {
+    js_init_property(mut cx, func_obj, A_prototype, proto, proto_flags)
+    js_init_property(mut cx, proto, A_constructor, func_obj, ctor_flags)
+}
+pub fn js_set_constructor(mut cx: Rt, func_obj: Val, proto: Val) {
+    js_set_constructor2(mut cx, func_obj, proto, 0, PF_WRITABLE | PF_CONFIGURABLE)
+}
+
+/// No global variable for the constructor.
+pub const NEW_CTOR_NO_GLOBAL: u32 = 1
+/// The prototype object is of the class itself.
+pub const NEW_CTOR_PROTO_CLASS: u32 = 2
+/// The realm already has the prototype object.
+pub const NEW_CTOR_PROTO_EXIST: u32 = 4
+/// `prototype.constructor` is read-only.
+pub const NEW_CTOR_READONLY: u32 = 8
+/// `proto_fields` defines `prototype.constructor`.
+pub const NEW_CTOR_CUSTOM_PROTO_CTOR: u32 = 16
+/// For `js_new_cconstructor`: no class.
+pub const NO_CLASS: u16 = 0
+
+/// A constructor with its prototype object, defined as a global variable. The prototype becomes
+/// the realm's for `class`, unless that is `NO_CLASS`. It inherits from `parent_ctor` unless that
+/// is undefined. `flags`: `NEW_CTOR_*`.
+pub fn js_new_cconstructor(mut cx: Rt, class: u16, name: str, id: u32, len: u8, kind: u8, magic: i32, parent_ctor: Val, ctor_fields: [Def], proto_fields: [Def], flags: u32) -> Val {
+    let ctor_flags = if (flags & NEW_CTOR_READONLY) != 0 { PF_CONFIGURABLE } else { PF_WRITABLE | PF_CONFIGURABLE }
+    let parent = parent_ctor
+    let parent_proto = cx.class_proto(CL_OBJECT)
+    if parent.is_undef() {
+        parent = cx.realms[cx.realm].function_proto
+    } else {
+        parent_proto = js_get_builtin(mut cx, parent, A_prototype)
+    }
+    let proto = cx.class_proto(class)
+    if (flags & NEW_CTOR_PROTO_EXIST) == 0 {
+        let c = if (flags & NEW_CTOR_PROTO_CLASS) != 0 { class } else { CL_OBJECT }
+        proto = js_new_object_proto_class_alloc(mut cx, parent_proto.obj(), c)
+        if class != NO_CLASS { js_set_class_proto(mut cx, class, proto) }
+    }
+    js_set_property_function_list(mut cx, proto, proto_fields)
+    let ctor = js_new_cfunction3(mut cx, id, name, len, kind, magic, parent)
+    js_set_property_function_list(mut cx, ctor, ctor_fields)
+    if (flags & NEW_CTOR_NO_GLOBAL) == 0 {
+        let a = cx.atom(name)
+        js_init_property(mut cx, cx.realms[cx.realm].global_obj, a, ctor, PF_WRITABLE | PF_CONFIGURABLE)
+    }
+    if (flags & NEW_CTOR_CUSTOM_PROTO_CTOR) != 0 {
+        js_init_property(mut cx, ctor, A_prototype, proto, 0)
+    } else {
+        js_set_constructor2(mut cx, ctor, proto, 0, ctor_flags)
+    }
+    ctor
+}
+
+/// Native function ids are `module << 16 | index`; each module's file has the `match`.
+pub const MOD_HOST: u32 = 255
+pub const MOD_TEST: u32 = 254
+/// Generators, async functions and async generators: `interp_native`.
+pub const MOD_INTERP: u32 = 21
+pub const MOD_OBJECT: u32 = 1
+pub const MOD_FUNCTION: u32 = 2
+pub const MOD_ERROR: u32 = 3
+pub const MOD_ARRAY: u32 = 4
+pub const MOD_ITERATOR: u32 = 5
+pub const MOD_NUMBER: u32 = 6
+pub const MOD_STRING: u32 = 7
+pub const MOD_MATH: u32 = 8
+pub const MOD_DATE: u32 = 9
+pub const MOD_REGEXP: u32 = 10
+pub const MOD_JSON: u32 = 11
+pub const MOD_REFLECT: u32 = 12
+pub const MOD_MAP: u32 = 13
+pub const MOD_GENERATOR: u32 = 14
+pub const MOD_PROMISE: u32 = 15
+pub const MOD_GLOBAL: u32 = 16
+pub const MOD_BIGINT: u32 = 17
+pub const MOD_TYPED_ARRAY: u32 = 18
+pub const MOD_ATOMICS: u32 = 19
+
+pub fn native_dispatch(mut cx: Rt, id: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let i = id & 0xffff
+    match id >> 16 {
+        // One line per module; the numbers are in docs/DESIGN.md.
+        MOD_OBJECT => b_object_call(mut cx, i, this, args)?,
+        MOD_FUNCTION => b_function_call(mut cx, i, this, args)?,
+        MOD_ERROR => b_error_call(mut cx, i, this, args)?,
+        MOD_ARRAY => b_array_call(mut cx, i, this, args)?,
+        MOD_ITERATOR => b_iterator_call(mut cx, i, this, args)?,
+        MOD_NUMBER => b_number_call(mut cx, i, this, args)?,
+        MOD_STRING => b_string_call(mut cx, i, this, args)?,
+        MOD_MATH => b_math_call(mut cx, i, this, args)?,
+        MOD_DATE => b_date_call(mut cx, i, this, args)?,
+        MOD_REGEXP => b_regexp_call(mut cx, i, this, args)?,
+        MOD_JSON => b_json_call(mut cx, i, this, args)?,
+        MOD_REFLECT => b_reflect_call(mut cx, i, this, args)?,
+        MOD_MAP => b_map_call(mut cx, i, this, args)?,
+        MOD_GENERATOR => b_generator_call(mut cx, i, this, args)?,
+        MOD_PROMISE => b_promise_call(mut cx, i, this, args)?,
+        MOD_GLOBAL => b_global_call(mut cx, i, this, args)?,
+        MOD_BIGINT => b_bigint_call(mut cx, i, this, args)?,
+        MOD_TYPED_ARRAY => b_typed_array_call(mut cx, i, this, args)?,
+        MOD_ATOMICS => b_atomics_call(mut cx, i, this, args)?,
+        MOD_INTERP => interp_native(mut cx, i, this, args)?,
+        MOD_MODULE => module_native(mut cx, i, this, args)?,
+        255 => js_host_call(mut cx, i, this, args)?,
+        30 | 31 => Host.extension(mut cx, id, this, args)?,
+        _ => { fail cx.internal_error("unknown native function $id") },
+    }
+}
+
+/// For an index that is not in the table of a built-in file.
+fn no_function(mut cx: Rt, i: u32) -> Throw { cx.internal_error("unknown native function $i") }

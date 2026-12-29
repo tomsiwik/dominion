@@ -1,0 +1,215 @@
+/// ui_host.Desk with AppKit. Main thread only.
+namespace ui_program
+
+/// platform_mac's part of what the desk uses.
+pub bundle Parts = { Sys, platform_mac.Rt, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys }
+
+@c_fn("dm_ui_activated")
+pub fn on_activated(_this: platform_mac.Id, _cmd: platform_mac.Sel, _n: Option<platform_mac.Id>) { provide { platform_mac.Rt } { platform_mac.post("{\"type\":\"activate\"}") } }
+
+@c_fn("dm_ui_scaled")
+pub fn on_scaled(_this: platform_mac.Id, _cmd: platform_mac.Sel, n: Option<platform_mac.Id>) {
+    provide { platform_mac.Rt, platform_mac.WindowSys } {
+        let .Some(note) = n else { return }
+        let id = platform_mac.id_of(platform_mac.WindowSys.object_of(note))
+        if id != 0 { platform_mac.post("{\"type\":\"windowScale\",\"id\":$id}") }
+    }
+}
+
+@c_fn("dm_ui_picked")
+pub fn on_picked(this: platform_mac.Id, _cmd: platform_mac.Sel, item: Option<platform_mac.Id>) {
+    provide { Sys, platform_mac.Rt, platform_mac.WindowSys } {
+        if item is .Some(i) { keep_number(this, c"dm_ui_index", Sys.tag(i).to_f64()) }
+    }
+}
+
+@c_fn("dm_ui_shown")
+pub fn on_shown(_this: platform_mac.Id, _cmd: platform_mac.Sel, l: Option<platform_mac.Id>) {
+    provide { Sys, platform_mac.Rt, platform_mac.WindowSys } {
+        let .Some(link) = l else { return }
+        let win = number_of(link, c"dm_ui_win").to_u64()
+        let ms = age_us().to_f64() / 1000.0 + (Sys.due(link) - Sys.media_time()) * 1000.0
+        if platform_mac.WindowSys.attached(link, platform_mac.Rt.sel(c"dm_ui_window")) is .Some(w) { keep_number(w, c"dm_ui_awaited", 0.0) }
+        Sys.invalidate(link)
+        provide { std.sys.Host } { std.sys.Stdio.eprintln("trace frame:$win $ms") }
+    }
+}
+
+priv fn keep_number(o: platform_mac.Id, key: std.ffi.CStr, v: f64) needs { platform_mac.Rt, platform_mac.WindowSys } {
+    platform_mac.WindowSys.attach(o, platform_mac.Rt.sel(key), .Some(platform_mac.WindowSys.number(platform_mac.WindowSys.number_class(), v)), 1)
+}
+/// 0 when there is none.
+priv fn number_of(o: platform_mac.Id, key: std.ffi.CStr) -> f64 needs { platform_mac.Rt, platform_mac.WindowSys } {
+    match platform_mac.WindowSys.attached(o, platform_mac.Rt.sel(key)) { .Some(n) => platform_mac.WindowSys.number_of(n), .None => 0.0 }
+}
+
+/// The one object that hears of all of the above.
+priv fn target() -> platform_mac.Id needs { Sys, platform_mac.Rt } {
+    let key = platform_mac.Rt.sel(c"dm_ui_target")
+    if platform_mac.Rt.associated(platform_mac.Rt.object_class(), key) is .Some(t) { return t }
+    let c = platform_mac.Rt.allocate(platform_mac.Rt.object_class(), c"DominionUiTarget", std.ffi.CSize.from_u64(0)) ?? platform_mac.Rt.object_class()
+    let _ = platform_mac.Rt.add_method(c, platform_mac.Rt.sel(c"dmActivated:"), Sys.activated_ptr(), c"v@:@")
+    let _ = platform_mac.Rt.add_method(c, platform_mac.Rt.sel(c"dmScaled:"), Sys.scaled_ptr(), c"v@:@")
+    let _ = platform_mac.Rt.add_method(c, platform_mac.Rt.sel(c"dmPicked:"), Sys.picked_ptr(), c"v@:@")
+    let _ = platform_mac.Rt.add_method(c, platform_mac.Rt.sel(c"dmShown:"), Sys.shown_ptr(), c"v@:@")
+    platform_mac.Rt.register(c)
+    let t = platform_mac.Rt.new_of(c)
+    platform_mac.Rt.set_associated(platform_mac.Rt.object_class(), key, .Some(t), 1)
+    platform_mac.Rt.release(t)
+    t
+}
+
+priv fn part(byte: u32) -> f64 { (byte & 255).to_f64() / 255.0 }
+
+priv fn app() -> platform_mac.Id needs { platform_mac.WindowSys } { platform_mac.WindowSys.shared(platform_mac.WindowSys.app_class()) }
+
+/// Without a bundle nothing says whether the program has windows, and macOS lets it have none until it does.
+priv fn allow_windows() needs { Sys, platform_mac.WindowSys } { if Sys.policy(app()) == 2 { let _ = Sys.set_policy(app(), 0) } }
+
+/// An alert, not shown yet. The caller releases it.
+fn alert_of(a: ui_host.Alert) -> platform_mac.Id needs { Parts } {
+    let o = platform_mac.Rt.new_of(platform_mac.PanelSys.alert_class())
+    platform_mac.PanelSys.set_style(o, if a.critical { 2 } else { 1 })
+    platform_mac.WindowSys.set_title(Sys.window(o), platform_mac.nsstring(a.title))
+    platform_mac.PanelSys.set_title(o, platform_mac.nsstring(a.message))
+    platform_mac.PanelSys.set_text(o, platform_mac.nsstring(a.detail))
+    for i in 0..a.buttons.len() {
+        let b = Sys.add_button(o, platform_mac.nsstring(a.buttons[i]))
+        let n = i.to_i64()
+        Sys.set_key(b, platform_mac.nsstring(if n == a.default { "\r" } else if n == a.cancel { "\u{1b}" } else { "" }))
+    }
+    o
+}
+
+/// A menu whose items leave their index with the target. Autoreleased.
+fn popup_of(items: Vec<ui_host.PopupItem>) -> platform_mac.Id needs { Parts } {
+    let menu = platform_mac.DeskSys.autorelease(platform_mac.Rt.new_of(platform_mac.MenuSys.menu_class()))
+    platform_mac.MenuSys.set_auto(menu, false)
+    for i in 0..items.len() {
+        if items[i].separator { platform_mac.MenuSys.add(menu, platform_mac.MenuSys.separator(platform_mac.MenuSys.item_class())); continue }
+        let item = platform_mac.DeskSys.autorelease(platform_mac.MenuSys.init_item(platform_mac.DeskSys.alloc(platform_mac.MenuSys.item_class()),
+            platform_mac.nsstring(items[i].label), .Some(platform_mac.Rt.sel(c"dmPicked:")), platform_mac.nsstring("")))
+        platform_mac.MenuSys.set_target(item, target())
+        Sys.set_tag(item, i.to_i64())
+        platform_mac.MenuSys.set_enabled(item, items[i].enabled)
+        platform_mac.MenuSys.set_state(item, if items[i].checked { 1 } else { 0 })
+        platform_mac.MenuSys.add(menu, item)
+    }
+    menu
+}
+
+priv fn choose(panel: platform_mac.Id, title: Option<str>, folder: str, types: Vec<str>) needs { Parts } {
+    if title is .Some(t) { platform_mac.WindowSys.set_title(panel, platform_mac.nsstring(t)) }
+    if folder != "" { platform_mac.PanelSys.set_folder(panel, platform_mac.DeskSys.file_url(platform_mac.DeskSys.url_class(), platform_mac.nsstring(folder))) }
+    if types.is_empty() { return }
+    let all = platform_mac.DeskSys.array(platform_mac.Rt.array_class())
+    for t in types { platform_mac.Rt.array_add(all, platform_mac.nsstring(t)) }
+    platform_mac.PanelSys.set_types(panel, all)
+}
+
+/// `rig` is the pages'. Provide `ui_gfx.Live`, `ui_gfx.Kept` and `ui_bridge.Live` around it.
+pub layer Desk(rig: view ui_mac.Rig): ui_host.Desk needs { Parts, ui_mac.Mac, ui_gfx.All, ui_gfx.Kept, ui_bridge.All } {
+    fn screen() -> str {
+        let languages = Sys.languages(Sys.locale_class())
+        let locale = if platform_mac.Rt.array_count(languages) == 0 { "en-US" } else { platform_mac.Rt.utf8(platform_mac.Rt.array_at(languages, 0)) ?? "en-US" }
+        let (w, h, scale): (f64, f64, f64) = match Sys.main_screen(Sys.screen_class()) {
+            .Some(s) => { let size = platform_mac.WindowSys.frame(s).size; (size.width, size.height, Sys.scale(s)) }
+            .None => (0.0, 0.0, 2.0)
+        }
+        "\"locale\":${std.json.encode(locale)},\"width\":${std.json.encode(w)},\"height\":${std.json.encode(h)},\"scale\":${std.json.encode(scale)}"
+    }
+    fn watch() {
+        let center = platform_mac.DeskSys.default_center(platform_mac.DeskSys.center_class())
+        platform_mac.DeskSys.unobserve(center, target())
+        platform_mac.DeskSys.observe(center, target(), platform_mac.Rt.sel(c"dmActivated:"), platform_mac.nsstring("NSApplicationDidBecomeActiveNotification"), .None)
+        platform_mac.DeskSys.observe(center, target(), platform_mac.Rt.sel(c"dmScaled:"), platform_mac.nsstring("NSWindowDidChangeBackingPropertiesNotification"), .None)
+    }
+    fn scale(id: u32) -> f64 { match platform_mac.window_of(id) { .Some(w) => Sys.scale(w), .None => 2.0 } }
+    fn dress(id: u32, win: u64, framed: bool, at: Option<platform.Point>) {
+        let .Some(w) = platform_mac.window_of(id) else { return }
+        allow_windows()
+        // How packages/native finds a BrowserWindow's NSWindow.
+        Sys.set_identifier(w, platform_mac.nsstring("dominion-$win"))
+        if !framed { platform_mac.WindowSys.set_clear_title_bar(w, true); platform_mac.WindowSys.set_title_visibility(w, 1) }
+        Sys.center(w)
+        if at is .Some(p) { platform_mac.WindowSys.set_top_left(w, objc.CgPoint.new(p.x, platform_mac.primary_height() - p.y)) }
+    }
+    fn mount(id: u32, win: u64) -> bool {
+        let size = platform.Point {}
+        if platform_mac.window_of(id) is .Some(w) && platform_mac.WindowSys.content(w) is .Some(v) {
+            let s = platform_mac.WindowSys.bounds(v).size
+            size = platform.Point { x: s.width, y: s.height }
+        } else { return false }
+        let .Some(v) = ui_mac.make_view(rig, win, size.x, size.y) else { return false }
+        platform_mac.add_view(id, v, 0.0, 0.0, size.x, size.y)
+    }
+    fn background(id: u32, rgb: u32) {
+        let .Some(w) = platform_mac.window_of(id) else { return }
+        let .Some(v) = platform_mac.WindowSys.content(w) else { return }
+        Sys.wants_layer(v, true)
+        if Sys.layer(v) is .Some(l) { Sys.set_background(l, Sys.cg(Sys.color(Sys.color_class(), part(rgb >> 16), part(rgb >> 8), part(rgb), 1.0))) }
+    }
+    fn resize(id: u32, w: f64, h: f64) {
+        let .Some(o) = platform_mac.window_of(id) else { return }
+        let size = platform_mac.WindowSys.frame_rect(o, objc.CgRect.new(0.0, 0.0, w, h)).size
+        let r = platform_mac.WindowSys.frame(o)
+        platform_mac.WindowSys.set_frame(o, objc.CgRect.new(r.origin.x, r.origin.y + r.size.height - size.height, size.width, size.height), false, false)
+    }
+    fn open_files(title: Option<str>, p: platform.OpenPanel) -> Vec<str> {
+        allow_windows()
+        let panel = platform_mac.PanelSys.open_panel(platform_mac.PanelSys.open_class())
+        platform_mac.PanelSys.set_files(panel, p.files)
+        platform_mac.PanelSys.set_directories(panel, p.directories)
+        platform_mac.PanelSys.set_multiple(panel, p.multiple)
+        choose(panel, title, p.folder, p.types)
+        let out: Vec<str> = []
+        if platform_mac.PanelSys.run(panel) != 1 { return out }
+        let urls = platform_mac.PanelSys.urls(panel)
+        for i in 0..platform_mac.Rt.array_count(urls) {
+            if platform_mac.DeskSys.url_path(platform_mac.Rt.array_at(urls, i)) is .Some(s) && platform_mac.Rt.utf8(s) is .Some(path) { out.push(path) }
+        }
+        out
+    }
+    fn save_file(title: Option<str>, p: platform.SavePanel) -> Option<str> {
+        allow_windows()
+        let panel = platform_mac.PanelSys.save_panel(platform_mac.PanelSys.save_class())
+        choose(panel, title, p.folder, p.extensions)
+        if p.name != "" { platform_mac.PanelSys.set_name(panel, platform_mac.nsstring(p.name)) }
+        if platform_mac.PanelSys.run(panel) != 1 { return .None }
+        let .Some(url) = platform_mac.PanelSys.url(panel) else { return .None }
+        let .Some(path) = platform_mac.DeskSys.url_path(url) else { return .None }
+        platform_mac.Rt.utf8(path)
+    }
+    fn message(a: ui_host.Alert) -> i64 {
+        allow_windows()
+        let o = alert_of(a)
+        platform_mac.WindowSys.activate_app(app(), true)
+        let picked = platform_mac.PanelSys.run(o) - 1000 // NSAlertFirstButtonReturn
+        platform_mac.Rt.release(o)
+        if picked < 0 { a.cancel } else { picked }
+    }
+    fn popup(id: u32, x: f64, y: f64, items: Vec<ui_host.PopupItem>) -> Option<u64> {
+        let .Some(w) = platform_mac.window_of(id) else { return .None }
+        let .Some(v) = platform_mac.WindowSys.content(w) else { return .None }
+        keep_number(target(), c"dm_ui_index", -1.0)
+        let at = objc.CgPoint.new(x, if Sys.flipped(v) { y } else { platform_mac.WindowSys.bounds(v).size.height - y })
+        let _ = platform_mac.MenuSys.popup(popup_of(items), .None, at, .Some(v))
+        let picked = number_of(target(), c"dm_ui_index")
+        if picked < 0.0 { .None } else { .Some(picked.to_u64()) }
+    }
+    fn age_us() -> u64 { ui_program.age_us() }
+    /// Core Animation doesn't tell when a commit reaches the screen, so the time is that of the first refresh the window server can have it
+    /// ready for.
+    fn trace_shown(id: u32, win: u64) {
+        let .Some(w) = platform_mac.window_of(id) else { return }
+        let .Some(v) = platform_mac.WindowSys.content(w) else { return }
+        if number_of(w, c"dm_ui_awaited") != 0.0 { return }
+        keep_number(w, c"dm_ui_awaited", 1.0)
+        let link = Sys.link(v, target(), platform_mac.Rt.sel(c"dmShown:"))
+        keep_number(link, c"dm_ui_win", win.to_f64())
+        platform_mac.WindowSys.attach(link, platform_mac.Rt.sel(c"dm_ui_window"), .Some(w), 1)
+        Sys.run_in(link, Sys.main_loop(Sys.run_loop_class()), platform_mac.nsstring("kCFRunLoopCommonModes"))
+    }
+    fn install(ctx: u64, js: u64) { if ctx == 0 { ui_bridge.install(js) } else { ui_gfx.install(ctx, js) } }
+    fn uninstall(ctx: u64) { if ctx == 0 { ui_bridge.close() } else { ui_gfx.drop(ctx) } }
+}

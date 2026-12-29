@@ -1,0 +1,141 @@
+/// Open, save and message panels, after Electrobun's nativeWrapper.mm and native/macos/save_as.h. Copyright Blackboard
+/// Technologies Inc., MIT license; see NOTICE.md. Main thread only.
+namespace platform_mac
+
+pub extern service PanelSys {
+    @objc_class("NSOpenPanel") fn open_class() -> Class
+    @objc_class("NSSavePanel") fn save_class() -> Class
+    @objc_class("NSAlert") fn alert_class() -> Class
+    @objc("openPanel") fn open_panel(c: Class) -> Id
+    @objc("savePanel") fn save_panel(c: Class) -> Id
+    @objc("setCanChooseFiles:") fn set_files(p: Id, on: bool)
+    @objc("setCanChooseDirectories:") fn set_directories(p: Id, on: bool)
+    @objc("setAllowsMultipleSelection:") fn set_multiple(p: Id, on: bool)
+    @objc("setDirectoryURL:") fn set_folder(p: Id, url: Id)
+    @objc("setAllowedFileTypes:") fn set_types(p: Id, types: Id)
+    @objc("setAllowsOtherFileTypes:") fn set_other_types(p: Id, on: bool)
+    @objc("setNameFieldStringValue:") fn set_name(p: Id, name: Id)
+    @objc("setPrompt:") fn set_prompt(p: Id, s: Id)
+    @objc("setMessage:") fn set_message(p: Id, s: Id)
+    @objc("setShowsHiddenFiles:") fn set_hidden(p: Id, on: bool)
+    @objc("setCanCreateDirectories:") fn set_create(p: Id, on: bool)
+    @objc("runModal") fn run(p: Id) -> i64
+    @objc("URLs") fn urls(p: Id) -> Id
+    @objc("URL") fn url(p: Id) -> Option<Id>
+    @objc("cancel:") fn cancel(p: Id, sender: Option<Id>)
+    @objc("attachedSheet") fn sheet(w: Id) -> Option<Id>
+    @objc("beginSheetModalForWindow:completionHandler:") fn begin(p: Id, w: Id, done: objc.ObjcBlock<fn(i64) -> ()>)
+    @objc_block("repeatable") fn done(f: i64 -> ()) -> objc.ObjcBlock<fn(i64) -> ()>
+    @objc("setMessageText:") fn set_title(a: Id, s: Id)
+    @objc("setInformativeText:") fn set_text(a: Id, s: Id)
+    @objc("setAlertStyle:") fn set_style(a: Id, s: u64)
+    @objc("addButtonWithTitle:") fn add_button(a: Id, s: Id) -> Id
+    @objc("keyEquivalent") fn key(b: Id) -> Id
+    @objc("setKeyEquivalent:") fn set_key(b: Id, s: Id)
+    @objc("setShowsSuppressionButton:") fn show_checkbox(a: Id, on: bool)
+    @objc("suppressionButton") fn checkbox(a: Id) -> Option<Id>
+    @objc("setTitle:") fn set_label(b: Id, s: Id)
+    @objc("setState:") fn set_state(b: Id, n: i64)
+    @objc("state") fn state(b: Id) -> i64
+}
+
+priv fn string_array(all: Vec<str>) -> Id needs { Rt, DeskSys } {
+    let a = DeskSys.array(Rt.array_class())
+    for s in all { Rt.array_add(a, nsstring(s)) }
+    a
+}
+
+fn set_look(panel: Id, l: platform.PanelLook) needs { Rt, PanelSys } {
+    if l.button != "" { PanelSys.set_prompt(panel, nsstring(l.button)) }
+    if l.message != "" { PanelSys.set_message(panel, nsstring(l.message)) }
+    if l.hidden { PanelSys.set_hidden(panel, true) }
+    if l.create is .Some(on) { PanelSys.set_create(panel, on) }
+}
+
+/// An open panel, not shown yet.
+fn open_panel(p: platform.OpenPanel) -> Id needs { Rt, DeskSys, PanelSys } {
+    let panel = PanelSys.open_panel(PanelSys.open_class())
+    PanelSys.set_files(panel, p.files)
+    PanelSys.set_directories(panel, p.directories)
+    PanelSys.set_multiple(panel, p.multiple)
+    if p.folder != "" { PanelSys.set_folder(panel, DeskSys.file_url(DeskSys.url_class(), nsstring(p.folder))) }
+    if !p.types.is_empty() { PanelSys.set_types(panel, string_array(p.types)) }
+    set_look(panel, p.look)
+    panel
+}
+
+/// An alert, not shown yet.
+fn message_alert(m: platform.MessageBox) -> Id needs { Rt, DeskSys, PanelSys } {
+    let a = DeskSys.autorelease(Rt.new_of(PanelSys.alert_class()))
+    if m.title != "" { PanelSys.set_title(a, nsstring(m.title)) }
+    if m.message != "" { PanelSys.set_text(a, nsstring(m.message)) }
+    PanelSys.set_style(a, match m.level { 1 => 0, 2 => 2, _ => 1 })
+    for i in 0..m.buttons.len() {
+        let b = PanelSys.add_button(a, nsstring(m.buttons[i]))
+        // The system has given Enter to the first button and Escape to one called Cancel.
+        let own = match m.escape { .Some(e) => e == i, .None => false }
+        if i == m.enter { if i > 0 { PanelSys.set_key(b, nsstring("\r")) } }
+        else if own { PanelSys.set_key(b, nsstring("\u{1b}")) }
+        else if m.escape is .Some(_) || i == 0 { PanelSys.set_key(b, nsstring("")) }
+    }
+    if m.checkbox != "" {
+        PanelSys.show_checkbox(a, true)
+        if PanelSys.checkbox(a) is .Some(c) { PanelSys.set_label(c, nsstring(m.checkbox)); PanelSys.set_state(c, if m.checked { 1 } else { 0 }) }
+    }
+    a
+}
+
+fn save_event_json(token: u64, answer: i64, path: str) -> str {
+    if answer == 1 && path.starts_with("/") { return "{\"type\":\"save-panel\",\"token\":\"$token\",\"status\":0,\"path\":${std.json.encode<str>(path)}}" }
+    "{\"type\":\"save-panel\",\"token\":\"$token\",\"status\":${if answer == 0 { 3u32 } else { 4u32 }}}"
+}
+
+pub layer Dialogs: platform.Dialogs needs { Rt, DeskSys, PanelSys, objc.BlockRuntime } {
+    fn open_files(p: platform.OpenPanel) -> Vec<str> {
+        let panel = open_panel(p)
+        let out: Vec<str> = []
+        if PanelSys.run(panel) != 1 { return out }
+        let urls = PanelSys.urls(panel)
+        for i in 0..Rt.array_count(urls) {
+            if DeskSys.url_path(Rt.array_at(urls, i)) is .Some(s) { if Rt.utf8(s) is .Some(path) { out.push(path) } }
+        }
+        out
+    }
+    /// The first button answers 1000.
+    fn message(m: platform.MessageBox) -> (i64, bool) {
+        let a = message_alert(m)
+        let button = PanelSys.run(a) - 1000
+        (button, m.checkbox != "" && match PanelSys.checkbox(a) { .Some(c) => PanelSys.state(c) == 1, .None => false })
+    }
+    fn save(window: u32, p: platform.SavePanel, token: u64) -> u32 {
+        let .Some(w) = window_of(window) else { return 6 }
+        if PanelSys.sheet(w) is .Some(_) { return 8 }
+        let panel = PanelSys.save_panel(PanelSys.save_class())
+        if p.folder != "" { PanelSys.set_folder(panel, DeskSys.file_url(DeskSys.url_class(), nsstring(p.folder))) }
+        if !p.extensions.is_empty() {
+            // Extensions that no app has declared work too, which UTTypes wouldn't allow.
+            PanelSys.set_types(panel, string_array(p.extensions))
+            PanelSys.set_other_types(panel, false)
+        }
+        if p.name != "" { PanelSys.set_name(panel, nsstring(p.name)) }
+        set_look(panel, p.look)
+        set_numbered("save", token, .Some(panel))
+        let b = PanelSys.done({ answer =>
+            // Gone when core has closed it.
+            if numbered("save", token) is .Some(shown) {
+                let path = match PanelSys.url(shown) { .Some(u) => match DeskSys.url_path(u) { .Some(s) => Rt.utf8(s) ?? "", .None => "" }, .None => "" }
+                set_numbered("save", token, .None)
+                post(save_event_json(token, answer, path))
+            }
+        })
+        PanelSys.begin(panel, w, b)
+        objc.block_release(move b)
+        0
+    }
+    fn dismiss(token: u64) {
+        let .Some(panel) = numbered("save", token) else { return }
+        let _ = DeskSys.autorelease(Rt.retain(panel))
+        set_numbered("save", token, .None)
+        PanelSys.cancel(panel, .None)
+    }
+}

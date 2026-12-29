@@ -1,0 +1,68 @@
+namespace quickjs
+
+fn json_nested(mut cx: Rt, n: u64) -> Val needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    b.fill('[', n)
+    b.fill(']', n)
+    let t = b.end(mut cx)
+    let v = js_json_parse(mut cx, t, UNDEFINED)?
+    js_json_stringify(mut cx, v, UNDEFINED, UNDEFINED)?
+}
+fn json_error(mut cx: Rt) -> str needs { Host } {
+    let e = cx.take_exc()
+    let m = try { js_get_property(mut cx, e, A_message)? } catch { Throw {} => UNDEFINED }
+    if m.is_str() { cx.text(m) } else { "?" }
+}
+
+test "deeply nested JSON gives an error, not a crash" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let v = json_nested(mut cx, 3000)?
+        assert cx.str_len(v) == 6000
+        assert cx.depth == 0
+        assert (try json_nested(mut cx, 100000)).is_err()
+        assert json_error(mut cx) == "stack overflow"
+        assert cx.depth == 0
+    }
+}
+
+test "JSON.parse and JSON.stringify stop at the memory limit" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let b = StrBuf {}
+        b.put16('[')
+        for _ in 0u32..50000 { b.put("{},") }
+        b.put("0]")
+        let t = b.end(mut cx)
+        js_run_gc(mut cx)
+        cx.mem_limit = cx.live_bytes + 1000000
+        assert (try js_json_parse(mut cx, t, UNDEFINED)).is_err()
+        assert json_error(mut cx) == "out of memory"
+        cx.mem_limit = 0
+        let v = js_json_parse(mut cx, t, UNDEFINED)?
+        assert cx.str_len(js_json_stringify(mut cx, v, UNDEFINED, UNDEFINED)?) == 150003
+        let gap = cx.str("          ")
+        // Without the garbage of the steps before, which would make room.
+        js_run_gc(mut cx)
+        cx.mem_limit = cx.live_bytes + 300000
+        assert (try js_json_stringify(mut cx, v, UNDEFINED, gap)).is_err()
+        assert json_error(mut cx) == "out of memory"
+    }
+}
+
+test "a regular expression at the memory limit throws" {
+    provide { Host.Null } {
+        let cx = test_rt()
+        let p = cx.str("(?:a|b)*c")
+        let bc = js_compile_regexp(mut cx, p, UNDEFINED)?
+        let re = js_new_regexp(mut cx, p, bc)?
+        let b = StrBuf {}
+        b.fill('a', 1000000)
+        let s = b.end(mut cx)
+        cx.mem_limit = cx.live_bytes + cx.alloc + 100000
+        assert (try js_regexp_exec(mut cx, re, s)).is_err()
+        assert json_error(mut cx) == "out of memory in regexp execution"
+        let x = cx.str("abac")
+        assert js_regexp_exec(mut cx, re, x)?.is_obj()
+    }
+}

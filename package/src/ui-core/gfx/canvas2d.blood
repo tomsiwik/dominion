@@ -1,0 +1,769 @@
+/// Canvas 2D on CoreGraphics and CoreText. packages/canvas sends one stream of numbers for all canvases of a window; the opcodes are in
+/// packages/canvas/src/ops.ts. Paths are kept in canvas pixels, since they outlive changes of the transform.
+/// Ported from Dominion's earlier Objective-C version, canvas2d.m.
+namespace ui_gfx
+
+/// A gradient or a pattern. `owners`: the window's list and each state that uses it.
+@derive(Copy) @repr(C) pub struct Paint { owners: u64, kind: u32, repeat: u32, p: [f64; 6], gradient: u64, image: u64, m: Affine } // 0 linear, 1 radial, 2 conic, 3 pattern
+
+@derive(Copy) @repr(C) pub struct State {
+    m: Affine, fill: [f64; 4], stroke: [f64; 4], shadow: [f64; 4],
+    fill_paint: u64, stroke_paint: u64, dash: u64, filter: u64, font: u64, // each holds one reference, 0 for none
+    alpha: f64, line_width: f64, miter: f64, dash_offset: f64, blur: f64, sx: f64, sy: f64, letter: f64, word: f64,
+    composite: u32, cap: i32, join: i32, smoothing: i32, align: i32, baseline: i32, rtl: bool, kerning: bool,
+}
+
+@derive(Copy) @repr(C) pub struct Draw2D {
+    canvas: u64, g: Obj, px: u64, // y goes up in g. px is BGRA, premultiplied
+    path: Obj, kept: u64,         // kept: the canvas's own path while a Path2D is in use
+    pm: Affine,                   // on top of the transform, for Path2D.addPath
+    stack: u64, depth: u64, room: u64, // of State
+    s: State,
+}
+
+// In the order of globalCompositeOperation in ops.ts.
+priv const MODES: [i32; 26] = [0, 18, 19, 20, 21, 22, 23, 24, 27, 17, 25, 1, 2, 3, 4, 5, 6, 7, 9, 8, 10, 11, 12, 13, 14, 15]
+
+priv fn hold(o: u64) needs { Cf } { if o != 0 { let _ = Cf.retain(Obj { raw: o }) } }
+priv fn let_go_of(o: u64) needs { Cf } { if o != 0 { Cf.release(Obj { raw: o }) } }
+priv fn keep_paint(at: u64) needs { std.Unsafe } { if at != 0 { let p = get<Paint>(at); p.owners += 1; put(at, p) } }
+pub fn drop_paint(at: u64) needs { Cf, Heap, std.Unsafe } {
+    if at == 0 { return }
+    let p = get<Paint>(at)
+    p.owners -= 1
+    if p.owners != 0 { put(at, p); return }
+    let_go_of(p.gradient)
+    let_go_of(p.image)
+    Heap.free(at)
+}
+priv fn keep_state(s: State) needs { Cf, std.Unsafe } {
+    keep_paint(s.fill_paint); keep_paint(s.stroke_paint); hold(s.dash); hold(s.filter); hold(s.font)
+}
+priv fn drop_state(s: State) needs { Cf, Heap, std.Unsafe } {
+    drop_paint(s.fill_paint); drop_paint(s.stroke_paint); let_go_of(s.dash); let_go_of(s.filter); let_go_of(s.font)
+}
+priv fn new_state() -> State {
+    State { m: identity(), fill: [0.0, 0.0, 0.0, 1.0], stroke: [0.0, 0.0, 0.0, 1.0], shadow: [0.0, 0.0, 0.0, 0.0], fill_paint: 0, stroke_paint: 0, dash: 0, filter: 0, font: 0,
+        alpha: 1.0, line_width: 1.0, miter: 10.0, dash_offset: 0.0, blur: 0.0, sx: 0.0, sy: 0.0, letter: 0.0, word: 0.0,
+        composite: 0, cap: 0, join: 0, smoothing: 1, align: 0, baseline: 0, rtl: false, kerning: true }
+}
+
+pub fn start_2d(root: u64, canvas: u64) needs { Plain } {
+    let at = room<Draw2D>()
+    let c = get<Canvas>(canvas)
+    c.kind = 1
+    c.source = at
+    put(canvas, c)
+    open_2d(root, canvas, at)
+}
+priv fn open_2d(root: u64, canvas: u64, at: u64) needs { Plain } {
+    let c = get<Canvas>(canvas)
+    let w = std.num.max(c.w, 1)
+    let h = std.num.max(c.h, 1)
+    let px = Heap.calloc(h, w * 4)
+    if px == 0 { c.w = 0; c.h = 0; put(canvas, c); w = 1; h = 1; px = Heap.calloc(1, 4) }
+    let g = Cg.bitmap(px, w, h, 8, w * 4, get<Root>(root).space, FLAGS) ?? Obj { raw: 0 }
+    Cg.smooth_fonts(g, false) // no subpixel colors
+    Cg.translate(g, 0.0, h.to_f64())
+    Cg.scale(g, 1.0, -1.0)
+    put(at, Draw2D { canvas, g, px, path: Cg.path(), kept: 0, pm: identity(), stack: 0, depth: 0, room: 0, s: new_state() })
+}
+priv fn close_2d(at: u64) needs { Cf, Heap, std.Unsafe } {
+    let d = get<Draw2D>(at)
+    for i in 0..d.depth { drop_state(get<State>(d.stack + i * std.mem.size_of<State>())) }
+    drop_state(d.s)
+    Cf.release(d.path)
+    let_go_of(d.kept)
+    Cf.release(d.g)
+    Heap.free(d.stack)
+    Heap.free(d.px)
+}
+pub fn free_2d(at: u64) needs { Cf, Heap, std.Unsafe } { close_2d(at); Heap.free(at) }
+pub fn reset_2d(root: u64, at: u64) needs { Plain } {
+    let canvas = get<Draw2D>(at).canvas
+    close_2d(at)
+    open_2d(root, canvas, at)
+}
+
+// Images and text are drawn upright although y goes down.
+priv fn upright(g: Obj, image: Obj, r: Rect) needs { Cg } {
+    Cg.save(g)
+    Cg.translate(g, r.x, r.y + r.h)
+    Cg.scale(g, 1.0, -1.0)
+    Cg.draw_image(g, Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }, image)
+    Cg.restore(g)
+}
+
+// Fills the clip. The transform of the state is already set.
+priv fn flood(g: Obj, p: Paint, smooth: bool) needs { Cg } {
+    if p.kind < 3 && p.gradient == 0 { return }
+    let gradient = Obj { raw: p.gradient }
+    if p.kind == 0 {
+        if p.p[0] != p.p[2] || p.p[1] != p.p[3] { Cg.linear(g, gradient, Point { x: p.p[0], y: p.p[1] }, Point { x: p.p[2], y: p.p[3] }, 3) }
+        return
+    }
+    if p.kind == 1 {
+        if p.p[0] != p.p[3] || p.p[1] != p.p[4] || p.p[2] != p.p[5] {
+            Cg.radial(g, gradient, Point { x: p.p[0], y: p.p[1] }, p.p[2], Point { x: p.p[3], y: p.p[4] }, p.p[5], 3)
+        }
+        return
+    }
+    if p.kind == 2 { Cg.conic(g, gradient, Point { x: p.p[1], y: p.p[2] }, p.p[0]); return }
+    if p.image == 0 { return }
+    let image = Obj { raw: p.image }
+    Cg.concat(g, p.m)
+    Cg.interpolation(g, if smooth { 2 } else { 1 })
+    let area = Cg.clip_box(g)
+    let w = Cg.image_width(image).to_f64()
+    let h = Cg.image_height(image).to_f64()
+    if !finite(area.x + area.y + area.w + area.h) { return }
+    let x0: i64 = 0
+    let x1: i64 = 0
+    let y0: i64 = 0
+    let y1: i64 = 0
+    if (p.repeat & 1) != 0 { x0 = whole(Cg.floor(area.x / w)); x1 = whole(Cg.floor((area.x + area.w) / w)) }
+    if (p.repeat & 2) != 0 { y0 = whole(Cg.floor(area.y / h)); y1 = whole(Cg.floor((area.y + area.h) / h)) }
+    if (x1 - x0 + 1).to_f64() * (y1 - y0 + 1).to_f64() > 10000000.0 { return } // it would take minutes
+    Cg.antialias(g, false) // no seams between tiles
+    for y in y0..=y1 { for x in x0..=x1 { upright(g, image, Rect { x: x.to_f64() * w, y: y.to_f64() * h, w, h }) } }
+}
+
+/// Applies the filters of a state to what was drawn into `t`, and draws the result.
+priv fn filtered(g: Obj, t: Obj, w: u64, h: u64, list: str) needs { Plain } {
+    let from = Cg.bitmap_bytes(t)
+    if from == 0 { return }
+    let px: Vec<f32> = Vec.with_capacity(w * h * 4)
+    for i in 0..w * h {
+        let v = get<u32>(from + i * 4)
+        for shift in [16u32, 8, 0, 24] { px.push(((v >> shift) & 255).to_f32() / 255.0) }
+    }
+    filter(mut px, w, h, list) { a => (Cg.cos(a), Cg.sin(a)) }
+    for i in 0..w * h {
+        let v: u32 = 0
+        let k: u64 = 0
+        for shift in [16u32, 8, 0, 24] { v = v | ((px[i * 4 + k] * 255.0 + 0.5).to_u32() << shift); k += 1 }
+        put(from + i * 4, v)
+    }
+    let .Some(done) = Cg.bitmap_image(t) else { return }
+    upright(g, done, Rect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() })
+    Cf.release(done)
+}
+
+// Draws with everything that applies to each drawing: alpha, shadow, composite mode, filter. `draw` gets a context in canvas pixels.
+// `layer` is for drawings of more than one piece, which must be shadowed and blended as one.
+priv fn paint(root: u64, d: Draw2D, layer: bool, draw: Obj -> ()) needs { Plain } {
+    let s = d.s
+    let g = d.g
+    let space = get<Root>(root).space
+    Cg.save(g)
+    Cg.blend(g, MODES[s.composite.to_u64()])
+    Cg.alpha(g, s.alpha)
+    let shadow = s.shadow[3] > 0.0 && (s.blur > 0.0 || s.sx != 0.0 || s.sy != 0.0)
+    if shadow {
+        if Cg.color(space, s.shadow) is .Some(color) {
+            Cg.shadow(g, Size { w: s.sx, h: -s.sy }, s.blur, color) // always in y-up pixels
+            Cf.release(color)
+        }
+    }
+    // These also change what lies outside the drawing.
+    let k = s.composite
+    let all = k == 1 || k == 2 || k == 5 || k == 7 || k == 9
+    if s.filter != 0 {
+        let c = get<Canvas>(d.canvas)
+        // None for a canvas without pixels
+        if Cg.bitmap(0, c.w, c.h, 8, c.w * 4, space, FLAGS) is .Some(t) {
+            Cg.smooth_fonts(t, false)
+            Cg.translate(t, 0.0, c.h.to_f64())
+            Cg.scale(t, 1.0, -1.0)
+            draw(t)
+            filtered(g, t, c.w, c.h, text_of(Obj { raw: s.filter }))
+            Cf.release(t)
+        }
+    } else if all || (layer && (shadow || k != 0 || s.alpha != 1.0)) {
+        Cg.layer_begin(g, 0)
+        draw(g)
+        Cg.layer_end(g)
+    } else { draw(g) }
+    Cg.restore(g)
+}
+
+priv fn set_line(g: Obj, s: State, path: Obj) needs { Cg, Cf, std.Unsafe } {
+    Cg.line_width(g, s.line_width)
+    Cg.line_cap(g, s.cap)
+    Cg.line_join(g, s.join)
+    Cg.miter(g, s.miter)
+    if s.dash == 0 { return }
+    let data = Obj { raw: s.dash }
+    let n = Cf.data_length(data).to_u64() / 8
+    let period = 0.0
+    let v: Vec<f64> = []
+    for i in 0..n { let x = get<f64>(Cf.data_bytes(data) + i * 8); v.push(x); period += x }
+    let box = Cg.path_box(path)
+    // CoreGraphics makes every dash, visible or not. A line with millions of them is drawn without.
+    if n != 0 && (box.w + box.h) / period * n.to_f64() < 1000000.0 { Cg.dash(g, s.dash_offset, v, n) }
+}
+
+priv fn fill_path(root: u64, d: Draw2D, path: Obj, even: bool) needs { Plain } {
+    let s = d.s
+    paint(root, d, s.fill_paint != 0) { g =>
+        Cg.add_path(g, path)
+        if s.fill_paint == 0 {
+            Cg.fill_space(g, get<Root>(root).space)
+            Cg.fill_color(g, s.fill)
+            Cg.draw_path(g, if even { 1 } else { 0 })
+        } else if !Cg.path_empty(path) {
+            if even { Cg.clip_even(g) } else { Cg.clip(g) }
+            Cg.concat(g, s.m)
+            flood(g, get<Paint>(s.fill_paint), s.smoothing != 0)
+        }
+    }
+}
+
+priv fn stroke_path(root: u64, d: Draw2D, path: Obj) needs { Plain } {
+    let s = d.s
+    if flat(s.m) || Cg.path_empty(path) { return }
+    let .Some(local) = Cg.path_mapped(path, inverse(s.m)) else { return } // the pen is transformed, not the path
+    paint(root, d, s.stroke_paint != 0) { g =>
+        Cg.concat(g, s.m)
+        set_line(g, s, local)
+        Cg.add_path(g, local)
+        if s.stroke_paint == 0 {
+            Cg.stroke_space(g, get<Root>(root).space)
+            Cg.stroke_color(g, s.stroke)
+            Cg.stroke_path(g)
+        } else {
+            Cg.outline(g)
+            if !Cg.no_path(g) { Cg.clip(g); flood(g, get<Paint>(s.stroke_paint), s.smoothing != 0) }
+        }
+    }
+    Cf.release(local)
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let b = s.byte(i); out.push_bytes([if b >= 65 && b <= 90 { b + 32 } else { b }]) }
+    std.text.from_utf8_lossy(out)
+}
+/// CSS weights as CoreText's, from -1 to 1.
+pub fn weight_of(css: f64) -> f64 {
+    let trait_: [f64; 11] = [-0.8, -0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62, 0.62]
+    let v = low(1000.0, high(0.0, css)) / 100.0
+    let i = std.num.min(v.to_u64(), 10)
+    if i == 10 { trait_[10] } else { trait_[i] + (trait_[i + 1] - trait_[i]) * (v - i.to_f64()) }
+}
+
+priv fn descriptor(name: Option<Obj>, weight: f64, italic: bool) -> Obj needs { Plain } {
+    let w = cf_double(weight)
+    let i = cf_double(if italic { 1.0 } else { 0.0 })
+    let traits = cf_pairs([constant(c"kCTFontWeightTrait"), constant(c"kCTFontSymbolicTrait")], [w.raw, i.raw])
+    let all = match name {
+        .Some(n) => cf_pairs([constant(c"kCTFontFamilyNameAttribute"), constant(c"kCTFontTraitsAttribute")], [n.raw, traits.raw])
+        .None => cf_pairs([constant(c"kCTFontTraitsAttribute")], [traits.raw])
+    }
+    let d = Cg.descriptor(all)
+    Cf.release(all); Cf.release(traits); Cf.release(i); Cf.release(w)
+    d
+}
+
+/// `spec` is "italic|weight|size|family,family". The font is the caller's: the cache may forget it at any time.
+priv fn font_of(root: u64, spec: u64) -> Obj needs { Plain } {
+    let fonts = get<Root>(root).fonts
+    let key = if spec == 0 { cf_text("0|400|10|sans-serif") } else { Cf.retain(Obj { raw: spec }) }
+    if Cf.dictionary_get(fonts, key.raw) is .Some(hit) { Cf.release(key); return Cf.retain(hit) }
+    let a = text_of(key).split("|")
+    if a.len() < 4 { a = "0|400|10|sans-serif".split("|") }
+    let weight = weight_of(or_zero(std.num.parse_f64(a[1]) ?? 0.0))
+    let size = low(100000.0, high(0.0, or_zero(std.num.parse_f64(a[2]) ?? 0.0)))
+    let italic = a[0] == "1"
+    let font: Option<Obj> = .None
+    for family in a[3].split(",") {
+        let small = lower(family)
+        if small == "system-ui" || small == "-apple-system" || small == "blinkmacsystemfont" || small == "ui-sans-serif" {
+            let d = descriptor(.None, weight, italic)
+            if Cg.ui_font(2, size, 0) is .Some(base) { font = Cg.font_copy(base, size, 0, d); Cf.release(base) } // kCTFontUIFontSystem
+            Cf.release(d)
+            break
+        }
+        let name = cf_text(match small { "sans-serif" => "Helvetica", "serif" => "Times", "monospace" => "Menlo", "cursive" => "Apple Chancery", "fantasy" => "Papyrus", _ => family })
+        let d = descriptor(.Some(name), weight, italic)
+        let needed = Cf.set(0, [constant(c"kCTFontFamilyNameAttribute")], 1, exported(c"kCFTypeSetCallBacks"))
+        let match_ = Cg.descriptor_match(d, needed)
+        Cf.release(needed)
+        if match_ is .Some(m) { Cf.release(m); font = Cg.font_of(d, size, 0) }
+        Cf.release(d)
+        Cf.release(name)
+        if font is .Some(_) { break }
+    }
+    let out = match font { .Some(f) => f, .None => { let n = cf_text("Helvetica"); let f = Cg.font_named(n, size, 0); Cf.release(n); f } }
+    if Cf.map_count(fonts) >= 200 { Cf.map_clear(fonts) }
+    Cf.map_set(fonts, key, out)
+    Cf.release(key)
+    out
+}
+
+/// A line, which is the caller's.
+priv fn line_of(s: State, t: Obj, font: Obj) -> Option<Obj> needs { Plain } {
+    let n = Cf.string_length(t)
+    let all = Range { at: 0, count: n }
+    let str_ = Cf.styled(0, 0)
+    Cf.styled_text(str_, Range { at: 0, count: 0 }, t)
+    if n > 0 {
+        Cf.styled_set(str_, all, constant(c"kCTFontAttributeName"), font)
+        Cf.styled_set(str_, all, constant(c"kCTForegroundColorFromContextAttributeName"), known(c"kCFBooleanTrue"))
+        let kern = constant(c"kCTKernAttributeName")
+        if s.letter != 0.0 || !s.kerning { let k = cf_double(s.letter); Cf.styled_set(str_, all, kern, k); Cf.release(k) }
+        if s.rtl {
+            let one = cf_double(1.0) // right to left, embedded
+            let list = Cf.array(0, [one.raw], 1, exported(c"kCFTypeArrayCallBacks"))
+            Cf.styled_set(str_, all, constant(c"kCTWritingDirectionAttributeName"), list)
+            Cf.release(list); Cf.release(one)
+        }
+        if s.word != 0.0 {
+            let k = cf_double(s.letter + s.word)
+            for i in 0..n { if Cf.string_at(t, i) == 32 { Cf.styled_set(str_, Range { at: i, count: 1 }, kern, k) } }
+            Cf.release(k)
+        }
+    }
+    let line = Cg.line(str_)
+    Cf.release(str_)
+    line
+}
+
+/// The baseline's distance below the point the text is placed at: alphabetic, top, hanging, middle, ideographic, bottom.
+pub fn baseline(kind: i32, up: f64, down: f64, size: f64) -> f64 {
+    let em = if up + down == 0.0 { 0.0 } else { up * size / (up + down) }
+    match kind { 1 => em, 2 => up * 0.8, 3 => em - size / 2.0, 4 => -down, 5 => em - size, _ => 0.0 }
+}
+/// Where a text starts: start, left, center, right, end.
+pub fn left(align: i32, rtl: bool, width: f64) -> f64 {
+    let a = if align == 0 { if rtl { 3 } else { 1 } } else if align == 4 { if rtl { 1 } else { 3 } } else { align }
+    if a == 2 { -width / 2.0 } else if a == 3 { -width } else { 0.0 }
+}
+
+priv fn draw_text(root: u64, d: Draw2D, t: Obj, x: f64, y: f64, max: f64, stroke: bool) needs { Plain } {
+    let s = d.s
+    if max == 0.0 || flat(s.m) || !finite(x) || !finite(y) { return }
+    let font = font_of(root, s.font)
+    let .Some(line) = line_of(s, t, font) else { Cf.release(font); return }
+    let width = Cg.line_width_of(line, 0, 0, 0)
+    let k = if max >= 0.0 && width > max { max / width } else { 1.0 }
+    let place = Affine { a: k, b: 0.0, c: 0.0, d: -1.0, tx: x + left(s.align, s.rtl, width * k), ty: y + baseline(s.baseline, Cg.ascent(font), Cg.descent(font), Cg.font_size(font)) }
+    if !stroke && s.fill_paint == 0 {
+        paint(root, d, true) { g =>
+            Cg.fill_space(g, get<Root>(root).space)
+            Cg.fill_color(g, s.fill)
+            Cg.concat(g, s.m)
+            Cg.concat(g, place)
+            Cg.text_matrix(g, identity())
+            Cg.text_position(g, 0.0, 0.0)
+            Cg.line_draw(line, g)
+        }
+    } else {
+        let all = Cg.path()
+        let runs = Cg.line_runs(line) // the line's
+        for r in 0..Cf.array_count(runs) {
+            let run = Cf.array_at(runs, r)
+            let n = std.num.max(Cg.run_count(run), 0).to_u64()
+            let glyphs = Heap.calloc(n + 1, 2)
+            let at = Heap.calloc(n + 1, 16)
+            Cg.run_glyphs(run, Range { at: 0, count: 0 }, glyphs)
+            Cg.run_positions(run, Range { at: 0, count: 0 }, at)
+            if Cf.dictionary_get(Cg.run_attributes(run), constant(c"kCTFontAttributeName")) is .Some(f) {
+                for i in 0..n {
+                    let p = get<Point>(at + i * 16)
+                    let m = then(then(Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: p.x, ty: p.y }, place), s.m)
+                    if Cg.glyph_path(f, get<u16>(glyphs + i * 2), m) is .Some(one) { Cg.path_add(all, 0, one); Cf.release(one) }
+                }
+            }
+            Heap.free(glyphs)
+            Heap.free(at)
+        }
+        if stroke { stroke_path(root, d, all) } else { fill_path(root, d, all, false) }
+        Cf.release(all)
+    }
+    Cf.release(line)
+    Cf.release(font)
+}
+
+priv const TURN: f64 = 6.283185307179586
+/// How far an arc goes.
+pub fn sweep_of(from: f64, to: f64, ccw: bool, rest: f64 -> f64) -> f64 {
+    let by = to - from
+    if if ccw { by <= -TURN } else { by >= TURN } { return if ccw { -TURN } else { TURN } }
+    let r = rest(by)
+    if !ccw && r < 0.0 { r + TURN } else if ccw && r > 0.0 { r - TURN } else { r }
+}
+priv fn ellipse(p: Obj, m0: Affine, x: f64, y: f64, rx: f64, ry: f64, turn: f64, from: f64, to: f64, ccw: bool) needs { Cg } {
+    if !finite(x + y + rx + ry + turn + from + to) { return }
+    let by = sweep_of(from, to, ccw) { v => Cg.fmod(v, TURN) }
+    let c = Cg.cos(turn)
+    let n = Cg.sin(turn)
+    let m = then(Affine { a: c, b: n, c: -n, d: c, tx: 0.0, ty: 0.0 }, moved(m0, x, y))
+    if rx == 0.0 || ry == 0.0 { // CoreGraphics has no arcs that are flat
+        for i in 0..17 {
+            let a = from + by * i.to_f64() / 16.0
+            if i == 0 && Cg.path_empty(p) { Cg.path_move(p, m, rx * Cg.cos(a), ry * Cg.sin(a)) } else { Cg.path_line(p, m, rx * Cg.cos(a), ry * Cg.sin(a)) }
+        }
+        return
+    }
+    Cg.path_arc(p, scaled(m, rx, ry), 0.0, 0.0, 1.0, from, by)
+}
+
+priv fn round_rect(p: Obj, m: Affine, a: [f64; 12]) needs { Cg } {
+    let x = a[0]
+    let y = a[1]
+    let r = a[0] + a[2]
+    let b = a[1] + a[3]
+    let k = 1.0 - 0.5522847498 // x and y radius of top left, top right, bottom right, bottom left
+    Cg.path_move(p, m, x + a[4], y)
+    Cg.path_line(p, m, r - a[6], y)
+    Cg.path_cubic(p, m, r - a[6] * k, y, r, y + a[7] * k, r, y + a[7])
+    Cg.path_line(p, m, r, b - a[9])
+    Cg.path_cubic(p, m, r, b - a[9] * k, r - a[8] * k, b, r - a[8], b)
+    Cg.path_line(p, m, x + a[10], b)
+    Cg.path_cubic(p, m, x + a[10] * k, b, x, b - a[11] * k, x, b - a[11])
+    Cg.path_line(p, m, x, y + a[5])
+    Cg.path_cubic(p, m, x, y + a[5] * k, x + a[4] * k, y, x + a[4], y)
+    Cg.path_close(p)
+    Cg.path_move(p, m, x, y)
+}
+
+priv fn quality(smoothing: i32) -> i32 { match smoothing { 0 => 1, 2 => 4, 3 => 3, _ => 2 } }
+
+priv fn draw_image(root: u64, d: Draw2D, source: u64, from: Rect, to: Rect) needs { All } {
+    let s = d.s
+    let raw = image_of(root, source)
+    if raw == 0 { return }
+    let image = Obj { raw }
+    let all = Rect { x: 0.0, y: 0.0, w: Cg.image_width(image).to_f64(), h: Cg.image_height(image).to_f64() }
+    if Cg.rect_same(from, all) {
+        paint(root, d, false) { g => Cg.concat(g, s.m); Cg.interpolation(g, quality(s.smoothing)); upright(g, image, to) }
+        Cf.release(image)
+        return
+    }
+    // Only whole pixels can be cut out, so cut a bit more and clip.
+    let cut = Cg.rect_cross(Cg.rect_whole(from), all)
+    if !Cg.rect_empty(cut) && finite(from.x + from.y + from.w + from.h) && from.w != 0.0 && from.h != 0.0 {
+        if Cg.image_part(image, cut) is .Some(part) {
+            let kx = to.w / from.w
+            let ky = to.h / from.h
+            let full = Rect { x: to.x + (cut.x - from.x) * kx, y: to.y + (cut.y - from.y) * ky, w: cut.w * kx, h: cut.h * ky }
+            let clip = Cg.rect_cross(to, full)
+            paint(root, d, false) { g =>
+                Cg.concat(g, s.m)
+                if !Cg.rect_same(clip, full) { Cg.clip_rect(g, clip) }
+                Cg.interpolation(g, quality(s.smoothing))
+                upright(g, part, full)
+            }
+            Cf.release(part)
+        }
+    }
+    Cf.release(image)
+}
+
+/// How many numbers follow an opcode of the 2D stream, None when it isn't known or the stream ends before. `left`: how many there are, `p`: reads one.
+pub fn operands_2d(op: f64, left: u64, p: u64 -> f64) -> Option<u64> {
+    let all: [i64; 48] = [1, 0, 0, 6, 0, 0, 2, 2, 4, 6, 6, 5, 8, 4, 12, 1, 0, 1, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 1, 1, 1, 6, 4, 4, 9, 9, 9, 1, 0, 0, 0, 6]
+    if !(op >= 0.0 && op < 48.0) { return .None }
+    let least = all[op.to_u64()]
+    if left < least.to_u64() { return .None }
+    let n = least
+    if op.to_u64() == 31 { n += whole(p(0)) } // a dash's count
+    if op.to_u64() == 41 { n += whole(p(8)) * 5 } // a gradient's stops. The count is limited to 2^53
+    if n >= least && n.to_u64() <= left { .Some(n.to_u64()) } else { .None }
+}
+
+priv fn small(v: f64, below: i32) -> i32 { if v >= 0.0 && v < below.to_f64() { v.to_i32() } else { 0 } }
+
+/// A window's paint, by the number the script gave it.
+priv fn paint_named(window: u64, id: f64) -> u64 needs { std.Unsafe } { table_get(get<Window>(window).paints, id.to_bits()) }
+priv fn name_paint(window: u64, id: f64, at: u64) needs { Cf, Heap, std.Unsafe } {
+    let w = get<Window>(window)
+    let old = table_get(w.paints, id.to_bits())
+    table_set(mut w.paints, id.to_bits(), at)
+    put(window, w)
+    drop_paint(old)
+}
+
+/// draw(Float64Array, count, strings)
+pub fn draw(root: u64, js: Js, a: Args) needs { All } {
+    if a.n < 3 { return }
+    // Reading the list can run the page's code, so it comes before the numbers' address is taken.
+    let strings: Vec<Obj> = []
+    let list = a.val(2)
+    if Jsc.is_object(js, list) {
+        let count = match js_get(js, list, c"length") { .Some(v) => num(js, v), .None => 0.0 }
+        let i: u32 = 0
+        while i.to_f64() < count && i < 1000000 { strings.push(text_in(js, Jsc.at(js, list, i, 0) ?? Jsc.undefined(js))); i += 1 }
+    }
+    let window = window_of(root, js)
+    let m = a.memory(0)
+    if m.at != 0 && window != 0 {
+        let n = std.num.min(std.num.max(a.int(1), 0).to_u64(), m.size / 8)
+        if !run_2d(root, window, m.at, n, strings) { log("canvas: refused the rest of a stream") }
+    }
+    for s in strings { Cf.release(s) }
+}
+
+/// Whether the whole stream was good.
+pub fn run_2d(root: u64, window: u64, stream: u64, count: u64, strings: Vec<Obj>) -> bool needs { All } {
+    let i: u64 = 0
+    let at: u64 = 0 // of the selected Draw2D. `d` is the truth until it is written back.
+    let d = Draw2D { canvas: 0, g: Obj { raw: 0 }, px: 0, path: Obj { raw: 0 }, kept: 0, pm: identity(), stack: 0, depth: 0, room: 0, s: new_state() }
+    let blank = cf_text("")
+    let fine = true
+    while i < count {
+        let p = stream + i * 8 + 8
+        let code = get<f64>(p - 8)
+        let .Some(n) = operands_2d(code, count - i - 1) { k => get<f64>(p + k * 8) } else { fine = false; break }
+        let op = code.to_u64()
+        i += n + 1
+        if at == 0 && op != 0 && op != 41 && op != 42 && op != 43 { break }
+        let m = then(d.pm, d.s.m)
+        let v: [f64; 12] = [0.0; 12]
+        for k in 0..std.num.min(n, 12) { v[k] = get<f64>(p + k * 8) }
+        match op {
+            0 => { // select
+                if at != 0 { put(at, d) }
+                let c = canvas_in_window(root, window, v[0])
+                if c == 0 || get<Canvas>(c).kind != 1 { at = 0; break }
+                at = get<Canvas>(c).source
+                d = get<Draw2D>(at)
+                touched(root, c)
+            }
+            1 => { // save
+                let size = std.mem.size_of<State>()
+                let ok = true
+                if d.depth == d.room {
+                    let more = Heap.calloc(d.room * 2 + 4, size)
+                    if more == 0 { ok = false } else {
+                        let _ = Heap.copy(more, d.stack, d.depth * size)
+                        Heap.free(d.stack)
+                        d.stack = more
+                        d.room = d.room * 2 + 4
+                    }
+                }
+                if ok { keep_state(d.s); put(d.stack + d.depth * size, d.s); d.depth += 1; Cg.save(d.g) }
+            }
+            2 => if d.depth != 0 { // restore
+                d.depth -= 1
+                drop_state(d.s)
+                d.s = get<State>(d.stack + d.depth * std.mem.size_of<State>())
+                Cg.restore(d.g)
+            }
+            3 => d.s.m = Affine { a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5] }
+            47 => d.pm = Affine { a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5] }
+            4 => { Cf.release(d.path); d.path = Cg.path() }
+            5 => if !Cg.path_empty(d.path) { Cg.path_close(d.path) }
+            6 => Cg.path_move(d.path, m, v[0], v[1])
+            7 => if Cg.path_empty(d.path) { Cg.path_move(d.path, m, v[0], v[1]) } else { Cg.path_line(d.path, m, v[0], v[1]) }
+            8 => { if Cg.path_empty(d.path) { Cg.path_move(d.path, m, v[0], v[1]) }; Cg.path_quad(d.path, m, v[0], v[1], v[2], v[3]) }
+            9 => { if Cg.path_empty(d.path) { Cg.path_move(d.path, m, v[0], v[1]) }; Cg.path_cubic(d.path, m, v[0], v[1], v[2], v[3], v[4], v[5]) }
+            10 => ellipse(d.path, m, v[0], v[1], v[2], v[2], 0.0, v[3], v[4], v[5] != 0.0)
+            12 => ellipse(d.path, m, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] != 0.0)
+            11 => if Cg.path_empty(d.path) { Cg.path_move(d.path, m, v[0], v[1]) } else if !flat(m) { Cg.path_arc_to(d.path, m, v[0], v[1], v[2], v[3], v[4]) }
+            13 => {
+                Cg.path_move(d.path, m, v[0], v[1])
+                Cg.path_line(d.path, m, v[0] + v[2], v[1])
+                Cg.path_line(d.path, m, v[0] + v[2], v[1] + v[3])
+                Cg.path_line(d.path, m, v[0], v[1] + v[3])
+                Cg.path_close(d.path)
+            }
+            14 => round_rect(d.path, m, v)
+            15 => fill_path(root, d, d.path, v[0] != 0.0)
+            16 => stroke_path(root, d, d.path)
+            17 => if Cg.path_empty(d.path) { Cg.clip_rect(d.g, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) } else {
+                Cg.add_path(d.g, d.path)
+                if v[0] != 0.0 { Cg.clip_even(d.g) } else { Cg.clip(d.g) }
+            }
+            18 | 19 => {
+                let r = Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+                let s = d.s
+                if op == 18 && s.fill_paint == 0 {
+                    paint(root, d, false) { g => Cg.concat(g, s.m); Cg.fill_space(g, get<Root>(root).space); Cg.fill_color(g, s.fill); Cg.fill_rect(g, r) }
+                } else {
+                    let path = Cg.path()
+                    Cg.path_rect(path, s.m, r)
+                    if op == 18 { fill_path(root, d, path, false) } else { stroke_path(root, d, path) }
+                    Cf.release(path)
+                }
+            }
+            20 => { Cg.save(d.g); Cg.concat(d.g, d.s.m); Cg.clear_rect(d.g, Rect { x: v[0], y: v[1], w: v[2], h: v[3] }); Cg.restore(d.g) }
+            21 => { drop_paint(d.s.fill_paint); d.s.fill_paint = 0; d.s.fill = [v[0], v[1], v[2], v[3]] }
+            22 => { drop_paint(d.s.stroke_paint); d.s.stroke_paint = 0; d.s.stroke = [v[0], v[1], v[2], v[3]] }
+            23 => { let t = paint_named(window, v[0]); keep_paint(t); drop_paint(d.s.fill_paint); d.s.fill_paint = t }
+            24 => { let t = paint_named(window, v[0]); keep_paint(t); drop_paint(d.s.stroke_paint); d.s.stroke_paint = t }
+            25 => d.s.alpha = v[0]
+            26 => d.s.composite = small(v[0], 26).to_u32()
+            27 => d.s.line_width = v[0]
+            28 => d.s.cap = small(v[0], 3)
+            29 => d.s.join = small(v[0], 3)
+            30 => d.s.miter = v[0]
+            31 => { let_go_of(d.s.dash); d.s.dash = if n < 2 { 0 } else { match Cf.data(0, p + 8, ((n - 1) * 8).to_i64()) { .Some(o) => o.raw, .None => 0 } } }
+            32 => d.s.dash_offset = v[0]
+            33 => { d.s.shadow = [v[0], v[1], v[2], v[3]]; d.s.blur = v[4]; d.s.sx = v[5]; d.s.sy = v[6] }
+            34 => d.s.smoothing = whole(v[0]).to_i32()
+            35 => { let_go_of(d.s.filter); let f = text_at(strings, v[0], blank); d.s.filter = if Cf.string_length(f) == 0 { 0 } else { Cf.retain(f).raw } }
+            36 => { let_go_of(d.s.font); d.s.font = Cf.retain(text_at(strings, v[0], blank)).raw }
+            37 => {
+                d.s.align = whole(v[0]).to_i32(); d.s.baseline = whole(v[1]).to_i32(); d.s.rtl = v[2] != 0.0
+                d.s.letter = spacing(v[3]); d.s.word = spacing(v[4]); d.s.kerning = v[5] != 0.0
+            }
+            38 | 39 => draw_text(root, d, text_at(strings, v[0], blank), v[1], v[2], v[3], op == 39)
+            40 => {
+                put(at, d) // the canvas may draw itself
+                draw_image(root, d, canvas_in_window(root, window, v[0]), Rect { x: v[1], y: v[2], w: v[3], h: v[4] }, Rect { x: v[5], y: v[6], w: v[7], h: v[8] })
+            }
+            41 => { // id, kind, six numbers, count, then offset and color of each stop
+                let t = room<Paint>()
+                let stops = (n - 9) / 5
+                let gradient: u64 = 0
+                if stops != 0 {
+                    let where_ = Heap.calloc(stops, 8)
+                    let colors = Heap.calloc(stops, 32)
+                    for k in 0..stops { let _ = Heap.copy(where_ + k * 8, p + 72 + k * 40, 8); let _ = Heap.copy(colors + k * 32, p + 80 + k * 40, 32) }
+                    gradient = match Cg.gradient(get<Root>(root).space, colors, where_, stops) { .Some(o) => o.raw, .None => 0 }
+                    Heap.free(where_)
+                    Heap.free(colors)
+                }
+                put(t, Paint { owners: 1, kind: small(v[1], 3).to_u32(), repeat: 0, p: [v[2], v[3], v[4], v[5], v[6], v[7]], gradient, image: 0, m: identity() })
+                name_paint(window, v[0], t)
+            }
+            42 => { // id, image, repeat, matrix
+                let t = room<Paint>()
+                put(t, Paint { owners: 1, kind: 3, repeat: (whole(v[2]) & 3).to_u32(), p: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], gradient: 0, image: image_of(root, canvas_in_window(root, window, v[1])),
+                    m: Affine { a: v[3], b: v[4], c: v[5], d: v[6], tx: v[7], ty: v[8] } })
+                name_paint(window, v[0], t)
+            }
+            43 => name_paint(window, v[0], 0)
+            44 => { put(at, d); reset_2d(root, at); d = get<Draw2D>(at) }
+            45 => if d.kept == 0 { d.kept = d.path.raw; d.path = Cg.path() }
+            46 => { if d.kept != 0 { Cf.release(d.path); d.path = Obj { raw: d.kept }; d.kept = 0 }; d.pm = identity() }
+            _ => {}
+        }
+    }
+    if at != 0 { put(at, d) }
+    Cf.release(blank)
+    fine
+}
+priv fn text_at(all: Vec<Obj>, i: f64, blank: Obj) -> Obj { if i >= 0.0 && i < all.len().to_f64() { all[i.to_u64()] } else { blank } }
+/// CoreText lays a line out with this added to each glyph.
+priv fn spacing(v: f64) -> f64 { low(high(or_zero(v), -100000.0), 100000.0) }
+
+pub fn canvas_in_window(root: u64, window: u64, handle: f64) -> u64 needs { std.Unsafe } {
+    if !(handle >= 1.0 && handle <= 4294967295.0) { return 0 }
+    let at = table_get(get<Root>(root).canvases, handle.to_u64())
+    if at != 0 && get<Canvas>(at).window == window { at } else { 0 }
+}
+
+/// The Draw2D of a script's canvas, 0 when it has none.
+priv fn two(root: u64, js: Js, a: Args) -> u64 needs { Jsc, std.Unsafe } {
+    let at = if a.n == 0 { 0 } else { canvas_in(root, js, a.num(0)) }
+    if at != 0 && get<Canvas>(at).kind == 1 { get<Canvas>(at).source } else { 0 }
+}
+
+/// measure(canvas, text): width, left, right, up, down, font up, font down, em up, em down, hanging, alphabetic, ideographic
+pub fn measure(root: u64, js: Js, a: Args) -> Val needs { Plain } {
+    let at = two(root, js, a)
+    if at == 0 || a.n < 2 { return Jsc.null(js) }
+    let s = get<Draw2D>(at).s
+    let t = text_in(js, a.val(1))
+    let font = font_of(root, s.font)
+    let line = line_of(s, t, font)
+    Cf.release(t)
+    let up = Cg.ascent(font)
+    let down = Cg.descent(font)
+    let size = Cg.font_size(font)
+    Cf.release(font)
+    let .Some(l) = line else { return Jsc.null(js) }
+    let width = Cg.line_width_of(l, 0, 0, 0)
+    let box = Cg.line_box(l, 8) // kCTLineBoundsUseGlyphPathBounds
+    Cf.release(l)
+    if Cg.rect_empty(box) { box = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let b = baseline(s.baseline, up, down, size)
+    let x = left(s.align, s.rtl, width)
+    let em = if up + down == 0.0 { 0.0 } else { up * size / (up + down) }
+    js_list(js, [width, -(x + box.x), x + box.x + box.w, box.y + box.h - b, b - box.y, up - b, down + b, em - b, size - em + b, up * 0.8 - b, -b, -down - b])
+}
+
+/// hit(canvas, stroke, evenodd, x, y): whether the current path holds the point
+pub fn hit(root: u64, js: Js, a: Args) -> bool needs { Plain } {
+    let at = two(root, js, a)
+    if at == 0 || a.n < 5 { return false }
+    let d = get<Draw2D>(at)
+    let x = a.num(3)
+    let y = a.num(4)
+    if !finite(x) || !finite(y) { return false }
+    if !a.bool(1) { return Cg.path_holds(d.path, 0, Point { x, y }, a.bool(2)) }
+    if flat(d.s.m) || Cg.path_empty(d.path) { return false }
+    let back = inverse(d.s.m)
+    let .Some(local) = Cg.path_mapped(d.path, back) else { return false }
+    Cg.save(d.g)
+    set_line(d.g, d.s, local)
+    Cg.add_path(d.g, local)
+    Cg.outline(d.g)
+    let outline = Cg.copy_path(d.g)
+    Cg.begin_path(d.g)
+    Cg.restore(d.g)
+    Cf.release(local)
+    let .Some(o) = outline else { return false }
+    let in_ = Cg.path_holds(o, 0, mapped(back, x, y), false)
+    Cf.release(o)
+    in_
+}
+
+/// read(canvas, x, y, w, h, Uint8ClampedArray): RGBA, not premultiplied. Zero outside the canvas. Works for WebGL and WebGPU canvases too.
+pub fn read_pixels(root: u64, js: Js, a: Args) needs { All } {
+    let at = if a.n < 6 { 0 } else { canvas_in(root, js, a.num(0)) }
+    if at == 0 { return }
+    let x = a.int(1)
+    let y = a.int(2)
+    let w = a.int(3)
+    let h = a.int(4)
+    let to = a.memory(5)
+    if to.at == 0 || w <= 0 || h <= 0 || w.to_u64() > to.size / 4 / h.to_u64() { return }
+    let p = pixels(root, at)
+    if p.at == 0 && get<Canvas>(at).kind != 1 { p.end(); return }
+    let c = get<Canvas>(at)
+    for j in 0..h { for i in 0..w {
+        let sx = x + i
+        let sy = y + j
+        let inside = p.at != 0 && sx >= 0 && sy >= 0 && sx < c.w.to_i64() && sy < c.h.to_i64()
+        put(to.at + (j * w + i).to_u64() * 4, if inside { rgba(get<u32>(p.at + sy.to_u64() * p.row + sx.to_u64() * 4), true) } else { 0u32 })
+    } }
+    p.end()
+}
+
+/// write(canvas, RGBA, its width, its height, x, y, dirty x, y, w, h). Ignores clip, alpha and everything else.
+pub fn write_pixels(root: u64, js: Js, a: Args) needs { Plain } {
+    let at = if a.n < 10 { 0 } else { two(root, js, a) }
+    if at == 0 { return }
+    let from = a.memory(1)
+    let v: [i64; 8] = [0; 8]
+    for i in 0..8 { v[i] = a.int(i + 2) }
+    let sw = v[0]
+    let sh = v[1]
+    if from.at == 0 || sw <= 0 || sh <= 0 || sw.to_u64() > from.size / 4 / sh.to_u64() { return }
+    let d = get<Draw2D>(at)
+    let c = get<Canvas>(d.canvas)
+    let y1 = std.num.min(sh, v[5] + v[7])
+    let x1 = std.num.min(sw, v[4] + v[6])
+    let j = std.num.max(0, v[5])
+    while j < y1 {
+        let i = std.num.max(0, v[4])
+        while i < x1 {
+            let x = v[2] + i
+            let y = v[3] + j
+            if x >= 0 && y >= 0 && x < c.w.to_i64() && y < c.h.to_i64() {
+                let q = get<u32>(from.at + (j * sw + i).to_u64() * 4)
+                let alpha = q >> 24
+                let out = alpha << 24
+                for k in 0..3 { let s = k.to_u32() * 8; out = out | (((((q >> s) & 255) * alpha + 127) / 255) << (16 - s)) }
+                put(d.px + (y.to_u64() * c.w + x.to_u64()) * 4, out)
+            }
+            i += 1
+        }
+        j += 1
+    }
+    touched(root, d.canvas)
+}

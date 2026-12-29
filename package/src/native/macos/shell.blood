@@ -1,0 +1,97 @@
+/// The Finder and the default apps, after Electrobun's nativeWrapper.mm. Copyright Blackboard Technologies Inc., MIT
+/// license; see NOTICE.md.
+namespace platform_mac
+
+pub extern service ShellSys {
+    @objc_class("NSFileManager") fn files_class() -> Class
+    @objc("defaultManager") fn files(c: Class) -> Id
+    @objc("trashItemAtURL:resultingItemURL:error:") fn trash(m: Id, url: Id, result: Option<Id>, error: Option<Id>) -> bool
+    @objc("activateFileViewerSelectingURLs:") fn reveal(w: Id, urls: Id)
+    fn beep() = "NSBeep"
+    fn may_record() -> bool = "CGPreflightScreenCaptureAccess"
+    fn ask_to_record() -> bool = "CGRequestScreenCaptureAccess"
+    fn home() -> Id = "NSHomeDirectory"
+    fn temp() -> Id = "NSTemporaryDirectory"
+    @objc("openURL:") fn open(w: Id, url: Id) -> bool
+    @objc_class("NSLocale") fn locale_class() -> Class
+    @objc("preferredLanguages") fn languages(c: Class) -> Id
+    @objc("currentLocale") fn locale(c: Class) -> Id
+    @objc("localeIdentifier") fn locale_name(l: Id) -> Id
+    @objc("countryCode") fn country(l: Id) -> Option<Id>
+    fn route(allocator: Option<Id>, @ptr address: [u8]) -> Option<Id> = "SCNetworkReachabilityCreateWithAddress"
+    fn route_flags(r: Id, mut flags: u32) -> bool = "SCNetworkReachabilityGetFlags"
+    fn cf_release(o: Id) = "CFRelease"
+    @objc("activate") fn activate(app: Id)
+    @objc("activateIgnoringOtherApps:") fn steal(app: Id, on: bool)
+    @objc("hide:") fn hide(app: Id, sender: Option<Id>)
+    @objc("unhide:") fn unhide(app: Id, sender: Option<Id>)
+    @objc("isActive") fn active(app: Id) -> bool
+    @objc("isHidden") fn hidden(app: Id) -> bool
+    @c_symbol("dm_app_activated") fn activated_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @c_symbol("dm_app_resigned") fn resigned_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+}
+
+@c_fn("dm_app_activated") pub fn on_app_activated(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"app-active\",\"active\":true}") } }
+@c_fn("dm_app_resigned") pub fn on_app_resigned(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"app-active\",\"active\":false}") } }
+
+priv fn app_target() -> Id needs { Rt, ShellSys } {
+    if kept_object(c"dm_app_target") is .Some(t) { return t }
+    let c = Rt.allocate(Rt.object_class(), c"DominionAppTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"dmActive:"), ShellSys.activated_ptr(), c"v@:@")
+    let _ = Rt.add_method(c, Rt.sel(c"dmResigned:"), ShellSys.resigned_ptr(), c"v@:@")
+    Rt.register(c)
+    let t = Rt.new_of(c)
+    keep_object(c"dm_app_target", .Some(t))
+    t
+}
+
+/// kSCNetworkReachabilityFlagsReachable (2), without ConnectionRequired (4).
+fn is_online(flags: u32) -> bool { flags & 2 != 0 && flags & 4 == 0 }
+
+pub layer Shell: platform.Shell needs { Rt, DeskSys, ShellSys } {
+    fn trash(path: str) -> bool { ShellSys.trash(ShellSys.files(ShellSys.files_class()), DeskSys.file_url(DeskSys.url_class(), nsstring(path)), .None, .None) }
+    fn reveal(path: str) {
+        let urls = DeskSys.array(Rt.array_class())
+        Rt.array_add(urls, DeskSys.file_url(DeskSys.url_class(), nsstring(path)))
+        ShellSys.reveal(DeskSys.workspace(DeskSys.workspace_class()), urls)
+    }
+    fn open_url(url: str) -> bool {
+        match DeskSys.url(DeskSys.url_class(), nsstring(url)) { .Some(u) => ShellSys.open(DeskSys.workspace(DeskSys.workspace_class()), u), .None => false }
+    }
+    fn open_path(path: str) -> bool { ShellSys.open(DeskSys.workspace(DeskSys.workspace_class()), DeskSys.file_url(DeskSys.url_class(), nsstring(path))) }
+    fn beep() { ShellSys.beep() }
+    fn may_record() -> bool { ShellSys.may_record() }
+    fn ask_to_record() -> bool { ShellSys.ask_to_record() }
+    fn locale() -> platform.Locale {
+        let c = ShellSys.locale_class()
+        let all = ShellSys.languages(c)
+        let languages: Vec<str> = []
+        for i in 0..Rt.array_count(all) { languages.push(text_of(Rt.array_at(all, i))) }
+        let l = ShellSys.locale(c)
+        platform.Locale { languages, name: text_of(ShellSys.locale_name(l)), country: match ShellSys.country(l) { .Some(s) => .Some(text_of(s)), .None => .None } }
+    }
+    fn online() -> Option<bool> {
+        // A sockaddr_in for 0.0.0.0, which stands for the default route: its length, AF_INET, and zeros.
+        let .Some(r) = ShellSys.route(.None, [16u8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) else { return .None }
+        let flags: u32 = 0
+        let known = ShellSys.route_flags(r, mut flags)
+        ShellSys.cf_release(r)
+        if known { .Some(is_online(flags)) } else { .None }
+    }
+    fn activate(steal: bool) {
+        let app = DeskSys.shared(DeskSys.app_class())
+        if steal { ShellSys.steal(app, true) } else { ShellSys.activate(app) }
+    }
+    fn hide() { ShellSys.hide(DeskSys.shared(DeskSys.app_class()), .None) }
+    fn unhide() { ShellSys.unhide(DeskSys.shared(DeskSys.app_class()), .None) }
+    fn app_state() -> (bool, bool) { let app = DeskSys.shared(DeskSys.app_class()); (ShellSys.active(app), ShellSys.hidden(app)) }
+    fn watch_app(on: bool) {
+        let t = app_target()
+        let center = DeskSys.default_center(DeskSys.center_class())
+        DeskSys.unobserve(center, t)
+        if !on { return }
+        DeskSys.observe(center, t, Rt.sel(c"dmActive:"), nsstring("NSApplicationDidBecomeActiveNotification"), .None)
+        DeskSys.observe(center, t, Rt.sel(c"dmResigned:"), nsstring("NSApplicationDidResignActiveNotification"), .None)
+    }
+    fn folders() -> (str, str) { (text_of(ShellSys.home()), text_of(ShellSys.temp())) }
+}

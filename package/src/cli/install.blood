@@ -1,0 +1,39 @@
+namespace cli
+
+/// Unpacks the payload in `resources` into the folder `to`, and leaves the record that says this app is installed there.
+/// The app appears in one step, after its hash and its code signature have been checked.
+pub fn install(resources: str, to: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Trouble } {
+    if !to.starts_with("/") || !is_folder(to) { fail Trouble { text: "Pass --to=FOLDER with a folder that exists, such as --to=/Applications" } }
+    if !home.starts_with("/") { fail Trouble { text: "HOME is not set" } }
+    let broken = Trouble { text: "This installer is damaged. Download it again" }
+    let text = read_file("$resources/payload.json")?
+    let (id, channel, root, want, size) = try {
+        let c = std.json.Cursor.new(text)
+        (c.field("identifier")?.as_str()?, c.field("channel")?.as_str()?, c.field("root")?.as_str()?, c.field("tarSha256")?.as_str()?, c.field("tarSize")?.as_u64()?)
+    } catch { std.json.Bad { .. } => fail broken }
+    if !extractor.valid_identifier(id) || !extractor.valid_channel(channel) || !extractor.valid_file(root) || !root.ends_with(".app") || size > extractor.MAX_TAR { fail broken }
+    let app = "$to/$root"
+    if exists(app) { fail Trouble { text: "$app is there already. Remove it first, or let the app update itself" } }
+    let tar = std.compress.zstd.decompress(load("$resources/payload.tar.zst")?.view_of(), size) ?? fail broken
+    if tar.len() != size || sha(tar) != want { fail broken }
+    // Beside its final place, so the last step is a rename on one disk.
+    let staging = "$to/.dominion-install-${want[0..16]}"
+    clear(staging)?
+    io(try std.sys.Fs.create_dir_mode(staging, 448), "write to $to")?
+    let made = try {
+        let fresh = try { extractor.unpack(tar, staging, root)? } catch { _ => fail broken }
+        verify_code(fresh)?
+        let base = "$home/Library/Application Support/$id/$channel"
+        make_folder(base)?
+        if exists(app) { fail Trouble { text: "$app is there already" } }
+        let nonce = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail Trouble { text: "The system gave no random bytes" })
+        io(try std.sys.Fs.rename(fresh, app), "put the app into $to")?
+        // Without its record the app could not keep secrets, so then there is no app either.
+        if (try write_record(base, app, nonce)) is .Err(e) { let _ = try std.sys.Fs.rename(app, fresh); fail e }
+        Option<Trouble>.None
+    } catch { Trouble { text } => Option.Some(Trouble { text }) }
+    // What became of the app is what counts. Leftovers that can't be removed don't make a good install a failed one.
+    let _ = try clear(staging)
+    if made is .Some(t) { fail t }
+    app
+}

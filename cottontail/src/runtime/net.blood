@@ -1,0 +1,304 @@
+namespace cottontail
+
+// Connections, through Network.framework: it resolves names, races addresses, and does TLS with the system's
+// certificates. Its callbacks arrive on other threads; they write a record to a pipe that the event queue watches.
+
+/// What a connection belongs to: a `Socket`, the exchange with this number, or nobody while it waits for another request.
+@derive(Copy, Eq)
+enum Owner { Socket, Http(u32), Idle }
+/// Where a connection stands. It ends by leaving the list. The promises are those of a `Socket`; an exchange keeps its own.
+@derive(Copy, Eq)
+enum Link {
+    /// Not ready yet. A `connect` may wait for it with this promise.
+    Connecting(Option<u32>)
+    /// Ready, and nothing is asked of the peer.
+    Open
+    /// A receive is under way. A read may wait for it with this promise.
+    Receiving(Option<u32>)
+    /// The peer has sent everything.
+    Ended
+}
+/// What happens to a connection.
+@derive(Copy, Eq)
+enum Signal {
+    Ready
+    /// A receive is asked for, by a read with this promise if there is one.
+    Ask(Option<u32>)
+    /// The receive is over, and more can follow.
+    Got
+    /// The receive is over, and it was the last.
+    Last
+}
+/// The one place that says which signal belongs to which state. Any other pair changes nothing: nothing is asked of a
+/// connection that is not ready, that is asked already, or that has ended.
+fn Link.after(l: Link, e: Signal) -> Link {
+    match (l, e) {
+        (.Connecting(_), .Ready) => .Open
+        (.Open, .Ask(op)) => .Receiving(op)
+        (.Receiving(_), .Got) => .Open
+        (.Receiving(_), .Last) => .Ended
+        (same, _) => same
+    }
+}
+struct Conn {
+    id: u32
+    /// The nw_connection_t.
+    nw: u64
+    owner: Owner
+    host: str
+    link: Link
+    /// The promise of a `Socket`'s write that is under way.
+    write_op: Option<u32> = .None
+}
+struct NetState {
+    conns: Vec<Conn> = []
+    next_id: u32 = 1
+    /// The pipe of the callbacks; -1 until the first connection.
+    read: i32 = -1
+    write: i32 = -1
+    queue: u64 = 0
+    /// Network.framework's constants.
+    plain: u64 = 0
+    standard: u64 = 0
+    stream: u64 = 0
+    exchanges: Vec<Exchange> = []
+    idle: Vec<Idle> = []
+}
+
+const M_STATE: u32 = 1
+const M_RECEIVED: u32 = 2
+const M_SENT: u32 = 3
+const RECORD: u64 = 32
+/// One callback, as it crosses the pipe.
+@derive(Copy)
+struct Record { kind: u32, id: u32, a: i32 = 0, domain: i32 = 0, code: i32 = 0, data: u64 = 0 }
+
+fn put_word(mut b: Vec<u8>, v: u64) { for i in 0u64..8 { b.push(((v >> (i * 8)) & 255).to_u8()) } }
+fn get_word(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..8 { v |= b[at + i].to_u64() << (i * 8) }
+    v
+}
+fn signed(v: u64) -> i32 { (if v >= 0x8000_0000 { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() }).to_i32() }
+fn low(v: u64) -> i32 { signed(v & 0xffff_ffff) }
+fn high(v: u64) -> i32 { signed(v >> 32) }
+fn pair(a: i32, b: i32) -> u64 { (a.to_i64() & 0xffff_ffff).to_u64() | ((b.to_i64() & 0xffff_ffff).to_u64() << 32) }
+
+fn send_record(fd: i32, r: Record) needs { Sys } {
+    let b: Vec<u8> = []
+    put_word(mut b, r.kind.to_u64() | (r.id.to_u64() << 32))
+    put_word(mut b, pair(r.a, r.domain))
+    put_word(mut b, pair(r.code, 0))
+    put_word(mut b, r.data)
+    let _ = try write_all(fd, b)
+}
+fn domain_of(e: u64) -> i32 needs { Sys } { if e == 0 { 0 } else { Sys.error_domain(e) } }
+fn code_of(e: u64) -> i32 needs { Sys } { if e == 0 { 0 } else { Sys.error_code(e) } }
+
+/// The words upstream would use for a failure of Network.framework.
+fn net_error(domain: i32, code: i32, about: str) -> engine.JsError {
+    failed(match domain { 1 => error_name(code), 2 => "UnknownHostName", 3 => "TlsInitializationFailed", _ => "Unexpected" }, about)
+}
+
+/// A constant of a system library that holds a pointer.
+fn constant(name: str) -> u64 needs { Sys } {
+    let at = Sys.dlsym(-2, z(name))
+    if at == 0 { 0 } else { word_at(at) }
+}
+/// The word in C's memory at `at`.
+fn word_at(at: u64) -> u64 needs { Sys } {
+    let b = Vec.filled<u8>(8, 0)
+    let _ = Sys.copy_out(mut b, at, 8)
+    get_word(b, 0)
+}
+fn State.net_ready(mut s: State) needs { Sys } fails { std.os.Errno } {
+    if s.net.read >= 0 { return }
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Sys.pipe(mut p)?
+    for fd in [p.read, p.write] { let _ = try Sys.fcntl(fd, F_SETFD, 1); let _ = try Sys.fcntl(fd, F_SETNOSIGPIPE, 1) }
+    let _ = try Sys.fcntl(p.read, F_SETFL, O_NONBLOCK)
+    watch(s.kq, Kev { ident: p.read.to_u64(), filter: EVFILT_READ, flags: EV_ADD })?
+    s.net.read = p.read
+    s.net.write = p.write
+    s.net.queue = Sys.queue(z("cottontail.net"), 0)
+    s.net.plain = constant("_nw_parameters_configure_protocol_disable")
+    s.net.standard = constant("_nw_parameters_configure_protocol_default_configuration")
+    s.net.stream = constant("_nw_content_context_default_stream")
+}
+
+fn State.conn_at(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.net.conns.len() { if s.net.conns[i].id == id { return .Some(i) } }
+    .None
+}
+/// Starts a connection, inside a CONNECT tunnel through `via` if there is one: its number. `waits` is the promise of it.
+fn State.connect(mut s: State, host: str, port: i64, tls: bool, owner: Owner, via: Option<Proxy>, waits: Option<u32>) -> u32 needs { Sys, objc.BlockRuntime } fails { std.os.Errno } {
+    s.net_ready()?
+    let id = s.net.next_id
+    s.net.next_id = if id == std.u32.MAX { 1 } else { id + 1 }
+    let e = Sys.endpoint(z(host), z("$port"))
+    let p = Sys.parameters(if tls { s.net.standard } else { s.net.plain }, s.net.standard)
+    if via is .Some(x) { use_proxy(p, x) } else { Sys.no_proxy(p, true) }
+    let c = Sys.connection(e, p)
+    Sys.nw_release(e)
+    Sys.nw_release(p)
+    Sys.set_queue(c, s.net.queue)
+    let fd = s.net.write
+    let b = Sys.state_block() { state, error => send_record(fd, Record { kind: M_STATE, id, a: state, domain: domain_of(error), code: code_of(error) }) }
+    Sys.on_state(c, b)
+    objc.block_release(move b)
+    s.net.conns.push(Conn { id, nw: c, owner, host: host.clone(), link: .Connecting(waits) })
+    Sys.start(c)
+    id
+}
+/// Connections with `parameters` go through a tunnel of `x`, or fail.
+fn use_proxy(parameters: u64, x: Proxy) needs { Sys } {
+    let e = Sys.endpoint(z(x.host), z("${x.port}"))
+    let tls: u64 = if x.tls { Sys.tls_options() } else { 0 }
+    let proxy = Sys.http_proxy(e, tls)
+    if x.login { Sys.proxy_login(proxy, z(x.user), z(x.password)) }
+    Sys.proxy_failover(proxy, false)
+    let context = Sys.privacy_context(z("cottontail.proxy"))
+    Sys.add_proxy(context, proxy)
+    Sys.set_privacy_context(parameters, context)
+    Sys.nw_release(context)
+    Sys.nw_release(proxy)
+    if tls != 0 { Sys.nw_release(tls) }
+    Sys.nw_release(e)
+}
+/// Asks the peer for bytes, for the read with the promise `waits` if there is one. Refused where `Link.after` says so.
+fn State.receive(mut s: State, c: u64, waits: Option<u32>) needs { Sys, objc.BlockRuntime } {
+    if s.net.conns[c].link != Link.Open { return }
+    s.net.conns[c].link = s.net.conns[c].link.after(.Ask(waits))
+    let id = s.net.conns[c].id
+    let fd = s.net.write
+    let b = Sys.receive_block() { data, _context, complete, error =>
+        if data != 0 { Sys.data_retain(data) }
+        send_record(fd, Record { kind: M_RECEIVED, id, a: if complete { 1 } else { 0 }, domain: domain_of(error), code: code_of(error), data })
+    }
+    Sys.nw_receive(s.net.conns[c].nw, 1, 65536, b)
+    objc.block_release(move b)
+}
+fn State.send(mut s: State, c: u64, bytes: [u8]) needs { Sys, objc.BlockRuntime } {
+    let id = s.net.conns[c].id
+    let fd = s.net.write
+    let b = Sys.send_block() { error => send_record(fd, Record { kind: M_SENT, id, domain: domain_of(error), code: code_of(error) }) }
+    let d = Sys.data(bytes, bytes.len, 0, 0)
+    Sys.nw_send(s.net.conns[c].nw, d, s.net.stream, false, b)
+    Sys.data_release(d)
+    objc.block_release(move b)
+}
+/// Ends the connection. What its callbacks still report is dropped.
+fn State.drop_conn(mut s: State, c: u64) needs { Sys } {
+    Sys.cancel(s.net.conns[c].nw)
+    Sys.nw_release(s.net.conns[c].nw)
+    let _ = try s.net.conns.remove(c)
+}
+fn data_bytes(data: u64) -> Vec<u8> needs { Sys } {
+    if data == 0 { return [] }
+    let at = Word {}
+    let n = Word {}
+    let m = Sys.map(data, mut at, mut n)
+    let out = Vec.filled<u8>(n.v, 0)
+    if n.v > 0 { let _ = Sys.copy_out(mut out, at.v, n.v) }
+    Sys.data_release(m)
+    Sys.data_release(data)
+    out
+}
+
+/// Handles what the callbacks have reported.
+fn State.net_events(mut s: State) needs { Sys, objc.BlockRuntime } {
+    let r = try read_some(s.net.read, RECORD * 64)
+    let .Ok(b) = move r else { return }
+    let at: u64 = 0
+    while at + RECORD <= b.len() {
+        let w = get_word(b, at)
+        let x = get_word(b, at + 8)
+        let rec = Record { kind: (w & 0xffff_ffff).to_u32(), id: (w >> 32).to_u32(), a: low(x), domain: high(x), code: low(get_word(b, at + 16)), data: get_word(b, at + 24) }
+        at += RECORD
+        let data = data_bytes(rec.data)
+        let .Some(c) = s.conn_at(rec.id) else { continue }
+        let was = s.net.conns[c].link
+        if rec.kind == M_RECEIVED { s.net.conns[c].link = was.after(if rec.a == 1 { .Last } else { .Got }) }
+        match s.net.conns[c].owner {
+            .Socket => s.socket_event(c, was, rec, move data)
+            .Http(id) => s.http_event(id, c, rec, move data)
+            .Idle => s.idle_event(c, rec)
+        }
+    }
+}
+
+/// `was`: where the connection stood before this record.
+fn State.socket_event(mut s: State, c: u64, was: Link, rec: Record, move data: Vec<u8>) needs { Sys } {
+    let host = s.net.conns[c].host.clone()
+    match rec.kind {
+        M_STATE => {
+            // Once it is open, a failure is told by the next read or write, after what had arrived.
+            let .Connecting(.Some(op)) = was else { return }
+            if rec.a == 3 {
+                s.net.conns[c].link = was.after(.Ready)
+                s.settle(op, .Ok(engine.number(rec.id.to_u64())))
+            } else if rec.a == 1 || rec.a == 4 {
+                // Waiting for a better network counts as a failure, as elsewhere.
+                s.drop_conn(c)
+                s.settle(op, .Err(net_error(rec.domain, rec.code, host)))
+            }
+        }
+        M_RECEIVED => {
+            let .Receiving(.Some(op)) = was else { return }
+            s.settle(op, if data.len() > 0 { .Ok(.Bytes(move data)) } else if rec.domain != 0 { .Err(net_error(rec.domain, rec.code, "socket read")) } else { .Ok(.Null) })
+        }
+        _ => {
+            let .Some(op) = std.mem.take(mut s.net.conns[c].write_op) else { return }
+            s.settle(op, if rec.domain != 0 { .Err(net_error(rec.domain, rec.code, "socket write")) } else { .Ok(.Undefined) })
+        }
+    }
+}
+
+/// `tcpConnect(host, port, tls)`: `{ id, promise }`.
+fn tcp_connect(mut s: State, host: str, port: i64, tls: bool) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    if port <= 0 || port > 65535 { fail engine.type_error("invalid port") }
+    let op = s.new_op()
+    let r = try s.connect(host, port, tls, .Socket, .None, .Some(op))
+    match r {
+        .Err(e) => {
+            // The promise was never given out.
+            let _ = s.step_op(op, .Withdraw)
+            fail os_failed(e, host)
+        }
+        .Ok(id) => {
+            answer(.Object([engine.field("id", engine.number(id.to_u64())), engine.field("promise", .Later(op))]))
+        }
+    }
+}
+fn socket_close(mut s: State, id: u32) needs { Sys } {
+    let .Some(c) = s.conn_at(id) else { return }
+    if s.net.conns[c].owner != Owner.Socket { return }
+    let host = s.net.conns[c].host.clone()
+    let link = s.net.conns[c].link
+    let write_op = s.net.conns[c].write_op
+    s.drop_conn(c)
+    if link is .Connecting(.Some(op)) { s.settle(op, .Err(failed("Canceled", host))) }
+    if link is .Receiving(.Some(op)) { s.settle(op, .Ok(.Null)) }
+    if write_op is .Some(op) { s.settle(op, .Err(failed("BrokenPipe", "socket write"))) }
+}
+fn State.open_socket(s: State, id: u32) -> Option<u64> {
+    let .Some(c) = s.conn_at(id) else { return .None }
+    if s.net.conns[c].owner == Owner.Socket && !(s.net.conns[c].link is .Connecting(_)) { .Some(c) } else { .None }
+}
+fn socket_read(mut s: State, id: u32) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    let .Some(c) = s.open_socket(id) else { return s.resolved(.Null) }
+    if s.net.conns[c].link is .Receiving(_) { fail engine.type_error("a read is already in progress") }
+    if s.net.conns[c].link == Link.Ended { return s.resolved(.Null) }
+    let op = s.new_op()
+    s.receive(c, .Some(op))
+    .Value(.Later(op))
+}
+fn socket_write(mut s: State, id: u32, data: Vec<u8>) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    let c = s.open_socket(id) ?? fail engine.coded("ERR_SOCKET_CLOSED", "socket is closed")
+    if s.net.conns[c].write_op.is_some() { fail engine.type_error("a write is already in progress") }
+    if data.is_empty() { return s.resolved(.Undefined) }
+    let op = s.new_op()
+    s.net.conns[c].write_op = .Some(op)
+    s.send(c, data)
+    .Value(.Later(op))
+}

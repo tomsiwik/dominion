@@ -1,0 +1,66 @@
+namespace quickjs
+
+/// Checks the operands of a private field access; the field's atom.
+fn private_atom(mut cx: Rt, obj: Val, name: Val) -> u32 fails { Throw } {
+    if !obj.is_obj() { fail cx.not_an_object() }
+    if !name.is_symbol() { fail cx.not_a_symbol() }
+    name.payload()
+}
+fn private_not_found(mut cx: Rt, atom: u32) -> Throw {
+    let n = js_atom_get_str(mut cx, atom)
+    cx.type_error("private class field '$n' does not exist")
+}
+
+pub fn js_define_private_field(mut cx: Rt, obj: Val, name: Val, v: Val) fails { Throw } {
+    let atom = private_atom(mut cx, obj, name)?
+    let p = obj.payload()
+    if (cx.objs[p].flags & OF_EXTENSIBLE) == 0 { fail cx.type_error("object is not extensible") }
+    if find_own_property(cx, p, atom) != NO_PROP {
+        let n = js_atom_get_str(mut cx, atom)
+        fail cx.type_error("private class field '$n' already exists")
+    }
+    add_property(mut cx, p, atom, PF_C_W_E, v)
+}
+pub fn js_get_private_field(mut cx: Rt, obj: Val, name: Val) -> Val fails { Throw } {
+    let atom = private_atom(mut cx, obj, name)?
+    let i = find_own_property(cx, obj.payload(), atom)
+    if i == NO_PROP { fail private_not_found(mut cx, atom) }
+    cx.keep(prop_value(cx, obj.payload(), i))
+}
+pub fn js_set_private_field(mut cx: Rt, obj: Val, name: Val, v: Val) fails { Throw } {
+    let atom = private_atom(mut cx, obj, name)?
+    let i = find_own_property(cx, obj.payload(), atom)
+    if i == NO_PROP { fail private_not_found(mut cx, atom) }
+    set_prop_value(mut cx, obj.payload(), i, v)
+}
+
+/// Gives `home_obj` a brand if it has none, and marks `obj` with it unless `obj` is null.
+pub fn js_add_brand(mut cx: Rt, obj: Val, home_obj: Val) fails { Throw } {
+    if !home_obj.is_obj() { fail cx.not_an_object() }
+    let p = home_obj.payload()
+    let i = find_own_property(cx, p, A_Private_brand)
+    let brand: u32 = 0
+    if i == NO_PROP {
+        let desc = cx.atom_str(A_brand)
+        brand = cx.new_symbol(desc, ATOM_PRIVATE)
+        add_property(mut cx, p, A_Private_brand, PF_C_W_E, mk_symbol(brand))
+    } else {
+        brand = prop_value(cx, p, i).payload()
+    }
+    if obj.is_obj() {
+        let p1 = obj.payload()
+        if (cx.objs[p1].flags & OF_EXTENSIBLE) == 0 { fail cx.type_error("object is not extensible") }
+        if find_own_property(cx, p1, brand) != NO_PROP { fail cx.type_error("private method is already present") }
+        add_property(mut cx, p1, brand, PF_C_W_E, UNDEFINED)
+    }
+}
+/// `obj` has the brand of the home object of `func`.
+pub fn js_check_brand(mut cx: Rt, obj: Val, func: Val) -> bool fails { Throw } {
+    if js_get_function_bytecode(cx, func) == 0 || cx.objs[func.payload()].b == 0 { fail cx.not_an_object() }
+    let home = cx.objs[func.payload()].b
+    let i = find_own_property(cx, home, A_Private_brand)
+    if i == NO_PROP { fail cx.type_error("expecting <brand> private field") }
+    let brand = prop_value(cx, home, i)
+    if !brand.is_symbol() || !obj.is_obj() { fail cx.not_an_object() }
+    find_own_property(cx, obj.payload(), brand.payload()) != NO_PROP
+}

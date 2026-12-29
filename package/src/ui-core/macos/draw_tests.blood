@@ -1,0 +1,98 @@
+/// CoreText and CoreGraphics without a window: everything lands in a bitmap in memory.
+namespace ui_mac.tests
+
+priv extern service Px {
+    fn data(c: platform_mac.Id) -> Option<std.ffi.Ptr<u8>> = "CGBitmapContextGetData"
+    fn row(c: platform_mac.Id) -> u64 = "CGBitmapContextGetBytesPerRow"
+}
+
+/// Red, green, blue and alpha at a pixel of a 40 by 40 bitmap in which the program ran.
+priv fn pixel(fonts: u64, p: Vec<f64>, text: str, x: u64, y: u64) -> (u8, u8, u8, u8) needs { ui_mac.Ns, ui_mac.Ct, ui_mac.Cg, ui_mac.Img, ui_mac.TextView, ui_mac.TextDraw, Px, std.Unsafe } {
+    let .Some(c) = ui_mac.cg_bitmap(40, 40) else { return (0u8, 0u8, 0u8, 0u8) }
+    ui_mac.Cg.scale(c, 1.0, -1.0)
+    let b = std.bytes.of_str(text)
+    ui_mac.draw(c, ui_mac.Pens { fonts, pictures: ui_mac.Pictures.new() }, p.view_of(), b.view_of())
+    let at = y * Px.row(c) + x * 4
+    let out = match Px.data(c) { .Some(d) => (d.read_at(at + 2), d.read_at(at + 1), d.read_at(at), d.read_at(at + 3)), .None => (0u8, 0u8, 0u8, 0u8) }
+    ui_mac.Ct.release(c)
+    out
+}
+priv const RED: f64 = 4278190335.0
+priv const BLUE: f64 = 65535.0
+
+test "a program fills, clips and moves, with the y axis down" {
+    provide { ui_mac.Ns, ui_mac.Ct, ui_mac.Cg, ui_mac.Img, ui_mac.TextView, ui_mac.TextDraw, Px, std.Unsafe } {
+        let fonts = ui_mac.Fonts.new()
+        let box: Vec<f64> = [1.0, 10.0, 4.0, 20.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, RED]
+        assert pixel(fonts, box, "", 12, 6) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel(fonts, box, "", 12, 30) == (0u8, 0u8, 0u8, 0u8)
+        // An SVG path clips the same box to its left half.
+        let clipped: Vec<f64> = [18.0, 0.0, 17.0, 3.0]
+        clipped.append_copy(box)
+        assert pixel(fonts, clipped, "M0 0 H20 v40 H0 Z", 12, 6) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel(fonts, clipped, "M0 0 H20 v40 H0 Z", 25, 6) == (0u8, 0u8, 0u8, 0u8)
+        let moved: Vec<f64> = [17.0, 0.0, 20.0]
+        moved.append_copy(box)
+        assert pixel(fonts, moved, "", 12, 26) == (255u8, 0u8, 0u8, 255u8)
+    }
+}
+
+test "text has a width, a stop for every character, and paints" {
+    provide { ui_mac.Ns, ui_mac.Ct, ui_mac.Cg, ui_mac.Img, ui_mac.TextView, ui_mac.TextDraw, Px, std.Unsafe } {
+        let fonts = ui_mac.Fonts.new()
+        provide { ui_mac.MacText(fonts) } {
+            let m: Vec<f64> = Vec.filled(7, 0.0)
+            let spec = std.bytes.of_str("Helvetica")
+            let id = ui_view.Text.font(spec.view_of(), 40.0, 700.0, 0u32, 100.0, mut m.view_of_mut())
+            assert id == 1u32 && m[0] > 0.0
+            assert ui_view.Text.font(spec.view_of(), 40.0, 700.0, 0u32, 100.0, mut m.view_of_mut()) == 1u32
+            assert ui_view.Text.font(spec.view_of(), 41.0, 700.0, 0u32, 100.0, mut m.view_of_mut()) == 2u32
+            let s = std.bytes.of_str("a\u{e9}b")
+            let at: Vec<f64> = Vec.filled(5, 0.0)
+            assert ui_view.Text.stops(id, 0.0, s.view_of(), mut at.view_of_mut()) == 1u32
+            assert at[0] == 0.0 && at[1] > 0.0 && at[2] == -1.0 && at[3] > at[1] && at[4] == ui_view.Text.width(id, 0.0, s.view_of())
+            // A capital I of this size covers the pixel in its stem.
+            let ink = pixel(fonts, [9.0, 1.0, BLUE, 10.0, 36.0, 0.0, 0.0, 1.0], "I", 16, 20)
+            assert ink == (0u8, 0u8, 255u8, 255u8)
+        }
+    }
+}
+
+test "a shape is found by its place and by its id" {
+    provide { ui_mac.Ns, ui_mac.Ct, ui_mac.Cg, std.Unsafe } {
+        provide { ui_mac.MacShapes(ui_mac.Fonts.new()) } {
+            let p: Vec<f64> = [4.0, 29.0, 7.0, 21.0, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 18.0, 0.0, 14.0, 19.0, RED, 0.0, 5.0]
+            let t = std.bytes.of_str("M5 5H10V10H5Z ")
+            let o: Vec<f64> = Vec.filled(4, 0.0)
+            assert ui_view.Shapes.shape(p.view_of(), t.view_of(), 0, 15.0, 15.0, mut o.view_of_mut()) == 7
+            assert ui_view.Shapes.shape(p.view_of(), t.view_of(), 0, 25.0, 15.0, mut o.view_of_mut()) == 0
+            assert ui_view.Shapes.shape(p.view_of(), t.view_of(), 7, 0.0, 0.0, mut o.view_of_mut()) == 7
+            assert o == [10.0, 10.0, 20.0, 20.0]
+        }
+    }
+}
+
+test "words measured from their letters are as wide as CoreText makes them" {
+    provide { ui_mac.Ns, ui_mac.Ct, ui_mac.Cg, ui_mac.Img, ui_mac.TextView, ui_mac.TextDraw, std.Unsafe } {
+        for family in [".system", "Helvetica", "Times", "Menlo", "Avenir Next"] {
+            let fonts = ui_mac.Fonts.new()
+            provide { ui_mac.MacText(fonts) } {
+                let m: Vec<f64> = Vec.filled(7, 0.0)
+                let spec = std.bytes.of_str(family)
+                let id = ui_view.Text.font(spec.view_of(), 15.0, 400.0, 0u32, 100.0, mut m.view_of_mut())
+                let parts = ["ta", "Yo", "ve", "rAT", "wo", "ffi", "tt", "LT", "y", "P", "Av", "fi", "xe", "k", "Th", "um"]
+                for a in parts { for b in parts { for c in ["", " 7", "71", "é", ":4", " o", "er"] {
+                    let s = std.bytes.of_str("$a$b$c")
+                    let line = ui_mac.ct_line(fonts, ui_mac.font_at(fonts, id) ?? ui_mac.ns_dict(), s.view_of(), 0.0, .None)
+                    let want = ui_mac.Ct.bounds(line, 0, 0, 0)
+                    ui_mac.Ct.release(line)
+                    assert std.f64.abs(ui_view.Text.width(id, 0.0, s.view_of()) - want) < 0.001
+                } } }
+                // Numbers need few lines of their own.
+                let before = ui_mac.lines_made(fonts)
+                for i in 0..1000 { let s = std.bytes.of_str("${i * 7919}"); let _ = ui_view.Text.width(id, 0.0, s.view_of()) }
+                assert ui_mac.lines_made(fonts) - before < 120
+            }
+        }
+    }
+}

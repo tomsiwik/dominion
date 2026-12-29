@@ -1,0 +1,118 @@
+namespace quickjs
+
+// The output of the C engine for the same program.
+priv const PROMISE_SCRIPT: str = r#"var n=0; function T(p,l){ l=l||++n; return p.then(v=>print(l,'ok',show(v)),e=>print(l,'err',show(e))) }
+function show(v){ if(v instanceof Error) return v.name+':'+v.message+(v.errors?'['+show(v.errors)+']':'')+('suppressed' in v?'{'+show(v.error)+','+show(v.suppressed)+'}':''); if(typeof v=='object'&&v){ var s='{'; for(var k in v) s+=k+':'+show(v[k])+','; return s+'}' } return typeof v+' '+String(v) }
+function g(f){ try{ print(show(f())) }catch(e){ print(show(e)) } }
+var R=Promise.resolve.bind(Promise), J=Promise.reject.bind(Promise);
+T(Promise.all([1,R(2),{then(f){f(3)}}])); T(Promise.all([1,J(2),J(3)])); T(Promise.all([])); T(Promise.all(5));
+T(Promise.allSettled([1,J(2)])); T(Promise.any([J(1),J(2)])); T(Promise.any([J(1),7])); T(Promise.any([]));
+T(Promise.race([R(1),2])); T(Promise.race([J(1),2]));
+T(Promise.allKeyed({a:1,b:R(2)})); T(Promise.allSettledKeyed({a:1,b:J(2)})); T(Promise.allKeyed(3)); T(Promise.allKeyed({a:J(9)})); T(Promise.allKeyed({}));
+T(Promise.try((a,b)=>a+b,3,4)); T(Promise.try(()=>{throw 5})); T(Promise.try()); T(Promise.try(5));
+var w=Promise.withResolvers(); T(w.promise); w.resolve(w.promise); w.reject(1);
+T(R(1).finally(()=>2)); T(R(1).finally(()=>{throw 3})); T(J(1).finally(()=>2)); T(J(1).finally(()=>J(4))); T(R(1).finally(5)); T(J(1).catch(e=>e+1));
+T(new Promise((a,b)=>{throw 8})); T(new Promise(a=>a({get then(){throw 9}}))); T(new Promise(a=>{a({then(f,r){f(1);r(2);throw 3}})})); T(new Promise((a)=>a({then(){throw 4}})));
+g(()=>new Promise()); g(()=>Promise(()=>1)); g(()=>Promise.resolve.call(1)); g(()=>Promise.all.call(undefined,[])); g(()=>Promise.prototype.then.call({})); g(()=>Promise.prototype.finally.call(1)); g(()=>Promise.prototype.catch.call({then(a,b){return b}},6));
+g(()=>Promise.resolve.call(function(e){e(1,2)})); g(()=>Promise.resolve.call(function(e){e();e(function(){},function(){});this.q=1})); g(()=>Promise.resolve.call(function(e){e(1,2);e(1,2)}));
+class P2 extends Promise { constructor(e){ super(e); print('P2') } } var p2=P2.resolve(1); g(()=>p2.then(1) instanceof P2); T(p2.finally(()=>1)); g(()=>P2.resolve(p2)===p2); g(()=>P2.all([1]) instanceof P2);
+var it=(bad)=>({ [Symbol.iterator](){ var i=0; return { next(){ if(bad==1&&i==1) throw 'nx'; return {value:i++,done:i>3} }, return(){ print('return',bad); if(bad==3) throw 'rt'; return {} } } } });
+T(Promise.all(it(0))); T(Promise.all(it(1))); class P3 extends Promise{ static resolve(v){ throw 'res'+v } } T(P3.all(it(2))); T(P3.race(it(3))); T(P3.any(it(4)));
+async function a1(){ for await(var x of it(0)) print('fa',x); for await(var x of [R(1),2]){ print('fb',x); } try{ for await(var x of {[Symbol.iterator](){return {next(){return {value:J('q'),done:false}},return(){print('closed');return {}}}}}) ; }catch(e){print('c',e)} for await(var x of it(5)) break; try{ for await(var x of it(6)) throw 'th' }catch(e){print(e)} return 'fin' } T(a1());
+async function* ag(){ try{ var x=yield 1; print('got',x); yield* [2,R(3)]; yield* it(7); }finally{ print('agf') } } var G=ag(); T(G.next()); T(G.next('z')); T(G.next()); T(G.next()); T(G.return('r')); T(G.next()); T(G.throw('t'));
+async function* ay(){ yield* {[Symbol.iterator](){return {next(){return {value:1,done:false}},return(){print('ret');return 3}}}} } G=ay(); T(G.next()); T(G.throw(6)); G=ay(); T(G.next()); T(G.return(6));
+T(Promise.prototype.then.call.call(async function(){ await null; throw new TypeError('x') }));"#
+priv const PROMISE_OUT: str = r#"TypeError:not a function
+TypeError:must be called with new
+TypeError:not an object
+TypeError:not an object
+TypeError:Promise object expected
+TypeError:not an object
+number 6
+TypeError:not a function
+{q:number 1,}
+TypeError:resolving function already set
+P2
+P2
+boolean true
+P2
+P2
+boolean true
+P2
+P2
+P2
+boolean true
+return 2
+return 3
+return 4
+3 ok {}
+4 err TypeError:value is not iterable
+8 err AggregateError:[{}]
+13 err TypeError:not an object
+15 ok {}
+16 ok number 7
+17 err number 5
+18 err TypeError:not a function
+19 err TypeError:not a function
+20 err TypeError:promise self resolution
+27 err number 8
+28 err number 9
+P2
+P2
+33 err string nx
+34 err string res0
+35 err string res0
+36 err string res0
+got z
+2 err number 2
+5 ok {0:{status:string fulfilled,value:number 1,},1:{status:string rejected,reason:number 2,},}
+6 err AggregateError:[{0:number 1,1:number 2,}]
+7 ok number 7
+9 ok number 1
+10 err number 1
+11 ok {a:number 1,b:number 2,}
+12 ok {a:{status:string fulfilled,value:number 1,},b:{status:string rejected,reason:number 2,},}
+14 err number 9
+22 err number 3
+25 ok number 1
+26 ok number 2
+29 ok number 1
+30 err number 4
+P2
+32 ok {0:number 0,1:number 1,2:number 2,}
+fa 0
+38 ok {value:number 1,done:boolean false,}
+ret
+49 err TypeError:x
+1 ok {0:number 1,1:number 2,2:number 3,}
+45 ok {value:number 1,done:boolean false,}
+47 ok {value:number 1,done:boolean false,}
+ret
+21 ok number 1
+23 err number 1
+24 err number 4
+31 ok number 1
+fa 1
+39 ok {value:number 2,done:boolean false,}
+46 err TypeError:not an object
+48 err TypeError:iterator must return an object
+fa 2
+40 ok {value:number 3,done:boolean false,}
+fb 1
+41 ok {value:number 0,done:boolean false,}
+return 7
+fb 2
+42 ok {value:undefined undefined,done:boolean false,}
+return 7
+closed
+43 ok {value:number 1,done:boolean false,}
+agf
+c q
+44 err TypeError:throw is not a method
+return 5
+return 6
+th
+37 ok string fin"#
+test "promises, async iterators and combinators" {
+    for stress in [false, true] { assert run_script([PROMISE_SCRIPT], stress).trim() == PROMISE_OUT }
+}

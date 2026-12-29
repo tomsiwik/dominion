@@ -1,0 +1,1 @@
+{ "name": "@dominion/dom", "version": "0.0.0", "private": true, "type": "module", "exports": { ".": "./src/index.ts", "./testing": "./src/testing.ts" }, "scripts": { "test": "node --test" }, "dependencies": { "@dominion/css": "workspace:*", "@dominion/protocol": "workspace:*" }, "devDependencies": { "@dominion/runtime": "workspace:*" } }

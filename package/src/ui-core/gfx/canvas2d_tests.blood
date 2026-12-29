@@ -1,0 +1,168 @@
+/// Canvas 2D through its real entry point, `dispatch`, with a JavaScript context and bitmap contexts. Nothing here reaches the GPU:
+/// `Gl` and `Metal` are fakes, also behind the functions that scripts call, and no canvas has a layer to show in.
+namespace ui_gfx
+
+priv const SETUP: str = "var g = __dominion.gfx, d = (o, s) => g.draw(new Float64Array(o), o.length, s || []);
+var c = g.create(20, 10); g.start2d(c, false);
+var px = (x, y, k) => { var b = new Uint8ClampedArray(4); g.read(k || c, x, y, 1, 1, b); return b.join() };
+var ink = (k, w, h) => { var b = new Uint8ClampedArray(w * h * 4), n = 0; g.read(k, 0, 0, w, h, b); for (var i = 3; i < b.length; i += 4) n += b[i] > 0; return n }; '' "
+
+test "rectangles, paths, transforms and state" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        // select, color, fill a rectangle
+        assert run(p, "d([0, c, 21, 1, 0, 0, 1, 18, 2, 3, 4, 5]); [px(2, 3), px(5, 7), px(6, 3), px(2, 2)].join(' ')") == "255,0,0,255 255,0,0,255 0,0,0,0 0,0,0,0"
+        // save, transform, color, fill, restore, fill
+        assert run(p, "d([0, c, 44, 1, 3, 2, 0, 0, 2, 4, 4, 21, 0, 0, 1, 1, 18, 0, 0, 1, 1, 2, 18, 0, 0, 1, 1]); [px(4, 4), px(5, 5), px(6, 6), px(0, 0)].join(' ')") == "0,0,255,255 0,0,255,255 0,0,0,0 0,0,0,255"
+        // a path with a hole, even and odd
+        assert run(p, "d([0, c, 44, 4, 13, 0, 0, 10, 10, 13, 3, 3, 4, 4, 15, 1]); [px(1, 1), px(5, 5)].join(' ')") == "0,0,0,255 0,0,0,0"
+        assert run(p, "d([0, c, 44, 4, 13, 0, 0, 10, 10, 13, 3, 3, 4, 4, 15, 0]); px(5, 5)") == "0,0,0,255"
+        // an arc, clip, then everything filled
+        assert run(p, "d([0, c, 44, 4, 10, 5, 5, 4, 0, 7, 0, 17, 0, 18, 0, 0, 20, 10]); [px(5, 5), px(0, 0), px(15, 5)].join(' ')") == "0,0,0,255 0,0,0,0 0,0,0,0"
+        // a line stroked
+        assert run(p, "d([0, c, 44, 22, 0, 1, 0, 1, 27, 2, 4, 6, 0, 5, 7, 20, 5, 16]); [px(3, 4), px(3, 5), px(3, 2)].join(' ')") == "0,255,0,255 0,255,0,255 0,0,0,0"
+        // alpha, clear, reset
+        assert run(p, "d([0, c, 44, 25, 0.5, 18, 0, 0, 20, 10, 20, 0, 0, 2, 2]); [px(0, 0), px(5, 5)].join(' ')") == "0,0,0,0 0,0,0,128"
+        // hits
+        assert run(p, "d([0, c, 44, 4, 13, 2, 2, 5, 5]); [g.hit(c, false, false, 4, 4), g.hit(c, false, false, 9, 4), g.hit(c, true, false, 2, 4), g.hit(c, true, false, 4, 4)].join()") == "true,false,true,false"
+        close(p)
+    } }
+}
+
+test "paints, images, patterns, shadows and filters" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        assert run(p, "d([0, c, 41, 1, 0, 0, 0, 20, 0, 0, 0, 2, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 23, 1, 18, 0, 0, 20, 10]); var a = px(1, 1).split(','), b = px(18, 1).split(','); [a[0] > 200, a[2] < 50, b[0] < 50, b[2] > 200].join()") == "true,true,true,true"
+        // the paint goes, the state still has it
+        assert run(p, "d([43, 1, 0, c, 20, 0, 0, 20, 10, 18, 0, 0, 20, 10]); px(1, 1).split(',')[0] > 200") == "true"
+        // one canvas in another, whole and cut
+        assert run(p, "var e = g.create(4, 4); g.start2d(e, false); d([0, e, 21, 0, 1, 0, 1, 18, 0, 0, 2, 4, 0, c, 44, 40, e, 0, 0, 4, 4, 0, 0, 4, 4, 40, e, 1, 0, 1, 1, 10, 0, 4, 4]); [px(1, 1), px(3, 1), px(12, 2)].join(' ')") == "0,255,0,255 0,0,0,0 0,255,0,255"
+        // itself
+        assert run(p, "d([0, c, 40, c, 0, 0, 4, 4, 0, 5, 4, 4]); px(1, 6)") == "0,255,0,255"
+        // a pattern
+        assert run(p, "d([0, c, 44, 42, 2, e, 3, 1, 0, 0, 1, 0, 0, 23, 2, 18, 0, 0, 20, 10]); [px(0, 0), px(2, 0), px(4, 5), px(6, 5)].join(' ')") == "0,255,0,255 0,0,0,0 0,255,0,255 0,0,0,0"
+        // a shadow without blur
+        assert run(p, "d([0, c, 44, 33, 1, 0, 0, 1, 0, 5, 1, 18, 2, 2, 2, 2]); [px(2, 2), px(7, 3), px(7, 2)].join(' ')") == "0,0,0,255 255,0,0,255 0,0,0,0"
+        // filters
+        assert run(p, "d([0, c, 44, 35, 0, 21, 1, 0, 0, 1, 18, 2, 2, 2, 2], ['invert,1']); [px(2, 2), px(5, 5)].join(' ')") == "0,255,255,255 0,0,0,0"
+        assert run(p, "d([0, c, 44, 35, 0, 21, 1, 0, 0, 1, 18, 2, 2, 2, 2], ['drop-shadow,5,3,0,0,0,1,1']); [px(2, 2), px(7, 5)].join(' ')") == "255,0,0,255 0,0,255,255"
+        assert run(p, "d([0, c, 44, 35, 0, 18, 8, 4, 2, 2], ['blur,1']); var q = px(7, 5).split(','); q[3] > 0 && q[3] < 200") == "true"
+        close(p)
+    } }
+}
+
+test "text" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        let _ = run(p, "var t = g.create(200, 50); g.start2d(t, false); d([0, t, 36, 0], ['0|400|20|sans-serif']); ''")
+        assert run(p, "d([0, t, 38, 0, 10, 30, -1], ['Hello']); var n = ink(t, 200, 50); n > 200 && n < 1500") == "true"
+        assert run(p, "var m = g.measure(t, 'Hello'); m.length == 12 && m[0] > 40 && m[0] < 55 && m[3] > 10 && m[5] > 15") == "true"
+        assert run(p, "g.measure(t, '')[0]") == "0"
+        assert run(p, "d([0, t, 37, 0, 0, 0, 2, 0, 1]); Math.round((g.measure(t, 'Hello')[0] - m[0]) * 10) / 10") == "10"
+        assert run(p, "d([0, t, 37, 0, 0, 0, 0, 7, 1]); Math.round(g.measure(t, 'a b')[0] - (d([0, t, 37, 0, 0, 0, 0, 0, 1]), g.measure(t, 'a b')[0]))") == "7"
+        // stroked, and with a gradient
+        assert run(p, "d([0, t, 20, 0, 0, 200, 50, 39, 0, 10, 30, -1], ['Hello']); ink(t, 200, 50) > 100") == "true"
+        assert run(p, "d([0, t, 20, 0, 0, 200, 50, 41, 1, 0, 0, 0, 200, 0, 0, 0, 2, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 23, 1, 38, 0, 10, 30, -1], ['Hello']); ink(t, 200, 50) > 200") == "true"
+        // squeezed into 10 pixels: right aligned at 100, nothing is left of 85
+        assert run(p, "d([0, t, 44, 36, 0, 37, 3, 0, 0, 0, 0, 1, 38, 1, 100, 30, 10], ['0|400|20|sans-serif', 'Hello']); var b = new Uint8ClampedArray(85 * 50 * 4); g.read(t, 0, 0, 85, 50, b); ink(t, 200, 50) > 20 && b.every(v => !v)") == "true"
+        close(p)
+    } }
+}
+
+test "encoding, reading and writing" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        assert run(p, "g.write(c, new Uint8ClampedArray([255, 0, 0, 255, 0, 255, 0, 128]), 2, 1, 3, 4, 0, 0, 2, 1); [px(3, 4), px(4, 4), px(5, 4)].join(' ')") == "255,0,0,255 0,255,0,128 0,0,0,0"
+        assert run(p, "var f = new Uint8Array(g.encode(c, 'image/png', 1)); [f[1], f[2], f[3], f.length > 60].join()") == "80,78,71,true"
+        assert run(p, "[g.encode(c, 'image/webp', 1), g.encode(c, 'image/png'), g.encode(9999, 'image/png', 1)].join()") == ",,"
+        // outside
+        assert run(p, "var b = new Uint8ClampedArray(16).fill(9); g.read(c, -1, -1, 2, 2, b); b.join('')") == "0000000000000000"
+        // The same file read back, without the detour through another thread.
+        let m = memory_of(p.js, js_get(p.js, Jsc.global_object(p.js), c"f") ?? Jsc.null(p.js))
+        let data = Cf.data(0, m.at, m.size.to_i64()) ?? Obj { raw: 0 }
+        let image = image_from(data)
+        assert image != 0
+        let at = canvas_from(p.root, window_of(p.root, p.js), image)
+        let c = get<Canvas>(at)
+        assert c.w == 20 && c.h == 10
+        assert run(p, "px(3, 4, ${c.handle}) + px(3, 5, ${c.handle})") == "255,0,0,2550,0,0,0"
+        Cf.release(Obj { raw: image })
+        Cf.release(data)
+        close(p)
+    } }
+}
+
+test "a canvas of no size, a freed one, and another window's" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        assert canvas_size(32767.0, 32767.0) == (0, 0) && canvas_size(16384.0, 16384.0) == (16384, 16384) && canvas_size(0.0 / 0.0, 3.0) == (0, 0) && canvas_size(-1.0, 3.0) == (0, 0)
+        assert run(p, "var z = g.create(0, 5); g.start2d(z, true); d([0, z, 18, 0, 0, 5, 5, 35, 0, 18, 0, 0, 5, 5, 38, 1, 0, 0, -1], ['blur,2', 'x']); [g.encode(z, 'image/png', 1), g.measure(z, 'x').length].join()") == ",12"
+        assert run(p, "g.resize(c, 5, 5); d([0, c, 18, 0, 0, 50, 50]); px(4, 4) + ' ' + px(5, 4)") == "0,0,0,255 0,0,0,0"
+        let other = Jsc.context_new(0)
+        js_set(other, Jsc.global_object(other), c"__dominion", Jsc.object(other, 0, 0))
+        add_window(p.root, 8, other)
+        let q = Page { root: p.root, js: other }
+        assert run(q, "var g = __dominion.gfx; var b = new Uint8ClampedArray(4).fill(7); g.read(1, 0, 0, 1, 1, b); g.free(1); g.resize(1, 3, 3); b.join() + g.measure(1, 'x') + g.encode(1, 'image/png', 1)") == "7,7,7,7nullnull"
+        assert run(p, "px(4, 4)") == "0,0,0,255"
+        drop_window(p.root, 8)
+        assert run(q, "g.create(5, 5)") == "null"
+        Jsc.context_release(other)
+        assert run(p, "g.free(c); g.free(c); d([0, c, 18, 0, 0, 5, 5]); g.measure(c, 'x')") == "null"
+        close(p)
+    } }
+}
+
+test "streams that end early, unknown opcodes and wild numbers are refused or harmless" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        assert operands_2d(0.0, 0) { i => 0.0 } is .None
+        assert operands_2d(48.0, 100) { i => 0.0 } is .None
+        assert operands_2d(0.0 / 0.0, 100) { i => 0.0 } is .None
+        assert operands_2d(-1.0, 100) { i => 0.0 } is .None
+        assert operands_2d(31.0, 3) { i => 2.0 } == .Some(3)
+        assert operands_2d(31.0, 3) { i => 3.0 } is .None
+        assert operands_2d(31.0, 3) { i => -1.0 } is .None
+        assert operands_2d(41.0, 14) { i => 1.0 } == .Some(14)
+        assert operands_2d(41.0, 13) { i => 1.0 } is .None
+        assert operands_2d(41.0, 13) { i => 1.0e300 } is .None
+
+        let _ = run(p, SETUP)
+        assert run(p, "d([0, c, 18, 0, 0]); d([99]); d([]); d([18, 0, 0, 5, 5]); d([2, 2, 2]); g.draw(); g.draw(1, 2, 3); g.draw(new Float64Array(2), 1e9, null); g.draw(new Float64Array([0, c]), -5, {length: 1e300}); px(1, 1)") == "0,0,0,0"
+        // Everything the page can put in place of any argument
+        assert run(p, "var odd = [undefined, null, NaN, Infinity, -Infinity, -1, 0, 1.5, 1e300, 'x', {}, [], () => 1, new Uint8Array(3), new ArrayBuffer(0), Symbol.iterator, 10n];
+            for (var f of ['create', 'resize', 'encode', 'start2d', 'draw', 'measure', 'hit', 'read', 'write']) for (var a of odd) for (var b of odd) for (var k of [0, 3, 12]) try { g[f](...[c, a, b, a, b, a, b, a, b, a, b, a].slice(0, k)) } catch (e) {} 'alive'") == "alive"
+        assert run(p, "var s = 12345, r = n => (s = (s * 1103515245 + 12345) & 0x7fffffff) % n, wild = [0, 1, -1, 5, 20, 0.5, 1e9, -1e9, 1e300, NaN, Infinity, -Infinity];
+            var need = [1, 0, 0, 6, 0, 0, 2, 2, 4, 6, 6, 5, 8, 4, 12, 1, 0, 1, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 1, 1, 1, 6, 4, 4, 9, 9, 9, 1, 0, 0, 0, 6];
+            for (var i = 0; i < 600; i++) { var o = [0, c]; for (var j = 0; j < 30; j++) { var op = 1 + r(47); o.push(op); for (var q = 0; q < need[op]; q++) o.push(op == 40 || op == 42 && q == 1 ? c : r(4) ? r(20) : wild[r(wild.length)]); if (op == 31 || op == 41) o[o.length - (op == 31 ? 1 : 1)] = 0 } d(o, ['blur,1', 'a b', '1|700|12|serif', 'invert,1;drop-shadow,1,1,1,1,0,0,1']) } 'alive'") == "alive"
+        close(p)
+    } }
+}
+
+test "a canvas's picture goes from one named state to the next, and nowhere else" {
+    assert Picture.Shown.after(.Changed) is .Drawn && Picture.Shown.after(.Attached) is .Drawn && Picture.Unseen.after(.Attached) is .Drawn
+    assert Picture.Drawn.after(.Showing) is .Shown && Picture.Drawn.after(.NoLayer) is .Unseen
+    // What doesn't belong changes nothing: nothing is shown that wasn't drawn, and a picture nobody sees stays so until a layer comes.
+    assert Picture.Shown.after(.Showing) is .Shown && Picture.Shown.after(.NoLayer) is .Shown
+    assert Picture.Drawn.after(.Changed) is .Drawn && Picture.Drawn.after(.Attached) is .Drawn
+    assert Picture.Unseen.after(.Changed) is .Unseen && Picture.Unseen.after(.Showing) is .Unseen && Picture.Unseen.after(.NoLayer) is .Unseen
+}
+
+test "a picture drawn while no layer shows the canvas waits for one" {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe, FakeCall } { let p = open(); provide { FakeGl(p.root), FakeMetal(p.root) } {
+        let _ = run(p, SETUP)
+        let at = table_get(get<Root>(p.root).canvases, 1)
+        let _ = run(p, "d([0, c, 18, 0, 0, 5, 5])")
+        assert get<Canvas>(at).picture is .Drawn && get<Root>(p.root).dirty == 1
+        show_dirty(p.root)
+        assert get<Canvas>(at).picture is .Unseen && get<Root>(p.root).dirty == 0
+        // More drawing changes nothing, and nothing is counted twice. The layer's coming puts it in line.
+        let _ = run(p, "d([0, c, 18, 0, 0, 5, 5]); g.resize(c, 6, 6)")
+        assert get<Canvas>(at).picture is .Unseen && get<Root>(p.root).dirty == 0
+        drew(p.root, at, .Attached)
+        drew(p.root, at, .Attached)
+        assert get<Canvas>(at).picture is .Drawn && get<Root>(p.root).dirty == 1
+        // A canvas that ends while it is in line is no longer counted.
+        let _ = run(p, "g.free(c)")
+        assert get<Root>(p.root).dirty == 0
+        close(p)
+    } }
+}

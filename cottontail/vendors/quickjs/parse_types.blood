@@ -1,0 +1,258 @@
+namespace quickjs
+
+// Data shared by the parser (parse_*.blood) and the compiler passes (compile_*.blood).
+// Source positions are byte offsets in `Parser.src`.
+
+/// The current token. `val` is a character code, or a negative `TOK_*`.
+@derive(Copy)
+pub struct Token {
+    pub val: i32 = 0
+    pub ptr: u32 = 0
+    /// TOK_STRING and TOK_TEMPLATE: the text. TOK_NUMBER: the number. TOK_REGEXP: the body.
+    pub v: Val = UNDEFINED
+    /// TOK_REGEXP: the flags.
+    pub flags: Val = UNDEFINED
+    /// TOK_STRING and TOK_TEMPLATE: the closing character.
+    pub sep: u32 = 0
+    /// Identifiers, keywords and private names.
+    pub atom: u32 = 0
+    pub has_escape: bool = false
+    pub is_reserved: bool = false
+}
+
+pub struct Parser {
+    /// UTF-8 source, followed by one 0 byte.
+    pub src: Vec<u8> = []
+    /// Offset of that 0 byte.
+    pub end: u32 = 0
+    /// Next byte to read.
+    pub at: u32 = 0
+    /// End of the previous token.
+    pub last: u32 = 0
+    pub token: Token = Token {}
+    /// A line break precedes the token.
+    pub got_lf: bool = false
+    /// Every function of the script; children are never removed.
+    pub fds: Vec<FuncDef> = []
+    /// Index in `fds` of the function being parsed (`s->cur_func`).
+    pub fd: u64 = 0
+    pub is_module: bool = false
+    pub allow_html_comments: bool = false
+    pub ext_json: bool = false
+    pub filename: u32 = 0
+    /// Index in `Rt.sources`.
+    pub source: u32 = 0
+    /// The module being parsed: index in `Rt.modules`, or 0.
+    pub module: u32 = 0
+    /// Cache of the last offset to line and column conversion.
+    pub lc_at: u32 = 0
+    pub lc_line: u32 = 0
+    pub lc_col: u32 = 0
+    /// The line and column at every multiple of LC_STEP so far.
+    pub lc_marks: Vec<(u32, u32)> = []
+}
+
+/// break/continue target (BlockEnv). `FuncDef.breaks` is the stack; the last one is the innermost.
+@derive(Copy)
+pub struct BlockEnv {
+    pub label_name: u32 = 0
+    pub label_break: i32 = -1
+    pub label_cont: i32 = -1
+    pub drop_count: i32 = 0
+    pub label_finally: i32 = -1
+    pub scope_level: i32 = 0
+    pub using_label_catch: i32 = -1
+    pub using_label_end: i32 = -1
+    pub has_iterator: bool = false
+    pub is_async_iterator: bool = false
+    pub is_regular_stmt: bool = false
+    pub has_using: bool = false
+    pub is_await_using: bool = false
+}
+
+@derive(Copy)
+pub struct GlobalVar {
+    pub cpool_idx: i32 = -1
+    pub force_init: bool = false
+    pub is_lexical: bool = false
+    pub is_const: bool = false
+    pub scope_level: i32 = 0
+    pub name: u32 = 0
+}
+
+@derive(Copy)
+pub struct Reloc {
+    pub addr: u32
+    pub size: u8
+}
+pub struct LabelSlot {
+    pub ref_count: i32 = 0
+    pub pos: i32 = -1
+    pub pos2: i32 = -1
+    pub addr: i32 = -1
+    pub relocs: Vec<Reloc> = []
+}
+@derive(Copy)
+pub struct JumpSlot { pub op: u8, pub size: u8, pub pos: i32, pub label: i32 }
+@derive(Copy)
+pub struct LineNumberSlot { pub pc: u32, pub source_pos: u32 }
+@derive(Copy)
+pub struct VarScope {
+    pub parent: i32
+    /// Index in `vars` of the last variable of the scope.
+    pub first: i32
+}
+
+/// A variable or argument while its function is compiled (JSVarDef).
+@derive(Copy)
+pub struct VarInfo {
+    pub name: u32 = 0
+    pub scope_level: i32 = 0
+    pub scope_next: i32 = -1
+    pub is_const: bool = false
+    pub is_lexical: bool = false
+    pub is_captured: bool = false
+    pub is_static_private: bool = false
+    /// `VK_*`
+    pub kind: u8 = 0
+    pub func_pool_idx: i32 = -1
+}
+
+/// How a function is written (JSParseFunctionEnum).
+pub const PFT_STATEMENT: u8 = 0
+pub const PFT_VAR: u8 = 1
+pub const PFT_EXPR: u8 = 2
+pub const PFT_ARROW: u8 = 3
+pub const PFT_GETTER: u8 = 4
+pub const PFT_SETTER: u8 = 5
+pub const PFT_METHOD: u8 = 6
+pub const PFT_CLASS_STATIC_INIT: u8 = 7
+pub const PFT_CLASS_CONSTRUCTOR: u8 = 8
+pub const PFT_DERIVED_CLASS_CONSTRUCTOR: u8 = 9
+
+pub const EXPORT_NONE: u8 = 0
+pub const EXPORT_NAMED: u8 = 1
+pub const EXPORT_DEFAULT: u8 = 2
+
+/// JSVarDefEnum, for define_var.
+pub const VD_WITH: u8 = 0
+pub const VD_LET: u8 = 1
+pub const VD_CONST: u8 = 2
+pub const VD_FUNCTION_DECL: u8 = 3
+pub const VD_NEW_FUNCTION_DECL: u8 = 4
+pub const VD_CATCH: u8 = 5
+pub const VD_VAR: u8 = 6
+pub const VD_USING: u8 = 7
+
+/// Expression parsing flags (PF_* in quickjs.c).
+pub const PE_IN_ACCEPTED: u32 = 1
+pub const PE_POSTFIX_CALL: u32 = 2
+pub const PE_POW_ALLOWED: u32 = 4
+pub const PE_POW_FORBIDDEN: u32 = 8
+
+pub const ARG_SCOPE_INDEX: i32 = 1
+pub const ARG_SCOPE_END: i32 = -2
+
+/// PutLValueEnum
+pub const PLV_NOKEEP: u8 = 0
+pub const PLV_NOKEEP_DEPTH: u8 = 1
+pub const PLV_KEEP_TOP: u8 = 2
+pub const PLV_KEEP_SECOND: u8 = 3
+pub const PLV_NOKEEP_BOTTOM: u8 = 4
+/// What get_lvalue found; put_lvalue takes it back.
+@derive(Copy)
+pub struct LValue {
+    pub opcode: u8 = 0
+    pub scope: i32 = 0
+    pub name: u32 = 0
+    pub label: i32 = -1
+    pub depth: i32 = 0
+}
+
+/// A function being parsed and compiled (JSFunctionDef).
+pub struct FuncDef {
+    /// Index in `Parser.fds`, or -1.
+    pub parent: i64 = -1
+    pub parent_cpool_idx: i32 = -1
+    pub parent_scope_level: i32 = 0
+    pub children: Vec<u64> = []
+    pub is_eval: bool = false
+    /// `EVAL_TYPE_*`
+    pub eval_type: u32 = 0
+    pub is_global_var: bool = false
+    pub is_func_expr: bool = false
+    pub has_home_object: bool = false
+    pub has_prototype: bool = false
+    pub has_simple_parameter_list: bool = true
+    pub has_parameter_expressions: bool = false
+    pub has_use_strict: bool = false
+    pub has_eval_call: bool = false
+    pub has_arguments_binding: bool = false
+    pub has_this_binding: bool = false
+    pub new_target_allowed: bool = false
+    pub super_call_allowed: bool = false
+    pub super_allowed: bool = false
+    pub arguments_allowed: bool = false
+    pub is_derived_class_constructor: bool = false
+    pub in_function_body: bool = false
+    /// `FK_*`
+    pub func_kind: u8 = 0
+    /// `PFT_*`
+    pub func_type: u8 = 0
+    pub strict: bool = false
+    pub backtrace_barrier: bool = false
+    pub func_name: u32 = 0
+    pub vars: Vec<VarInfo> = []
+    pub args: Vec<VarInfo> = []
+    pub defined_arg_count: i32 = 0
+    pub var_object_idx: i32 = -1
+    pub arg_var_object_idx: i32 = -1
+    pub arguments_var_idx: i32 = -1
+    pub arguments_arg_idx: i32 = -1
+    pub func_var_idx: i32 = -1
+    pub eval_ret_idx: i32 = -1
+    pub this_var_idx: i32 = -1
+    pub new_target_var_idx: i32 = -1
+    pub this_active_func_var_idx: i32 = -1
+    pub home_object_var_idx: i32 = -1
+    pub need_home_object: bool = false
+    pub scope_level: i32 = 0
+    pub scope_first: i32 = -1
+    pub scopes: Vec<VarScope> = []
+    pub body_scope: i32 = -1
+    pub global_vars: Vec<GlobalVar> = []
+    pub code: Vec<u8> = []
+    pub last_opcode_pos: i32 = -1
+    pub last_opcode_source: u32 = 0
+    pub use_short_opcodes: bool = false
+    pub labels: Vec<LabelSlot> = []
+    pub breaks: Vec<BlockEnv> = []
+    /// Children go in as UNDEFINED and are replaced by their compiled function.
+    pub cpool: Vec<Val> = []
+    pub closure: Vec<ClosureVar> = []
+    pub jumps: Vec<JumpSlot> = []
+    pub lines: Vec<LineNumberSlot> = []
+    pub line_last: u32 = 0
+    pub line_last_pc: u32 = 0
+    pub filename: u32 = 0
+    /// Position of the function in the source, and its text's range.
+    pub source_pos: u32 = 0
+    pub source_start: u32 = 0
+    pub source_end: u32 = 0
+    pub pc2line: Vec<u8> = []
+    /// Module being parsed (index in `Rt.modules`), or 0.
+    pub module: u32 = 0
+    pub has_await: bool = false
+}
+
+pub const EVAL_TYPE_GLOBAL: u32 = 0
+pub const EVAL_TYPE_MODULE: u32 = 1
+pub const EVAL_TYPE_DIRECT: u32 = 2
+pub const EVAL_TYPE_INDIRECT: u32 = 3
+pub const EVAL_TYPE_MASK: u32 = 3
+pub const EVAL_STRICT: u32 = 8
+/// Return the compiled function (a `CELL_FUNCB` or `CELL_MODULE` value) without running it.
+pub const EVAL_COMPILE_ONLY: u32 = 32
+pub const EVAL_BACKTRACE_BARRIER: u32 = 64
+/// Allow top-level await in a script and return a promise.
+pub const EVAL_ASYNC: u32 = 128

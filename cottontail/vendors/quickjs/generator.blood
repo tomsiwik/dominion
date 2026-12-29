@@ -1,0 +1,276 @@
+namespace quickjs
+
+/// The suspended frame of a generator or async function (JSAsyncFunctionState).
+pub struct AsyncState {
+    pub live: bool = true
+    pub mark: bool = false
+    /// Resuming throws the exception in `cx.exc`.
+    pub throw_flag: bool = false
+    pub is_completed: bool = false
+    /// Positions are relative to the start of `stack`, and `pc` to the function's code.
+    pub frame: Frame = Frame {}
+    /// Arguments, local variables and operands; empty while the function runs.
+    pub stack: Vec<Val> = []
+    /// Resolving functions of an async function's promise.
+    pub resolve: Val = UNDEFINED
+    pub reject: Val = UNDEFINED
+}
+pub struct GenExt {
+    /// Entry 0 is never used.
+    pub states: Vec<AsyncState> = []
+    pub free: Vec<u32> = []
+}
+
+fn gc_trace_async(mut cx: Rt, h: u32) {
+    for i in 0..cx.ext.gen.states[h].stack.len() { gc_mark(mut cx, cx.ext.gen.states[h].stack[i]) }
+    gc_mark(mut cx, cx.ext.gen.states[h].frame.func)
+    gc_mark(mut cx, cx.ext.gen.states[h].frame.this)
+    gc_mark(mut cx, cx.ext.gen.states[h].resolve)
+    gc_mark(mut cx, cx.ext.gen.states[h].reject)
+}
+/// Frees the states that were not marked. Returns the bytes in use.
+fn gc_sweep_async(mut cx: Rt) -> u64 {
+    let live: u64 = 0
+    for i in 1..cx.ext.gen.states.len() {
+        if cx.ext.gen.states[i].mark {
+            cx.ext.gen.states[i].mark = false
+            live += 160 + cx.ext.gen.states[i].stack.len() * 8
+        } else if cx.ext.gen.states[i].live {
+            let stack = std.mem.take(mut cx.ext.gen.states[i].stack)
+            stack.clear()
+            if stack.cap() > 64 { stack = [] }
+            cx.ext.gen.states[i] = AsyncState { live: false, stack: move stack }
+            cx.ext.gen.free.push(i.to_u32())
+        }
+    }
+    live
+}
+
+/// Values a suspended function returns to the code that runs it.
+pub const FUNC_RET_AWAIT: i32 = 0
+pub const FUNC_RET_YIELD: i32 = 1
+pub const FUNC_RET_YIELD_STAR: i32 = 2
+pub const FUNC_RET_INITIAL_YIELD: i32 = 3
+
+/// A suspended call of `f` with the `n` arguments on top of the stack: an index in
+/// `cx.ext.gen.states`, kept alive by `cx.tmp`.
+fn async_func_init(mut cx: Rt, f: Val, this: Val, n: u32) -> u32 {
+    let fb = cx.objs[f.payload()].a
+    let argc = cx.funcs[fb].arg_count
+    let bp = if n > argc { n } else { argc }
+    let op = bp + cx.funcs[fb].var_count
+    // A free entry can still have its buffer.
+    let st: Vec<Val> = []
+    if cx.ext.gen.free.len() > 0 { st = std.mem.take(mut cx.ext.gen.states[cx.ext.gen.free[cx.ext.gen.free.len() - 1]].stack) }
+    for i in cx.sp - n..cx.sp { st.push(cx.stack[i]) }
+    for _ in n..op { st.push(UNDEFINED) }
+    for k in 0..cx.funcs[fb].captured.len() {
+        let x = cx.funcs[fb].captured[k]
+        let at = if x < argc { x } else { bp + x - argc }
+        let r = cx.new_vref(st[at])
+        st[at] = mk_cell(CELL_VREF, r)
+    }
+    cx.alloc += 160 + st.len() * 8
+    let h: u32 = 0
+    if cx.ext.gen.free.try_pop() is .Some(i) {
+        h = i
+    } else {
+        if cx.ext.gen.states.len() == 0 { cx.ext.gen.states.push(AsyncState { live: false }) }
+        h = cx.ext.gen.states.len().to_u32()
+        cx.ext.gen.states.push(AsyncState {})
+    }
+    let frame = Frame { func: f, this, fb, bp, op, argc: n, flags: FR_ENTRY | FR_SUSPENDABLE, gen: h }
+    cx.ext.gen.states[h] = AsyncState { frame, stack: move st }
+    cx.tmp.push(mk_cell(CELL_ASYNC, h))
+    h
+}
+
+/// Runs the function until it suspends, returns or throws. Suspended: a `FUNC_RET_*` value, and the
+/// yielded or awaited value is on top of the saved stack. Returned or thrown: `is_completed`.
+fn async_func_resume(mut cx: Rt, h: u32) -> Val needs { Host } fails { Throw } {
+    let sp = cx.sp
+    let pc = cx.pc
+    let r = try async_func_run(mut cx, h)
+    cx.sp = sp
+    cx.pc = pc
+    if r is .Ok(v) { return cx.keep(v) }
+    if cx.ext.embed.leaving != 0 { fail Throw {} }
+    cx.ext.gen.states[h].is_completed = true
+    cx.ext.gen.states[h].stack.clear()
+    fail Throw {}
+}
+fn async_func_run(mut cx: Rt, h: u32) -> Val needs { Host } fails { Throw } {
+    let fr = cx.ext.gen.states[h].frame
+    let n = cx.ext.gen.states[h].stack.len().to_u32()
+    let throwing = cx.ext.gen.states[h].throw_flag
+    if cx.frames.len() >= cx.max_frames.to_u64() { fail cx.internal_error("stack overflow") }
+    cx.need_stack(n + cx.funcs[fr.fb].stack_size)?
+    let base = cx.sp
+    for i in 0..n { cx.stack[base + i] = cx.ext.gen.states[h].stack[i] }
+    cx.ext.gen.states[h].stack.clear()
+    let top = cx.frames.len()
+    if top > 0 { cx.frames[top - 1].pc = cx.pc }
+    cx.sp = base + n
+    cx.pc = cx.funcs[fr.fb].code + fr.pc
+    fr.pc = cx.pc
+    fr.ap = base
+    fr.bp += base
+    fr.op += base
+    fr.sp = cx.sp
+    fr.tmp = cx.tmp.len().to_u32()
+    fr.realm = cx.realm
+    cx.frames.push(fr)
+    cx.realm = cx.funcs[fr.fb].realm
+    js_exec(mut cx, throwing)?
+}
+/// The opcodes that leave a generator or async function: saves the running frame and pops it.
+/// Returns what `async_func_resume` returns.
+fn js_suspend(mut cx: Rt, op: u8) -> Val {
+    let top = cx.frames.len() - 1
+    let fr = cx.frames[top]
+    let h = fr.gen
+    let r = UNDEFINED
+    if op == OP_return_async {
+        cx.ext.gen.states[h].is_completed = true
+        r = cx.stack[cx.sp - 1]
+    } else {
+        for i in fr.ap..cx.sp { cx.ext.gen.states[h].stack.push(cx.stack[i]) }
+        cx.ext.gen.states[h].frame.pc = cx.pc - cx.funcs[fr.fb].code
+        r = mk_int(match op {
+            OP_await => FUNC_RET_AWAIT,
+            OP_yield => FUNC_RET_YIELD,
+            OP_initial_yield => FUNC_RET_INITIAL_YIELD,
+            _ => FUNC_RET_YIELD_STAR,
+        })
+    }
+    cx.tmp.truncate(fr.tmp.to_u64())
+    cx.realm = fr.realm
+    cx.frames.truncate(top)
+    r
+}
+/// Takes the value on top of the saved stack, which stays as undefined.
+fn async_func_take(mut cx: Rt, h: u32) -> Val {
+    let n = cx.ext.gen.states[h].stack.len()
+    let v = cx.ext.gen.states[h].stack[n - 1]
+    cx.ext.gen.states[h].stack[n - 1] = UNDEFINED
+    cx.keep(v)
+}
+/// Replaces the value on top of the saved stack.
+fn async_func_put(mut cx: Rt, h: u32, v: Val) {
+    let n = cx.ext.gen.states[h].stack.len()
+    cx.ext.gen.states[h].stack[n - 1] = v
+}
+
+// Generator objects: `a` is the saved frame, 0 when completed, `b` the state.
+const GEN_SUSPENDED_START: u32 = 0
+const GEN_SUSPENDED_YIELD: u32 = 1
+const GEN_SUSPENDED_YIELD_STAR: u32 = 2
+const GEN_EXECUTING: u32 = 3
+const GEN_COMPLETED: u32 = 4
+
+pub const GEN_MAGIC_NEXT: i32 = 0
+pub const GEN_MAGIC_RETURN: i32 = 1
+pub const GEN_MAGIC_THROW: i32 = 2
+
+fn free_generator_stack(mut cx: Rt, o: u32) {
+    cx.objs[o].b = GEN_COMPLETED
+    cx.objs[o].a = 0
+}
+fn js_generator_next(mut cx: Rt, this: Val, arg: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_GENERATOR { fail cx.type_error("not a generator") }
+    let o = this.payload()
+    let state = cx.objs[o].b
+    if state == GEN_EXECUTING { fail cx.type_error("cannot invoke a running generator") }
+    if state == GEN_SUSPENDED_START && magic != GEN_MAGIC_NEXT {
+        free_generator_stack(mut cx, o)
+        state = GEN_COMPLETED
+    }
+    if state == GEN_COMPLETED {
+        cx.iter_done = ITER_DONE
+        if magic == GEN_MAGIC_THROW { fail cx.throw(arg) }
+        return if magic == GEN_MAGIC_RETURN { arg } else { UNDEFINED }
+    }
+    let h = cx.objs[o].a
+    cx.ext.gen.states[h].throw_flag = false
+    if state != GEN_SUSPENDED_START {
+        if magic == GEN_MAGIC_THROW && state == GEN_SUSPENDED_YIELD {
+            let _ = cx.throw(arg)
+            cx.ext.gen.states[h].throw_flag = true
+        } else {
+            async_func_put(mut cx, h, arg)
+            cx.ext.gen.states[h].stack.push(mk_int(magic))
+        }
+    }
+    cx.objs[o].b = GEN_EXECUTING
+    let r = try async_func_resume(mut cx, h)
+    if cx.ext.gen.states[h].is_completed {
+        free_generator_stack(mut cx, o)
+        cx.iter_done = ITER_DONE
+    }
+    match r {
+        .Err(_) => { fail Throw {} },
+        .Ok(v) => {
+            if cx.objs[o].b == GEN_COMPLETED { return v }
+            let is_star = v.as_int() == FUNC_RET_YIELD_STAR
+            cx.objs[o].b = if is_star { GEN_SUSPENDED_YIELD_STAR } else { GEN_SUSPENDED_YIELD }
+            // The value of a `yield*` is already an iterator result.
+            cx.iter_done = if is_star { ITER_RESULT } else { ITER_VALUE }
+            async_func_take(mut cx, h)
+        },
+    }
+}
+fn js_generator_function_call(mut cx: Rt, f: Val, this: Val, n: u32) -> Val needs { Host } fails { Throw } {
+    let h = async_func_init(mut cx, f, this, n)
+    // Up to `initial_yield`: the parameter initializers.
+    let _ = async_func_resume(mut cx, h)?
+    let r = js_create_from_constructor(mut cx, f, CL_GENERATOR)?
+    cx.objs[r.payload()].a = h
+    cx.objs[r.payload()].b = GEN_SUSPENDED_START
+    r
+}
+
+const NI: u32 = MOD_INTERP << 16
+pub const NI_GENERATOR_NEXT: u32 = NI
+pub const NI_ASYNC_GENERATOR_NEXT: u32 = NI + 1
+pub const NI_ASYNC_GENERATOR_RESOLVE: u32 = NI + 2
+
+pub const JS_GENERATOR_FUNCTION_PROTO_FUNCS: [Def; 1] = [
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "GeneratorFunction", flags: PF_CONFIGURABLE },
+]
+pub const JS_GENERATOR_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "next", len: 1, id: NI_GENERATOR_NEXT, cf: CF_ITERATOR_NEXT, magic: GEN_MAGIC_NEXT },
+    Def { name: "return", len: 1, id: NI_GENERATOR_NEXT, cf: CF_ITERATOR_NEXT, magic: GEN_MAGIC_RETURN },
+    Def { name: "throw", len: 1, id: NI_GENERATOR_NEXT, cf: CF_ITERATOR_NEXT, magic: GEN_MAGIC_THROW },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Generator", flags: PF_CONFIGURABLE },
+]
+pub const JS_ASYNC_FUNCTION_PROTO_FUNCS: [Def; 1] = [
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "AsyncFunction", flags: PF_CONFIGURABLE },
+]
+pub const JS_ASYNC_GENERATOR_FUNCTION_PROTO_FUNCS: [Def; 1] = [
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "AsyncGeneratorFunction", flags: PF_CONFIGURABLE },
+]
+pub const JS_ASYNC_GENERATOR_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "next", len: 1, id: NI_ASYNC_GENERATOR_NEXT, magic: GEN_MAGIC_NEXT },
+    Def { name: "return", len: 1, id: NI_ASYNC_GENERATOR_NEXT, magic: GEN_MAGIC_RETURN },
+    Def { name: "throw", len: 1, id: NI_ASYNC_GENERATOR_NEXT, magic: GEN_MAGIC_THROW },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "AsyncGenerator", flags: PF_CONFIGURABLE },
+]
+
+/// Generator objects and the hidden `GeneratorFunction` constructor.
+pub fn b_generator_init(mut cx: Rt) {
+    let r = cx.realm
+    let p = js_new_object_proto_list(mut cx, cx.class_proto(CL_ITERATOR), JS_GENERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_GENERATOR, p)
+    let _ = js_new_cconstructor(mut cx, CL_GENERATOR_FUNCTION, "GeneratorFunction", ID_FUNCTION_CONSTRUCTOR, 1, CF_CTOR_OR_FUNC, FK_GENERATOR.to_i32(), cx.realms[r].function_ctor, [], JS_GENERATOR_FUNCTION_PROTO_FUNCS, NEW_CTOR_NO_GLOBAL | NEW_CTOR_READONLY)
+    js_set_constructor2(mut cx, cx.class_proto(CL_GENERATOR_FUNCTION), p, PF_CONFIGURABLE, PF_CONFIGURABLE)
+}
+
+/// Native functions of this module.
+pub fn interp_native(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_generator_next(mut cx, this, cx.arg(args, 0), args.magic)?,
+        1 => js_async_generator_next(mut cx, this, cx.arg(args, 0), args.magic)?,
+        2 => js_async_generator_resolve_function(mut cx, cx.func_data(args, 0), cx.arg(args, 0), args.magic)?,
+        _ => { fail cx.internal_error("unknown native function $i") },
+    }
+}

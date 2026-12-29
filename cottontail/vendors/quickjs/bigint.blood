@@ -1,0 +1,714 @@
+namespace quickjs
+
+/// A BigInt outside the i32 range: two's complement limbs, least significant first, without
+/// redundant high limbs. BigInts in the i32 range are always inline in the `Val`.
+pub struct Big {
+    pub tab: Vec<u32> = []
+    pub mark: bool = false
+    pub live: bool = true
+}
+pub struct BigPool {
+    pub v: Vec<Big> = []
+    pub free: Vec<u32> = []
+}
+
+/// In 64-bit units.
+const BIGINT_MAX_SIZE: u64 = 16384
+
+pub fn gc_mark_bigint(mut cx: Rt, v: Val) {
+    if (v.bits >> 32) & 1 == 0 { cx.ext.bigs.v[v.payload()].mark = true }
+}
+/// Frees unmarked BigInts; the bytes of the live ones.
+pub fn gc_sweep_bigints(mut cx: Rt) -> u64 {
+    let live: u64 = 0
+    for i in 1..cx.ext.bigs.v.len() {
+        if cx.ext.bigs.v[i].mark {
+            cx.ext.bigs.v[i].mark = false
+            live += 40 + cx.ext.bigs.v[i].tab.len() * 4
+        } else if cx.ext.bigs.v[i].live {
+            // A small buffer stays, for `big_buf`.
+            let tab = std.mem.take(mut cx.ext.bigs.v[i].tab)
+            if tab.cap() > 16 { tab = [] }
+            tab.clear()
+            cx.ext.bigs.v[i] = Big { live: false, tab: move tab }
+            cx.ext.bigs.free.push(i.to_u32())
+        }
+    }
+    live
+}
+
+@inline(always)
+priv fn is_inline(v: Val) -> bool { ((v.bits >> 32) & 1) != 0 }
+/// The limbs of a BigInt or an int32.
+fn big_limbs(cx: Rt, v: Val) -> Vec<u32> {
+    if v.is_int() || is_inline(v) { return [v.payload()] }
+    cx.ext.bigs.v[v.payload()].tab.clone()
+}
+/// An empty buffer for a result: that of the entry which `big_val` takes next.
+fn big_buf(mut cx: Rt) -> Vec<u32> {
+    let n = cx.ext.bigs.free.len()
+    if n == 0 { return [] }
+    std.mem.take(mut cx.ext.bigs.v[cx.ext.bigs.free[n - 1]].tab)
+}
+/// Gives back the buffer of a result that needs no entry.
+fn big_buf_back(mut cx: Rt, move r1: Vec<u32>) {
+    let r = move r1
+    let n = cx.ext.bigs.free.len()
+    if n == 0 { return }
+    r.clear()
+    cx.ext.bigs.v[cx.ext.bigs.free[n - 1]].tab = move r
+}
+/// Takes normalized or redundant limbs.
+fn big_val(mut cx: Rt, move tab1: Vec<u32>) -> Val {
+    let tab = move tab1
+    big_normalize(mut tab)
+    if tab.len() == 1 {
+        let x = tab[0].to_i32()
+        if tab.cap() <= 16 { big_buf_back(mut cx, move tab) }
+        return mk_bigint32(x)
+    }
+    if cx.ext.bigs.v.len() == 0 { cx.ext.bigs.v.push(Big {}) }
+    cx.alloc += 40 + tab.len() * 4
+    let b = Big { tab: move tab }
+    let h: u32 = 0
+    if cx.ext.bigs.free.try_pop() is .Some(i) {
+        cx.ext.bigs.v[i] = move b
+        h = i
+    } else {
+        cx.ext.bigs.v.push(move b)
+        h = (cx.ext.bigs.v.len() - 1).to_u32()
+    }
+    cx.keep(mk_bigint(h))
+}
+fn big_from_i64(a: i64) -> Vec<u32> { [a.to_u32(), (a >> 32).to_u32()] }
+pub fn js_new_big_int64(mut cx: Rt, a: i64) -> Val {
+    if a == a.to_i32().to_i64() { return mk_bigint32(a.to_i32()) }
+    let r = big_buf(mut cx)
+    r.push(a.to_u32())
+    r.push((a >> 32).to_u32())
+    big_val(mut cx, move r)
+}
+pub fn js_new_big_uint64(mut cx: Rt, a: u64) -> Val {
+    big_val(mut cx, [a.to_u32(), (a >> 32).to_u32(), 0])
+}
+pub fn js_new_big_int128(mut cx: Rt, low: u64, high: u64) -> Val {
+    big_val(mut cx, [low.to_u32(), (low >> 32).to_u32(), high.to_u32(), (high >> 32).to_u32()])
+}
+
+fn big_normalize(mut t: Vec<u32>) {
+    while t.len() > 1 {
+        let v = t[t.len() - 1]
+        if (v != 0 && v != 0xffff_ffff) || (v & 1) != (t[t.len() - 2] >> 31) { return }
+        t.truncate(t.len() - 1)
+    }
+}
+@inline(always)
+fn big_neg_sign(a: [u32]) -> bool { (a[a.len() - 1] >> 31) != 0 }
+fn big_is_zero(a: [u32]) -> bool { a.len() == 1 && a[0] == 0 }
+/// Limb count in 64-bit units.
+fn big_len64(a: [u32]) -> u64 { (a.len() + 1) / 2 }
+fn big_check(mut cx: Rt, n64: u64) fails { Throw } {
+    if n64 > BIGINT_MAX_SIZE { fail cx.range_error("BigInt is too large to allocate") }
+}
+/// The value when it fits in 64 bits.
+fn big_i64(a: [u32]) -> Option<i64> {
+    if a.len() == 1 { return .Some(a[0].to_i32().to_i64()) }
+    if a.len() == 2 { return .Some((a[0].to_u64() | (a[1].to_u64() << 32)).to_i64()) }
+    .None
+}
+/// The absolute value, unsigned and without high zero limbs.
+@overflow(wrap)
+fn big_abs(a: [u32]) -> Vec<u32> {
+    let r = Vec.with_capacity<u32>(a.len() + 1)
+    if big_neg_sign(a) {
+        let carry: u64 = 1
+        for i in 0..a.len() {
+            let x = (~a[i]).to_u64() + carry
+            r.push(x.to_u32())
+            carry = x >> 32
+        }
+    } else {
+        for i in 0..a.len() { r.push(a[i]) }
+    }
+    while r.len() > 1 && r[r.len() - 1] == 0 { r.truncate(r.len() - 1) }
+    r
+}
+/// Two's complement of an unsigned magnitude with sign.
+fn big_signed(move r1: Vec<u32>, neg: bool) -> Vec<u32> {
+    let r = move r1
+    r.push(0)
+    if neg {
+        let carry: u64 = 1
+        for i in 0..r.len() {
+            let x = (~r[i]).to_u64() + carry
+            r[i] = x.to_u32()
+            carry = x >> 32
+        }
+    }
+    big_normalize(mut r)
+    r
+}
+
+/// a + b, or a - b when `neg_b`.
+fn big_add(a: [u32], b: [u32], neg_b: bool) -> Vec<u32> {
+    let r = Vec.with_capacity<u32>((if a.len() > b.len() { a.len() } else { b.len() }) + 1)
+    big_add_to(mut r, a, b, neg_b)
+    r
+}
+/// `r`, which is empty, becomes a + b or a - b.
+fn big_add_to(mut r: Vec<u32>, a: [u32], b: [u32], neg_b: bool) {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let flip: u32 = if neg_b { 0xffff_ffff } else { 0 }
+    let sa: u32 = if big_neg_sign(a) { 0xffff_ffff } else { 0 }
+    let sb: u32 = (if big_neg_sign(b) { 0xffff_ffff } else { 0 }) ^ flip
+    let carry: u64 = if neg_b { 1 } else { 0 }
+    for i in 0..n + 1 {
+        let x = if i < a.len() { a[i] } else { sa }
+        let y = if i < b.len() { b[i] ^ flip } else { sb }
+        let s = x.to_u64() + y.to_u64() + carry
+        r.push(s.to_u32())
+        carry = s >> 32
+    }
+    big_normalize(mut r)
+}
+/// `r`, which is empty, becomes a * b: the product of the limbs as unsigned numbers, less what the
+/// sign limbs count too much.
+fn big_mul_to(mut r: Vec<u32>, a: [u32], b: [u32]) {
+    for _ in 0..a.len() + b.len() { r.push(0) }
+    let out = r.slice_mut(0, r.len())
+    for i in 0..a.len() {
+        let x = a[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let t = x * b[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = t.to_u32()
+            carry = t >> 32
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    if big_neg_sign(a) { big_sub_high(mut r, b, a.len()) }
+    if big_neg_sign(b) { big_sub_high(mut r, a, b.len()) }
+}
+/// Subtracts `x` from the limbs from `at` on, which are as many.
+fn big_sub_high(mut r: Vec<u32>, x: [u32], at: u64) {
+    let carry: u64 = 1
+    for i in 0..x.len() {
+        let t = r[at + i].to_u64() + (x[i] ^ 0xffff_ffff).to_u64() + carry
+        r[at + i] = t.to_u32()
+        carry = t >> 32
+    }
+}
+/// Product of two unsigned magnitudes.
+fn mp_mul(a: [u32], b: [u32]) -> Vec<u32> {
+    let r = Vec.filled<u32>(a.len() + b.len(), 0)
+    let out = r.slice_mut(0, r.len())
+    for i in 0..a.len() {
+        let x = a[i].to_u64()
+        if x == 0 { continue }
+        let carry: u64 = 0
+        for j in 0..b.len() {
+            let t = x * b[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = t.to_u32()
+            carry = t >> 32
+        }
+        out[i + b.len()] = carry.to_u32()
+    }
+    r
+}
+fn big_mul(mut cx: Rt, a: [u32], b: [u32]) -> Vec<u32> fails { Throw } {
+    big_check(mut cx, big_len64(a) + big_len64(b))?
+    let x = big_abs(a)
+    let y = big_abs(b)
+    big_signed(mp_mul(x, y), big_neg_sign(a) != big_neg_sign(b))
+}
+/// Divides in place; the remainder.
+fn mp_div1(mut a: Vec<u32>, b: u32) -> u32 {
+    let r: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let x = (r << 32) | a[i].to_u64()
+        a[i] = (x / b.to_u64()).to_u32()
+        r = x % b.to_u64()
+    }
+    r.to_u32()
+}
+/// Quotient and remainder of unsigned magnitudes without high zero limbs, `b` not zero.
+@overflow(wrap)
+fn mp_divrem(move a1: Vec<u32>, b1: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let a = move a1
+    if a.len() < b1.len() { return ([0], move a) }
+    if b1.len() == 1 {
+        let r = mp_div1(mut a, b1[0])
+        return (move a, [r])
+    }
+    let nb = b1.len()
+    let shift = std.u32.leading_zeros(b1[nb - 1]).to_u64()
+    let b = mp_shl_small(b1, shift)
+    b.truncate(nb)
+    a = mp_shl_small(a, shift)
+    let na = a.len() - 1
+    let q = Vec.filled<u32>(na - nb + 1, 0)
+    let top = b[nb - 1].to_u64()
+    let next = b[nb - 2].to_u64()
+    let j = na - nb + 1
+    while j > 0 {
+        j -= 1
+        let num = (a[j + nb].to_u64() << 32) | a[j + nb - 1].to_u64()
+        let qh = num / top
+        let rh = num % top
+        while qh >= 0x1_0000_0000 || qh * next > ((rh << 32) | a[j + nb - 2].to_u64()) {
+            qh -= 1
+            rh += top
+            if rh >= 0x1_0000_0000 { break }
+        }
+        let borrow: u64 = 0
+        let carry: u64 = 0
+        for i in 0..nb {
+            let p = qh * b[i].to_u64() + carry
+            carry = p >> 32
+            let d = a[i + j].to_u64() - (p & 0xffff_ffff) - borrow
+            a[i + j] = d.to_u32()
+            borrow = (d >> 32) & 1
+        }
+        let d = a[j + nb].to_u64() - carry - borrow
+        a[j + nb] = d.to_u32()
+        if ((d >> 32) & 1) != 0 {
+            qh -= 1
+            let c: u64 = 0
+            for i in 0..nb {
+                let s = a[i + j].to_u64() + b[i].to_u64() + c
+                a[i + j] = s.to_u32()
+                c = s >> 32
+            }
+            a[j + nb] = a[j + nb] + c.to_u32()
+        }
+        q[j] = qh.to_u32()
+    }
+    a.truncate(nb)
+    if shift > 0 {
+        for i in 0..nb {
+            let hi: u32 = if i + 1 < nb { a[i + 1] << (32 - shift).to_u32() } else { 0 }
+            a[i] = (a[i] >> shift.to_u32()) | hi
+        }
+    }
+    while a.len() > 1 && a[a.len() - 1] == 0 { a.truncate(a.len() - 1) }
+    (move q, move a)
+}
+/// Shifts left by 0..31 bits, with one more limb for the bits shifted out.
+fn mp_shl_small(a: [u32], shift: u64) -> Vec<u32> {
+    let r = Vec.with_capacity<u32>(a.len() + 1)
+    let l: u64 = 0
+    for i in 0..a.len() {
+        let x = (a[i].to_u64() << shift) | l
+        r.push(x.to_u32())
+        l = x >> 32
+    }
+    r.push(l.to_u32())
+    r
+}
+fn big_divrem(mut cx: Rt, a: [u32], b: [u32], is_rem: bool) -> Vec<u32> fails { Throw } {
+    if big_is_zero(b) { fail cx.range_error("BigInt division by zero") }
+    let (q, r) = mp_divrem(big_abs(a), big_abs(b))
+    if is_rem { return big_signed(move r, big_neg_sign(a)) }
+    big_signed(move q, big_neg_sign(a) != big_neg_sign(b))
+}
+fn big_logic(op: u8, a: [u32], b: [u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let sa: u32 = if big_neg_sign(a) { 0xffff_ffff } else { 0 }
+    let sb: u32 = if big_neg_sign(b) { 0xffff_ffff } else { 0 }
+    let r = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { sa }
+        let y = if i < b.len() { b[i] } else { sb }
+        r.push(if op == OP_and { x & y } else if op == OP_or { x | y } else { x ^ y })
+    }
+    big_normalize(mut r)
+    r
+}
+fn big_not(a: [u32]) -> Vec<u32> {
+    let r = Vec.with_capacity<u32>(a.len())
+    for i in 0..a.len() { r.push(~a[i]) }
+    r
+}
+fn big_shl(mut cx: Rt, a: [u32], n: u64) -> Vec<u32> fails { Throw } {
+    if big_is_zero(a) { return [0] }
+    big_check(mut cx, big_len64(a) + n / 64)?
+    let d = n / 32
+    let shift = n % 32
+    let r = Vec.filled<u32>(d, 0)
+    let l: u64 = 0
+    for i in 0..a.len() + 1 {
+        let limb = if i < a.len() { a[i] } else if big_neg_sign(a) { 0xffff_ffffu32 } else { 0 }
+        let x = (limb.to_u64() << shift) | l
+        r.push(x.to_u32())
+        l = x >> 32
+    }
+    big_normalize(mut r)
+    r
+}
+fn big_shr(a: [u32], n: u64) -> Vec<u32> {
+    let d = n / 32
+    let shift = n % 32
+    let sign: u32 = if big_neg_sign(a) { 0xffff_ffff } else { 0 }
+    if d >= a.len() { return [sign] }
+    let r = Vec.with_capacity<u32>(a.len() - d)
+    for i in d..a.len() {
+        let hi = if i + 1 < a.len() { a[i + 1] } else { sign }
+        r.push((((hi.to_u64() << 32) | a[i].to_u64()) >> shift).to_u32())
+    }
+    big_normalize(mut r)
+    r
+}
+fn big_pow(mut cx: Rt, a: [u32], b: [u32]) -> Vec<u32> fails { Throw } {
+    if big_neg_sign(b) { fail cx.range_error("BigInt negative exponent") }
+    if big_is_zero(b) { return [1] }
+    let small = big_i64(a)
+    if small is .Some(v) {
+        if v == 0 || v == 1 { return big_signed([v.to_u32()], false) }
+        if v == -1 { return big_signed([1], (b[0] & 1) != 0) }
+    }
+    if b.len() > 1 || b[0] > 0x7fff_ffff { fail cx.range_error("BigInt is too large") }
+    let e = b[0]
+    if small is .Some(v) {
+        let m = big_abs(a)
+        let bits = mp_bits(m)
+        let single = true
+        for i in 0..m.len() - 1 { if m[i] != 0 { single = false } }
+        if single && (m[m.len() - 1] & (m[m.len() - 1] - 1)) == 0 {
+            let e1 = e.to_u64() * (bits - 1)
+            if e1 > BIGINT_MAX_SIZE * 64 { fail cx.range_error("BigInt is too large") }
+            let neg = v < 0 && (e & 1) != 0
+            big_check(mut cx, (e1 + 65 - (if neg { 1u64 } else { 0 })) / 64)?
+            let r = Vec.filled<u32>(e1 / 32 + 1, 0)
+            r[e1 / 32] = 1u32 << (e1 % 32).to_u32()
+            return big_signed(move r, neg)
+        }
+    }
+    let r = Vec.with_capacity<u32>(a.len())
+    for i in 0..a.len() { r.push(a[i]) }
+    let i = 32 - std.u32.leading_zeros(e).to_u64() - 1
+    while i > 0 {
+        i -= 1
+        r = big_mul(mut cx, r, r)?
+        if ((e >> i.to_u32()) & 1) != 0 { r = big_mul(mut cx, r, a)? }
+    }
+    r
+}
+/// Position of the highest set bit plus one.
+fn mp_bits(a: [u32]) -> u64 { a.len() * 32 - std.u32.leading_zeros(a[a.len() - 1]).to_u64() }
+
+/// (mant, e) so that abs(a) is about mant * 2^(e - 63), 2^63 <= mant; the low bit of `mant` is
+/// set when bits were lost. `a` is not zero.
+fn big_mant_exp(a: [u32]) -> (u64, u64) {
+    let m = big_abs(a)
+    let bits = mp_bits(m)
+    let mant: u64 = 0
+    let n = m.len()
+    // 96 high bits hold at least 65 significant ones.
+    let hi = m[n - 1].to_u64()
+    let mid: u64 = if n > 1 { m[n - 2].to_u64() } else { 0 }
+    let lo: u64 = if n > 2 { m[n - 3].to_u64() } else { 0 }
+    let shift = std.u32.leading_zeros(m[n - 1]).to_u64()
+    mant = ((hi << 32) | mid) << shift
+    if shift > 0 { mant |= lo >> (32 - shift) }
+    let lost = ((lo << shift) & 0xffff_ffff) != 0
+    if n > 3 { for i in 0..n - 3 { if m[i] != 0 { lost = true } } }
+    if lost { mant |= 1 }
+    (mant, bits - 1)
+}
+/// Rounded to nearest, ties to even.
+pub fn js_bigint_to_float64(cx: Rt, v: Val) -> f64 {
+    if is_inline(v) { return v.as_int().to_f64() }
+    let a = big_limbs(cx, v)
+    let (mant0, e0) = big_mant_exp(a)
+    let mant = mant0
+    let e = e0
+    if e > 1023 {
+        mant = 0
+        e = 1024
+    } else {
+        mant = (mant >> 1) | (mant & 1)
+        mant = (mant + ((mant >> 10) & 1) + 511) >> 10
+        if mant >= (1u64 << 53) {
+            mant = mant >> 1
+            e += 1
+        }
+        mant = mant & 0xf_ffff_ffff_ffff
+    }
+    std.f64.from_bits((if big_neg_sign(a) { 1u64 << 63 } else { 0 }) | ((e + 1023) << 52) | mant)
+}
+
+pub const BIG_NOT_INTEGER: u8 = 1
+pub const BIG_NOT_FINITE: u8 = 2
+/// The BigInt equal to `d` and 0, or a `BIG_NOT_*` code.
+pub fn js_bigint_from_float64(mut cx: Rt, d: f64) -> (Val, u8) {
+    if !std.f64.is_finite(d) { return (UNDEFINED, BIG_NOT_FINITE) }
+    if d.trunc() != d { return (UNDEFINED, BIG_NOT_INTEGER) }
+    if d.abs() < 9007199254740992.0 { return (js_new_big_int64(mut cx, d.to_i64()), 0) }
+    let a = std.f64.to_bits(d)
+    let e = ((a >> 52) & 0x7ff) - 1023 - 52
+    let m = (a & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+    let r = Vec.filled<u32>(e / 32, 0)
+    let lo = (m & 0xffff_ffff) << (e % 32)
+    let hi = ((m >> 32) << (e % 32)) + (lo >> 32)
+    r.push(lo.to_u32())
+    r.push(hi.to_u32())
+    r.push((hi >> 32).to_u32())
+    (big_val(mut cx, big_signed(move r, d < 0.0)), 0)
+}
+
+/// -1, 0, 1, or 2 when `b` is NaN.
+fn big_float64_cmp(a: [u32], b: f64) -> i32 {
+    if b != b { return 2 }
+    let a_neg = big_neg_sign(a)
+    let above = if a_neg { -1i32 } else { 1 }
+    if !std.f64.is_finite(b) { return if b < 0.0 { 1 } else { -1 } }
+    if b == 0.0 { return if big_is_zero(a) { 0 } else { above } }
+    let b_neg = b < 0.0
+    if big_is_zero(a) { return if b_neg { 1 } else { -1 } }
+    if a_neg != b_neg { return above }
+    let u = std.f64.to_bits(b)
+    let e = ((u >> 52) & 0x7ff).to_i64() - 1023
+    let (a_mant, f) = big_mant_exp(a)
+    if f.to_i64() != e { return if f.to_i64() < e { -above } else { above } }
+    let mant = ((u & 0xf_ffff_ffff_ffff) | (1u64 << 52)) << 11
+    if a_mant < mant { -above } else if a_mant > mant { above } else { 0 }
+}
+fn big_cmp(a: [u32], b: [u32]) -> i32 {
+    let neg = big_neg_sign(a)
+    if neg != big_neg_sign(b) { return if neg { -1 } else { 1 } }
+    if a.len() != b.len() { return if (a.len() < b.len()) != neg { -1 } else { 1 } }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    0
+}
+/// Compares numeric values of which at least one is a BigInt; `op` is OP_lt, OP_lte, OP_gt, OP_gte
+/// or OP_eq.
+pub fn js_compare_bigint(cx: Rt, op: u8, a: Val, b: Val) -> bool {
+    let r: i32 = 0
+    if a.is_f64() {
+        r = big_float64_cmp(big_limbs(cx, b), a.as_f64())
+        if r == 2 { return false }
+        r = -r
+    } else if b.is_f64() {
+        r = big_float64_cmp(big_limbs(cx, a), b.as_f64())
+        if r == 2 { return false }
+    } else if (a.is_int() || is_inline(a)) && (b.is_int() || is_inline(b)) {
+        r = if a.as_int() < b.as_int() { -1 } else if a.as_int() > b.as_int() { 1 } else { 0 }
+    } else {
+        r = big_cmp(big_limbs(cx, a), big_limbs(cx, b))
+    }
+    if op == OP_lt { r < 0 } else if op == OP_lte { r <= 0 } else if op == OP_gt { r > 0 } else if op == OP_gte { r >= 0 } else { r == 0 }
+}
+/// Equality of two BigInts.
+pub fn js_bigint_eq(cx: Rt, a: Val, b: Val) -> bool {
+    if is_inline(a) || is_inline(b) { return a == b }
+    cx.ext.bigs.v[a.payload()].tab == cx.ext.bigs.v[b.payload()].tab
+}
+pub fn js_bigint_is_neg(cx: Rt, v: Val) -> bool {
+    if is_inline(v) { return v.as_int() < 0 }
+    big_neg_sign(cx.ext.bigs.v[v.payload()].tab)
+}
+
+/// Parses `[-]digits`; the text is valid. `radix` is 2, 8, 10 or 16.
+pub fn js_bigint_from_string(mut cx: Rt, s: [u8], radix: i32) -> Val fails { Throw } {
+    let p: u64 = 0
+    let neg = s.len() > 0 && s[0] == '-'
+    if neg { p = 1 }
+    while p < s.len() && s[p] == '0' { p += 1 }
+    let n = s.len() - p
+    if n > BIGINT_MAX_SIZE * 64 { fail cx.range_error("BigInt is too large to allocate") }
+    let log2: u64 = if radix == 2 { 1 } else if radix == 8 { 3 } else { 4 }
+    let bits = if radix == 10 { (n * 27 + 7) / 8 } else { n * log2 }
+    big_check(mut cx, bits / 64 + 1)?
+    let r = Vec.with_capacity<u32>(bits / 32 + 2)
+    if radix == 10 {
+        r.push(0)
+        while p < s.len() {
+            let v: u32 = 0
+            let m: u32 = 1
+            while p < s.len() && m < 1000000000 {
+                v = v * 10 + (s[p] - '0').to_u32()
+                m = m * 10
+                p += 1
+            }
+            let carry = v.to_u64()
+            for i in 0..r.len() {
+                let t = r[i].to_u64() * m.to_u64() + carry
+                r[i] = t.to_u32()
+                carry = t >> 32
+            }
+            if carry != 0 { r.push(carry.to_u32()) }
+        }
+    } else {
+        let acc: u64 = 0
+        let k: u64 = 0
+        let i = s.len()
+        while i > p {
+            i -= 1
+            acc |= to_digit(s[i]).to_u64() << k
+            k += log2
+            if k >= 32 {
+                r.push(acc.to_u32())
+                acc = acc >> 32
+                k -= 32
+            }
+        }
+        r.push(acc.to_u32())
+    }
+    big_val(mut cx, big_signed(move r, neg))
+}
+
+const BIG_DIGITS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// `v` in base `radix` (2 to 36).
+pub fn js_bigint_to_string(mut cx: Rt, v: Val, radix: i32) -> Val {
+    let a = big_limbs(cx, v)
+    if big_is_zero(a) { return cx.str8([48]) }
+    let neg = big_neg_sign(a)
+    let m = big_abs(a)
+    let out = Vec.with_capacity<u8>(mp_bits(m) / 2 + 8)
+    let rd = radix.to_u32()
+    if (rd & (rd - 1)) == 0 {
+        let log2 = 31 - std.u32.leading_zeros(rd).to_u64()
+        let n = (mp_bits(m) + log2 - 1) / log2
+        for i in 0..n {
+            let at = i * log2
+            let x = m[at / 32].to_u64()
+            if at / 32 + 1 < m.len() { x |= m[at / 32 + 1].to_u64() << 32 }
+            out.push(BIG_DIGITS[(x >> (at % 32)) & (rd - 1).to_u64()])
+        }
+    } else {
+        let base: u32 = rd
+        let k: u32 = 1
+        while base.to_u64() * rd.to_u64() <= 0xffff_ffff {
+            base = base * rd
+            k += 1
+        }
+        while true {
+            while m.len() > 1 && m[m.len() - 1] == 0 { m.truncate(m.len() - 1) }
+            let last = m.len() == 1 && m[0] < base
+            let x = if last { m[0] } else { mp_div1(mut m, base) }
+            let i: u32 = 0
+            while if last { x != 0 } else { i < k } {
+                out.push(BIG_DIGITS[x % rd])
+                x = x / rd
+                i += 1
+            }
+            if last { break }
+        }
+    }
+    if neg { out.push('-') }
+    out.reverse()
+    cx.str8(move out)
+}
+
+/// The BigInt a string spells, or NaN.
+pub fn js_string_to_big_int(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    let t = trimmed_ascii(mut cx, v)
+    if t.len() == 0 { return mk_bigint32(0) }
+    let (r, end) = js_atof(mut cx, t, 0, 0, ATOD_INT_ONLY | ATOD_ACCEPT_BIN_OCT | ATOD_TYPE_BIG_INT)?
+    if end.to_u64() != t.len() { return mk_f64(0.0 / 0.0) }
+    r
+}
+pub fn js_string_to_big_int_err(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    let r = js_string_to_big_int(mut cx, v)?
+    if !r.is_bigint() { fail cx.syntax_error("invalid bigint literal") }
+    r
+}
+/// Numbers are refused.
+pub fn js_to_big_int(mut cx: Rt, v: Val) -> Val needs { Host } fails { Throw } {
+    let x = v
+    if x.is_obj() { x = js_to_primitive(mut cx, x, HINT_NUMBER)? }
+    if x.is_bigint() { return x }
+    if x.is_bool() { return mk_bigint32(if x == TRUE { 1 } else { 0 }) }
+    if x.is_str() { return js_string_to_big_int_err(mut cx, x)? }
+    fail cx.type_error("cannot convert to bigint")
+}
+/// Modulo 2^64.
+pub fn js_to_big_int64(mut cx: Rt, v: Val) -> i64 needs { Host } fails { Throw } {
+    let x = js_to_big_int(mut cx, v)?
+    if is_inline(x) { return x.as_int().to_i64() }
+    let h = x.payload()
+    (cx.ext.bigs.v[h].tab[0].to_u64() | (cx.ext.bigs.v[h].tab[1].to_u64() << 32)).to_i64()
+}
+/// The low and high halves limited to 128 bits, and whether the value was out of range.
+pub fn js_to_big_int128_sat(mut cx: Rt, v: Val) -> (u64, u64, bool) needs { Host } fails { Throw } {
+    let x = js_to_big_int(mut cx, v)?
+    let a = big_limbs(cx, x)
+    let neg = big_neg_sign(a)
+    if a.len() > 4 {
+        return if neg { (0, 0x8000_0000_0000_0000, true) } else { (0xffff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff, true) }
+    }
+    while a.len() < 4 { a.push(if neg { 0xffff_ffff } else { 0 }) }
+    (a[0].to_u64() | (a[1].to_u64() << 32), a[2].to_u64() | (a[3].to_u64() << 32), false)
+}
+pub fn js_to_big_int128(mut cx: Rt, v: Val) -> (u64, u64) needs { Host } fails { Throw } {
+    let (lo, hi, over) = js_to_big_int128_sat(mut cx, v)?
+    if over { fail cx.range_error("BigInt does not fit in 128 bits") }
+    (lo, hi)
+}
+
+/// `r`, which is empty, becomes the sum, difference or product.
+fn big_op_to(mut r: Vec<u32>, op: u8, a: [u32], b: [u32]) {
+    if op == OP_mul { big_mul_to(mut r, a, b) } else { big_add_to(mut r, a, b, op == OP_sub) }
+}
+fn big_size64(cx: Rt, v: Val) -> u64 { if is_inline(v) { 1 } else { big_len64(cx.ext.bigs.v[v.payload()].tab) } }
+/// Arithmetic, logic and shifts on two BigInts.
+pub fn js_bigint_binary(mut cx: Rt, op: u8, a: Val, b: Val) -> Val fails { Throw } {
+    if is_inline(a) && is_inline(b) {
+        let x = a.as_int().to_i64()
+        let y = b.as_int().to_i64()
+        if op == OP_add { return js_new_big_int64(mut cx, x + y) }
+        if op == OP_sub { return js_new_big_int64(mut cx, x - y) }
+        if op == OP_mul { return js_new_big_int64(mut cx, x * y) }
+        if op == OP_div && y != 0 { return js_new_big_int64(mut cx, x / y) }
+        if op == OP_mod && y != 0 { return js_new_big_int64(mut cx, x % y) }
+        if op == OP_and { return js_new_big_int64(mut cx, x & y) }
+        if op == OP_or { return js_new_big_int64(mut cx, x | y) }
+        if op == OP_xor { return js_new_big_int64(mut cx, x ^ y) }
+    }
+    if (op == OP_add || op == OP_sub || op == OP_mul) && !(is_inline(a) && is_inline(b)) {
+        if op == OP_mul { big_check(mut cx, big_size64(cx, a) + big_size64(cx, b))? }
+        let r = big_buf(mut cx)
+        if is_inline(a) {
+            big_op_to(mut r, op, [a.payload()], cx.ext.bigs.v[b.payload()].tab)
+        } else if is_inline(b) {
+            big_op_to(mut r, op, cx.ext.bigs.v[a.payload()].tab, [b.payload()])
+        } else {
+            big_op_to(mut r, op, cx.ext.bigs.v[a.payload()].tab, cx.ext.bigs.v[b.payload()].tab)
+        }
+        return big_val(mut cx, move r)
+    }
+    let x = big_limbs(cx, a)
+    let y = big_limbs(cx, b)
+    let r: Vec<u32> = []
+    if op == OP_div || op == OP_mod {
+        r = big_divrem(mut cx, x, y, op == OP_mod)?
+    } else if op == OP_pow {
+        r = big_pow(mut cx, x, y)?
+    } else if op == OP_shl || op == OP_sar {
+        let max: i64 = 2147483647
+        let n = big_i64(y) ?? (if big_neg_sign(y) { -max } else { max })
+        n = if n > max { max } else if n < -max { -max } else { n }
+        if op == OP_sar { n = -n }
+        r = if n >= 0 { big_shl(mut cx, x, n.to_u64())? } else { big_shr(x, (-n).to_u64()) }
+    } else {
+        r = big_logic(op, x, y)
+    }
+    big_val(mut cx, move r)
+}
+/// OP_inc, OP_dec, OP_neg or OP_not on a BigInt.
+pub fn js_bigint_unary(mut cx: Rt, op: u8, a: Val) -> Val {
+    if is_inline(a) {
+        let x = a.as_int().to_i64()
+        return js_new_big_int64(mut cx, if op == OP_inc { x + 1 } else if op == OP_dec { x - 1 } else if op == OP_neg { -x } else { ~x })
+    }
+    let x = big_limbs(cx, a)
+    let r = if op == OP_inc { big_add(x, [1], false) } else if op == OP_dec { big_add(x, [1], true) } else if op == OP_neg { big_add([0], x, true) } else { big_not(x) }
+    big_val(mut cx, move r)
+}

@@ -1,0 +1,9 @@
+/// Canvas 2D, WebGL and WebGPU for window contexts, as `__dominion.gfx`. packages/canvas holds the classes pages see.
+Package {
+    name: "ui_gfx"
+    deps: [Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["*", "_Block_copy", "@indirect"]
+        macos: Link { frameworks: ["JavaScriptCore", "Foundation", "CoreGraphics", "CoreText", "ImageIO", "IOSurface", "QuartzCore", "OpenGL", "Metal"] }
+    }
+}

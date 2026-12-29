@@ -1,0 +1,6 @@
+/// The canvas functions of ui-core/gfx as core's `platform.Canvases`, for WebGPU in the main process.
+Package {
+    name: "ui_wgpu"
+    deps: [Dep { name: "platform" }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "ui_gfx", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

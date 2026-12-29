@@ -1,0 +1,7 @@
+/// A JavaScript engine behind an interface. `engine.blood` is the interface: plain values, errors and the questions an
+/// engine asks. `quickjs.blood` implements it, and is the only file that knows QuickJS.
+Package {
+    name: "engine"
+    caps: []
+    deps: [Dep { name: "quickjs" }]
+}

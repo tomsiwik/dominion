@@ -1,0 +1,71 @@
+/// Ported from Electrobun (core/system_appearance.zig, native/macos/system_appearance.h). Copyright Blackboard
+/// Technologies Inc., MIT license; see NOTICE.md.
+namespace core
+
+/// Bits: 1 dark, 2 accent color, 4 more contrast, 8 less motion. Electrobun doesn't have the flags 16 less transparency,
+/// 32 nothing by color alone and 64 inverted colors. They aren't in `available`.
+@derive(Copy, Eq, Show)
+pub struct Look { pub available: u32 = 0, pub flags: u32 = 0, pub accent: u32 = 0 }
+
+pub struct AppearanceWatch { pub on: bool = false, pub previous: Look = Look {} }
+
+pub fn appearance(mut st: AppearanceWatch, name: str, args: std.json.Cursor) -> Option<str> needs { platform.SystemAppearance } fails { std.json.Bad } {
+    match name {
+        "electrobunGetSystemAppearance" => {
+            let v = look_of(platform.SystemAppearance.read())
+            .Some(if v.available == 0 { reply(1, name) } else { "{${look_json(v)}}" })
+        }
+        // The look of the app itself. electrobunGetSystemAppearance goes on answering the system's.
+        "setAppAppearance" => {
+            let look: u32 = match args.field("source")?.as_str()? { "system" => 0, "light" => 1, "dark" => 2, _ => return .Some(reply(5, name)) }
+            platform.SystemAppearance.force(look)
+            .Some("null")
+        }
+        "electrobunSetSystemAppearanceChangeHandler" => .Some(reply(watch_appearance(mut st, args.field("enabled")?.as_bool()?), name))
+        _ => .None
+    }
+}
+
+pub fn watch_appearance(mut st: AppearanceWatch, on: bool) -> u32 needs { platform.SystemAppearance } {
+    if on == st.on { return 0 }
+    let code = platform.SystemAppearance.watch(on)
+    if code != 0 { return code }
+    st.on = on
+    st.previous = if on { look_of(platform.SystemAppearance.read()) } else { Look {} }
+    0
+}
+
+/// The system repeats itself. The app hears only about changes.
+pub fn appearance_event(mut st: AppearanceWatch) -> Seen needs { platform.SystemAppearance } {
+    if !st.on { return .Drop }
+    let v = look_of(platform.SystemAppearance.read())
+    if v == st.previous { return .Drop }
+    st.previous = v
+    .Deliver("{\"type\":\"system-appearance-changed\",${look_json(v)}}")
+}
+
+priv fn look_json(v: Look) -> str { "\"available\":${v.available},\"flags\":${v.flags},\"accent\":${v.accent}" }
+
+pub fn look_of(a: platform.Appearance) -> Look {
+    let v = Look { available: 12 }
+    if a.contrast { v.flags = v.flags | 4 }
+    if a.reduce_motion { v.flags = v.flags | 8 }
+    if a.reduce_transparency { v.flags = v.flags | 16 }
+    if a.without_color { v.flags = v.flags | 32 }
+    if a.inverted { v.flags = v.flags | 64 }
+    if a.readable {
+        // A style nobody knows is not the same as light mode, which has none.
+        match a.style {
+            .None | .Some("Light") => v.available = v.available | 1
+            .Some("Dark") => { v.available = v.available | 1; v.flags = v.flags | 1 }
+            _ => {}
+        }
+    }
+    if a.accent is .Some(c) {
+        v.available = v.available | 2
+        v.accent = color_byte(c[0]) << 24 | color_byte(c[1]) << 16 | color_byte(c[2]) << 8 | color_byte(c[3])
+    }
+    v
+}
+
+priv fn color_byte(x: f64) -> u32 { std.f64.round(std.f64.max(0.0, std.f64.min(1.0, x)) * 255.0).to_u32() }

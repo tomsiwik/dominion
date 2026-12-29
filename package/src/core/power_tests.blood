@@ -1,0 +1,93 @@
+namespace core
+
+priv fn battery(now: f64, charging: bool) -> platform.PowerSupply {
+    platform.PowerSupply { providing: if charging { "AC Power" } else { "Battery Power" }, sources: .Some([platform.PowerSource {
+        kind: .Some("InternalBattery"), present: .Some(true), charging: .Some(charging), now: .Some(now), max: .Some(200.0),
+    }]) }
+}
+
+test "electrobunGetPowerState reads the internal battery and nothing else" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.power.with { mut s => s.supply = battery(101.0, true) }
+    assert fake_call(m, mut c, "electrobunGetPowerState", "{}") == "{\"available\":47,\"flags\":7,\"percent\":51}"
+    m.drop()
+    let ups = platform.PowerSource { kind: .Some("UPS"), present: .Some(true), charging: .Some(true), now: .Some(1.0), max: .Some(1.0) }
+    assert power_state(platform.PowerSupply { providing: "AC Power", sources: .Some([ups]) }) == PowerState { available: 3, flags: 1 }
+    assert power_state(platform.PowerSupply { providing: "AC Power" }) == PowerState { available: 1, flags: 1 }
+    assert power_state(platform.PowerSupply { sources: .Some([platform.PowerSource {}]) }) == PowerState {}
+    let odd = platform.PowerSource { kind: .Some("InternalBattery"), present: .Some(true), now: .Some(5.0), max: .Some(4.0) }
+    assert power_state(platform.PowerSupply { sources: .Some([odd]) }) == PowerState { available: 2, flags: 2 }
+}
+
+test "unknown fields, an absent battery and an empty one are different" {
+    assert normalized_power(PowerState { available: 255, flags: 255, percent: 0 }) == PowerState { available: 63, flags: 23, percent: 0 }
+    assert normalized_power(PowerState { available: 255, flags: 255, percent: 101 }) == PowerState { available: 55, flags: 23, percent: 0 }
+    assert normalized_power(PowerState { available: 15, flags: 5, percent: 50 }) == PowerState { available: 3, flags: 1, percent: 0 }
+}
+
+test "electrobunSetPowerEventHandler reports changes, and sleep and waking once each" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.power.with { mut s => s.supply = battery(100.0, false) }
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":1}")
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "electrobunSetPowerEventHandler", "{\"enabled\":true}") == "null"
+    assert m.desktop.power.with { s => s.watching }
+    let push = "{\"type\":\"power\",\"event\":0}"
+    fake_push(m, mut c, push)
+    assert fake_next(m, mut c) == "none"
+    m.desktop.power.with { mut s => s.supply = battery(102.0, true) }
+    fake_push(m, mut c, push)
+    assert fake_next(m, mut c) == "{\"type\":\"power-changed\",\"event\":0,\"available\":47,\"flags\":7,\"percent\":51}"
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":1}")
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":1}")
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":2}")
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":9}")
+    assert fake_next(m, mut c).contains("\"event\":1")
+    assert fake_next(m, mut c).contains("\"event\":2")
+    assert fake_next(m, mut c) == "none"
+    m.desktop.power.with { mut s => s.supply = battery(104.0, true) }
+    fake_push(m, mut c, "{\"type\":\"power\",\"event\":2}")
+    assert fake_next(m, mut c).contains("\"event\":0")
+    m.desktop.power.with { mut s => s.status = 4 }
+    assert why(fake_call(m, mut c, "electrobunSetPowerEventHandler", "{\"enabled\":false}")) == "failed"
+    m.desktop.power.with { mut s => s.status = 0 }
+    assert fake_call(m, mut c, "electrobunSetPowerEventHandler", "{\"enabled\":false}") == "null"
+    assert !m.desktop.power.with { s => s.watching }
+    m.drop()
+}
+
+test "electrobunAcquireSleepInhibitor, electrobunReleaseSleepInhibitor and electrobunReleaseAllSleepInhibitors" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let one = "{\"kind\":2,\"reason\":\"视频\"}"
+    for bad in ["{\"kind\":3,\"reason\":\"x\"}", "{\"kind\":1,\"reason\":\"\"}", "{\"kind\":1}"] {
+        assert why(fake_call(m, mut c, "electrobunAcquireSleepInhibitor", bad)) == "invalid_argument"
+    }
+    m.desktop.power.with { mut s => s.status = 2 }
+    assert why(fake_call(m, mut c, "electrobunAcquireSleepInhibitor", one)) == "denied"
+    m.desktop.power.with { mut s => s.status = 0 }
+    assert fake_call(m, mut c, "electrobunAcquireSleepInhibitor", one) == "{\"token\":\"1\"}"
+    assert m.desktop.power.with { s => s.reasons[0] == "2 视频" && s.held.len() == 1 }
+    assert fake_call(m, mut c, "electrobunReleaseSleepInhibitor", "{\"token\":\"1\"}") == "null"
+    assert m.desktop.power.with { s => s.held.len() } == 0
+    assert why(fake_call(m, mut c, "electrobunReleaseSleepInhibitor", "{\"token\":\"1\"}")) == "invalid_handle"
+    for _ in 0..64 { let _ = fake_call(m, mut c, "electrobunAcquireSleepInhibitor", one) }
+    assert why(fake_call(m, mut c, "electrobunAcquireSleepInhibitor", one)) == "would_block"
+    m.desktop.power.with { mut s => s.release_status = 4 }
+    assert why(fake_call(m, mut c, "electrobunReleaseAllSleepInhibitors", "{}")) == "failed"
+    assert m.desktop.power.with { s => s.held.len() } == 0
+    assert fake_call(m, mut c, "electrobunReleaseAllSleepInhibitors", "{}") == "null"
+    m.drop()
+}
+
+test "systemIdleTime answers whole seconds" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for (idle, seconds) in [(0.0f64, "0"), (61.9, "61"), (-1.0, "0")] {
+        m.desktop.power.with { mut s => s.idle = idle }
+        assert fake_call(m, mut c, "systemIdleTime", "{}") == seconds
+    }
+    m.drop()
+}

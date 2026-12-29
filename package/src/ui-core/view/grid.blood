@@ -1,0 +1,324 @@
+/// Grid containers, after CSS Grid Layout. Placement works on lines counted from 0. Missing: subgrid, and implicit tracks before the first line.
+namespace ui_view
+
+struct Cell { n: u64, c0: u64 = 0, c1: u64 = 0, r0: u64 = 0, r1: u64 = 0 }
+
+/// What an item asks of the tracks it spans.
+@derive(Copy)
+struct Want { from: u64, to: u64, min: f64, max: f64 }
+
+struct Grid { cells: Vec<Cell>, cols: Vec<Track>, rows: Vec<Track>, col_gone: Vec<bool>, row_gone: Vec<bool> }
+
+const AUTO_TRACK: Track = Track { min: Side { k: .Auto, len: Len { px: 0.0, pct: 0.0, calc: 0u32 }, fr: 0.0 }, max: Side { k: .Auto, len: Len { px: 0.0, pct: 0.0, calc: 0u32 }, fr: 0.0 }, fit: false }
+
+/// Repeats what `auto-fill` and `auto-fit` repeat as often as it fits.
+priv fn explicit(s: Style, t: Tracks, avail: f64, gap: f64) -> (Vec<Track>, u64) {
+    let out: Vec<Track> = []
+    for x in t.list { out.push(x) }
+    if t.repeat.is_empty() { return (move out, 0) }
+    let fixed = 0.0f64
+    for x in t.list { fixed += track_size(s, x, avail) + gap }
+    let each = 0.0f64
+    for x in t.repeat { each += track_size(s, x, avail) + gap }
+    let times = if none(avail) { 1.0 } else { at_least(std.f64.floor((avail + gap - fixed + 0.001) / at_least(each, 1.0)), 1.0) }
+    let n = std.num.min(times.to_u64(), 1000)
+    let all: Vec<Track> = []
+    for i in 0..t.at { all.push(out[i]) }
+    for _ in 0..n { for x in t.repeat { all.push(x) } }
+    for i in t.at..out.len() { all.push(out[i]) }
+    (move all, n * t.repeat.len())
+}
+priv fn track_size(s: Style, x: Track, avail: f64) -> f64 {
+    at_least(if x.max.k == .Len { s.len(x.max.len, or(avail, 0.0)) } else if x.min.k == .Len { s.len(x.min.len, or(avail, 0.0)) } else { 0.0 }, 1.0)
+}
+
+/// A line's index from 0. `repeated` tracks sit at `t.at`.
+priv fn line_at(s: Style, t: Tracks, l: Line, count: u64, repeated: u64, col: bool, end: bool) -> Option<u64> {
+    if l.k == 1u8 {
+        let i = if l.n > 0i64 { l.n - 1i64 } else { count.to_i64() + 1i64 + l.n }
+        return .Some(std.num.max(i, 0i64).to_u64())
+    }
+    if l.k != 3u8 { return .None }
+    for a in s.areas { if a.0 == l.name { return .Some((if col { if end { a.4 } else { a.3 } } else if end { a.2 } else { a.1 }).to_u64() - 1) } }
+    for x in t.names { if x.0 == l.name { return .Some(if x.1 > t.at && repeated > 0 { x.1 + repeated } else { x.1 }) } }
+    .None
+}
+
+/// Start, when it is known, and span.
+priv fn range_of(s: Style, t: Tracks, a: Line, b: Line, count: u64, repeated: u64, col: bool) -> (Option<u64>, u64) {
+    let from = line_at(s, t, a, count, repeated, col, false)
+    // `grid-area: name` sets all four lines to the name.
+    let to = line_at(s, t, b, count, repeated, col, true)
+    let span = if a.k == 2u8 { std.num.max(a.n, 1i64).to_u64() } else if b.k == 2u8 { std.num.max(b.n, 1i64).to_u64() } else { 1 }
+    match (from, to) {
+        (.Some(x), .Some(y)) => if y > x { (.Some(x), y - x) } else if y < x { (.Some(y), x - y) } else { (.Some(x), 1) }
+        (.Some(x), .None) => (.Some(x), span)
+        (.None, .Some(y)) => (.Some(if y > span { y - span } else { 0 }), span)
+        _ => (.None, span)
+    }
+}
+
+priv fn taken(used: Vec<Vec<bool>>, m0: u64, m1: u64, x0: u64, x1: u64) -> bool {
+    for m in m0..m1 { if m < used.len() { for x in x0..x1 { if x < used[m].len() && used[m][x] { return true } } } }
+    false
+}
+priv fn take(mut used: Vec<Vec<bool>>, m0: u64, m1: u64, x0: u64, x1: u64) {
+    while used.len() < m1 { used.push([]) }
+    for m in m0..m1 {
+        while used[m].len() < x1 { used[m].push(false) }
+        for x in x0..x1 { used[m][x] = true }
+    }
+}
+
+/// Places every child on lines. Rows fill first, or columns with `grid-auto-flow: column`; "main" counts those lines.
+priv fn arrange(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge, iw: f64, ih: f64) -> Grid {
+    let s: view Style = style_of(t, ss, n)
+    let (cols, col_rep) = explicit(s, s.cols, iw, s.len(s.col_gap, or(iw, 0.0)))
+    let (rows, row_rep) = explicit(s, s.rows, ih, s.len(s.row_gap, or(ih, 0.0)))
+    let kids = members(mut t, ss, n, e)
+    let (nc, nr) = (std.num.max(cols.len(), s.area_cols), std.num.max(rows.len(), s.area_rows))
+    let by_col = s.flow_col
+    // Lines across the flow: columns when rows fill.
+    let width = std.num.max(if by_col { nr } else { nc }, 1)
+    let cells: Vec<Cell> = [Cell { n: k.to_u64() } for k in kids]
+    let used: Vec<Vec<bool>> = []
+    let wait: Vec<(Option<u64>, u64, Option<u64>, u64)> = []
+    for i in 0..cells.len() {
+        let text = t.nodes[cells[i].n].kind == .Text
+        let c: view Style = if text { ss[0] } else { style_of(t, ss, cells[i].n) }
+        let (cf, cn) = range_of(s, s.cols, c.place[0], c.place[1], nc, col_rep, true)
+        let (rf, rn) = range_of(s, s.rows, c.place[2], c.place[3], nr, row_rep, false)
+        let one = if by_col { (cf, cn, rf, rn) } else { (rf, rn, cf, cn) }
+        if one.2 is .Some(x) { width = std.num.max(width, x + one.3) } else { width = std.num.max(width, one.3) }
+        wait.push(one)
+    }
+    let at: Vec<Option<(u64, u64)>> = Vec.filled(cells.len(), .None)
+    for i in 0..wait.len() { if wait[i].0 is .Some(m) && wait[i].2 is .Some(x) { at[i] = .Some((m, x)); take(mut used, m, m + wait[i].1, x, x + wait[i].3) } }
+    // Known main line only.
+    for i in 0..wait.len() {
+        if wait[i].0 is .Some(m) && wait[i].2 is .None {
+            let x: u64 = 0
+            while taken(used, m, m + wait[i].1, x, x + wait[i].3) { x += 1 }
+            width = std.num.max(width, x + wait[i].3)
+            at[i] = .Some((m, x))
+            take(mut used, m, m + wait[i].1, x, x + wait[i].3)
+        }
+    }
+    let (m, x) = (0u64, 0u64)
+    for i in 0..wait.len() {
+        if at[i] is .Some(_) { continue }
+        let (_, mn, xf, xn) = wait[i]
+        if s.dense { m = 0; x = 0 }
+        if xf is .Some(fixed) {
+            if fixed < x { m += 1 }
+            x = fixed
+            while taken(used, m, m + mn, x, x + xn) { m += 1 }
+        } else {
+            while x + xn > width || taken(used, m, m + mn, x, x + xn) { x += 1; if x + xn > width { x = 0; m += 1 } }
+        }
+        at[i] = .Some((m, x))
+        take(mut used, m, m + mn, x, x + xn)
+    }
+    let (cc, rc) = (nc, nr)
+    for i in 0..cells.len() {
+        let (m, x) = at[i] ?? (0, 0)
+        let (c0, cn, r0, rn) = if by_col { (m, wait[i].1, x, wait[i].3) } else { (x, wait[i].3, m, wait[i].1) }
+        cells[i].c0 = c0; cells[i].c1 = c0 + cn; cells[i].r0 = r0; cells[i].r1 = r0 + rn
+        cc = std.num.max(cc, c0 + cn)
+        rc = std.num.max(rc, r0 + rn)
+    }
+    let (ec, er) = (cols.len(), rows.len())
+    for i in 0..cc { if i >= ec { cols.push(if s.auto_cols.list.is_empty() { AUTO_TRACK } else { s.auto_cols.list[(i - ec) % s.auto_cols.list.len()] }) } }
+    for i in 0..rc { if i >= er { rows.push(if s.auto_rows.list.is_empty() { AUTO_TRACK } else { s.auto_rows.list[(i - er) % s.auto_rows.list.len()] }) } }
+    let col_gone = [s.cols.fit && i >= s.cols.at && i < s.cols.at + col_rep && !cells.any({ c => c.c0 <= i && i < c.c1 }) for i in 0..cols.len()]
+    let row_gone = [s.rows.fit && i >= s.rows.at && i < s.rows.at + row_rep && !cells.any({ c => c.r0 <= i && i < c.r1 }) for i in 0..rows.len()]
+    Grid { cells: move cells, cols: move cols, rows: move rows, col_gone: move col_gone, row_gone: move row_gone }
+}
+
+/// Section 12: the sizes of one axis' tracks. avail is NaN when nobody decided it; then tracks get as large as the content asks.
+priv fn size_tracks(s: Style, tracks: Vec<Track>, gone: Vec<bool>, wants: Vec<Want>, avail: f64, gap: f64, stretch: bool) -> Vec<f64> {
+    let n = tracks.len()
+    let base: Vec<f64> = Vec.filled(n, 0.0)
+    let limit: Vec<f64> = Vec.filled(n, std.f64.INFINITY)
+    let lo: Vec<TrackKind> = []
+    let hi: Vec<TrackKind> = []
+    let live = 0.0f64
+    for i in 0..n {
+        let x = tracks[i]
+        let a: TrackKind = if x.min.k == .Len && none(avail) && s.has_pct(x.min.len) { .Auto } else { x.min.k }
+        let b: TrackKind = if x.max.k == .Len && none(avail) && s.has_pct(x.max.len) { .Auto } else { x.max.k }
+        if gone[i] { lo.push(.Len); hi.push(.Len); limit[i] = 0.0; continue }
+        live += 1.0
+        if a == .Len { base[i] = at_least(s.len(x.min.len, or(avail, 0.0)), 0.0) }
+        if b == .Len { limit[i] = at_least(s.len(x.max.len, or(avail, 0.0)), base[i]) }
+        lo.push(a)
+        hi.push(b)
+    }
+    let gaps = gap * at_least(live - 1.0, 0.0)
+    let widest: u64 = 0
+    for w in wants { widest = std.num.max(widest, w.to - w.from) }
+    for span in 1..widest + 1 {
+        for w in wants {
+            if w.to - w.from != span { continue }
+            let (sum, open, open_hi, frs, flexible) = (gap * (span - 1).to_f64(), 0.0f64, 0.0f64, 0.0f64, false)
+            for i in w.from..w.to { sum += base[i]; if hi[i] == .Fr { flexible = true; frs += tracks[i].max.fr } }
+            for i in w.from..w.to { if lo[i] != .Len && (!flexible || hi[i] == .Fr) { open += 1.0 } }
+            for i in w.from..w.to {
+                if lo[i] == .Len || flexible && hi[i] != .Fr { continue }
+                let missing = at_least((if lo[i] == .Max { w.max } else { w.min }) - sum, 0.0)
+                base[i] += if flexible && frs > 0.0 { missing * tracks[i].max.fr / frs } else { missing / open }
+            }
+            if flexible { continue }
+            let far = gap * (span - 1).to_f64()
+            for i in w.from..w.to { far += if std.f64.is_finite(limit[i]) { limit[i] } else { base[i] }; if hi[i] != .Len { open_hi += 1.0 } }
+            for i in w.from..w.to {
+                if hi[i] == .Len || hi[i] == .Fr { continue }
+                let want = if hi[i] == .Min { w.min } else { w.max }
+                let from = if std.f64.is_finite(limit[i]) { limit[i] } else { base[i] }
+                limit[i] = from + at_least(want - far, 0.0) / open_hi
+                if hi[i] == .Fit { limit[i] = at_least(std.f64.min(limit[i], s.len(tracks[i].max.len, or(avail, 0.0))), base[i]) }
+            }
+        }
+    }
+    for i in 0..n {
+        // A track nobody is in.
+        if !std.f64.is_finite(limit[i]) && hi[i] != .Fr { limit[i] = base[i] }
+        limit[i] = at_least(limit[i], base[i])
+    }
+    if none(avail) { for i in 0..n { if hi[i] != .Fr { base[i] = limit[i] } } } else {
+        // Shares what is left equally until each reaches its limit.
+        loop {
+            let (free, growing) = (avail - gaps, 0.0f64)
+            for i in 0..n { free -= base[i]; if hi[i] != .Fr && base[i] < limit[i] { growing += 1.0 } }
+            if free <= 0.001 || growing == 0.0 { break }
+            for i in 0..n { if hi[i] != .Fr && base[i] < limit[i] { base[i] = std.f64.min(limit[i], base[i] + free / growing) } }
+        }
+    }
+    if hi.any({ k => k == .Fr }) {
+        let unit = 0.0f64
+        if none(avail) {
+            for i in 0..n { if hi[i] == .Fr { unit = at_least(unit, base[i] / at_least(tracks[i].max.fr, 1.0)) } }
+            for w in wants {
+                let (rest, frs) = (w.max - gap * (w.to - w.from - 1).to_f64(), 0.0f64)
+                for i in w.from..w.to { if hi[i] == .Fr { frs += tracks[i].max.fr } else { rest -= base[i] } }
+                if frs > 0.0 { unit = at_least(unit, rest / at_least(frs, 1.0)) }
+            }
+        } else {
+            // Tracks whose content is larger than their share keep their size and leave the sharing.
+            let stiff: Vec<bool> = Vec.filled(n, false)
+            loop {
+                let (rest, frs) = (avail - gaps, 0.0f64)
+                for i in 0..n { if hi[i] == .Fr && !stiff[i] { frs += tracks[i].max.fr } else { rest -= base[i] } }
+                unit = at_least(rest, 0.0) / at_least(frs, 1.0)
+                let again = false
+                for i in 0..n { if hi[i] == .Fr && !stiff[i] && base[i] > unit * tracks[i].max.fr { stiff[i] = true; again = true } }
+                if !again { break }
+            }
+        }
+        for i in 0..n { if hi[i] == .Fr { base[i] = at_least(base[i], unit * tracks[i].max.fr) } }
+    }
+    if stretch && !none(avail) {
+        let (free, autos) = (avail - gaps, 0.0f64)
+        for i in 0..n { free -= base[i]; if hi[i] == .Auto { autos += 1.0 } }
+        if free > 0.0 && autos > 0.0 { for i in 0..n { if hi[i] == .Auto { base[i] += free / autos } } }
+    }
+    base
+}
+
+/// Where each track starts and ends.
+priv fn spread(sizes: Vec<f64>, gone: Vec<bool>, avail: f64, gap: f64, a: Al) -> Vec<(f64, f64)> {
+    let (sum, live) = (0.0f64, 0u64)
+    for i in 0..sizes.len() { if !gone[i] { sum += sizes[i]; live += 1 } }
+    let total = sum + gap * at_least(live.to_f64() - 1.0, 0.0)
+    let (at, step) = share(a, if none(avail) { 0.0 } else { avail - total }, live)
+    let out: Vec<(f64, f64)> = []
+    for i in 0..sizes.len() {
+        out.push((at, at + sizes[i]))
+        if !gone[i] { at += sizes[i] + gap + step }
+    }
+    out
+}
+
+/// auto minimums: what clips may shrink to nothing.
+priv fn col_wants(mut t: Tree, ss: Vec<Style>, g: Grid) -> Vec<Want> needs { Native } {
+    let out: Vec<Want> = []
+    for c in g.cells {
+        let (lo, hi) = outer_intrinsic(mut t, ss, c.n)
+        let s: view Style = style_of(t, ss, c.n)
+        if s.scrolls() && s.min_w.k == .Auto { lo = 0.0 }
+        out.push(Want { from: c.c0, to: c.c1, min: lo, max: hi })
+    }
+    out
+}
+
+fn grid_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    let g = arrange(mut t, ss, n, ss[0].edge(0.0), NAN, NAN)
+    let s: view Style = style_of(t, ss, n)
+    let gap = s.len(s.col_gap, 0.0)
+    let wants = col_wants(mut t, ss, g)
+    let hi = total(size_tracks(s, g.cols, g.col_gone, wants, NAN, gap, false), g.col_gone, gap)
+    for i in 0..wants.len() { wants[i].max = wants[i].min }
+    (total(size_tracks(s, g.cols, g.col_gone, wants, NAN, gap, false), g.col_gone, gap), hi)
+}
+priv fn total(sizes: Vec<f64>, gone: Vec<bool>, gap: f64) -> f64 {
+    let (sum, live) = (0.0f64, 0.0f64)
+    for i in 0..sizes.len() { if !gone[i] { sum += sizes[i]; live += 1.0 } }
+    sum + gap * at_least(live - 1.0, 0.0)
+}
+
+fn lay_grid(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge, iw: f64, ih: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let g = arrange(mut t, ss, n, e, iw, ih)
+    let (cg, rg) = (s.len(s.col_gap, iw), s.len(s.row_gap, or(ih, 0.0)))
+    let wants = col_wants(mut t, ss, g)
+    let widths = size_tracks(s, g.cols, g.col_gone, wants, iw, cg, s.jc == .Normal || s.jc == .Stretch)
+    let cols = spread(widths, g.col_gone, iw, cg, s.jc)
+
+    // Widths first, since heights follow from them.
+    let sizes: Vec<f64> = []
+    wants.clear()
+    for c in g.cells {
+        let k: view Style = style_of(t, ss, c.n)
+        let area = cols[c.c1 - 1].1 - cols[c.c0].0
+        let justify = if k.js == .Normal { s.ji } else { k.js }
+        let fill = (justify == .Normal || justify == .Stretch) && k.margin[1].k != .Auto && k.margin[3].k != .Auto && !(justify == .Normal && (k.ratio > 0.0 || picture(t.nodes[c.n].kind)))
+        let avail = at_least(area - k.mar(1, area) - k.mar(3, area), 0.0)
+        let w = if fill { stretched_w(mut t, ss, c.n, area, NAN, avail) } else { used_w(mut t, ss, c.n, area, NAN, avail, true) }
+        lay(mut t, ss, c.n, w, NAN, area, NAN)
+        let h = t.nodes[c.n].h + k.mar(0, area) + k.mar(2, area)
+        sizes.push(w)
+        wants.push(Want { from: c.r0, to: c.r1, min: if k.scrolls() && k.min_h.k == .Auto && k.h.k == .Auto && !none(ih) { 0.0 } else { h }, max: h })
+    }
+    let room = ih
+    // A minimum height leaves room that rows can share.
+    let least = fixed_size(s, s.min_h, e.t + e.b, NAN)
+    let heights = size_tracks(s, g.rows, g.row_gone, wants, room, rg, s.ac == .Normal || s.ac == .Stretch)
+    if none(room) && !none(least) && total(heights, g.row_gone, rg) < least - e.t - e.b {
+        room = least - e.t - e.b
+        heights = size_tracks(s, g.rows, g.row_gone, wants, room, rg, s.ac == .Normal || s.ac == .Stretch)
+    }
+    let rows = spread(heights, g.row_gone, room, rg, s.ac)
+    for i in 0..g.cells.len() {
+        let c: view Cell = g.cells[i]
+        let k: view Style = style_of(t, ss, c.n)
+        let (x0, y0) = (cols[c.c0].0, rows[c.r0].0)
+        let (aw, ah) = (cols[c.c1 - 1].1 - x0, rows[c.r1 - 1].1 - y0)
+        let (mt, mr, mb, ml) = (k.mar(0, aw), k.mar(1, aw), k.mar(2, aw), k.mar(3, aw))
+        let align = self_al(s, k)
+        let auto_y = k.margin[0].k == .Auto || k.margin[2].k == .Auto
+        let whole = (align == .Normal || align == .Stretch) && !auto_y && k.h.k == .Auto && k.ratio == 0.0 && !(align == .Normal && picture(t.nodes[c.n].kind))
+        let h = if whole { clamp_h(k, k.edge(aw), at_least(ah - mt - mb, 0.0), ah) } else { NAN }
+        lay(mut t, ss, c.n, sizes[i], h, aw, ah)
+        let justify = if k.js == .Normal { s.ji } else { k.js }
+        let dx = shift(justify, aw - sizes[i] - ml - mr, k.margin[3].k == .Auto, k.margin[1].k == .Auto)
+        let dy = shift(align, ah - t.nodes[c.n].h - mt - mb, k.margin[0].k == .Auto, k.margin[2].k == .Auto)
+        place(mut t, ss, c.n, n, e.l + x0 + ml + dx, e.t + y0 + mt + dy, aw, ah)
+        if i == 0 { t.nodes[n].base = t.nodes[c.n].y + or(t.nodes[c.n].base, t.nodes[c.n].h); t.nodes[n].base_last = t.nodes[n].base }
+    }
+    total(heights, g.row_gone, rg)
+}
+
+priv fn shift(a: Al, free: f64, auto_before: bool, auto_after: bool) -> f64 {
+    if auto_before || auto_after { return if free <= 0.0 || !auto_before { 0.0 } else if auto_after { free / 2.0 } else { free } }
+    match a { .Center => free / 2.0, .End => free, _ => 0.0 }
+}

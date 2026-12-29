@@ -1,0 +1,903 @@
+namespace quickjs
+
+/// Module state of the runtime (`Rt.ext.module`).
+pub struct ModuleExt {
+    pub next_async_timestamp: i64 = 0
+    /// Free indexes in `Rt.sources`.
+    pub sources_free: Vec<u32> = []
+}
+
+/// A new module: index in `cx.modules`.
+pub fn js_new_module_def(mut cx: Rt, name: u32) -> u32 {
+    cx.modules.push(ModuleDef { name, realm: cx.realm })
+    (cx.modules.len() - 1).to_u32()
+}
+/// Forgets a module that failed to load, so that the next import tries again.
+fn js_free_module_def(mut cx: Rt, m: u32) { cx.modules[m] = ModuleDef {} }
+
+/// Adds a requested module; returns its index in `reqs`.
+pub fn add_req_module_entry(mut cx: Rt, m: u32, name: u32, attributes: Val) -> i32 {
+    cx.modules[m].reqs.push(ReqModule { name, attributes })
+    cx.modules[m].reqs.len().to_i32() - 1
+}
+/// Index in `exports` of the export `export_name`, or -1.
+pub fn find_export_entry(cx: Rt, m: u32, export_name: u32) -> i32 {
+    for i in 0..cx.modules[m].exports.len() {
+        if cx.modules[m].exports[i].export_name == export_name { return i.to_i32() }
+    }
+    -1
+}
+/// Adds an export; returns its index in `exports`.
+pub fn add_export_entry(mut cx: Rt, mut s: Parser, m: u32, local_name: u32, export_name: u32, kind: u8) -> u64 fails { Throw } {
+    if find_export_entry(cx, m, export_name) >= 0 {
+        let n = cx.atom_text(export_name)
+        fail js_parse_error(mut cx, mut s, "duplicate exported name '$n'")
+    }
+    cx.modules[m].exports.push(ExportEntry { kind, local_name, export_name })
+    cx.modules[m].exports.len() - 1
+}
+
+/// Creates a native module. When it is evaluated, `native_dispatch(init_func, ..)` runs with the
+/// module (a `CELL_MODULE`) as `this`, to set the exports.
+pub fn js_new_cmodule(mut cx: Rt, name: str, init_func: u32) -> u32 {
+    let a = cx.atom(name)
+    let m = js_new_module_def(mut cx, a)
+    cx.modules[m].init_func = init_func
+    m
+}
+/// Declares an export of a native module, before it is imported.
+pub fn js_add_module_export(mut cx: Rt, m: u32, export_name: str) fails { Throw } {
+    let a = cx.atom(export_name)
+    if find_export_entry(cx, m, a) >= 0 { fail cx.syntax_error("duplicate exported name '$export_name'") }
+    cx.modules[m].exports.push(ExportEntry { kind: EXP_LOCAL, export_name: a })
+}
+/// Sets the value of a native module's export. False: there is no such export.
+pub fn js_set_module_export(mut cx: Rt, m: u32, export_name: str, val: Val) -> bool {
+    let a = cx.atom(export_name)
+    let i = find_export_entry(cx, m, a)
+    if i < 0 { return false }
+    let r = cx.modules[m].exports[i.to_u64()].var_ref
+    if r.cell_kind() != CELL_VREF { return false }
+    cx.vrefs[r.payload()].v = val
+    true
+}
+
+/// Do two attribute objects (or undefined) have the same keys and values?
+priv fn js_module_attributes_equal(mut cx: Rt, attr1: Val, attr2: Val) -> bool {
+    let n1 = attribute_count(cx, attr1)
+    if n1 != attribute_count(cx, attr2) { return false }
+    if n1 == 0 { return true }
+    let o1 = attr1.obj()
+    let o2 = attr2.obj()
+    for i in 0..cx.shapes[cx.objs[o1].shape].props.len() {
+        let atom = cx.shapes[cx.objs[o1].shape].props[i].atom
+        if atom == 0 { continue }
+        let k = find_own_property(cx, o2, atom)
+        if k == NO_PROP { return false }
+        let v1 = prop_value(cx, o1, i.to_u32())
+        let v2 = prop_value(cx, o2, k)
+        if !js_same_value(mut cx, v1, v2) { return false }
+    }
+    true
+}
+priv fn attribute_count(cx: Rt, attr: Val) -> u64 {
+    if !attr.is_obj() { return 0 }
+    let s = cx.objs[attr.obj()].shape
+    cx.shapes[s].props.len() - cx.shapes[s].deleted.to_u64()
+}
+
+/// The loaded module of the current realm with this name and these attributes, or 0.
+priv fn js_find_loaded_module(mut cx: Rt, name: u32, attributes: Val) -> u32 {
+    for i in 1..cx.modules.len() {
+        if cx.modules[i].name == name && cx.modules[i].realm == cx.realm
+            && js_module_attributes_equal(mut cx, cx.modules[i].attributes, attributes) { return i.to_u32() }
+    }
+    0
+}
+priv fn js_find_loaded_module_by_name(cx: Rt, name: u32) -> u32 {
+    for i in 1..cx.modules.len() {
+        if cx.modules[i].name == name && cx.modules[i].realm == cx.realm { return i.to_u32() }
+    }
+    0
+}
+
+priv fn module_named(mut cx: Rt, base: str, name: str) -> str needs { Host } fails { Throw } {
+    if Host.module_find(mut cx, base, name)? is .Some(n) { return n }
+    Host.module_name(base, name) catch { NoModule {} => { fail cx.reference_error("could not load module '$name'") } }
+}
+
+/// Finds or loads the module `name` imported from `base`.
+priv fn js_host_resolve_imported_module(mut cx: Rt, base: str, name: str, attributes: Val) -> u32 needs { Host } fails { Throw } {
+    let cname = module_named(mut cx, base, name)?
+    let module_name = cx.atom(cname)
+    let m = js_find_loaded_module(mut cx, module_name, attributes)
+    if m != 0 { return m }
+    let m2 = js_module_loader(mut cx, cname, attributes)?
+    cx.modules[m2].attributes = attributes
+    m2
+}
+
+/// Loads and compiles a module. The attribute `type` can be "json", "json5", "text" or "bytes"; a name
+/// that ends in ".json" is JSON by default.
+priv fn js_module_loader(mut cx: Rt, cname: str, attributes: Val) -> u32 needs { Host } fails { Throw } {
+    let type: str = ""
+    if attributes.is_obj() {
+        let type_atom = cx.atom("type")
+        let i = find_own_property(cx, attributes.obj(), type_atom)
+        if i != NO_PROP { type = cx.text(prop_value(cx, attributes.obj(), i)) }
+        if type != "" && type != "bytes" && type != "json" && type != "json5" && type != "text" {
+            fail cx.type_error("unsupported module type: '$type'")
+        }
+    }
+    if type == "bytes" {
+        let b = Host.module_bytes(cname) catch { NoModule {} => { fail cx.reference_error("could not load module filename '$cname'") } }
+        let v = js_new_uint8_array_copy2(mut cx, b, true)?
+        return data_module(mut cx, cname, v)?
+    }
+    if type == "" {
+        if Host.module_load(mut cx, cname)? is .Some(text) {
+            // Its scripts may have imported it.
+            let name = cx.atom(cname)
+            let had = js_find_loaded_module(mut cx, name, attributes)
+            return if had != 0 { had } else { source_module(mut cx, text, cname)? }
+        }
+    }
+    let src = Host.module_source(cname) catch { NoModule {} => { fail cx.reference_error("could not load module filename '$cname'") } }
+    if type == "" && !cname.ends_with(".json") {
+        return source_module(mut cx, src, cname)?
+    }
+    let val = if type == "text" { cx.str(src) } else { js_parse_json2(mut cx, src, cname, type == "json5")? }
+    data_module(mut cx, cname, val)?
+}
+
+priv fn source_module(mut cx: Rt, src: str, cname: str) -> u32 needs { Host } fails { Throw } {
+    let m = js_eval(mut cx, src, cname, EVAL_TYPE_MODULE | EVAL_COMPILE_ONLY)?.payload()
+    js_module_set_import_meta(mut cx, m, false)?
+    m
+}
+
+/// A module that exports `val` as "default".
+priv fn data_module(mut cx: Rt, cname: str, val: Val) -> u32 needs { Host } fails { Throw } {
+    let m = js_new_cmodule(mut cx, cname, native_module_id(NM_DATA_MODULE_INIT))
+    js_add_module_export(mut cx, m, "default")?
+    cx.modules[m].private_value = val
+    m
+}
+
+/// Sets `import.meta.url` and `import.meta.main`.
+pub fn js_module_set_import_meta(mut cx: Rt, m: u32, is_main: bool) needs { Host } fails { Throw } {
+    let name = cx.atom_text(cx.modules[m].name)
+    let url = Host.module_url(name)
+    let meta = js_get_import_meta(mut cx, m)
+    let u = cx.str(url)
+    let a_url = cx.atom("url")
+    let a_main = cx.atom("main")
+    add_property(mut cx, meta.obj(), a_url, PF_C_W_E, u)
+    add_property(mut cx, meta.obj(), a_main, PF_C_W_E, mk_bool(is_main))
+    Host.module_meta(mut cx, name, meta)?
+}
+
+/// Only the attribute `type` is supported.
+pub fn js_module_check_attributes(mut cx: Rt, attributes: Val) fails { Throw } {
+    if !attributes.is_obj() { return }
+    let type_atom = cx.atom("type")
+    let s = cx.objs[attributes.obj()].shape
+    for p in cx.shapes[s].props {
+        if p.atom != 0 && p.atom != type_atom {
+            let n = cx.atom_text(p.atom)
+            fail cx.type_error("import attribute '$n' is not supported")
+        }
+    }
+}
+
+pub const RESOLVE_FOUND: u8 = 0
+pub const RESOLVE_NOT_FOUND: u8 = 1
+pub const RESOLVE_CIRCULAR: u8 = 2
+pub const RESOLVE_AMBIGUOUS: u8 = 3
+
+/// Where an exported name leads: the export `me` of module `m`, when `res` is RESOLVE_FOUND.
+@derive(Copy)
+pub struct ResolvedExport {
+    pub res: u8
+    pub m: u32 = 0
+    pub me: ExportEntry = ExportEntry {}
+}
+
+priv fn js_resolve_export1(cx: Rt, m: u32, export_name: u32, mut seen: Vec<(u32, u32)>) -> ResolvedExport {
+    for e in seen {
+        if e.0 == m && e.1 == export_name { return ResolvedExport { res: RESOLVE_CIRCULAR } }
+    }
+    seen.push((m, export_name))
+    let i = find_export_entry(cx, m, export_name)
+    if i >= 0 {
+        let me = cx.modules[m].exports[i.to_u64()]
+        // a local export, or: export ns from
+        if me.kind == EXP_LOCAL || me.local_name == A__star_ { return ResolvedExport { res: RESOLVE_FOUND, m, me } }
+        return js_resolve_export1(cx, cx.modules[m].reqs[me.idx.to_u64()].module, me.local_name, mut seen)
+    }
+    if export_name == A_default { return ResolvedExport { res: RESOLVE_NOT_FOUND } }
+    // not found in direct or indirect exports: try star exports
+    let found = ResolvedExport { res: RESOLVE_NOT_FOUND }
+    for req in cx.modules[m].star_exports {
+        let r = js_resolve_export1(cx, cx.modules[m].reqs[req.to_u64()].module, export_name, mut seen)
+        if r.res == RESOLVE_AMBIGUOUS { return r }
+        if r.res != RESOLVE_FOUND { continue }
+        if found.res != RESOLVE_FOUND {
+            found = r
+            continue
+        }
+        let same = r.me.local_name == found.me.local_name
+        if same {
+            if r.me.local_name == A__star_ {
+                // namespace exports: compare target modules
+                same = cx.modules[found.m].reqs[found.me.idx.to_u64()].module == cx.modules[r.m].reqs[r.me.idx.to_u64()].module
+            } else {
+                same = found.m == r.m
+            }
+        }
+        if !same { return ResolvedExport { res: RESOLVE_AMBIGUOUS } }
+    }
+    found
+}
+
+pub fn js_resolve_export(cx: Rt, m: u32, export_name: u32) -> ResolvedExport {
+    let seen: Vec<(u32, u32)> = []
+    js_resolve_export1(cx, m, export_name, mut seen)
+}
+
+priv fn js_resolve_export_error(mut cx: Rt, res: u8, m: u32, export_name: u32) -> Throw {
+    let e = cx.atom_text(export_name)
+    let n = cx.atom_text(cx.modules[m].name)
+    if res == RESOLVE_CIRCULAR { return cx.syntax_error("circular reference when looking for export '$e' in module '$n'") }
+    if res == RESOLVE_AMBIGUOUS { return cx.syntax_error("export '$e' in module '$n' is ambiguous") }
+    cx.syntax_error("Could not find export '$e' in module '$n'")
+}
+
+/// The variable of a resolved local export, or undefined when it does not exist yet.
+priv fn export_var_ref(cx: Rt, r: ResolvedExport) -> Val {
+    if r.me.var_ref.cell_kind() == CELL_VREF { return r.me.var_ref }
+    let f = cx.modules[r.m].func_obj.obj()
+    if f == 0 || r.me.idx.to_u64() >= cx.objs[f].vals.len() { return UNDEFINED }
+    let v = cx.objs[f].vals[r.me.idx.to_u64()]
+    if v.cell_kind() == CELL_VREF { v } else { UNDEFINED }
+}
+
+@derive(Copy)
+priv struct ExportedName {
+    name: u32
+    /// The flat text of the name.
+    text: Val = UNDEFINED
+    /// The export needs no lookup: its index in the module's own exports, or -1.
+    own: i32 = -1
+    /// A `CELL_VREF`; undefined: resolved when it is first read.
+    var_ref: Val = UNDEFINED
+}
+
+priv fn get_exported_names(cx: Rt, m: u32, from_star: bool, mut modules: Vec<u32>, mut names: Vec<ExportedName>) {
+    // check circular reference
+    if modules.contains(m) { return }
+    modules.push(m)
+    for i in 0..cx.modules[m].exports.len() {
+        let me = cx.modules[m].exports[i]
+        if from_star && me.export_name == A_default { continue }
+        let at: i32 = -1
+        for k in 0..names.len() {
+            if names[k].name == me.export_name {
+                at = k.to_i32()
+                break
+            }
+        }
+        if at >= 0 {
+            names[at.to_u64()].own = -1
+        } else {
+            // avoid a second lookup for simple module exports
+            let own = if from_star || me.kind != EXP_LOCAL { -1 } else { i.to_i32() }
+            names.push(ExportedName { name: me.export_name, own })
+        }
+    }
+    for req in cx.modules[m].star_exports {
+        get_exported_names(cx, cx.modules[m].reqs[req.to_u64()].module, true, mut modules, mut names)
+    }
+}
+
+/// Value of a delayed namespace property: a `CELL_VREF`, or a namespace object.
+pub fn js_module_ns_autoinit(mut cx: Rt, m: u32, atom: u32) -> Val fails { Throw } {
+    let r = js_resolve_export(cx, m, atom)
+    // normally no error happens here
+    if r.res != RESOLVE_FOUND { fail js_resolve_export_error(mut cx, r.res, m, atom) }
+    if r.me.local_name == A__star_ { return js_get_module_namespace(mut cx, cx.modules[r.m].reqs[r.me.idx.to_u64()].module)? }
+    let v = export_var_ref(cx, r)
+    if v.is_undef() { fail cx.uninitialized_error(atom) }
+    v
+}
+
+priv fn js_build_module_ns(mut cx: Rt, m: u32) -> Val fails { Throw } {
+    let obj = js_new_object_proto_class(mut cx, 0, CL_MODULE_NS)
+    let o = obj.obj()
+    let modules: Vec<u32> = []
+    let all: Vec<ExportedName> = []
+    get_exported_names(cx, m, false, mut modules, mut all)
+
+    // resolve the exported names; the ambiguous exports are removed
+    let names: Vec<ExportedName> = []
+    for en0 in all {
+        let en = en0
+        let r = if en.own >= 0 {
+            ResolvedExport { res: RESOLVE_FOUND, m, me: cx.modules[m].exports[en.own.to_u64()] }
+        } else {
+            js_resolve_export(cx, m, en.name)
+        }
+        if r.res == RESOLVE_AMBIGUOUS { continue }
+        if r.res != RESOLVE_FOUND { fail js_resolve_export_error(mut cx, r.res, m, en.name) }
+        if r.me.local_name != A__star_ { en.var_ref = export_var_ref(cx, r) }
+        en.text = cx.atom_str(en.name)
+        let _ = cx.flat(en.text)
+        names.push(en)
+    }
+    names.sort_by { a, b => sv_cmp(cx.sv(a.text), cx.sv(b.text)).cmp(0) }
+
+    for en in names {
+        if en.var_ref.is_undef() {
+            // the exported namespace or reference may depend on circular references, so we
+            // resolve it lazily
+            let ai = cx.new_autoinit(AutoInit { kind: AI_MODULE_NS, realm: cx.realm, list: m })
+            add_property(mut cx, o, en.name, PF_ENUMERABLE | PF_WRITABLE | PF_AUTOINIT, mk_cell(CELL_AUTOINIT, ai))
+        } else {
+            add_property(mut cx, o, en.name, PF_ENUMERABLE | PF_WRITABLE | PF_VARREF, en.var_ref)
+        }
+    }
+    let tag = cx.atom_str(A_Module)
+    add_property(mut cx, o, A_Symbol_toStringTag, 0, tag)
+    cx.objs[o].flags &= ~OF_EXTENSIBLE
+    obj
+}
+
+pub fn js_get_module_namespace(mut cx: Rt, m: u32) -> Val fails { Throw } {
+    if cx.modules[m].module_ns.is_undef() {
+        let v = js_build_module_ns(mut cx, m)?
+        cx.modules[m].module_ns = v
+    }
+    cx.modules[m].module_ns
+}
+
+/// Loads the modules that `m` requests.
+pub fn js_resolve_module(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    if cx.modules[m].resolved { return }
+    cx.modules[m].resolved = true
+    if cx.depth >= cx.max_depth { fail cx.internal_error("stack overflow") }
+    cx.depth += 1
+    let r = try js_resolve_requests(mut cx, m)
+    cx.depth -= 1
+    if r.is_err() { fail Throw {} }
+}
+priv fn js_resolve_requests(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    let base = cx.atom_text(cx.modules[m].name)
+    for i in 0..cx.modules[m].reqs.len() {
+        let req = cx.modules[m].reqs[i]
+        let name = cx.atom_text(req.name)
+        let m1 = js_host_resolve_imported_module(mut cx, base, name, req.attributes)?
+        cx.modules[m].reqs[i].module = m1
+        // already done unless the module was made in another way
+        js_resolve_module(mut cx, m1)?
+    }
+}
+
+/// Creates the function of the module's code and its variables. The imports get theirs when the
+/// module is linked.
+priv fn js_create_module_bytecode_function(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    let bfunc = cx.modules[m].func_obj
+    if bfunc.cell_kind() != CELL_FUNCB { fail module_not_loaded(mut cx, m) }
+    let fb = bfunc.payload()
+    let p = cx.realms[cx.realm].function_proto.obj()
+    let f = js_new_object_proto_class(mut cx, p, CL_BYTECODE_FUNCTION)
+    let h = f.obj()
+    cx.objs[h].a = fb
+    for i in 0..cx.funcs[fb].closure.len() {
+        let cv = cx.funcs[fb].closure[i]
+        let v = UNDEFINED
+        if cv.ctype == CV_MODULE_DECL {
+            v = mk_cell(CELL_VREF, js_create_var_ref(mut cx, cv.is_lexical))
+        } else if cv.ctype != CV_MODULE_IMPORT {
+            v = js_closure_global_var(mut cx, cv)
+        }
+        cx.objs[h].vals.push(v)
+    }
+    cx.modules[m].func_obj = f
+}
+priv fn module_not_loaded(mut cx: Rt, m: u32) -> Throw {
+    let n = cx.atom_text(cx.modules[m].name)
+    cx.reference_error("could not load module '$n'")
+}
+/// A new variable: uninitialized when it is lexical.
+priv fn js_create_var_ref(mut cx: Rt, is_lexical: bool) -> u32 {
+    let r = cx.new_vref(if is_lexical { UNINIT } else { UNDEFINED })
+    cx.vrefs[r].is_lexical = is_lexical
+    r
+}
+
+/// Creates the functions of `m` and its dependencies, and their variables. Must be done before
+/// js_link_module because of cyclic references.
+pub fn js_create_module_function(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    let todo: Vec<u32> = [m]
+    while todo.try_pop() is .Some(m1) {
+        if cx.modules[m1].func_created { continue }
+        if cx.modules[m1].init_func != 0 {
+            // initialize the exported variables
+            for i in 0..cx.modules[m1].exports.len() {
+                if cx.modules[m1].exports[i].kind != EXP_LOCAL { continue }
+                let r = js_create_var_ref(mut cx, false)
+                cx.modules[m1].exports[i].var_ref = mk_cell(CELL_VREF, r)
+            }
+        } else {
+            js_create_module_bytecode_function(mut cx, m1)?
+        }
+        cx.modules[m1].func_created = true
+        // do it on the dependencies, the first one first
+        for k in 0..cx.modules[m1].reqs.len() {
+            let req = cx.modules[m1].reqs[cx.modules[m1].reqs.len() - 1 - k].module
+            if req == 0 { fail module_not_loaded(mut cx, m1) }
+            todo.push(req)
+        }
+    }
+}
+
+/// Links `m` and its dependencies, depth first; returns the next index. `stack_top` is the last
+/// module of the list linked by `stack_prev`.
+priv fn js_inner_module_linking(mut cx: Rt, m: u32, mut stack_top: u32, index0: i32) -> i32 needs { Host } fails { Throw } {
+    if cx.depth >= cx.max_depth { fail cx.internal_error("stack overflow") }
+    if cx.modules[m].status != MS_UNLINKED { return index0 }
+    cx.depth += 1 // js_link_module restores it after a failure
+    let index = index0
+    cx.modules[m].status = MS_LINKING
+    cx.modules[m].dfs_index = index
+    cx.modules[m].dfs_ancestor_index = index
+    index += 1
+    cx.modules[m].stack_prev = stack_top
+    stack_top = m
+
+    for i in 0..cx.modules[m].reqs.len() {
+        let m1 = cx.modules[m].reqs[i].module
+        index = js_inner_module_linking(mut cx, m1, mut stack_top, index)?
+        if cx.modules[m1].status == MS_LINKING && cx.modules[m1].dfs_ancestor_index < cx.modules[m].dfs_ancestor_index {
+            cx.modules[m].dfs_ancestor_index = cx.modules[m1].dfs_ancestor_index
+        }
+    }
+
+    // check the indirect exports
+    for i in 0..cx.modules[m].exports.len() {
+        let me = cx.modules[m].exports[i]
+        if me.kind != EXP_INDIRECT || me.local_name == A__star_ { continue }
+        let r = js_resolve_export(cx, cx.modules[m].reqs[me.idx.to_u64()].module, me.local_name)
+        if r.res != RESOLVE_FOUND { fail js_resolve_export_error(mut cx, r.res, m, me.export_name) }
+    }
+
+    if cx.modules[m].init_func == 0 {
+        js_link_imports(mut cx, m)?
+        let f = cx.modules[m].func_obj
+        // keep the exported variables in the export entries
+        for i in 0..cx.modules[m].exports.len() {
+            let me = cx.modules[m].exports[i]
+            if me.kind == EXP_LOCAL { cx.modules[m].exports[i].var_ref = cx.objs[f.obj()].vals[me.idx.to_u64()] }
+        }
+        // initialize the global variables
+        let _ = js_call(mut cx, f, TRUE, [])?
+    }
+
+    if cx.modules[m].dfs_index == cx.modules[m].dfs_ancestor_index {
+        while stack_top != 0 {
+            let m1 = stack_top
+            stack_top = cx.modules[m1].stack_prev
+            cx.modules[m1].status = MS_LINKED
+            if m1 == m { break }
+        }
+    }
+    cx.depth -= 1
+    index
+}
+
+/// Connects the import variables of `m` to the exports they name.
+priv fn js_link_imports(mut cx: Rt, m: u32) fails { Throw } {
+    let f = cx.modules[m].func_obj.obj()
+    for i in 0..cx.modules[m].imports.len() {
+        let mi = cx.modules[m].imports[i]
+        let m1 = cx.modules[m].reqs[mi.req_module_idx.to_u64()].module
+        if mi.is_star {
+            // name space import
+            let v = js_get_module_namespace(mut cx, m1)?
+            cx.vrefs[cx.objs[f].vals[mi.var_idx.to_u64()].payload()].v = v
+            continue
+        }
+        let r = js_resolve_export(cx, m1, mi.import_name)
+        if r.res != RESOLVE_FOUND { fail js_resolve_export_error(mut cx, r.res, m1, mi.import_name) }
+        if r.me.local_name == A__star_ {
+            // name space import from
+            let v = js_get_module_namespace(mut cx, cx.modules[r.m].reqs[r.me.idx.to_u64()].module)?
+            let vr = js_create_var_ref(mut cx, true)
+            cx.vrefs[vr].v = v
+            cx.objs[f].vals[mi.var_idx.to_u64()] = mk_cell(CELL_VREF, vr)
+        } else {
+            let v = export_var_ref(cx, r)
+            if v.is_undef() { fail js_resolve_export_error(mut cx, RESOLVE_CIRCULAR, m1, mi.import_name) }
+            cx.objs[f].vals[mi.var_idx.to_u64()] = v
+        }
+    }
+}
+
+/// Prepares a module to be executed by resolving all the imported variables.
+pub fn js_link_module(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    let stack_top: u32 = 0
+    let depth = cx.depth
+    let r = try js_inner_module_linking(mut cx, m, mut stack_top, 0)
+    cx.depth = depth
+    if r.is_err() {
+        while stack_top != 0 {
+            cx.modules[stack_top].status = MS_UNLINKED
+            stack_top = cx.modules[stack_top].stack_prev
+        }
+        fail Throw {}
+    }
+}
+
+/// The file name of the running script or module, `n_stack_levels` frames up; 0: none.
+pub fn js_get_script_or_module_name(cx: Rt, n_stack_levels: u32) -> u32 {
+    let i = cx.frames.len().to_i64() - 1 - n_stack_levels.to_i64()
+    while i >= 0 {
+        let fr = cx.frames[i.to_u64()]
+        if fr.fb == 0 || (fr.flags & FR_NATIVE) != 0 { return 0 }
+        if !cx.funcs[fr.fb].is_eval { return cx.funcs[fr.fb].filename }
+        i -= 1
+    }
+    0
+}
+
+pub fn js_get_import_meta(mut cx: Rt, m: u32) -> Val {
+    // allocated only if requested
+    if cx.modules[m].meta_obj.is_undef() { cx.modules[m].meta_obj = js_new_object_proto(mut cx, NULL) }
+    cx.modules[m].meta_obj
+}
+
+/// The value of `import.meta` in the running frame.
+pub fn js_import_meta(mut cx: Rt) -> Val fails { Throw } {
+    let filename = js_get_script_or_module_name(cx, 0)
+    let m = if filename == 0 { 0 } else { js_find_loaded_module_by_name(cx, filename) }
+    if m == 0 { fail cx.type_error("import.meta not supported in this context") }
+    js_get_import_meta(mut cx, m)
+}
+
+/// Calls a promise's resolving function and ignores an exception, unless it cannot be caught.
+priv fn call_resolving(mut cx: Rt, f: Val, v: Val) needs { Host } fails { Throw } {
+    let r = try js_call(mut cx, f, UNDEFINED, [v])
+    if r.is_err() {
+        if cx.exc_uncatchable { fail Throw {} }
+        let _ = cx.take_exc()
+    }
+}
+/// Takes the pending exception; fails when it cannot be caught.
+priv fn take_catchable(mut cx: Rt) -> Val fails { Throw } {
+    if cx.exc_uncatchable { fail Throw {} }
+    cx.take_exc()
+}
+
+pub const MOD_MODULE: u32 = 20
+const NM_LOAD_MODULE_FULFILLED: u32 = 1
+const NM_LOAD_MODULE_REJECTED: u32 = 2
+const NM_DYNAMIC_IMPORT_JOB: u32 = 3
+const NM_ASYNC_MODULE_FULFILLED: u32 = 4
+const NM_ASYNC_MODULE_REJECTED: u32 = 5
+const NM_DATA_MODULE_INIT: u32 = 6
+priv fn native_module_id(i: u32) -> u32 { (MOD_MODULE << 16) | i }
+
+/// Native functions of this file.
+pub fn module_native(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        NM_LOAD_MODULE_FULFILLED => js_load_module_fulfilled(mut cx, args)?,
+        NM_LOAD_MODULE_REJECTED => call_resolving(mut cx, cx.func_data(args, 1), cx.arg(args, 0))?,
+        NM_DYNAMIC_IMPORT_JOB => js_dynamic_import_job(mut cx, args)?,
+        NM_ASYNC_MODULE_FULFILLED => js_async_module_execution_fulfilled(mut cx, cx.func_data(args, 0).payload())?,
+        NM_ASYNC_MODULE_REJECTED => js_async_module_execution_rejected(mut cx, cx.func_data(args, 0).payload(), cx.arg(args, 0))?,
+        NM_DATA_MODULE_INIT => {
+            let m = this.payload()
+            let _ = js_set_module_export(mut cx, m, "default", cx.modules[m].private_value)
+        },
+        _ => { fail cx.internal_error("unknown native function $i") },
+    }
+    UNDEFINED
+}
+
+/// Data: the resolving functions of the import's promise, and the module.
+priv fn js_load_module_fulfilled(mut cx: Rt, args: Args) needs { Host } fails { Throw } {
+    let resolve = cx.func_data(args, 0)
+    let reject = cx.func_data(args, 1)
+    let m = cx.func_data(args, 2).payload()
+    let ns = try js_get_module_namespace(mut cx, m)
+    match ns {
+        .Ok(v) => call_resolving(mut cx, resolve, v)?,
+        .Err(_) => {
+            let e = take_catchable(mut cx)?
+            call_resolving(mut cx, reject, e)?
+        },
+    }
+}
+
+priv fn js_load_module_start(mut cx: Rt, basename: str, filename: str, attributes: Val) -> (u32, Val) needs { Host } fails { Throw } {
+    // One that has run, at least up to its first top-level `await`, has nothing left to do here.
+    let name = cx.atom(module_named(mut cx, basename, filename)?)
+    let had = js_find_loaded_module(mut cx, name, attributes)
+    let ran = had != 0 && cx.modules[had].status >= MS_EVALUATING_ASYNC
+    if !ran { Host.module_begin(mut cx)? }
+    let r = try js_load_module_run(mut cx, basename, filename, attributes)
+    if !ran { Host.module_end(mut cx) }
+    r?
+}
+priv fn js_load_module_run(mut cx: Rt, basename: str, filename: str, attributes: Val) -> (u32, Val) needs { Host } fails { Throw } {
+    let m = js_host_resolve_imported_module(mut cx, basename, filename, attributes)?
+    js_resolve_module(mut cx, m)?
+    (m, js_eval_function(mut cx, mk_cell(CELL_MODULE, m))?)
+}
+
+/// Loads and runs a module, then settles a promise with its namespace.
+priv fn js_load_module_internal(mut cx: Rt, basename: str, filename: str, resolve: Val, reject: Val, attributes: Val) needs { Host } fails { Throw } {
+    let r = try js_load_module_start(mut cx, basename, filename, attributes)
+    match r {
+        .Ok(v) => {
+            let data = [resolve, reject, mk_cell(CELL_MODULE, v.0)]
+            let f = js_new_cfunction_data(mut cx, native_module_id(NM_LOAD_MODULE_FULFILLED), 0, 0, data)
+            let g = js_new_cfunction_data(mut cx, native_module_id(NM_LOAD_MODULE_REJECTED), 0, 0, data)
+            let _ = js_promise_then(mut cx, v.1, [f, g])?
+        },
+        .Err(_) => {
+            let e = take_catchable(mut cx)?
+            call_resolving(mut cx, reject, e)?
+        },
+    }
+}
+
+/// Imports a module from native code. Returns a promise of its namespace.
+pub fn js_load_module(mut cx: Rt, basename: str, filename: str) -> Val needs { Host } fails { Throw } {
+    let p = js_new_promise_capability(mut cx, UNDEFINED)?
+    js_load_module_internal(mut cx, basename, filename, p.1, p.2, UNDEFINED)?
+    p.0
+}
+
+/// Arguments: the resolving functions, the importing file's name, the specifier, the attributes.
+priv fn js_dynamic_import_job(mut cx: Rt, args: Args) needs { Host } fails { Throw } {
+    let resolve = cx.arg(args, 0)
+    let reject = cx.arg(args, 1)
+    let basename_val = cx.arg(args, 2)
+    if !basename_val.is_str() {
+        let _ = cx.type_error("no function filename for import()")
+        let e = cx.take_exc()
+        call_resolving(mut cx, reject, e)?
+        return
+    }
+    let basename = cx.text(basename_val)
+    let filename = cx.text(cx.arg(args, 3))
+    js_load_module_internal(mut cx, basename, filename, resolve, reject, cx.arg(args, 4))?
+}
+
+/// `import(specifier, options)`: a promise.
+pub fn js_dynamic_import(mut cx: Rt, specifier: Val, options: Val) -> Val needs { Host } fails { Throw } {
+    let basename = js_get_script_or_module_name(cx, 0)
+    let basename_val = if basename == 0 { NULL } else { cx.atom_value(basename) }
+    let p = js_new_promise_capability(mut cx, UNDEFINED)?
+    let r = try js_dynamic_import_args(mut cx, specifier, options)
+    match r {
+        // The module cannot be loaded synchronously because it would cause an unexpected
+        // recursion in js_evaluate_module().
+        .Ok(a) => js_enqueue_job(mut cx, native_module_id(NM_DYNAMIC_IMPORT_JOB), [p.1, p.2, basename_val, a.0, a.1]),
+        .Err(_) => {
+            let e = take_catchable(mut cx)?
+            call_resolving(mut cx, p.2, e)?
+        },
+    }
+    p.0
+}
+/// The specifier as a string, and the attributes: an object without prototype, or undefined.
+priv fn js_dynamic_import_args(mut cx: Rt, specifier: Val, options: Val) -> (Val, Val) needs { Host } fails { Throw } {
+    // the string conversion must occur here
+    let specifier_str = js_to_string(mut cx, specifier)?
+    if options.is_undef() { return (specifier_str, UNDEFINED) }
+    if !options.is_obj() { fail cx.type_error("options must be an object") }
+    let attributes_obj = js_get_property(mut cx, options, A_with)?
+    if attributes_obj.is_undef() { return (specifier_str, UNDEFINED) }
+    if !attributes_obj.is_obj() { fail cx.type_error("options.with must be an object") }
+    let attributes = js_new_object_proto(mut cx, NULL)
+    let names = js_get_own_property_names(mut cx, attributes_obj, GPN_STRING_MASK | GPN_ENUM_ONLY)?
+    for e in names {
+        let atom = e.atom
+        let v = js_get_property(mut cx, attributes_obj, atom)?
+        if !v.is_str() { fail cx.type_error("module attribute values must be strings") }
+        add_property(mut cx, attributes.obj(), atom, PF_C_W_E, v)
+    }
+    js_module_check_attributes(mut cx, attributes)?
+    (specifier_str, attributes)
+}
+
+priv fn js_set_module_evaluated(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    cx.modules[m].status = MS_EVALUATED
+    if !cx.modules[m].promise.is_undef() { call_resolving(mut cx, cx.modules[m].resolve, UNDEFINED)? }
+}
+
+/// Adds to `exec_list` the modules that waited only for `m`.
+priv fn gather_available_ancestors(mut cx: Rt, m: u32, mut exec_list: Vec<u32>) {
+    let todo: Vec<u32> = [m]
+    while todo.try_pop() is .Some(module) {
+        for i in 0..cx.modules[module].async_parents.len() {
+            let p = cx.modules[module].async_parents[i]
+            if exec_list.contains(p) || cx.modules[cx.modules[p].cycle_root].eval_has_exception { continue }
+            cx.modules[p].pending_async_dependencies -= 1
+            if cx.modules[p].pending_async_dependencies == 0 {
+                exec_list.push(p)
+                if !cx.modules[p].has_tla { todo.push(p) }
+            }
+        }
+    }
+}
+
+priv fn js_async_module_execution_rejected(mut cx: Rt, m: u32, error: Val) needs { Host } fails { Throw } {
+    let todo: Vec<u32> = [m]
+    while todo.try_pop() is .Some(module) {
+        if cx.modules[module].status == MS_EVALUATED { continue }
+        cx.modules[module].eval_has_exception = true
+        cx.modules[module].eval_exception = error
+        cx.modules[module].status = MS_EVALUATED
+        cx.modules[module].async_evaluation = false
+        if !cx.modules[module].promise.is_undef() { call_resolving(mut cx, cx.modules[module].reject, error)? }
+        // the first parent first
+        let n = cx.modules[module].async_parents.len()
+        for i in 0..n { todo.push(cx.modules[module].async_parents[n - 1 - i]) }
+    }
+}
+
+priv fn js_async_module_execution_fulfilled(mut cx: Rt, module: u32) needs { Host } fails { Throw } {
+    if cx.modules[module].status == MS_EVALUATED { return }
+    cx.modules[module].async_evaluation = false
+    js_set_module_evaluated(mut cx, module)?
+
+    let exec_list: Vec<u32> = []
+    gather_available_ancestors(mut cx, module, mut exec_list)
+    // sort by increasing async_evaluation timestamp
+    exec_list.sort_by { a, b => cx.modules[a].async_evaluation_timestamp.cmp(cx.modules[b].async_evaluation_timestamp) }
+
+    for m in exec_list {
+        if cx.modules[m].status == MS_EVALUATED { continue }
+        if cx.modules[m].has_tla {
+            js_execute_async_module(mut cx, m)?
+            continue
+        }
+        let r = try js_execute_sync_module(mut cx, m)
+        if r.is_err() {
+            let e = take_catchable(mut cx)?
+            js_async_module_execution_rejected(mut cx, m, e)?
+        } else {
+            cx.modules[m].async_evaluation = false
+            js_set_module_evaluated(mut cx, m)?
+        }
+    }
+}
+
+priv fn js_execute_async_module(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    let promise = js_async_function_call(mut cx, cx.modules[m].func_obj, UNDEFINED, [])?
+    let data = [mk_cell(CELL_MODULE, m)]
+    let f = js_new_cfunction_data(mut cx, native_module_id(NM_ASYNC_MODULE_FULFILLED), 0, 0, data)
+    let g = js_new_cfunction_data(mut cx, native_module_id(NM_ASYNC_MODULE_REJECTED), 0, 0, data)
+    let _ = js_promise_then(mut cx, promise, [f, g])?
+}
+
+/// Runs a module that does not await. Throws the exception of its code.
+priv fn js_execute_sync_module(mut cx: Rt, m: u32) needs { Host } fails { Throw } {
+    if cx.modules[m].init_func != 0 {
+        // native module init: no asynchronous execution
+        let _ = native_dispatch(mut cx, cx.modules[m].init_func, mk_cell(CELL_MODULE, m), Args {})?
+        return
+    }
+    let promise = js_async_function_call(mut cx, cx.modules[m].func_obj, UNDEFINED, [])?
+    let state = js_promise_state(cx, promise)
+    if state == PROMISE_REJECTED {
+        // The promise of the module's evaluation, which the caller has, is rejected with the same.
+        let reason = js_promise_result(cx, promise)
+        js_promise_mark_handled(mut cx, promise, reason)
+        fail cx.throw(reason)
+    }
+    if state != PROMISE_FULFILLED { fail cx.type_error("promise is pending") }
+}
+
+/// Evaluates `m` and its dependencies, depth first; returns the next index (spec:
+/// InnerModuleEvaluation).
+priv fn js_inner_module_evaluation(mut cx: Rt, m: u32, index0: i32, mut stack_top: u32) -> i32 needs { Host } fails { Throw } {
+    if cx.depth >= cx.max_depth { fail cx.internal_error("stack overflow") }
+    let status = cx.modules[m].status
+    if status == MS_EVALUATING_ASYNC || status == MS_EVALUATED {
+        if cx.modules[m].eval_has_exception { fail cx.throw(cx.modules[m].eval_exception) }
+        return index0
+    }
+    if status == MS_EVALUATING { return index0 }
+    if status != MS_LINKED { fail cx.internal_error("module is not linked") }
+
+    cx.depth += 1 // js_evaluate_module restores it after a failure
+    let index = index0
+    cx.modules[m].status = MS_EVALUATING
+    cx.modules[m].dfs_index = index
+    cx.modules[m].dfs_ancestor_index = index
+    cx.modules[m].pending_async_dependencies = 0
+    index += 1
+    cx.modules[m].stack_prev = stack_top
+    stack_top = m
+
+    for i in 0..cx.modules[m].reqs.len() {
+        let m1 = cx.modules[m].reqs[i].module
+        index = js_inner_module_evaluation(mut cx, m1, index, mut stack_top)?
+        if cx.modules[m1].status == MS_EVALUATING {
+            if cx.modules[m1].dfs_ancestor_index < cx.modules[m].dfs_ancestor_index {
+                cx.modules[m].dfs_ancestor_index = cx.modules[m1].dfs_ancestor_index
+            }
+        } else {
+            m1 = cx.modules[m1].cycle_root
+            if cx.modules[m1].eval_has_exception { fail cx.throw(cx.modules[m1].eval_exception) }
+        }
+        if cx.modules[m1].async_evaluation {
+            cx.modules[m].pending_async_dependencies += 1
+            cx.modules[m1].async_parents.push(m)
+        }
+    }
+
+    if cx.modules[m].pending_async_dependencies > 0 || cx.modules[m].has_tla {
+        cx.modules[m].async_evaluation = true
+        cx.modules[m].async_evaluation_timestamp = cx.ext.module.next_async_timestamp
+        cx.ext.module.next_async_timestamp += 1
+        if cx.modules[m].pending_async_dependencies == 0 { js_execute_async_module(mut cx, m)? }
+    } else {
+        js_execute_sync_module(mut cx, m)?
+    }
+
+    if cx.modules[m].dfs_index == cx.modules[m].dfs_ancestor_index {
+        while stack_top != 0 {
+            let m1 = stack_top
+            stack_top = cx.modules[m1].stack_prev
+            cx.modules[m1].status = if cx.modules[m1].async_evaluation { MS_EVALUATING_ASYNC } else { MS_EVALUATED }
+            // spec bug: cycle_root must be assigned before the test
+            cx.modules[m1].cycle_root = m
+            if m1 == m { break }
+        }
+    }
+    cx.depth -= 1
+    index
+}
+
+/// Runs a linked module and its dependencies. Returns a promise.
+pub fn js_evaluate_module(mut cx: Rt, m0: u32) -> Val needs { Host } fails { Throw } {
+    let m = m0
+    if cx.modules[m].status == MS_EVALUATING_ASYNC || cx.modules[m].status == MS_EVALUATED { m = cx.modules[m].cycle_root }
+    // a promise may be created only on the cycle_root of a cycle
+    if !cx.modules[m].promise.is_undef() { return cx.modules[m].promise }
+    let p = js_new_promise_capability(mut cx, UNDEFINED)?
+    cx.modules[m].promise = p.0
+    cx.modules[m].resolve = p.1
+    cx.modules[m].reject = p.2
+
+    let stack_top: u32 = 0
+    let depth = cx.depth
+    let r = try js_inner_module_evaluation(mut cx, m, 0, mut stack_top)
+    cx.depth = depth
+    if r.is_err() {
+        let uncatchable = cx.exc_uncatchable
+        let e = cx.take_exc()
+        while stack_top != 0 {
+            let m1 = stack_top
+            cx.modules[m1].status = MS_EVALUATED
+            cx.modules[m1].eval_has_exception = true
+            cx.modules[m1].eval_exception = e
+            cx.modules[m1].cycle_root = m // spec bug: should be present
+            stack_top = cx.modules[m1].stack_prev
+        }
+        if uncatchable {
+            cx.exc = e
+            cx.exc_uncatchable = true
+            fail Throw {}
+        }
+        call_resolving(mut cx, p.2, e)?
+    } else if !cx.modules[m].async_evaluation {
+        call_resolving(mut cx, p.1, UNDEFINED)?
+    }
+    p.0
+}

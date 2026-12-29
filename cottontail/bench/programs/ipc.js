@@ -1,0 +1,2 @@
+let r=0;const h={ping:p=>({ok:true,v:p.n+1})};for(let i=0;i<5e4;i++){const m=JSON.parse(JSON.stringify({id:i,method:"ping",params:{n:i}}));r+=JSON.parse(JSON.stringify(h[m.method](m.params))).v}
+console.log(String(r))

@@ -1,0 +1,9 @@
+/// The renderer's page on macOS: CoreText, CoreGraphics, Core Animation and AppKit, through the Objective-C runtime.
+Package {
+    name: "ui_mac"
+    deps: [Dep { name: "ui_view" }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["*", "_Block_copy", "@indirect"]
+        macos: Link { frameworks: ["AppKit", "CoreText", "CoreGraphics", "QuartzCore", "ImageIO", "Metal", "Carbon"] }
+    }
+}

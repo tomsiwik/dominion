@@ -1,0 +1,204 @@
+namespace quickjs
+
+/// Runs compiled code (a `CELL_FUNCB` or `CELL_MODULE` value) with `this`. A module gives a
+/// promise.
+pub fn js_eval_function_internal(mut cx: Rt, fun_obj: Val, this: Val) -> Val needs { Host } fails { Throw } {
+    let kind = fun_obj.cell_kind()
+    if kind == CELL_FUNCB {
+        let f = js_closure(mut cx, fun_obj, true)?
+        return js_call(mut cx, f, this, [])?
+    }
+    if kind == CELL_MODULE {
+        let m = fun_obj.payload()
+        js_create_module_function(mut cx, m)?
+        js_link_module(mut cx, m)?
+        return js_evaluate_module(mut cx, m)?
+    }
+    fail cx.type_error("bytecode function expected")
+}
+/// Runs the result of an `EVAL_COMPILE_ONLY` evaluation.
+pub fn js_eval_function(mut cx: Rt, fun_obj: Val) -> Val needs { Host } fails { Throw } {
+    let g = cx.realms[cx.realm].global_obj
+    js_eval_function_internal(mut cx, fun_obj, g)?
+}
+
+/// A parser at the start of `src`, UTF-8 text.
+pub fn js_parse_init(mut cx: Rt, src: [u8], filename: str) -> Parser {
+    let text = Vec.with_capacity<u8>(src.len() + 1)
+    push_slice(mut text, src)
+    js_parse_init_owned(mut cx, move text, filename)
+}
+/// The same without a copy of the source.
+fn js_parse_init_owned(mut cx: Rt, move text: Vec<u8>, filename: str) -> Parser {
+    let end = text.len().to_u32()
+    text.push(0)
+    let s = Parser { src: move text, end, filename: cx.atom(filename) }
+    s.token.val = ' '
+    s
+}
+
+/// Parses and compiles source text: a `CELL_FUNCB`, or a `CELL_MODULE` with its requested modules
+/// loaded.
+priv fn js_compile(mut cx: Rt, src: [u8], filename: str, flags: u32, scope_idx: i32) -> Val needs { Host } fails { Throw } {
+    let s = js_parse_init(mut cx, src, filename)
+    s.at = skip_shebang(s.src, s.end)
+    let eval_type = flags & EVAL_TYPE_MASK
+    let m: u32 = 0
+    // direct eval: the calling function
+    let b: u32 = 0
+    let strict = (flags & EVAL_STRICT) != 0
+    if eval_type == EVAL_TYPE_DIRECT {
+        b = cx.frames[cx.frames.len() - 1].fb
+        strict = cx.funcs[b].strict
+    } else if eval_type == EVAL_TYPE_MODULE {
+        m = js_new_module_def(mut cx, s.filename)
+        strict = true
+    }
+    let r = try js_compile_in(mut cx, mut s, eval_type, m, b, strict, (flags & EVAL_ASYNC) != 0, scope_idx)
+    if r is .Ok(v) {
+        if m == 0 { return v }
+        cx.modules[m].has_tla = s.fds[0].has_await
+        cx.modules[m].func_obj = v
+        let r2 = try js_resolve_module(mut cx, m)
+        if r2.is_ok() { return mk_cell(CELL_MODULE, m) }
+    }
+    if m != 0 { js_free_module_def(mut cx, m) }
+    fail Throw {}
+}
+
+priv fn js_compile_in(mut cx: Rt, mut s: Parser, eval_type: u32, m: u32, b: u32, strict: bool, is_async: bool, scope_idx: i32) -> Val needs { Host } fails { Throw } {
+    let fd = js_new_function_def(mut s, -1, true, false, 0)
+    s.fd = fd
+    s.fds[fd].eval_type = eval_type
+    s.fds[fd].has_this_binding = eval_type != EVAL_TYPE_DIRECT
+    s.fds[fd].arguments_allowed = true
+    if b != 0 {
+        s.fds[fd].new_target_allowed = cx.funcs[b].new_target_allowed
+        s.fds[fd].super_call_allowed = cx.funcs[b].super_call_allowed
+        s.fds[fd].super_allowed = cx.funcs[b].super_allowed
+        s.fds[fd].arguments_allowed = cx.funcs[b].arguments_allowed
+    }
+    s.fds[fd].strict = strict
+    s.fds[fd].func_name = A__eval_
+    if b != 0 { add_closure_variables(mut cx, mut s, fd, b, scope_idx)? }
+    s.fds[fd].module = m
+    s.module = m
+    if m != 0 || is_async {
+        s.fds[fd].in_function_body = true
+        s.fds[fd].func_kind = FK_ASYNC
+    }
+    s.is_module = m != 0
+    s.allow_html_comments = !s.is_module
+
+    let _ = push_scope(mut cx, mut s)? // body scope
+    s.fds[fd].body_scope = s.fds[fd].scope_level
+
+    js_parse_program(mut cx, mut s)?
+
+    // only functions other than the top one can be asked for their source
+    if s.fds.len() > 1 { s.source = new_source(mut cx) }
+    // create the function object and all the enclosed functions
+    let r = try js_create_function(mut cx, mut s, fd)
+    if s.source != 0 {
+        let text = std.mem.take(mut s.src)
+        let _ = text.try_pop()
+        cx.alloc += text.len()
+        cx.sources[s.source] = move text
+    }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+/// A free index in `cx.sources`.
+fn new_source(mut cx: Rt) -> u32 {
+    if cx.ext.module.sources_free.try_pop() is .Some(i) { return i }
+    cx.sources.push([])
+    (cx.sources.len() - 1).to_u32()
+}
+
+/// Frees the source texts that no live function uses; returns the size of the others.
+pub fn gc_sweep_sources(mut cx: Rt) -> u64 {
+    let used = Vec.filled<bool>(cx.sources.len(), false)
+    for f in cx.funcs {
+        if f.live { used[f.source] = true }
+    }
+    for i in cx.ext.module.sources_free { used[i] = true }
+    let live: u64 = 0
+    for i in 1..cx.sources.len() {
+        if used[i] {
+            live += cx.sources[i].len()
+            continue
+        }
+        cx.sources[i] = []
+        cx.ext.module.sources_free.push(i.to_u32())
+    }
+    live
+}
+
+/// Compiles and runs source text. `flags`: `EVAL_*`. For EVAL_TYPE_DIRECT the running frame is
+/// the calling function and `scope_idx` the scope of the call; else `scope_idx` is -1.
+pub fn js_eval_internal(mut cx: Rt, this: Val, src: [u8], filename: str, flags: u32, scope_idx: i32) -> Val needs { Host } fails { Throw } {
+    let top = cx.frames.len()
+    // A host that collects between scripts leaves dead bytecode.
+    if top == 0 && cx.depth == 0 && cx.ext.lanes.count == 0 && cx.code_dead.to_u64() > cx.code.len() / 2 { js_compact_code(mut cx) }
+    let set_barrier = (flags & EVAL_BACKTRACE_BARRIER) != 0 && top > 0 && (cx.frames[top - 1].flags & FR_BARRIER) == 0
+    if set_barrier { cx.frames[top - 1].flags |= FR_BARRIER }
+    let mark = cx.mark()
+    let depth = cx.depth
+    let r = try js_eval_run(mut cx, this, src, filename, flags, scope_idx)
+    cx.depth = depth
+    if set_barrier { cx.frames[top - 1].flags &= ~FR_BARRIER }
+    cx.release(mark)
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+priv fn js_eval_run(mut cx: Rt, this: Val, src: [u8], filename: str, flags: u32, scope_idx: i32) -> Val needs { Host } fails { Throw } {
+    let v = js_compile(mut cx, src, filename, flags, scope_idx)?
+    if (flags & EVAL_COMPILE_ONLY) != 0 { return v }
+    js_eval_function_internal(mut cx, v, this)?
+}
+
+/// The text of a string value as UTF-8; unpaired surrogates become three bytes, as the lexer
+/// reads them.
+pub fn js_source_text(mut cx: Rt, v: Val) -> std.bytes.Bytes {
+    let _ = cx.flat(v)
+    let s = cx.sv(v)
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let i: u64 = 0
+    while i < n {
+        let c = s.at(i)
+        i += 1
+        if (c & 0xfffffc00) == 0xd800 && i < n && (s.at(i) & 0xfc00) == 0xdc00 {
+            c = 0x10000 + ((c - 0xd800) << 10) + (s.at(i) - 0xdc00)
+            i += 1
+        }
+        put_utf8(mut out, c)
+    }
+    out
+}
+
+/// `eval(val)`: a value that is not a string is returned as it is.
+pub fn js_eval_object(mut cx: Rt, this: Val, val: Val, flags: u32, scope_idx: i32) -> Val needs { Host } fails { Throw } {
+    if !val.is_str() { return val }
+    // One level more than the call: it takes the native stack of two.
+    if cx.depth >= cx.max_depth { fail cx.stack_overflow() }
+    let t = js_source_text(mut cx, val)
+    cx.depth += 1
+    let r = try js_eval_internal(mut cx, this, t.view_of(), "<input>", flags, scope_idx)
+    cx.depth -= 1
+    r?
+}
+pub fn js_eval_this(mut cx: Rt, this: Val, src: str, filename: str, flags: u32) -> Val needs { Host } fails { Throw } {
+    let b = std.bytes.of_str(src)
+    js_eval_internal(mut cx, this, b, filename, flags, -1)?
+}
+/// Compiles and runs a script or a module.
+pub fn js_eval(mut cx: Rt, src: str, filename: str, flags: u32) -> Val needs { Host } fails { Throw } {
+    let g = cx.realms[cx.realm].global_obj
+    js_eval_this(mut cx, g, src, filename, flags)?
+}

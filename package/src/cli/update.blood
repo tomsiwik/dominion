@@ -1,0 +1,379 @@
+/// Updates of an installed app: look for a release, prepare it beside the app's data, and swap it in when the app has quit.
+///
+///     ROOT/updates/update.json and .sig     the release, as it was signed
+///     ROOT/updates/staged/HASH/NAME.app     prepared, and checked
+///     ROOT/updates/swap.json                how far a swap is, or how it ended, for the next launch: see `Swap`
+///
+/// The two apps change places in one step, so at every moment there is a whole app where the app belongs.
+// The steps, statuses and result follow Electrobun (package/src/core/updater.zig and updater_protocol.zig), MIT License.
+namespace cli
+
+pub struct Job { pub app: str, pub root: str, pub pid: u64 = 0, pub patience_ms: u64 = 600000 }
+
+/// What the work says and starts. Tests listen in, and never start an app.
+pub service Outside {
+    fn tell(line: str)
+    fn launch(app: str) -> bool
+}
+
+/// Lines for the app that started this program. The app may be gone already, so nobody has to read them.
+pub layer Real: Outside needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    fn tell(line: str) { let _ = try std.sys.Stdio.write_out("$line\n") }
+    fn launch(app: str) -> bool { try { let _ = run_tool("/usr/bin/open", [app.clone()], "/", "")?; true } catch { Trouble { .. } => false } }
+}
+
+/// The app as its own signed bundle describes it.
+struct Own { now: extractor.Current, name: str, base: str }
+
+fn own(app: str) -> Own needs { std.sys.Fs } fails { Trouble } {
+    let text = read_file("$app/Contents/Resources/version.json")?
+    let c = std.json.Cursor.new(text)
+    let me = try {
+        Own {
+            now: extractor.Current { identifier: c.str_or("identifier", "")?, channel: c.str_or("channel", "")?, version: c.str_or("version", "")?, hash: c.str_or("hash", "")?, public_key: c.str_or("updatePublicKey", "")? }
+            name: "${c.str_or("name", "")?}.app", base: c.str_or("baseUrl", "")?
+        }
+    } catch { std.json.Bad { .. } => fail Trouble { text: "The app's version.json is damaged" } }
+    if !extractor.safe_component(me.name) || !extractor.valid_identifier(me.now.identifier) || !extractor.valid_channel(me.now.channel) { fail Trouble { text: "The app's version.json is damaged" } }
+    me
+}
+
+/// The work folder, which only the user can open.
+fn updates(root: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let dir = "$root/updates"
+    if !exists(dir) {
+        make_folder(root)?
+        io(try std.sys.Fs.create_dir_mode(dir, 448), "make the folder $dir")?
+    }
+    if !is_folder(dir) { fail Trouble { text: "$dir is not a folder" } }
+    dir
+}
+
+fn drop_tree(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn move_to(from: str, to: str) needs { std.sys.Fs } fails { Trouble } { io(try std.sys.Fs.rename(from, to), "write $to")? }
+
+fn status(name: str, message: str) needs { Outside } { Outside.tell("{\"status\":\"$name\",\"message\":${std.json.encode(message)},\"details\":{}}") }
+
+/// The arguments for macOS's own curl. Only https, also after a redirect; plain http only from this Mac itself, for tests.
+pub fn fetch_args(url: str, to: str, max: u64) -> Vec<str> {
+    let only = if url.starts_with("http://127.0.0.1:") { "=http" } else { "=https" }
+    ["-q", "--globoff", "--silent", "--show-error", "--location", "--max-redirs", "5", "--proto", only.clone(), "--proto-redir", only, "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "60"
+        "--max-filesize", "$max", "--output", to.clone(), "--write-out", "%{http_code}", "--url", url.replace(" ", "%20")]
+}
+
+/// Downloads into the file `to`. False when the server has no such file.
+fn fetch(url: str, to: str, max: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    clear(to)?
+    let code = run_tool("/usr/bin/curl", fetch_args(url, to, max), "/", "")?.trim()
+    if code == "404" { clear(to)?; return false }
+    if code != "200" { fail Trouble { text: "The release host answered $code" } }
+    let size = io(try std.sys.Fs.stat(to), "read the download")?.len
+    if size > max { fail Trouble { text: "The download is larger than the release says" } }
+    true
+}
+
+fn release_url(me: Own, file: str) -> str { if me.base.ends_with("/") { "${me.base}$file" } else { "${me.base}/$file" } }
+
+/// Gets the newest release's signed description. Core decides whether it is an update.
+pub fn check(job: Job) needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let me = own(job.app)?
+    let dir = updates(job.root)?
+    let url = release_url(me, "${extractor.prefix(me.now.channel)}-update.json")
+    let doc = "$dir/update.json"
+    if !fetch(url, "$doc.new", 1048576)? {
+        clear(doc)?
+        clear("$doc.sig")?
+        Outside.tell("{\"document\":null}")
+        return
+    }
+    if !fetch("$url.sig", "$doc.sig.new", 4096)? { fail Trouble { text: "The release has no signature" } }
+    move_to("$doc.new", doc)?
+    move_to("$doc.sig.new", "$doc.sig")?
+    let document = read_file(doc)?
+    let signature = read_file("$doc.sig")?
+    let found = extractor.accept(std.bytes.of_str(document), signature, me.now) ?? .None
+    let ready = match found { .Some(m) => exists("$dir/staged/${m.hash}/${me.name}"), .None => false }
+    Outside.tell("{\"document\":${std.json.encode(document)},\"signature\":${std.json.encode(signature)},\"ready\":$ready}")
+}
+
+/// The checked release `hash`. Its signature is checked again each time, because the file could have been changed since.
+fn release_of(dir: str, me: Own, hash: str) -> extractor.Manifest needs { std.sys.Fs } fails { Trouble } {
+    let document = read_file("$dir/update.json")?
+    let signature = read_file("$dir/update.json.sig")?
+    let found = try { extractor.accept(std.bytes.of_str(document), signature, me.now)? } catch { e => fail Trouble { text: extractor.explain(e) } }
+    let .Some(m) = found else { fail Trouble { text: "the app is up to date" } }
+    if m.hash != hash { fail Trouble { text: "another release was published in the meantime" } }
+    m
+}
+
+/// Downloads and checks the release, and leaves it ready in staged/HASH.
+pub fn prepare(job: Job, hash: str) needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let me = own(job.app)?
+    let dir = updates(job.root)?
+    let m = release_of(dir, me, hash)?
+    let place = "$dir/staged/$hash"
+    let ready = try { proven("$place/${me.name}", me.name, m, job.app)?; true } catch { Trouble { .. } => false }
+    if !ready {
+        clear("$dir/staged")?
+        let work = "$dir/work"
+        clear(work)?
+        io(try std.sys.Fs.create_dir_mode(work, 448), "make the folder $work")?
+        defer drop_tree(work)
+        let tar = match by_patch(job, me, m, work) { .Some(t) => t, .None => by_download(me, m, work)? }
+        status("extracting", "Unpacking the update...")
+        staging(tar, me.name, m, job.app, work, place)?
+    }
+    Outside.tell("{\"prepared\":\"$hash\"}")
+}
+
+/// Unpacks and checks in `work`, and only then moves the app to `place`.
+fn staging(tar: [u8], name: str, m: extractor.Manifest, current: str, work: str, place: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let app = try { extractor.unpack(tar, work, name)? } catch { _ => fail Trouble { text: "the update's archive is damaged or not safe to unpack" } }
+    check_code(app, m, current)?
+    make_folder(place)?
+    move_to(app, "$place/$name")?
+}
+
+/// The release's archive, made from this app and a small patch. None when there is no patch for this build, or it doesn't fit.
+fn by_patch(job: Job, me: Own, m: extractor.Manifest, work: str) -> Option<Vec<u8>> needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    for p in m.patches {
+        if p.from != me.now.hash { continue }
+        status("fetching-patch", "Downloading the patch...")
+        return try { Option.Some(patched(job, me, m, p, work)?) } catch { Trouble { text } => { status("patch-failed", text); .None } }
+    }
+    status("patch-not-found", "There is no patch from this version")
+    .None
+}
+
+fn patched(job: Job, me: Own, m: extractor.Manifest, p: extractor.Patch, work: str) -> Vec<u8> needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let file = "$work/patch"
+    if !fetch(release_url(me, p.file), file, m.tar_size)? { fail Trouble { text: "The patch is not on the release host" } }
+    let data = load(file)?
+    if sha(data.view_of()) != p.sha256 { fail Trouble { text: "The patch is damaged" } }
+    status("applying-patch", "Applying the patch...")
+    let new = extractor.patch(archive(job.app, me.name)?, data.view_of(), m.tar_size) ?? fail Trouble { text: "The patch is damaged" }
+    if sha(new) != m.tar_sha256 { fail Trouble { text: "The patch doesn't fit this app" } }
+    status("patch-applied", "The patch fits")
+    new
+}
+
+fn by_download(me: Own, m: extractor.Manifest, work: str) -> Vec<u8> needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    status("downloading-full-bundle", "Downloading the whole app...")
+    let file = "$work/app.tar.zst"
+    // Compressed data is never much larger than what it holds.
+    if !fetch(release_url(me, m.file), file, m.tar_size + 1048576)? { fail Trouble { text: "the release's app is not on the release host" } }
+    status("decompressing", "Checking the download...")
+    let tar = std.compress.zstd.decompress(load(file)?.view_of(), m.tar_size) ?? fail Trouble { text: "the download is damaged" }
+    if sha(tar) != m.tar_sha256 { fail Trouble { text: "the download is not the signed release" } }
+    tar
+}
+
+/// The app's archive under the name it was released with, whatever the user calls the app.
+fn archive(app: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } { extractor.pack(app, name) ?? fail Trouble { text: "Could not read $app" } }
+
+/// The Developer ID team that signed the app, or "" for an ad hoc signature.
+fn team(app: str) -> str needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    for l in run_tool("/usr/bin/codesign", ["--display", "--verbose=2", app.clone()], "/", "")?.lines() {
+        if !l.starts_with("TeamIdentifier=") { continue }
+        let id = l[15..l.len()].clone()
+        if id == "not set" { return "" }
+        if !team_id(id) { fail Trouble { text: "The app's signature names no valid team" } }
+        return id
+    }
+    ""
+}
+
+fn team_id(id: str) -> bool {
+    if id.len() != 10 { return false }
+    for i in 0u64..10 { let b = id.byte(i); if !((b >= 65 && b <= 90) || (b >= 48 && b <= 57)) { return false } }
+    true
+}
+
+/// What macOS must find in a new app when the current one is signed by `team`.
+pub fn same_signer(team: str) -> str { "=anchor apple generic and certificate leaf[subject.OU] = \"$team\"" }
+
+/// The code signature is whole, from the same team as `current`, and the app is the release it should be.
+pub fn check_code(app: str, m: extractor.Manifest, current: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    verify_code(app)?
+    let signer = team(current)?
+    if signer != "" { let _ = run_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", same_signer(signer), app.clone()], "/", "")? }
+    let it = own(app)?.now
+    if it.identifier != m.identifier || it.channel != m.channel || it.version != m.version || it.hash != m.hash { fail Trouble { text: "the update holds another app than its release says" } }
+}
+
+/// `app` is byte for byte the signed release, and its code signature holds.
+fn proven(app: str, name: str, m: extractor.Manifest, current: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if !is_folder(app) { fail Trouble { text: "no update is ready" } }
+    if sha(archive(app, name)?) != m.tar_sha256 { fail Trouble { text: "the prepared update was changed" } }
+    check_code(app, m, current)?
+}
+
+/// Where the update waits when the app is on another disk than the user's data. Two folders can only change places on one disk.
+fn spare_of(app: str) -> str { "${std.path.parent(app) ?? "/"}/.${base(app)}.update" }
+
+/// How far a swap is. It is one value, and swap.json holds it: the helper writes it down before each step that changes
+/// something on disk. So a later start of the app reads where the swap stopped, also after a crash, and need not guess it
+/// from the files that happen to be there.
+pub enum Swap {
+    /// The app was told, and is asked to quit. Nothing has changed.
+    Waiting,
+    /// The app has quit. The update and the app are about to change places.
+    Exchanging,
+    /// They changed places: the update is in the app's place, the old app where the update was. The update is being checked.
+    Proving,
+    /// The update in the app's place is the signed one, and is being started. This is where a good swap ends.
+    Starting,
+    /// The old app is on its way back to its place. The phase that failed, and why.
+    Returning(str, str),
+    /// An end: the old app is in its place.
+    Failed(str, str),
+    /// An end: the update is in the app's place, it is no good, and the old app could not be put back.
+    Stuck(str, str),
+}
+
+/// What a step of a swap came to.
+pub enum Went { Quit, StillRuns, Lost(str), Changed, Refused, Proven, Wrong(str), Dead, Back, NotBack }
+
+/// Every way from one state to the next. A pair that is not here doesn't happen, and changes nothing.
+pub fn Swap.after(move s: Swap, move w: Went) -> Swap {
+    match (s, w) {
+        (.Waiting, .Quit) => .Exchanging,
+        (.Waiting, .StillRuns) => .Failed("wait", "the app did not quit"),
+        (.Waiting, .Lost(why)) => .Failed("wait", why),
+        (.Exchanging, .Changed) => .Proving,
+        (.Exchanging, .Refused) => .Failed("swap", "macOS did not allow replacing the app"),
+        (.Proving, .Proven) => .Starting,
+        (.Proving, .Wrong(why)) => .Returning("verify", why),
+        (.Starting, .Dead) => .Returning("launch", "the new version did not start"),
+        (.Returning(phase, why), .Back) => .Failed(phase, why),
+        (.Returning(phase, why), .NotBack) => .Stuck(phase, why),
+        (same, _) => same,
+    }
+}
+
+fn Swap.word(s: Swap) -> str {
+    match s { .Waiting => "waiting", .Exchanging => "exchanging", .Proving => "proving", .Starting => "starting", .Returning(_, _) => "returning", .Failed(_, _) => "failed", .Stuck(_, _) => "stuck" }
+}
+
+/// The phase that failed and why, for the states that have them.
+fn Swap.trouble(s: Swap) -> (str, str) {
+    match s { .Returning(p, w) => (p.clone(), w.clone()), .Failed(p, w) => (p.clone(), w.clone()), .Stuck(p, w) => (p.clone(), w.clone()), _ => ("", "") }
+}
+
+/// A journal without a state is from a swap that only wrote that it began.
+fn Swap.named(name: str, phase: str, why: str) -> Option<Swap> {
+    match name {
+        "waiting" => .Some(.Waiting), "exchanging" => .Some(.Exchanging), "" => .Some(.Exchanging), "proving" => .Some(.Proving), "starting" => .Some(.Starting),
+        "returning" => .Some(.Returning(phase.clone(), why.clone())), "failed" => .Some(.Failed(phase.clone(), why.clone())), "stuck" => .Some(.Stuck(phase.clone(), why.clone())),
+        _ => .None,
+    }
+}
+
+/// Writes the state down, whole: a reader finds the one before or this one, never a part.
+fn note(dir: str, m: extractor.Manifest, s: Swap, old: str) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let (phase, why) = s.trouble()
+    let line = "{\"schema_version\":1,\"identifier\":${std.json.encode(m.identifier)},\"channel\":\"${m.channel}\",\"version\":${std.json.encode(m.version)},\"hash\":\"${m.hash}\",\"pid\":${std.sys.Process.pid()},\"state\":\"${s.word()}\",\"phase\":\"$phase\",\"message\":${std.json.encode(why)},\"old\":${std.json.encode(old)}}"
+    write_file("$dir/swap.json.new", line)?
+    move_to("$dir/swap.json.new", "$dir/swap.json")?
+}
+
+/// Waits for the app to quit, puts the prepared update in its place and starts it.
+pub fn apply(job: Job, hash: str) needs { Outside, std.os.KqueueSys, std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let me = own(job.app)?
+    let dir = updates(job.root)?
+    let m = release_of(dir, me, hash)?
+    let staged = "$dir/staged/$hash/${me.name}"
+    // A prepared update that is no longer the signed one goes away, so that the next check doesn't call it ready.
+    if (try proven(staged, me.name, m, job.app)) is .Err(e) { drop_tree("$dir/staged"); fail e }
+    let here = io(try std.sys.Fs.stat(job.app), "read ${job.app}")?.dev
+    let there = io(try std.sys.Fs.stat(staged), "read the update")?.dev
+    let new = if here == there { staged } else { spare_of(job.app) }
+    if here != there { clear(new)?; copy_tree(staged, new)? }
+    // Before the app is told: once it quits nobody listens, and the journal is all that tells how this ended.
+    note(dir, m, .Waiting, new)?
+    Outside.tell("{\"armed\":true}")
+    let went = match (try wait_any([job.pid], job.patience_ms)) { .Ok(.Some(_)) => Went.Quit, .Ok(.None) => Went.StillRuns, .Err(e) => Went.Lost(e.text.clone()) }
+    swap(job, dir, me, m, new, Swap.Waiting.after(went))
+}
+
+/// Does what each state asks for until the swap has ended. Nobody listens any more, so every end is written down, and
+/// every end but one starts an app.
+fn swap(job: Job, dir: str, me: Own, m: extractor.Manifest, new: str, move from: Swap) needs { Outside, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let s = from
+    loop {
+        // A state that can't be written leaves the one before it, and the next start tells from the app that is there.
+        let _ = try note(dir, m, s, new)
+        let went = match s {
+            .Waiting => return,
+            .Exchanging => if (try std.sys.Fs.exchange(new, job.app)) is .Ok(_) { Went.Changed } else { Went.Refused },
+            .Proving => try { proven(job.app, me.name, m, new)?; Went.Proven } catch { Trouble { text } => Went.Wrong(text) },
+            .Starting => {
+                let _ = try refresh_record(job.root, job.app)
+                if Outside.launch(job.app) { return }
+                Went.Dead
+            },
+            .Returning(_, _) => if (try std.sys.Fs.exchange(new, job.app)) is .Ok(_) { Went.Back } else { Went.NotBack },
+            // The app still runs when it didn't quit in time. Otherwise the old one is started again.
+            .Failed(phase, _) => {
+                if phase != "wait" { let _ = try refresh_record(job.root, job.app); let _ = Outside.launch(job.app) }
+                return
+            },
+            .Stuck(_, _) => return,
+        }
+        s = Swap.after(move s, move went)
+    }
+}
+
+fn outcome(c: std.json.Cursor, phase: str, why: str) -> str fails { std.json.Bad } {
+    "{\"schema_version\":1,\"identifier\":${std.json.encode(c.str_or("identifier", "")?)},\"channel\":${std.json.encode(c.str_or("channel", "")?)},\"version\":${std.json.encode(c.str_or("version", "")?)},\"hash\":${std.json.encode(c.str_or("hash", "")?)},\"success\":${phase == ""},\"phase\":\"$phase\",\"message\":${std.json.encode(why)}}"
+}
+
+/// Tells how the last swap ended, once, and cleans up after it.
+pub fn result(job: Job) needs { Outside, std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let dir = "${job.root}/updates"
+    if !exists("$dir/swap.json") { return }
+    let c = std.json.Cursor.new(read_file("$dir/swap.json")?)
+    let pid = c.u64_or("pid", 0) ?? 0
+    let working = pid != 0 && (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+    // Which app is here says on which side of the exchange a swap is, whatever was written last.
+    let new_here = (c.str_or("hash", "") ?? "") == build_hash(job.app)?
+    let old = c.str_or("old", "") ?? ""
+    let apart = ", and the old app could not be put back. It is in $old"
+    let s = Swap.named(c.str_or("state", "") ?? "", c.str_or("phase", "") ?? "", c.str_or("message", "") ?? "") ?? .Exchanging
+    // (the phase, why, whether the old app must be kept where it is). An empty phase is a success.
+    let (phase, why, keep) = match s {
+        // The update tells of its own start. The helper may still be there for a moment.
+        .Starting => {
+            if new_here { ("", "", false) } else if working { return } else { ("swap", "the update was interrupted", false) }
+        },
+        .Failed(p, w) => {
+            if !new_here { (p, w, false) } else if working { return } else { (p, "$w$apart", true) }
+        },
+        .Stuck(p, w) => (p, "$w$apart", new_here),
+        // It stopped on the way back: a crash, or the power went.
+        .Returning(p, w) => {
+            if working { return }
+            if new_here { (p, "$w$apart", true) } else { (p, w, false) }
+        },
+        // It stopped on the way there.
+        _ => {
+            if working { return }
+            if new_here { ("", "", false) } else { ("swap", "the update was interrupted", false) }
+        },
+    }
+    let _ = try refresh_record(job.root, job.app)
+    let line = try { outcome(c, phase, why)? } catch { std.json.Bad { .. } => "" }
+    if line != "" { Outside.tell(line) }
+    clean(job, dir, if keep { old } else { "" })
+}
+
+/// Removes what a finished swap leaves: the old app, and the notes about it. An update that still waits stays, and so does
+/// an old app that could not be put back: it is the only good one.
+fn clean(job: Job, dir: str, keep: str) needs { std.sys.Fs } {
+    for name in ["staged", "work", "swap.json", "swap.json.new", "result.json"] {
+        if name == "staged" && keep.starts_with("$dir/staged/") { continue }
+        drop_tree("$dir/$name")
+    }
+    if keep != spare_of(job.app) { drop_tree(spare_of(job.app)) }
+}

@@ -1,0 +1,60 @@
+namespace quickjs
+
+/// xorshift32; the expected hashes come from the same generator run by the C engine.
+@overflow(wrap)
+fn test_rnd(mut st: u32) -> u32 {
+    st = st ^ (st << 13)
+    st = st ^ (st >> 17)
+    st = st ^ (st << 5)
+    st
+}
+fn test_double(mut st: u32, k: u64) -> f64 {
+    let hi = test_rnd(mut st)
+    let lo = test_rnd(mut st)
+    let m = k % 8
+    if m == 1 { lo = 0 }
+    if m == 2 { return (hi % 100000000).to_f64() / POW10[(lo % 12).to_u64()] }
+    if m == 3 { return hi.to_f64() * (lo % 1000).to_f64() }
+    if m == 4 { hi = (hi & 0x800f_ffff) | ((0x3ff - 40 + test_rnd(mut st) % 110) << 20) }
+    if m == 5 { hi = hi & 0x800f_ffff }
+    std.f64.from_bits((hi.to_u64() << 32) | lo.to_u64())
+}
+@overflow(wrap)
+fn test_hash(mut h: u32, b: [u8]) {
+    for i in 0..b.len() { h = h * 31 + b[i].to_u32() }
+}
+struct HashRun {
+    h: u32 = 0
+    n: u64 = 0
+    out: Vec<u32> = []
+}
+fn HashRun.add(mut r: HashRun, b: [u8]) {
+    test_hash(mut r.h, b)
+    r.n += 1
+    if r.n % 500 == 0 { r.out.push(r.h) }
+}
+
+test "number formatting matches the C engine" {
+    let want: [u32; 57] = [286470187, 96385501, 1896229301, 3655343634, 1886805545, 4276405215, 3370005869, 1255186641, 1535233180, 2909822810, 2717253050, 2789460796, 4211664218, 980562904, 4100716823, 1126120700, 2267182924, 2497843917, 3602042059, 3369814346, 54926362, 1175406397, 2393710552, 4100468809, 223205851, 2144611259, 1260034968, 1199702692, 99737293, 2590499018, 1297385527, 3805769972, 3990888266, 1991178390, 1961852665, 576814941, 1370035851, 506424563, 3301518618, 2607114861, 1239883259, 1593925529, 370460220, 1501944052, 892578612, 139135751, 475339144, 1124696773, 2141493479, 3569249114, 3386347577, 3291032398, 117828231, 1679217078, 2970127994, 2465501510, 671897845]
+    let st: u32 = 12345
+    let r = HashRun {}
+    for k in 0u64..6000 {
+        let d = test_double(mut st, k)
+        let q = test_rnd(mut st)
+        let p = test_rnd(mut st)
+        if !std.f64.is_finite(d) { d = 0.1 }
+        let radix = (2 + q % 35).to_i32()
+        let s = js_dtoa(d, 10, 0, JS_DTOA_FORMAT_FREE)
+        r.add(s)
+        let (back, end) = js_atod(s, 10, 0)
+        assert end == s.len()
+        assert back == d
+        r.add(js_dtoa(d, radix, 0, if radix == 10 { 0 } else { JS_DTOA_EXP_DISABLED }))
+        r.add(js_dtoa(d, 10, (p % 101).to_i32() + 1, JS_DTOA_FORMAT_FIXED | JS_DTOA_EXP_ENABLED))
+        r.add(js_dtoa(d, 10, (1 + p % 100).to_i32(), JS_DTOA_FORMAT_FIXED))
+        if d.abs() < 1e21 { r.add(js_dtoa(d, 10, (q % 101).to_i32(), JS_DTOA_FORMAT_FRAC)) }
+        let i = r.out.len()
+        if i > 0 { assert r.out[i - 1] == want[i - 1] }
+    }
+    assert r.out.len() == 57
+}

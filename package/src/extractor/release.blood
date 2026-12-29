@@ -1,0 +1,213 @@
+// The manifest's fields and names follow Electrobun (package/src/core/updater_protocol.zig), MIT License.
+// The signature and the version rule are Dominion's own.
+namespace extractor
+
+/// What a release host serves as `<channel>-macos-arm64-update.json`.
+pub struct Manifest {
+    pub identifier: str
+    pub channel: str
+    pub version: str
+    pub hash: str
+    pub platform: str
+    pub arch: str
+    pub file: str
+    pub tar_sha256: str
+    pub tar_size: u64
+    pub patches: Vec<Patch>
+}
+
+/// A patch from the release `from` straight to this one.
+pub struct Patch { pub from: str, pub file: str, pub sha256: str }
+
+/// What the running app is, from its own signed bundle.
+pub struct Current { pub identifier: str, pub channel: str, pub version: str, pub hash: str, pub public_key: str }
+
+@derive(Eq, Show, Copy)
+pub enum ReleaseError { Malformed, BadKey, BadSignature, WrongApp, WrongPlatform, NotNewer, UnsafeName }
+
+const SIGN_DOMAIN: str = "dominion-release-v1\n"
+pub const MAX_TAR: u64 = 4294967296
+
+fn signed_bytes(document: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = std.bytes.of_str(SIGN_DOMAIN)
+    m.push_bytes(document)
+    m
+}
+
+fn key32(hex: str) -> [u8; 32] fails { ReleaseError } {
+    if hex.len() != 64 || !std.enc.is_lower_hex(hex) { fail .BadKey }
+    let out: [u8; 32] = [0; 32]
+    let n = std.enc.hex_decode(hex, mut out) ?? fail ReleaseError.BadKey
+    if n != 32 { fail .BadKey }
+    out
+}
+
+pub fn public_key(seed_hex: str) -> str fails { ReleaseError } {
+    std.enc.hex_32(std.crypto.ed25519_public(key32(seed_hex)?))
+}
+
+/// The signature file's text for the exact bytes of an update.json.
+pub fn sign(document: [u8], seed_hex: str) -> str fails { ReleaseError } {
+    std.enc.hex_str(std.crypto.ed25519_sign_bytes(key32(seed_hex)?, signed_bytes(document)))
+}
+
+fn check_signature(document: [u8], signature: str, public_hex: str) fails { ReleaseError } {
+    let key = key32(public_hex)?
+    let raw = std.enc.hex_decode_vec(signature.trim()) ?? fail ReleaseError.BadSignature
+    if raw.len() != 64 { fail .BadSignature }
+    if std.crypto.ed25519_verify_bytes(key, signed_bytes(document), raw) != std.crypto.SignatureCheck.Valid { fail .BadSignature }
+}
+
+pub fn valid_hash(h: str) -> bool { h.len() == 64 && std.enc.is_lower_hex(h) }
+
+/// One file name that needs no escaping in a URL's path or on disk, apart from spaces.
+pub fn valid_file(name: str) -> bool {
+    if name.len() == 0 || name.len() > 200 || name.starts_with(".") || name.starts_with("-") { return false }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 32
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_channel(c: str) -> bool {
+    if c.len() == 0 || c.len() > 32 { return false }
+    for i in 0u64..c.len() {
+        let b = c.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (b == 45 && i > 0)) { return false }
+    }
+    true
+}
+
+pub fn valid_identifier(id: str) -> bool {
+    if id.len() == 0 || id.len() > 155 || !id.contains(".") { return false }
+    for part in id.split(".") {
+        if part.len() == 0 || part.starts_with("-") { return false }
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45) { return false }
+        }
+    }
+    true
+}
+
+struct Version { core: Vec<u64>, pre: Vec<str> }
+
+fn number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 15 || (s.len() > 1 && s.starts_with("0")) { return .None }
+    for i in 0u64..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return .None } }
+    .Some(std.num.parse_u64(s) ?? 0)
+}
+
+fn version(text: str) -> Option<Version> {
+    if text.len() > 128 { return .None }
+    let plus = text.split("+")
+    let main = plus[0].clone()
+    let dash = main.find("-") ?? main.len()
+    let core: Vec<u64> = []
+    let numbers = main[0..dash].clone()
+    for p in numbers.split(".") {
+        let .Some(n) = number(p) else { return .None }
+        core.push(n)
+    }
+    if core.len() != 3 { return .None }
+    let pre: Vec<str> = []
+    if dash < main.len() {
+        let tail = main[dash + 1..main.len()].clone()
+        for p in tail.split(".") {
+            if p.len() == 0 { return .None }
+            for i in 0u64..p.len() {
+                let b = p.byte(i)
+                if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45) { return .None }
+            }
+            pre.push(p.clone())
+        }
+    }
+    .Some(Version { core, pre })
+}
+
+pub fn valid_version(text: str) -> bool { version(text) is .Some(_) }
+
+/// Whether `a` comes after `b` by semver's order. Unreadable versions are never newer.
+pub fn newer(a: str, b: str) -> bool {
+    let .Some(x) = version(a) else { return false }
+    let .Some(y) = version(b) else { return false }
+    for i in 0u64..3 { if x.core[i] != y.core[i] { return x.core[i] > y.core[i] } }
+    if x.pre.len() == 0 || y.pre.len() == 0 { return x.pre.len() == 0 && y.pre.len() > 0 }
+    let i = 0u64
+    while i < x.pre.len() && i < y.pre.len() {
+        if x.pre[i] != y.pre[i] {
+            return match (number(x.pre[i]), number(y.pre[i])) {
+                (.Some(p), .Some(q)) => p > q
+                (.Some(_), .None) => false
+                (.None, .Some(_)) => true
+                _ => std.bytes.cmp(x.pre[i], y.pre[i]) is .Greater
+            }
+        }
+        i = i + 1
+    }
+    x.pre.len() > y.pre.len()
+}
+
+pub fn prefix(channel: str) -> str { "$channel-macos-arm64" }
+
+fn json_str(s: str) -> str { std.json.encode(s) }
+
+pub fn manifest_json(m: Manifest) -> str {
+    let patches: Vec<str> = []
+    for p in m.patches { patches.push("{\"from\":${json_str(p.from)},\"file\":${json_str(p.file)},\"sha256\":${json_str(p.sha256)}}") }
+    let list = std.text.join(patches, ",")
+    "{\"schemaVersion\":1,\"identifier\":${json_str(m.identifier)},\"channel\":${json_str(m.channel)},\"version\":${json_str(m.version)},\"hash\":${json_str(m.hash)},\"platform\":${json_str(m.platform)},\"arch\":${json_str(m.arch)},\"artifact\":{\"file\":${json_str(m.file)},\"tarSha256\":${json_str(m.tar_sha256)},\"tarSize\":${m.tar_size}},\"patches\":[$list]}\n"
+}
+
+fn parse(document: [u8]) -> Manifest fails { std.json.Bad, ReleaseError } {
+    let c = std.json.Cursor.new(document)
+    if c.field("schemaVersion")?.as_u64()? != 1 { fail ReleaseError.Malformed }
+    let a = c.field("artifact")?
+    let patches: Vec<Patch> = []
+    if c.opt_field("patches")? is .Some(list) {
+        let l = list
+        while l.next_elem()? is .Some(p) {
+            if patches.len() >= 64 { fail ReleaseError.Malformed }
+            patches.push(Patch { from: p.field("from")?.as_str()?, file: p.field("file")?.as_str()?, sha256: p.field("sha256")?.as_str()? })
+        }
+    }
+    Manifest {
+        identifier: c.field("identifier")?.as_str()?, channel: c.field("channel")?.as_str()?, version: c.field("version")?.as_str()?
+        hash: c.field("hash")?.as_str()?, platform: c.field("platform")?.as_str()?, arch: c.field("arch")?.as_str()?
+        file: a.field("file")?.as_str()?, tar_sha256: a.field("tarSha256")?.as_str()?, tar_size: a.field("tarSize")?.as_u64()?, patches
+    }
+}
+
+/// Checks the signature first, on the raw bytes, and only then reads them. Answers None when the app is up to date.
+/// Anything that isn't a later version of the same app on the same channel is refused, also when correctly signed.
+pub fn accept(document: [u8], signature: str, app: Current) -> Option<Manifest> fails { ReleaseError } {
+    check_signature(document, signature, app.public_key)?
+    let m = try { parse(document)? } catch { ReleaseError.Malformed => fail ReleaseError.Malformed, _ => fail ReleaseError.Malformed }
+    if m.identifier != app.identifier || m.channel != app.channel { fail .WrongApp }
+    if m.platform != "macos" || m.arch != "arm64" { fail .WrongPlatform }
+    if !valid_hash(m.hash) || !valid_hash(m.tar_sha256) || m.tar_size == 0 || m.tar_size > MAX_TAR { fail .Malformed }
+    let start = "${prefix(m.channel)}-"
+    if !valid_file(m.file) || !m.file.starts_with(start) || !m.file.ends_with(".tar.zst") { fail .UnsafeName }
+    for p in m.patches {
+        if !valid_file(p.file) || !p.file.starts_with(start) || !p.file.ends_with(".patch") { fail .UnsafeName }
+        if !valid_hash(p.from) || !valid_hash(p.sha256) { fail .Malformed }
+    }
+    if m.hash == app.hash { return .None }
+    if !newer(m.version, app.version) { fail .NotNewer }
+    .Some(m)
+}
+
+/// A refusal in words, for the person who sees it.
+pub fn explain(e: ReleaseError) -> str {
+    match e {
+        .BadSignature => "the release metadata's signature is not valid"
+        .BadKey => "the app has no valid update key"
+        .NotNewer => "the offered release is not newer than this app"
+        .WrongApp => "the release is for another app or channel"
+        .WrongPlatform => "the release is for another platform"
+        .Malformed => "the release metadata is damaged"
+        .UnsafeName => "the release names an unsafe file"
+    }
+}

@@ -1,0 +1,153 @@
+namespace engine
+
+/// The system's C functions, and the few Objective-C methods of JavaScriptCore's module loader. References to values are
+/// plain numbers here: JavaScriptCore's collector finds them in registers and on the stack.
+pub shareable extern service Sys {
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+    fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_in(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+
+    fn cell_read(mut to: Cell, from: u64, n: u64) -> u64 = "memcpy"
+    fn cell_write(to: u64, from: Cell, n: u64) -> u64 = "memcpy"
+    fn word_read(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+    fn word_write(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy"
+
+    fn signal_new(n: i64) -> u64 = "dispatch_semaphore_create"
+    fn signal(s: u64) -> i64 = "dispatch_semaphore_signal"
+    fn wait(s: u64, until: u64) -> i64 = "dispatch_semaphore_wait"
+    fn dispatch_release(s: u64) = "dispatch_release"
+    fn attr_init(@ptr mut a: [u64]) -> i32 = "pthread_attr_init"
+    fn attr_stack(@ptr mut a: [u64], n: u64) -> i32 = "pthread_attr_setstacksize"
+    fn thread_new(mut id: u64, @ptr a: [u64], f: std.ffi.CFn<fn(u64) -> u64>, arg: u64) -> i32 = "pthread_create"
+    fn thread_join(id: u64, out: u64) -> i32 = "pthread_join"
+    @c_symbol("cottontail_jsc_thread") fn thread_entry() -> std.ffi.CFn<fn(u64) -> u64>
+
+    fn context_new(class: u64) -> u64 = "JSGlobalContextCreate"
+    fn context_free(cx: u64) = "JSGlobalContextRelease"
+    fn global(cx: u64) -> u64 = "JSContextGetGlobalObject"
+    fn on_rejection(cx: u64, f: u64, mut exc: u64) = "JSGlobalContextSetUnhandledRejectionCallback"
+    fn collect(cx: u64) = "JSSynchronousGarbageCollectForDebugging"
+    fn protect(cx: u64, v: u64) = "JSValueProtect"
+    fn evaluate(cx: u64, text: u64, this: u64, url: u64, line: i32, mut exc: u64) -> u64 = "JSEvaluateScript"
+    fn call(cx: u64, f: u64, this: u64, n: u64, @ptr args: [u64], mut exc: u64) -> u64 = "JSObjectCallAsFunction"
+    // JSObjectCallAsFunctionCallback: context, function, this, count, arguments, exception.
+    fn function(cx: u64, name: u64, f: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>) -> u64 = "JSObjectMakeFunctionWithCallback"
+    @c_symbol("cottontail_jsc_host") fn host_entry() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("cottontail_jsc_evaluate") fn evaluate_entry() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("cottontail_jsc_collect") fn collect_entry() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("cottontail_jsc_flag") fn flag_entry() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> u64>
+
+    fn type_of(cx: u64, v: u64) -> i32 = "JSValueGetType"
+    fn array_type(cx: u64, v: u64, exc: u64) -> i32 = "JSValueGetTypedArrayType"
+    fn is_array(cx: u64, v: u64) -> bool = "JSValueIsArray"
+    fn is_function(cx: u64, v: u64) -> bool = "JSObjectIsFunction"
+    fn to_bool(cx: u64, v: u64) -> bool = "JSValueToBoolean"
+    fn to_number(cx: u64, v: u64, exc: u64) -> f64 = "JSValueToNumber"
+    fn to_string(cx: u64, v: u64, exc: u64) -> u64 = "JSValueToStringCopy"
+    fn undefined(cx: u64) -> u64 = "JSValueMakeUndefined"
+    fn null(cx: u64) -> u64 = "JSValueMakeNull"
+    fn boolean(cx: u64, b: bool) -> u64 = "JSValueMakeBoolean"
+    fn number(cx: u64, n: f64) -> u64 = "JSValueMakeNumber"
+    fn string(cx: u64, s: u64) -> u64 = "JSValueMakeString"
+    fn object(cx: u64, class: u64, data: u64) -> u64 = "JSObjectMake"
+    fn array(cx: u64, n: u64, @ptr items: [u64], exc: u64) -> u64 = "JSObjectMakeArray"
+    fn get_at(cx: u64, o: u64, i: u32, mut exc: u64) -> u64 = "JSObjectGetPropertyAtIndex"
+    fn set_at(cx: u64, o: u64, i: u32, v: u64, mut exc: u64) = "JSObjectSetPropertyAtIndex"
+    fn get(cx: u64, o: u64, name: u64, mut exc: u64) -> u64 = "JSObjectGetProperty"
+    fn set(cx: u64, o: u64, name: u64, v: u64, attributes: u32, exc: u64) = "JSObjectSetProperty"
+    fn bytes_new(cx: u64, kind: i32, n: u64, exc: u64) -> u64 = "JSObjectMakeTypedArray"
+    fn bytes_len(cx: u64, o: u64, exc: u64) -> u64 = "JSObjectGetTypedArrayByteLength"
+    fn bytes_at(cx: u64, o: u64, exc: u64) -> u64 = "JSObjectGetTypedArrayByteOffset"
+    fn bytes_buffer(cx: u64, o: u64, exc: u64) -> u64 = "JSObjectGetTypedArrayBuffer"
+    fn buffer_ptr(cx: u64, o: u64, exc: u64) -> u64 = "JSObjectGetArrayBufferBytesPtr"
+    fn buffer_len(cx: u64, o: u64, exc: u64) -> u64 = "JSObjectGetArrayBufferByteLength"
+
+    fn str_utf8(@ptr s: [u8]) -> u64 = "JSStringCreateWithUTF8CString"
+    fn str_utf16(@ptr s: [u16], n: u64) -> u64 = "JSStringCreateWithCharacters"
+    fn str_free(s: u64) = "JSStringRelease"
+    fn str_max(s: u64) -> u64 = "JSStringGetMaximumUTF8CStringSize"
+    fn str_len(s: u64) -> u64 = "JSStringGetLength"
+    fn str_units(s: u64) -> u64 = "JSStringGetCharactersPtr"
+    fn units_in(@ptr mut to: [u16], from: u64, n: u64) -> u64 = "memcpy"
+    fn str_get(s: u64, @ptr mut out: [u8], n: u64) -> u64 = "JSStringGetUTF8CString"
+
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    fn retain(o: Id) -> u64 = "objc_retain"
+    fn release(o: u64) = "objc_release"
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn class_named(name: std.ffi.CStr) -> Option<Id> = "objc_getClass"
+    fn class_new(parent: Id, name: std.ffi.CStr, extra: u64) -> Option<Id> = "objc_allocateClassPair"
+    fn class_done(c: Id) = "objc_registerClassPair"
+    fn class_method(c: Id, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Id, Id, Id, Id) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("cottontail_jsc_fetch") fn fetch_entry() -> std.ffi.CFn<fn(Id, Sel, Id, Id, Id, Id) -> ()>
+    fn associate(o: Id, key: Sel, v: u64, policy: u64) = "objc_setAssociatedObject"
+    fn associated(o: Id, key: Sel) -> u64 = "objc_getAssociatedObject"
+    @objc("new") fn new_of(c: Id) -> Id
+    @objc("contextWithJSGlobalContextRef:") fn wrap_context(c: Id, cx: u64) -> Id
+    @objc("setModuleLoaderDelegate:") fn set_loader(cx: Id, d: Id)
+    @objc("virtualMachine") fn machine(cx: Id) -> Id
+    @objc("JSValueRef") fn value_ref(v: Id) -> u64
+    @objc("valueWithJSValueRef:inContext:") fn wrap_value(c: Id, v: u64, cx: Id) -> Id
+    @objc("valueWithObject:inContext:") fn value_of(c: Id, o: Id, cx: Id) -> Id
+    @objc("toString") fn text_of(v: Id) -> Id
+    @objc("URLWithString:") fn url_of(c: Id, s: Id) -> Option<Id>
+    @objc("scriptOfType:withSource:andSourceURL:andBytecodeCache:inVirtualMachine:error:")
+    fn script(c: Id, kind: i64, text: Id, url: Id, cache: Option<Id>, vm: Id, mut err: u64) -> Option<Id>
+}
+@derive(Copy) @repr(transparent) pub struct Id { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Sel { priv raw: u64 }
+
+/// What the two threads share. Only one of them runs at a time: each waits until the other has signalled.
+@derive(Copy) @repr(C)
+pub struct Cell {
+    to_js: u64 = 0
+    to_runtime: u64 = 0
+    /// The message: its kind, and its bytes from `malloc`.
+    kind: u64 = 0
+    data: u64 = 0
+    len: u64 = 0
+    /// 1: an error that nobody caught waits, 2: a rejection.
+    flags: u64 = 0
+    /// JavaScript's side: the context, and the functions that boot.js returns.
+    cx: u64 = 0
+    command: u64 = 0
+    answer: u64 = 0
+    hold: u64 = 0
+    make: u64 = 0
+    parts: u64 = 0
+    source: u64 = 0
+    /// The Objective-C context, which knows the module loader, and the loader.
+    context: u64 = 0
+    loader: u64 = 0
+}
+const TO_COMMAND: u64 = 1
+const TO_ANSWER: u64 = 2
+const TO_CLOSE: u64 = 3
+/// JavaScript asks a native function; the bytes are its number and the list of arguments.
+const FROM_ASK: u64 = 4
+const FROM_DONE: u64 = 5
+const FOREVER: u64 = 0xffffffffffffffff
+
+fn cell_get(at: u64) -> Cell needs { Sys } { let c = Cell {}; let _ = Sys.cell_read(mut c, at, std.mem.size_of<Cell>()); c }
+fn cell_put(at: u64, c: Cell) needs { Sys } { let _ = Sys.cell_write(at, c, std.mem.size_of<Cell>()) }
+/// Leaves a message in the cell.
+fn cell_send(at: u64, kind: u64, bytes: std.bytes.Bytes) needs { Sys } {
+    let c = cell_get(at)
+    c.kind = kind
+    c.len = bytes.len()
+    c.data = Sys.malloc(std.num.max(c.len, 1))
+    let _ = Sys.copy_out(c.data, bytes.view_of(), c.len)
+    cell_put(at, c)
+}
+/// Takes the message out of the cell.
+fn cell_take(at: u64) -> (u64, Reader) needs { Sys } {
+    let c = cell_get(at)
+    let data = Vec.filled<u8>(c.len, 0)
+    let _ = Sys.copy_in(mut data, c.data, c.len)
+    Sys.free(c.data)
+    c.data = 0
+    cell_put(at, c)
+    (c.kind, Reader { data: move data })
+}

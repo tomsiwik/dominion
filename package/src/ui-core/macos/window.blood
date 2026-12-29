@@ -1,0 +1,75 @@
+/// The page's view in its window.
+namespace ui_mac
+
+pub extern service Window {
+    @objc("window") fn of(view: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("isVisible") fn visible(w: platform_mac.Id) -> bool
+    fn tell(o: platform_mac.Id, what: platform_mac.Id) = "NSAccessibilityPostNotification"
+    @objc("firstResponder") fn first(w: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("makeFirstResponder:") fn focus(w: platform_mac.Id, o: Option<platform_mac.Id>) -> bool
+    @objc_class("NSView") fn view_class() -> platform_mac.Class
+    @objc("isDescendantOf:") fn inside(v: platform_mac.Id, up: platform_mac.Id) -> bool
+}
+fn on_screen(view: Option<platform_mac.Id>) -> bool needs { Window } {
+    let .Some(v) = view else { return false }
+    match Window.of(v) { .Some(w) => Window.visible(w), .None => false }
+}
+/// Gives the view the keyboard, unless it or something in it has it.
+fn take_keys(v: platform_mac.Id) needs { Window, Ca, Img } {
+    let .Some(w) = Window.of(v) else { return }
+    if Window.first(w) is .Some(f) { if Img.same(f, v) || Ca.is_kind(f, Window.view_class()) && Window.inside(f, v) { return } }
+    let _ = Window.focus(w, .Some(v))
+}
+
+/// More of NSView, NSEvent and what they use.
+pub extern service Ev {
+    @objc("locationInWindow") fn place(e: platform_mac.Id) -> objc.CgPoint
+    @objc("convertPoint:fromView:") fn from_view(v: platform_mac.Id, move p: objc.CgPoint, other: Option<platform_mac.Id>) -> objc.CgPoint
+    @objc("convertPoint:toView:") fn to_view(v: platform_mac.Id, move p: objc.CgPoint, other: Option<platform_mac.Id>) -> objc.CgPoint
+    @objc("convertRect:toView:") fn rect_to(v: platform_mac.Id, move r: objc.CgRect, other: Option<platform_mac.Id>) -> objc.CgRect
+    @objc("convertRect:fromView:") fn rect_from(v: platform_mac.Id, move r: objc.CgRect, other: Option<platform_mac.Id>) -> objc.CgRect
+    @objc("convertRectToScreen:") fn to_screen(w: platform_mac.Id, move r: objc.CgRect) -> objc.CgRect
+    @objc("convertRectFromScreen:") fn from_screen(w: platform_mac.Id, move r: objc.CgRect) -> objc.CgRect
+    @objc("buttonNumber") fn button(e: platform_mac.Id) -> i64
+    @objc("clickCount") fn clicks(e: platform_mac.Id) -> i64
+    @objc("modifierFlags") fn flags(e: platform_mac.Id) -> u64
+    @objc("pressedMouseButtons") fn held(c: platform_mac.Class) -> u64
+    @objc("hasPreciseScrollingDeltas") fn precise(e: platform_mac.Id) -> bool
+    @objc("scrollingDeltaX") fn dx(e: platform_mac.Id) -> f64
+    @objc("scrollingDeltaY") fn dy(e: platform_mac.Id) -> f64
+    @objc("type") fn kind(e: platform_mac.Id) -> u64
+    @objc("keyCode") fn key_code(e: platform_mac.Id) -> u16
+    @objc("isARepeat") fn repeated(e: platform_mac.Id) -> bool
+    @objc("characters") fn characters(e: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("charactersIgnoringModifiers") fn plain_characters(e: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("trackingArea") fn area(e: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("currentEvent") fn current(app: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("mainMenu") fn menu(app: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("performKeyEquivalent:") fn shortcut(o: platform_mac.Id, e: platform_mac.Id) -> bool
+    @objc("bounds") fn bounds(v: platform_mac.Id) -> objc.CgRect
+    @objc("frame") fn frame(v: platform_mac.Id) -> objc.CgRect
+    @objc("backingScaleFactor") fn backing(w: platform_mac.Id) -> f64
+    @objc("windowNumber") fn number(w: platform_mac.Id) -> i64
+    @objc("initWithFrame:") fn init_frame(v: platform_mac.Id, move r: objc.CgRect) -> platform_mac.Id
+    @objc("setAutoresizingMask:") fn resizing(v: platform_mac.Id, m: u64)
+    @objc("setWantsLayer:") fn wants_layer(v: platform_mac.Id, on: bool)
+    @objc("layer") fn layer(v: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("addSubview:") fn add(v: platform_mac.Id, kid: platform_mac.Id)
+    @objc("removeFromSuperview") fn remove(v: platform_mac.Id)
+    @objc("setAcceptsMouseMovedEvents:") fn moves(w: platform_mac.Id, on: bool)
+    @objc_class("NSTrackingArea") fn area_class() -> platform_mac.Class
+    @objc("initWithRect:options:owner:userInfo:") fn init_area(a: platform_mac.Id, move r: objc.CgRect, options: u64, owner: platform_mac.Id, info: Option<platform_mac.Id>) -> platform_mac.Id
+    @objc("addTrackingArea:") fn track(v: platform_mac.Id, a: platform_mac.Id)
+    @objc("removeTrackingArea:") fn untrack(v: platform_mac.Id, a: platform_mac.Id)
+    @objc("displayLinkWithTarget:selector:") fn link(v: platform_mac.Id, target: platform_mac.Id, action: platform_mac.Sel) -> platform_mac.Id
+    @objc("addToRunLoop:forMode:") fn schedule(l: platform_mac.Id, loop_: platform_mac.Id, mode: platform_mac.Id)
+    @objc("setPaused:") fn pause(l: platform_mac.Id, on: bool)
+    @objc("invalidate") fn invalidate(l: platform_mac.Id)
+    @objc("targetTimestamp") fn target(l: platform_mac.Id) -> f64
+    @objc_class("NSRunLoop") fn loop_class() -> platform_mac.Class
+    @objc("mainRunLoop") fn main_loop(c: platform_mac.Class) -> platform_mac.Id
+    @objc_class("NSNotificationCenter") fn center_class() -> platform_mac.Class
+    @objc("defaultCenter") fn center(c: platform_mac.Class) -> platform_mac.Id
+    @objc("addObserver:selector:name:object:") fn observe(c: platform_mac.Id, o: platform_mac.Id, action: platform_mac.Sel, name: platform_mac.Id, from: Option<platform_mac.Id>)
+    @objc("removeObserver:") fn ignore(c: platform_mac.Id, o: platform_mac.Id)
+}

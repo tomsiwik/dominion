@@ -1,0 +1,201 @@
+/// Our own renderer's pages for the main process: createUI in the SDK draws on a GPU view with them. JavaScript holds the DOM, sends its ops,
+/// and hands on what the user did, as ui_host does for the windows of a `dominion.json` app. The two share the renderer's one input queue.
+namespace launcher.pages
+
+/// What a page needs of the system besides ui_view's services.
+pub service Place {
+    /// Puts the page's view into the GPU view and makes it follow its size. False when there is no such view.
+    fn mount(view: u32, page: u64) -> bool
+    /// The GPU view's width and height, and the pixels in a point.
+    fn size(view: u32) -> Option<(f64, f64, f64)>
+    /// The window or page that the oldest input is for, 0 when there is none.
+    fn front() -> u64
+    /// One pixel of the page as 0xRRGGBBAA, the colors multiplied by the alpha.
+    fn pixel(page: u64, x: f64, y: f64) -> Option<u32>
+    /// Whether the pages may take input now. While they may not, theirs waits, and ui_host gets none after it.
+    fn ask(on: bool)
+}
+
+const FIRST: u64 = ui_view.FIRST_PAGE
+fn is_page(id: u64) -> bool { id >= FIRST }
+
+/// What JavaScript knows of the input that waits for the pages.
+@derive(std.Eq, Copy)
+pub enum Heard {
+    /// Nothing: it was not told, or it has taken all there was.
+    Nothing,
+    /// It was told, and has not asked for any since.
+    Told,
+    /// It has taken some, and has not found the end yet.
+    Taking,
+}
+
+/// What can happen to the pages' input.
+@derive(std.Eq, Copy)
+pub enum Step {
+    /// JavaScript looks for events while input waits.
+    Waits,
+    /// It asked for the oldest and got it.
+    Taken,
+    /// It asked, and there was none.
+    Empty,
+}
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Heard.after(h: Heard, s: Step) -> Heard {
+    match (h, s) {
+        (.Nothing, .Waits) => .Told,
+        // It went away before the end, as when a listener threw, and would never come back for the rest. It is told again
+        // only after it took something, so this can't go round without an end.
+        (.Taking, .Waits) => .Told,
+        (.Told, .Taken) => .Taking,
+        (_, .Empty) => .Nothing,
+        (same, _) => same,
+    }
+}
+
+pub struct Pages {
+    open: Vec<(u64, u32)> = []
+    last: u64 = 0
+    /// What follows the messages that JavaScript has, by their place in `uiPageNext`'s and `uiPageFollow`'s answers.
+    acts: Vec<ui_view.Act> = []
+    heard: Heard = .Nothing
+}
+
+/// Whether a page has input that JavaScript should take.
+pub fn waits() -> bool needs { Place } { is_page(Place.front()) }
+
+/// An event for JavaScript when input waits, and it does not know of it.
+pub fn event(mut p: Pages) -> Option<str> needs { Place } {
+    if !waits() { return .None }
+    let next = p.heard.after(.Waits)
+    if next == p.heard { return .None }
+    p.heard = next
+    .Some("{\"type\":\"uiInput\"}")
+}
+
+/// The functions about pages. None when `name` is another's.
+pub fn call(mut p: Pages, name: str, args: str) -> Option<str> needs { ui_view.Native, Place } {
+    if !name.starts_with("uiPage") { return .None }
+    Place.ask(true)
+    let out = try { answer(mut p, name, std.json.Cursor.new(args))? } catch {
+        std.json.Bad { .. } => failure("invalid_argument", "$name: invalid arguments")
+        ui_view.Bad { at, why } => failure("invalid_argument", "$name: $why at $at")
+    }
+    Place.ask(false)
+    .Some(out)
+}
+
+priv fn failure(status: str, message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":\"$status\",\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str("}")
+    b.into_str_lossy()
+}
+
+priv fn answer(mut p: Pages, name: str, args: std.json.Cursor) -> str needs { ui_view.Native, Place } fails { std.json.Bad, ui_view.Bad } {
+    match name {
+        "uiPageOpen" => {
+            let view = args.field("view")?.as_u64()?.to_u32()
+            let .Some((w, h, scale)) = Place.size(view) else { return failure("invalid_handle", "WGPUView $view not found") }
+            if p.open.any({ o => o.1 == view }) { return failure("failed", "WGPUView $view already shows a UI") }
+            let page = FIRST + p.last
+            p.last += 1
+            ui_view.open(page, w, h, scale, 1.0)
+            if !Place.mount(view, page) { ui_view.close(page); return failure("failed", "could not attach to WGPUView $view") }
+            p.open.push((page, view))
+            return "{\"page\":$page,\"width\":$w,\"height\":$h,\"scale\":$scale}"
+        }
+        // One page's input can only be taken when it is the oldest, so this is for all.
+        "uiPageNext" => {
+            p.acts.clear()
+            if !waits() { p.heard = p.heard.after(.Empty); return "null" }
+            let .Some((page, sends)) = ui_view.next_input() else { p.heard = p.heard.after(.Empty); return "null" }
+            p.heard = p.heard.after(.Taken)
+            return "{\"page\":$page,\"sends\":${keep(mut p, sends)}}"
+        }
+        _ => {}
+    }
+    let page = args.field("page")?.as_u64()?
+    let .Some(i) = p.open.find_index({ o => o.0 == page }) else { return failure("closed", "the UI is gone") }
+    match name {
+        "uiPageApply" => {
+            let raw = std.bytes.to_str(args.field("ops")?.raw()?) ?? "[]"
+            ui_view.apply(page, raw)?
+            let _ = ui_view.attach(page)
+            messages(ui_view.frame(page))
+        }
+        "uiPageFrame" => messages(ui_view.frame(page))
+        // What follows a message that the page didn't stop.
+        "uiPageFollow" => {
+            let n = args.field("act")?.as_u64()?
+            if n >= p.acts.len() { return "[]" }
+            let act = std.mem.replace(mut p.acts[n], .None)
+            keep(mut p, ui_view.follow(page, act))
+        }
+        "uiPageResume" => keep(mut p, ui_view.resume(page))
+        "uiPageAsk" => ask(page, args.field("question")?.raw()?)
+        "uiPageRefresh" => { ui_view.want_refresh(page); "null" }
+        "uiPageSize" => {
+            let .Some((w, h, scale)) = Place.size(p.open[i].1) else { return failure("closed", "the view is gone") }
+            // AppKit has told the page itself, but not of a new scale.
+            ui_view.dm_view_resize(page, w, h, scale)
+            "[$w,$h,$scale]"
+        }
+        "uiPageAccess" => {
+            let out: Vec<u8> = Vec.filled(65536, 0u8)
+            let n = ui_view.dm_view_access(page, mut out.view_of_mut())
+            if n > out.len() { out = Vec.filled(n, 0u8); let _ = ui_view.dm_view_access(page, mut out.view_of_mut()) }
+            std.text.from_utf8_lossy(out[0..n])
+        }
+        "uiPagePixel" => match Place.pixel(page, args.field("x")?.as_f64()?, args.field("y")?.as_f64()?) {
+            .Some(c) => "[${c >> 24},${c >> 16 & 255},${c >> 8 & 255},${c & 255}]"
+            .None => failure("failed", "the page can't be drawn")
+        }
+        // Input as a test makes it. It goes to this page's view only.
+        "uiPageMouse" => {
+            let done = ui_view.Probe.mouse(page, args.u64_or("kind", 2)?.to_u32(), args.f64_or("x", 0.0)?, args.f64_or("y", 0.0)?, args.f64_or("dx", 0.0)?, args.f64_or("dy", 0.0)?, 0u32, 1u32, args.u64_or("mods", 0)?.to_u32())
+            if done == 1 { "true" } else { "false" }
+        }
+        "uiPageKey" => {
+            let key = std.bytes.of_str(args.field("key")?.as_str()?)
+            if ui_view.Probe.key(page, key.view_of(), args.u64_or("mods", 0)?.to_u32()) == 1 { "true" } else { "false" }
+        }
+        "uiPageText" => {
+            let text = std.bytes.of_str(args.field("text")?.as_str()?)
+            ui_view.Field.insert(page, args.field("node")?.as_u64()?, text.view_of(), 0u32)
+            "null"
+        }
+        "uiPageClose" => { let _ = p.open.try_remove(i); ui_view.close(page); "null" }
+        _ => failure("unavailable", "$name is not a core function")
+    }
+}
+
+/// Closes what is still open, before the program ends.
+pub fn stop(mut p: Pages) needs { ui_view.Native } { for o in p.open { ui_view.close(o.0) }; p.open.clear() }
+
+/// Messages as JSON, and what follows each under its number: `[text, act, kind]`. kind: 1 follows even a stopped message, 2 the rest waits for it.
+priv fn keep(mut p: Pages, sends: Vec<ui_view.Send>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    for i in 0..sends.len() {
+        if i > 0 { b.push_str(",") }
+        let kind: u32 = match sends[i].act { .Click(_) => 1, .Wait(_) => 2, _ => 0 }
+        b.push_str("[")
+        std.json.push_str(mut b, sends[i].json)
+        b.push_str(",${p.acts.len()},$kind]")
+        p.acts.push(sends[i].act.clone())
+    }
+    b.push_str("]")
+    b.into_str_lossy()
+}
+
+priv fn messages(list: Vec<str>) -> str { let out = ""; for m in list { out = if out.is_empty() { m.clone() } else { "$out,$m" } }; "[$out]" }
+
+priv fn ask(page: u64, question: [u8]) -> str needs { ui_view.Native } {
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = ui_view.dm_view_sync(page, 0u32, question, mut out.view_of_mut())
+    if n > out.len() { out = Vec.filled(n, 0u8); let _ = ui_view.dm_view_sync(page, 0u32, question, mut out.view_of_mut()) }
+    if n == 0 { "null" } else { std.text.from_utf8_lossy(out[0..n]) }
+}

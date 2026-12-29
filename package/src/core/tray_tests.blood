@@ -1,0 +1,260 @@
+namespace core
+
+priv fn set_tray_config(id: u32, items: str) -> str { "{\"id\":$id,\"menuConfig\":${quoted(items)}}" }
+
+test "createTray, hideTray and showTray keep every option" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "createTray", "{\"title\":\"T\",\"image\":\"/a.png\",\"template\":false,\"width\":18,\"height\":17}") == "1"
+    assert fake_call(m, mut c, "createTray", "{}") == "2"
+    assert m.desktop.tray.with { s => s.items[0].look.title == "T" && s.items[0].look.image == "/a.png" && !s.items[0].look.template && s.items[0].look.width == 18 }
+    assert fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":1,\"text\":\"hint\"}") == "null"
+    assert fake_call(m, mut c, "electrobunSetTrayMenuTrigger", "{\"id\":1,\"trigger\":4}") == "null"
+    assert fake_call(m, mut c, "electrobunSetTrayClickHandler", "{\"id\":1,\"enabled\":true}") == "null"
+    assert fake_call(m, mut c, "electrobunUpdateTrayMenu", set_tray_config(1, "[{\"label\":\"A\"}]")) == "null"
+    assert fake_call(m, mut c, "hideTray", "{\"id\":1}") == "null"
+    assert m.desktop.tray.with { s => s.items.len() } == 1
+    // Changed while hidden, so the new item starts with it.
+    assert fake_call(m, mut c, "setTrayTitle", "{\"id\":1,\"title\":\"U\"}") == "null"
+    assert fake_call(m, mut c, "setTrayImage", "{\"id\":1,\"image\":\"/b.png\"}") == "null"
+    assert fake_call(m, mut c, "showTray", "{\"id\":1}") == "true"
+    assert fake_call(m, mut c, "showTray", "{\"id\":1}") == "true"
+    assert m.desktop.tray.with { s =>
+        let t = s.items[1]
+        s.items.len() == 2 && t.look.title == "U" && t.look.image == "/b.png" && t.tooltip == "hint" && t.menu.len() == 1 && !t.attached && t.middle
+    }
+    assert why(fake_call(m, mut c, "showTray", "{\"id\":9}")) == "invalid_handle"
+    assert fake_call(m, mut c, "removeTray", "{\"id\":1}") == "null"
+    assert fake_call(m, mut c, "removeTray", "{\"id\":1}") == "null"
+    assert m.desktop.tray.with { s => s.items.len() } == 1
+    m.drop()
+}
+
+test "setTrayTitle and setTrayImage reach a visible item" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    assert fake_call(m, mut c, "setTrayTitle", "{\"id\":1,\"title\":\"U\"}") == "null"
+    assert fake_call(m, mut c, "setTrayImage", "{\"id\":1,\"image\":\"/b.png\"}") == "null"
+    assert m.desktop.tray.with { s => s.items[0].look.title == "U" && s.items[0].look.image == "/b.png" }
+    assert why(fake_call(m, mut c, "setTrayTitle", "{\"id\":7,\"title\":\"\"}")) == "invalid_handle"
+    m.drop()
+}
+
+test "a tray the system refuses doesn't exist" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.tray.with { mut s => s.refuse_create = true }
+    assert why(fake_call(m, mut c, "createTray", "{}")) == "failed"
+    assert why(fake_call(m, mut c, "showTray", "{\"id\":1}")) == "invalid_handle"
+    m.drop()
+}
+
+test "a refused option leaves the old one, and a refused restore hides the tray" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let _ = fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":1,\"text\":\"old\"}")
+    m.desktop.tray.with { mut s => s.status = 8 }
+    assert why(fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":1,\"text\":\"new\"}")) == "would_block"
+    assert why(fake_call(m, mut c, "electrobunUpdateTrayMenu", set_tray_config(1, "[]"))) == "would_block"
+    assert c.desktop.trays.list[0].tooltip == "old" && c.desktop.trays.list[0].menu is .None
+    let _ = fake_call(m, mut c, "hideTray", "{\"id\":1}")
+    assert why(fake_call(m, mut c, "showTray", "{\"id\":1}")) == "failed"
+    assert m.desktop.tray.with { s => s.items.len() } == 0
+    m.desktop.tray.with { mut s => s.status = 0 }
+    assert fake_call(m, mut c, "showTray", "{\"id\":1}") == "true"
+    assert m.desktop.tray.with { s => s.items[0].tooltip == "old" }
+    m.drop()
+}
+
+test "electrobunSetTrayTooltip and electrobunSetTrayMenuTrigger check their input" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let long = "a"
+    for _ in 0..12 { long = "$long$long" }
+    assert fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":1,\"text\":\"$long\"}") == "null"
+    assert why(fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":1,\"text\":\"${long}b\"}")) == "invalid_argument"
+    assert why(fake_call(m, mut c, "electrobunSetTrayTooltip", "{\"id\":2,\"text\":\"\"}")) == "invalid_handle"
+    assert why(fake_call(m, mut c, "electrobunSetTrayMenuTrigger", "{\"id\":1,\"trigger\":5}")) == "invalid_argument"
+    assert why(fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[{\"label\":2}]"))) == "invalid_argument"
+    m.drop()
+}
+
+test "the system opens the menu unless the app wants the clicks" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    assert !m.desktop.tray.with { s => s.items[0].attached }
+    let _ = fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[{\"label\":\"A\",\"action\":\"a\"}]"))
+    assert m.desktop.tray.with { s => s.items[0].attached }
+    assert m.desktop.tray.with { s => s.items[0].menu[0].event == "{\"type\":\"tray-clicked\",\"id\":1,\"action\":\"a\"}" }
+    let _ = fake_call(m, mut c, "electrobunSetTrayClickHandler", "{\"id\":1,\"enabled\":true}")
+    assert m.desktop.tray.with { s => !s.items[0].attached && s.items[0].middle }
+    let _ = fake_call(m, mut c, "electrobunSetTrayClickHandler", "{\"id\":1,\"enabled\":false}")
+    assert m.desktop.tray.with { s => s.items[0].attached && !s.items[0].middle }
+    let _ = fake_call(m, mut c, "electrobunSetTrayMenuTrigger", "{\"id\":1,\"trigger\":2}")
+    assert !m.desktop.tray.with { s => s.items[0].attached }
+    m.drop()
+}
+
+test "clicks reach the app, or open the menu, by the trigger" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    m.desktop.tray.with { mut s => s.bounds = .Some(platform.Rect { x: 1.0, y: 2.0, width: 20.0, height: 20.0 }) }
+    // Without a menu, a click is an empty action. The middle button only counts for the detailed handler.
+    fake_push(m, mut c, "{\"type\":\"tray-press\",\"id\":1,\"button\":1,\"modifiers\":0}")
+    assert fake_next(m, mut c) == "{\"type\":\"tray-clicked\",\"id\":1,\"action\":\"\"}"
+    fake_push(m, mut c, "{\"type\":\"tray-press\",\"id\":1,\"button\":3,\"modifiers\":0}")
+    assert fake_next(m, mut c) == "none"
+    let _ = fake_call(m, mut c, "electrobunSetTrayClickHandler", "{\"id\":1,\"enabled\":true}")
+    fake_push(m, mut c, "{\"type\":\"tray-press\",\"id\":1,\"button\":1,\"modifiers\":9}")
+    assert fake_next(m, mut c) == "{\"type\":\"tray-activated\",\"id\":1,\"button\":1,\"modifiers\":9}"
+    assert fake_next(m, mut c) == "{\"type\":\"tray-clicked\",\"id\":1,\"action\":\"\"}"
+    let _ = fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[{\"label\":\"A\"}]"))
+    let _ = fake_call(m, mut c, "electrobunSetTrayMenuTrigger", "{\"id\":1,\"trigger\":2}")
+    fake_push(m, mut c, "{\"type\":\"tray-press\",\"id\":1,\"button\":1,\"modifiers\":0}")
+    assert fake_next(m, mut c).contains("tray-activated")
+    assert m.desktop.tray.with { s => s.items[0].popups.len() } == 0
+    fake_push(m, mut c, "{\"type\":\"tray-press\",\"id\":1,\"button\":2,\"modifiers\":0}")
+    assert fake_next(m, mut c).contains("tray-activated")
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.tray.with { s => s.items[0].popups.len() } == 1
+    let _ = fake_call(m, mut c, "removeTray", "{\"id\":1}")
+    fake_push(m, mut c, "{\"type\":\"tray-clicked\",\"id\":1,\"action\":\"late\"}")
+    assert fake_next(m, mut c) == "none"
+    m.drop()
+}
+
+test "electrobunPopupTrayMenu needs a visible tray with a menu, and one popup at a time" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let popup = "{\"id\":1,\"position\":2,\"x\":5,\"y\":6}"
+    assert why(fake_call(m, mut c, "electrobunPopupTrayMenu", popup)) == "unavailable"
+    let _ = fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[]"))
+    m.desktop.tray.with { mut s => s.bounds = .Some(platform.Rect { x: 1.0, y: 2.0, width: 20.0, height: 20.0 }) }
+    assert why(fake_call(m, mut c, "electrobunPopupTrayMenu", popup)) == "unavailable"
+    let _ = fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[{\"label\":\"A\"}]"))
+    assert why(fake_call(m, mut c, "electrobunPopupTrayMenu", "{\"id\":1,\"position\":3}")) == "invalid_argument"
+    assert why(fake_call(m, mut c, "electrobunPopupTrayMenu", "{\"id\":1,\"position\":2,\"x\":2147483648,\"y\":0}")) == "invalid_argument"
+    assert fake_call(m, mut c, "electrobunPopupTrayMenu", popup) == "null"
+    assert m.desktop.tray.with { s => s.items[0].popups[0].clone() } == "2 5.0 6.0"
+    assert why(fake_call(m, mut c, "electrobunPopupTrayMenu", popup)) == "would_block"
+    // While it is open, a live update is refused, and the older setter waits.
+    assert why(fake_call(m, mut c, "electrobunUpdateTrayMenu", set_tray_config(1, "[]"))) == "would_block"
+    assert why(fake_call(m, mut c, "electrobunSetTrayMenuTrigger", "{\"id\":1,\"trigger\":1}")) == "would_block"
+    assert fake_call(m, mut c, "setTrayMenu", set_tray_config(1, "[{\"label\":\"B\"},{\"label\":\"C\"}]")) == "null"
+    assert m.desktop.tray.with { s => s.items[0].menu.len() } == 1
+    fake_push(m, mut c, "{\"type\":\"tray-menu\",\"id\":1,\"open\":false}")
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.tray.with { s => s.items[0].menu.len() } == 2
+    assert fake_call(m, mut c, "electrobunPopupTrayMenu", popup) == "null"
+    m.drop()
+}
+
+test "getTrayBounds and electrobunGetTrayBounds never show bounds that make no sense" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "getTrayBounds", "{\"id\":1}") == "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}"
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    assert why(fake_call(m, mut c, "electrobunGetTrayBounds", "{\"id\":1}")) == "unavailable"
+    m.desktop.tray.with { mut s => s.bounds = .Some(platform.Rect { x: 1.0, y: 2.0, width: 0.0, height: 20.0 }) }
+    assert why(fake_call(m, mut c, "electrobunGetTrayBounds", "{\"id\":1}")) == "unavailable"
+    m.desktop.tray.with { mut s => s.bounds = .Some(platform.Rect { x: 1.0, y: 2.5, width: 22.0, height: 20.0 }) }
+    let b = std.json.decode<platform.Rect>(fake_call(m, mut c, "electrobunGetTrayBounds", "{\"id\":1}")) ?? platform.Rect {}
+    assert b.x == 1.0 && b.y == 2.5 && b.width == 22.0 && b.height == 20.0
+    let old = std.json.decode<platform.Rect>(fake_call(m, mut c, "getTrayBounds", "{\"id\":1}")) ?? platform.Rect {}
+    assert old.width == 22.0
+    let _ = fake_call(m, mut c, "hideTray", "{\"id\":1}")
+    assert why(fake_call(m, mut c, "electrobunGetTrayBounds", "{\"id\":1}")) == "unavailable"
+    m.drop()
+}
+
+priv fn tray_displays() -> Vec<platform.Display> {
+    [
+        platform.Display { id: 1, bounds: platform.Rect { x: 0.0, y: 0.0, width: 1000.0, height: 800.0 }, workArea: platform.Rect { x: 0.0, y: 30.0, width: 1000.0, height: 770.0 }, scaleFactor: 2.0, isPrimary: true }
+        platform.Display { id: 2, bounds: platform.Rect { x: -800.0, y: -100.0, width: 800.0, height: 600.0 }, workArea: platform.Rect { x: -800.0, y: -100.0, width: 800.0, height: 560.0 }, scaleFactor: 1.0 }
+    ]
+}
+
+test "electrobunGetTrayPopupBounds places popups inside the work area of the tray's display" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    m.desktop.tray.with { mut s => s.bounds = .Some(platform.Rect { x: 980.0, y: 5.0, width: 20.0, height: 20.0 }) }
+    m.displays.with { mut s => s.all = [] }
+    let args = "{\"id\":1,\"width\":320,\"height\":180,\"gap\":10}"
+    assert why(fake_call(m, mut c, "electrobunGetTrayPopupBounds", args)) == "unavailable"
+    m.displays.with { mut s => s.all = tray_displays() }
+    let r = std.json.decode<platform.Rect>(fake_call(m, mut c, "electrobunGetTrayPopupBounds", args)) ?? platform.Rect {}
+    assert r.x == 680.0 && r.y == 35.0 && r.width == 320.0 && r.height == 180.0
+    assert why(fake_call(m, mut c, "electrobunGetTrayPopupBounds", "{\"id\":1,\"width\":0,\"height\":1}")) == "invalid_argument"
+    let second = platform.Rect { x: -700.0, y: 475.0, width: 20.0, height: 20.0 }
+    let above = tray_popup_bounds(tray_displays(), second, 120.0, 60.0, 20.0) ?? platform.Rect {}
+    assert above.x == -750.0 && above.y == 395.0
+    let large = tray_popup_bounds(tray_displays(), second, 1600.0, 1600.0, 0.0) ?? platform.Rect {}
+    assert large.x == -800.0 && large.y == -100.0 && large.width == 800.0 && large.height == 560.0
+    m.drop()
+}
+
+test "electrobunSetTrayNativeImage keeps the image after the app released it" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{\"image\":\"/a.png\"}")
+    assert desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1,\"scale\":2000}", [1, 2, 3, 4]) == b"\x001"
+    assert why(fake_call(m, mut c, "electrobunSetTrayNativeImage", "{\"id\":1,\"image\":9}")) == "invalid_handle"
+    assert fake_call(m, mut c, "electrobunSetTrayNativeImage", "{\"id\":1,\"image\":1}") == "null"
+    assert m.desktop.tray.with { s => s.items[0].pixels == 4 && s.items[0].scale == 2000 }
+    assert fake_call(m, mut c, "electrobunImageRelease", "{\"id\":1}") == "null"
+    let _ = fake_call(m, mut c, "hideTray", "{\"id\":1}")
+    assert fake_call(m, mut c, "showTray", "{\"id\":1}") == "true"
+    assert m.desktop.tray.with { s => s.items[0].pixels == 4 && s.items[0].look.image == "" }
+    assert c.desktop.images.live == 4
+    let _ = fake_call(m, mut c, "setTrayImage", "{\"id\":1,\"image\":\"/b.png\"}")
+    assert c.desktop.images.live == 0
+    m.drop()
+}
+
+test "setTrayPressedImage keeps its image until another comes or the tray goes" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let _ = desktop_ask(m, mut c, "electrobunImageCreate", "{\"width\":1,\"height\":1}", [1, 2, 3, 4])
+    assert why(fake_call(m, mut c, "setTrayPressedImage", "{\"id\":1,\"image\":9}")) == "invalid_handle"
+    assert fake_call(m, mut c, "setTrayPressedImage", "{\"id\":1,\"image\":1}") == "null"
+    let _ = fake_call(m, mut c, "electrobunImageRelease", "{\"id\":1}")
+    // The new item has it as well.
+    let _ = fake_call(m, mut c, "hideTray", "{\"id\":1}")
+    assert fake_call(m, mut c, "showTray", "{\"id\":1}") == "true"
+    assert m.desktop.tray.with { s => (s.items[0].pressed ?? platform.Pixels {}).rgba == [1, 2, 3, 4] }
+    assert c.desktop.images.live == 4
+    assert fake_call(m, mut c, "setTrayPressedImage", "{\"id\":1,\"image\":0}") == "null"
+    assert m.desktop.tray.with { s => s.items[0].pressed is .None } && c.desktop.images.live == 0
+    m.drop()
+}
+
+test "a tray's menu keeps its number" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let _ = fake_call(m, mut c, "setTrayMenu", "{\"id\":1,\"menu\":6,\"menuConfig\":\"[]\"}")
+    let _ = fake_call(m, mut c, "hideTray", "{\"id\":1}")
+    let _ = fake_call(m, mut c, "showTray", "{\"id\":1}")
+    assert m.desktop.tray.with { s => s.items[0].menu_id } == 6
+    m.drop()
+}
+
+test "a tray item and its menu go from one named state to the next, and nowhere else" {
+    let hidden: TrayShown = .Hidden
+    assert hidden.after(.Show) == .Shown && TrayShown.Shown.after(.MenuOpens) == .MenuOpen(false)
+    assert TrayShown.MenuOpen(false).after(.MenuChanges) == .MenuOpen(true) && TrayShown.MenuOpen(true).after(.MenuCloses) == .Shown && TrayShown.MenuOpen(false).after(.MenuCloses) == .Shown
+    // A hidden item has no menu to open or change, and a menu that changed stays changed until it closes.
+    assert hidden.after(.MenuOpens) == .Hidden && hidden.after(.MenuChanges) == .Hidden && hidden.after(.MenuCloses) == .Hidden
+    assert TrayShown.Shown.after(.MenuChanges) == .Shown && TrayShown.Shown.after(.MenuCloses) == .Shown && TrayShown.Shown.after(.Show) == .Shown
+    assert TrayShown.MenuOpen(true).after(.MenuOpens) == .MenuOpen(true) && TrayShown.MenuOpen(true).after(.MenuChanges) == .MenuOpen(true) && TrayShown.MenuOpen(true).after(.Show) == .MenuOpen(true)
+    for s in [TrayShown.Hidden, TrayShown.Shown, TrayShown.MenuOpen(false), TrayShown.MenuOpen(true)] { assert s.after(.Hide) == .Hidden }
+    assert !hidden.visible() && TrayShown.Shown.visible() && TrayShown.MenuOpen(true).visible() && TrayShown.MenuOpen(false).menu_open() && !TrayShown.Shown.menu_open()
+}

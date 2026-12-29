@@ -1,0 +1,872 @@
+namespace quickjs
+
+const M_MAP: u32 = MOD_MAP << 16
+
+const MAGIC_SET: i32 = 1
+const MAGIC_WEAK: i32 = 2
+
+const MAP_FUNCS: [Def; 2] = [
+    Def { name: "groupBy", len: 2, id: M_MAP | 1, magic: 1 },
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, id: M_MAP | 2 },
+]
+const MAP_PROTO_FUNCS: [Def; 14] = [
+    Def { name: "set", len: 2, id: M_MAP | 3 },
+    Def { name: "get", len: 1, id: M_MAP | 4 },
+    Def { name: "getOrInsert", len: 2, id: M_MAP | 5, magic: 70 },
+    Def { name: "getOrInsertComputed", len: 2, id: M_MAP | 5, magic: 71 },
+    Def { name: "has", len: 1, id: M_MAP | 6 },
+    Def { name: "delete", len: 1, id: M_MAP | 7 },
+    Def { name: "clear", len: 0, id: M_MAP | 8 },
+    Def { name: "size", kind: DEF_GETSET, id: M_MAP | 9 },
+    Def { name: "forEach", len: 1, id: M_MAP | 10 },
+    Def { name: "values", len: 0, id: M_MAP | 11, magic: 4 },
+    Def { name: "keys", len: 0, id: M_MAP | 11, magic: 0 },
+    Def { name: "entries", len: 0, id: M_MAP | 11, magic: 8 },
+    Def { name: "[Symbol.iterator]", kind: DEF_ALIAS, s: "entries" },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Map", flags: PF_CONFIGURABLE },
+]
+const MAP_ITERATOR_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "next", len: 0, id: M_MAP | 12, cf: CF_ITERATOR_NEXT },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Map Iterator", flags: PF_CONFIGURABLE },
+]
+const SET_PROTO_FUNCS: [Def; 18] = [
+    Def { name: "add", len: 1, id: M_MAP | 3, magic: 1 },
+    Def { name: "has", len: 1, id: M_MAP | 6, magic: 1 },
+    Def { name: "delete", len: 1, id: M_MAP | 7, magic: 1 },
+    Def { name: "clear", len: 0, id: M_MAP | 8, magic: 1 },
+    Def { name: "size", kind: DEF_GETSET, id: M_MAP | 9, magic: 1 },
+    Def { name: "forEach", len: 1, id: M_MAP | 10, magic: 1 },
+    Def { name: "isDisjointFrom", len: 1, id: M_MAP | 13 },
+    Def { name: "isSubsetOf", len: 1, id: M_MAP | 14 },
+    Def { name: "isSupersetOf", len: 1, id: M_MAP | 15 },
+    Def { name: "intersection", len: 1, id: M_MAP | 16 },
+    Def { name: "difference", len: 1, id: M_MAP | 17 },
+    Def { name: "symmetricDifference", len: 1, id: M_MAP | 18 },
+    Def { name: "union", len: 1, id: M_MAP | 19 },
+    Def { name: "values", len: 0, id: M_MAP | 11, magic: 1 },
+    Def { name: "keys", kind: DEF_ALIAS, s: "values" },
+    Def { name: "[Symbol.iterator]", kind: DEF_ALIAS, s: "values" },
+    Def { name: "entries", len: 0, id: M_MAP | 11, magic: 9 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Set", flags: PF_CONFIGURABLE },
+]
+const SET_ITERATOR_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "next", len: 0, id: M_MAP | 12, cf: CF_ITERATOR_NEXT, magic: 1 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Set Iterator", flags: PF_CONFIGURABLE },
+]
+const WEAK_MAP_PROTO_FUNCS: [Def; 7] = [
+    Def { name: "set", len: 2, id: M_MAP | 3, magic: 2 },
+    Def { name: "get", len: 1, id: M_MAP | 4, magic: 2 },
+    Def { name: "getOrInsert", len: 2, id: M_MAP | 5, magic: 74 },
+    Def { name: "getOrInsertComputed", len: 2, id: M_MAP | 5, magic: 75 },
+    Def { name: "has", len: 1, id: M_MAP | 6, magic: 2 },
+    Def { name: "delete", len: 1, id: M_MAP | 7, magic: 2 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "WeakMap", flags: PF_CONFIGURABLE },
+]
+const WEAK_SET_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "add", len: 1, id: M_MAP | 3, magic: 3 },
+    Def { name: "has", len: 1, id: M_MAP | 6, magic: 3 },
+    Def { name: "delete", len: 1, id: M_MAP | 7, magic: 3 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "WeakSet", flags: PF_CONFIGURABLE },
+]
+
+pub fn b_map_init(mut cx: Rt) {
+    let id = M_MAP | 20
+    let _ = js_new_cconstructor(mut cx, CL_MAP, "Map", id, 0, CF_CTOR, 0, UNDEFINED, MAP_FUNCS, MAP_PROTO_FUNCS, 0)
+    let _ = js_new_cconstructor(mut cx, CL_SET, "Set", id, 0, CF_CTOR, 1, UNDEFINED, MAP_FUNCS, SET_PROTO_FUNCS, 0)
+    let _ = js_new_cconstructor(mut cx, CL_WEAKMAP, "WeakMap", id, 0, CF_CTOR, 2, UNDEFINED, [], WEAK_MAP_PROTO_FUNCS, 0)
+    let _ = js_new_cconstructor(mut cx, CL_WEAKSET, "WeakSet", id, 0, CF_CTOR, 3, UNDEFINED, [], WEAK_SET_PROTO_FUNCS, 0)
+    let p = js_new_object_proto_list(mut cx, cx.class_proto(CL_ITERATOR), MAP_ITERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_MAP_ITERATOR, p)
+    let q = js_new_object_proto_list(mut cx, cx.class_proto(CL_ITERATOR), SET_ITERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_SET_ITERATOR, q)
+}
+/// Map, Set, WeakMap, WeakSet, WeakRef and FinalizationRegistry.
+pub fn b_map_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_object_group_by(mut cx, this, args)?,
+        2 => this,
+        3 => js_map_set(mut cx, this, args)?,
+        4 => js_map_get(mut cx, this, args)?,
+        5 => js_map_get_or_insert(mut cx, this, args)?,
+        6 => js_map_has(mut cx, this, args)?,
+        7 => js_map_delete(mut cx, this, args)?,
+        8 => js_map_clear(mut cx, this, args)?,
+        9 => js_map_get_size(mut cx, this, args.magic)?,
+        10 => js_map_for_each(mut cx, this, args)?,
+        11 => js_create_map_iterator(mut cx, this, args.magic)?,
+        12 => js_map_iterator_next(mut cx, this, args.magic)?,
+        13 => js_set_is_disjoint_from(mut cx, this, args)?,
+        14 => js_set_is_subset_of(mut cx, this, args)?,
+        15 => js_set_is_superset_of(mut cx, this, args)?,
+        16 => js_set_intersection(mut cx, this, args)?,
+        17 => js_set_difference(mut cx, this, args)?,
+        18 => js_set_symmetric_difference(mut cx, this, args)?,
+        19 => js_set_union(mut cx, this, args)?,
+        20 => js_map_constructor(mut cx, this, cx.arg(args, 0), args.magic)?,
+        30 => js_weakref_constructor(mut cx, this, args)?,
+        31 => js_weakref_deref(mut cx, this)?,
+        32 => js_finrec_constructor(mut cx, this, args)?,
+        33 => js_finrec_register(mut cx, this, args)?,
+        34 => js_finrec_unregister(mut cx, this, args)?,
+        35 => js_finrec_job(mut cx, args)?,
+        _ => { fail no_function(mut cx, i) },
+    }
+}
+
+/// An entry. A deleted one has the key `UNINIT` and is in no hash chain.
+@derive(Copy)
+struct MapRecord {
+    key: Val
+    value: Val
+    hash: u32
+    /// The next record of the hash chain, plus 1.
+    next: u32
+}
+/// The content of a Map, Set, WeakMap or WeakSet: records in insertion order and a hash table of
+/// chains into them.
+pub struct MapState {
+    live: bool = true
+    is_weak: bool = false
+    /// The object it belongs to.
+    owner: u32 = 0
+    records: Vec<MapRecord> = []
+    /// Record index plus 1. The length is a power of two.
+    table: Vec<u32> = []
+    deleted: u32 = 0
+    /// For each active iterator, the index of the record it looks at next; `MAP_ITER_FREE` in
+    /// unused places.
+    iters: Vec<u32> = []
+    iters_free: Vec<u32> = []
+}
+const MAP_ITER_FREE: u32 = 0xffff_ffff
+
+/// Maps, and everything that refers to objects weakly.
+pub struct MapExt {
+    states: Vec<MapState> = []
+    states_free: Vec<u32> = []
+    /// Unknown to scripts, so that they cannot choose keys that collide. 0: not chosen yet.
+    seed: u64 = 0
+    /// Every WeakRef object.
+    weakrefs: Vec<u32> = []
+    finrecs: Vec<FinRec> = []
+    finrecs_free: Vec<u32> = []
+    /// During marking: values of WeakMap entries whose keys are not marked, in one list per key.
+    waiting: Vec<WaitingValue> = []
+    waiting_objs: Vec<u32> = []
+    waiting_atoms: Vec<u32> = []
+}
+@derive(Copy)
+struct WaitingValue {
+    value: Val
+    /// Index in `waiting` plus 1.
+    next: u32
+}
+
+pub fn js_weakref_is_target(cx: Rt, v: Val) -> bool {
+    v.is_obj() || (v.is_symbol() && cx.atom_kind(v.payload()) == ATOM_SYMBOL)
+}
+
+fn map_state_new(mut cx: Rt, owner: u32, is_weak: bool) -> u32 needs { Host } {
+    if cx.ext.map.seed == 0 { cx.ext.map.seed = Host.random_seed() | 1 }
+    if cx.ext.map.states.len() == 0 { cx.ext.map.states.push(MapState { live: false }) }
+    cx.alloc += 256
+    let s = MapState { is_weak, owner, table: [0, 0] }
+    if cx.ext.map.states_free.try_pop() is .Some(i) {
+        cx.ext.map.states[i] = move s
+        return i
+    }
+    cx.ext.map.states.push(move s)
+    (cx.ext.map.states.len() - 1).to_u32()
+}
+fn map_state_bytes(s: MapState) -> u64 { 256 + s.records.len() * 24 + s.table.len() * 4 + s.iters.len() * 4 }
+
+/// The state of `this`, which must be of class `CL_MAP + magic`.
+fn map_state(mut cx: Rt, this: Val, magic: i32) -> u32 fails { Throw } {
+    let class = CL_MAP + magic.to_u16()
+    if cx.class_of(this) != class { fail cx.invalid_class(class) }
+    cx.objs[this.payload()].a
+}
+fn map_get_size(cx: Rt, s: u32) -> u32 { cx.ext.map.states[s].records.len().to_u32() - cx.ext.map.states[s].deleted }
+
+/// `arr` undefined or null: empty.
+pub fn js_map_constructor(mut cx: Rt, new_target: Val, arr: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    let is_set = (magic & MAGIC_SET) != 0
+    let obj = js_create_from_constructor(mut cx, new_target, CL_MAP + magic.to_u16())?
+    let s = map_state_new(mut cx, obj.payload(), (magic & MAGIC_WEAK) != 0)
+    cx.objs[obj.payload()].a = s
+    if arr.is_nullish() { return obj }
+    let adder = js_get_property(mut cx, obj, if is_set { A_add } else { A_set })?
+    if !js_is_function(cx, adder) { fail cx.type_error("set/add is not a function") }
+    let iter = js_get_iterator(mut cx, arr, false)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    loop {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (item, done) = js_iterator_next(mut cx, iter, next_method)?
+        if done { return obj }
+        let r = try map_add_item(mut cx, obj, adder, item, is_set)
+        if r is .Err(_) { js_iterator_close(mut cx, iter, true)? }
+        cx.release(m)
+    }
+}
+fn map_add_item(mut cx: Rt, obj: Val, adder: Val, item: Val, is_set: bool) needs { Host } fails { Throw } {
+    if is_set {
+        let _ = js_call(mut cx, adder, obj, [item])?
+        return
+    }
+    if !item.is_obj() { fail cx.not_an_object() }
+    let key = js_get_property_uint32(mut cx, item, 0)?
+    let value = js_get_property_uint32(mut cx, item, 1)?
+    let _ = js_call(mut cx, adder, obj, [key, value])?
+}
+
+/// -0 becomes 0.
+fn map_normalize_key(key: Val) -> Val { if key.is_f64() && key.as_f64() == 0.0 { mk_int(0) } else { key } }
+
+@overflow(wrap)
+fn map_mix(a: u64) -> u64 {
+    let x = a ^ (a >> 33)
+    x *= 0xff51_afd7_ed55_8ccd
+    x ^= x >> 33
+    x *= 0xc4ce_b9fe_1a85_ec53
+    x ^ (x >> 33)
+}
+@overflow(wrap)
+fn map_hash_sv(s: SV, seed: u64) -> u64 {
+    if !s.wide {
+        // The same as below: a string of 16-bit units can be equal to one of bytes.
+        let b = s.b
+        let h = seed ^ b.len()
+        let w: u64 = 0
+        while b.len() >= 4 {
+            w = b[0].to_u64() | (b[1].to_u64() << 16) | (b[2].to_u64() << 32) | (b[3].to_u64() << 48)
+            h = map_mix(h ^ w) + seed
+            b = b[4..]
+        }
+        w = 0
+        for x in b { w = (w << 16) | x.to_u64() }
+        return map_mix(h ^ w)
+    }
+    let h = seed ^ s.len()
+    let n = s.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = s.at(i).to_u64() | (s.at(i + 1).to_u64() << 16) | (s.at(i + 2).to_u64() << 32) | (s.at(i + 3).to_u64() << 48)
+        h = map_mix(h ^ w) + seed
+        i += 4
+    }
+    let w: u64 = 0
+    while i < n {
+        w = (w << 16) | s.at(i).to_u64()
+        i += 1
+    }
+    map_mix(h ^ w)
+}
+/// Equal for keys that are the same value; `key` is normalized.
+@overflow(wrap)
+fn map_hash_key(mut cx: Rt, key: Val) -> u32 {
+    let seed = cx.ext.map.seed
+    let h: u64 = 0
+    if key.is_str() {
+        let _ = cx.flat(key)
+        h = map_hash_sv(cx.sv(key), seed)
+    } else if key.is_number() {
+        let d = key.num()
+        h = map_mix(if d.is_nan() { seed } else { d.to_bits() ^ seed })
+    } else if key.is_bigint() {
+        h = js_bigint_hash(cx, key, seed)
+    } else {
+        h = map_mix(key.bits + seed)
+    }
+    (h >> 32).to_u32()
+}
+fn js_bigint_hash(cx: Rt, v: Val, seed: u64) -> u64 {
+    if (v.bits & 0x1_0000_0000) != 0 { return map_mix(v.bits ^ seed) }
+    let h = seed
+    for w in cx.ext.bigs.v[v.payload()].tab { h = map_mix(h ^ w.to_u64()) }
+    h
+}
+fn map_key_eq(mut cx: Rt, a: Val, b: Val) -> bool {
+    if a == b { return true }
+    if (a.is_str() && b.is_str()) || (a.is_number() && b.is_number()) || (a.is_bigint() && b.is_bigint()) { return js_same_value_zero(mut cx, a, b) }
+    false
+}
+/// The index of the record of `key`, which is normalized.
+fn map_find_record(mut cx: Rt, s: u32, key: Val) -> Option<u32> {
+    let hash = map_hash_key(mut cx, key)
+    let i = cx.ext.map.states[s].table[hash.to_u64() & (cx.ext.map.states[s].table.len() - 1)]
+    while i != 0 {
+        let r = cx.ext.map.states[s].records[i - 1]
+        if r.hash == hash && map_key_eq(mut cx, r.key, key) { return .Some(i - 1) }
+        i = r.next
+    }
+    .None
+}
+/// Builds the hash chains, in a table of `size` places.
+fn map_rehash(mut s: MapState, size: u64) {
+    if s.table.len() == size {
+        for i in 0..size { s.table[i] = 0 }
+    } else {
+        s.table = Vec.filled<u32>(size, 0)
+    }
+    for i in 0..s.records.len() {
+        if s.records[i].key.is_uninit() { continue }
+        let h = s.records[i].hash.to_u64() & (size - 1)
+        s.records[i].next = s.table[h]
+        s.table[h] = i.to_u32() + 1
+    }
+}
+/// Removes the deleted records. Iterators go on at the same place.
+fn map_compact(mut s: MapState) {
+    if s.iters.len() > s.iters_free.len() {
+        // For each record, how many records that stay are before it.
+        let before = Vec.with_capacity<u32>(s.records.len() + 1)
+        let n: u32 = 0
+        for r in s.records {
+            before.push(n)
+            if !r.key.is_uninit() { n += 1 }
+        }
+        before.push(n)
+        for i in 0..s.iters.len() {
+            if s.iters[i] != MAP_ITER_FREE { s.iters[i] = before[s.iters[i]] }
+        }
+    }
+    let out = Vec.with_capacity<MapRecord>(s.records.len() - s.deleted.to_u64())
+    for r in s.records {
+        if !r.key.is_uninit() { out.push(r) }
+    }
+    s.records = move out
+    s.deleted = 0
+    map_rehash(mut s, s.table.len())
+}
+fn map_try_compact(mut s: MapState) {
+    if s.deleted >= 8 && s.deleted.to_u64() >= s.records.len() / 2 { map_compact(mut s) }
+}
+/// Appends a record. `key` is normalized and not in the map.
+fn map_add_record(mut cx: Rt, s: u32, key: Val, value: Val) fails { Throw } {
+    let n = cx.ext.map.states[s].records.len()
+    if n >= INT32_MAX.to_u64() { fail cx.out_of_memory() }
+    let hash = map_hash_key(mut cx, key)
+    let size = cx.ext.map.states[s].table.len()
+    let h = hash.to_u64() & (size - 1)
+    let next = cx.ext.map.states[s].table[h]
+    cx.ext.map.states[s].records.push(MapRecord { key, value, hash, next })
+    cx.ext.map.states[s].table[h] = n.to_u32() + 1
+    cx.alloc += 24
+    if n + 1 >= size * 2 {
+        cx.alloc += size * 4
+        map_rehash(mut cx.ext.map.states[s], size * 2)
+    }
+}
+fn map_put(mut cx: Rt, s: u32, key: Val, value: Val) fails { Throw } {
+    if map_find_record(mut cx, s, key) is .Some(i) {
+        cx.ext.map.states[s].records[i].value = value
+    } else {
+        map_add_record(mut cx, s, key, value)?
+    }
+}
+/// Takes record `i` out of its hash chain and marks it as deleted.
+fn map_delete_at(mut s: MapState, i: u32) {
+    let h = s.records[i].hash.to_u64() & (s.table.len() - 1)
+    let at = s.table[h]
+    if at == i + 1 {
+        s.table[h] = s.records[i].next
+    } else {
+        while s.records[at - 1].next != i + 1 { at = s.records[at - 1].next }
+        s.records[at - 1].next = s.records[i].next
+    }
+    s.records[i] = MapRecord { key: UNINIT, value: UNDEFINED, hash: 0, next: 0 }
+    s.deleted += 1
+}
+fn map_delete_record(mut cx: Rt, s: u32, key: Val) -> bool {
+    let .Some(i) = map_find_record(mut cx, s, map_normalize_key(key)) else { return false }
+    map_delete_at(mut cx.ext.map.states[s], i)
+    map_try_compact(mut cx.ext.map.states[s])
+    true
+}
+
+fn js_map_set(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    let key = map_normalize_key(cx.arg(args, 0))
+    let is_set = (args.magic & MAGIC_SET) != 0
+    if cx.ext.map.states[s].is_weak && !js_weakref_is_target(cx, key) {
+        fail cx.type_error(if is_set { "invalid value used as WeakSet key" } else { "invalid value used as WeakMap key" })
+    }
+    map_put(mut cx, s, key, if is_set { UNDEFINED } else { cx.arg(args, 1) })?
+    this
+}
+fn js_map_get(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    let .Some(i) = map_find_record(mut cx, s, map_normalize_key(cx.arg(args, 0))) else { return UNDEFINED }
+    cx.ext.map.states[s].records[i].value
+}
+/// The magic number is the class times 2, plus 1 for getOrInsertComputed.
+fn js_map_get_or_insert(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let computed = (args.magic & 1) != 0
+    let s = map_state(mut cx, this, (args.magic >> 1) - CL_MAP.to_i32())?
+    let value = cx.arg(args, 1)
+    if computed && !js_is_function(cx, value) { fail cx.type_error("not a function") }
+    let key = map_normalize_key(cx.arg(args, 0))
+    if cx.ext.map.states[s].is_weak && !js_weakref_is_target(cx, key) { fail cx.type_error("invalid value used as WeakMap key") }
+    if map_find_record(mut cx, s, key) is .Some(i) { return cx.ext.map.states[s].records[i].value }
+    if computed {
+        value = js_call(mut cx, value, UNDEFINED, [key])?
+        let _ = map_delete_record(mut cx, s, key)
+    }
+    map_add_record(mut cx, s, key, value)?
+    value
+}
+fn js_map_has(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    mk_bool(map_find_record(mut cx, s, map_normalize_key(cx.arg(args, 0))) is .Some(_))
+}
+fn js_map_delete(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    mk_bool(map_delete_record(mut cx, s, cx.arg(args, 0)))
+}
+fn js_map_clear(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    let n = cx.ext.map.states[s].records.len()
+    for i in 0..n { cx.ext.map.states[s].records[i] = MapRecord { key: UNINIT, value: UNDEFINED, hash: 0, next: 0 } }
+    for i in 0..cx.ext.map.states[s].table.len() { cx.ext.map.states[s].table[i] = 0 }
+    cx.ext.map.states[s].deleted = n.to_u32()
+    map_try_compact(mut cx.ext.map.states[s])
+    UNDEFINED
+}
+fn js_map_get_size(mut cx: Rt, this: Val, magic: i32) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, magic)?
+    mk_u32(map_get_size(cx, s))
+}
+
+/// A position in the map that stays right when records are removed. Give it back with
+/// `map_iter_end`.
+fn map_iter_new(mut cx: Rt, s: u32) -> u32 {
+    if cx.ext.map.states[s].iters_free.try_pop() is .Some(i) {
+        cx.ext.map.states[s].iters[i] = 0
+        return i
+    }
+    cx.ext.map.states[s].iters.push(0)
+    cx.alloc += 8
+    (cx.ext.map.states[s].iters.len() - 1).to_u32()
+}
+fn map_iter_end(mut cx: Rt, s: u32, it: u32) {
+    cx.ext.map.states[s].iters[it] = MAP_ITER_FREE
+    cx.ext.map.states[s].iters_free.push(it)
+}
+/// The index of the next record.
+fn map_iter_step(mut cx: Rt, s: u32, it: u32) -> Option<u32> {
+    let i = cx.ext.map.states[s].iters[it]
+    let n = cx.ext.map.states[s].records.len().to_u32()
+    while i < n && cx.ext.map.states[s].records[i].key.is_uninit() { i += 1 }
+    if i >= n {
+        cx.ext.map.states[s].iters[it] = n
+        return .None
+    }
+    cx.ext.map.states[s].iters[it] = i + 1
+    .Some(i)
+}
+
+fn js_map_for_each(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, args.magic)?
+    let func = cx.arg(args, 0)
+    check_function(mut cx, func)?
+    let it = map_iter_new(mut cx, s)
+    let r = try map_for_each(mut cx, this, s, it, func, cx.arg(args, 1), args.magic != 0)
+    map_iter_end(mut cx, s, it)
+    r?
+    UNDEFINED
+}
+fn map_for_each(mut cx: Rt, this: Val, s: u32, it: u32, func: Val, this_arg: Val, is_set: bool) needs { Host } fails { Throw } {
+    while map_iter_step(mut cx, s, it) is .Some(i) {
+        js_poll_native(mut cx, 0)?
+        let r = cx.ext.map.states[s].records[i]
+        let m = cx.mark()
+        let _ = js_call(mut cx, func, this_arg, [if is_set { r.key } else { r.value }, r.key, this])?
+        cx.release(m)
+    }
+}
+
+/// Magic 0: Object.groupBy, 1: Map.groupBy.
+pub fn js_object_group_by(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let is_map = args.magic != 0
+    let cb = cx.arg(args, 1)
+    check_function(mut cx, cb)?
+    let iter = js_get_iterator(mut cx, cx.arg(args, 0), false)?
+    let next = js_get_property(mut cx, iter, A_next)?
+    let groups = if is_map { js_map_constructor(mut cx, UNDEFINED, UNDEFINED, 0)? } else { js_new_object_proto(mut cx, NULL) }
+    let idx: i64 = 0
+    loop {
+        if idx >= MAX_SAFE_INTEGER {
+            let _ = cx.type_error("too many elements")
+            js_iterator_close(mut cx, iter, true)?
+        }
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (v, done) = js_iterator_next(mut cx, iter, next)?
+        if done { return groups }
+        let k = try js_call(mut cx, cb, UNDEFINED, [v, mk_i64(idx)])
+        let .Ok(key) = k else {
+            js_iterator_close(mut cx, iter, true)?
+            return UNDEFINED
+        }
+        let prop = UNDEFINED
+        if is_map {
+            let s = cx.objs[groups.payload()].a
+            let nk = map_normalize_key(key)
+            if map_find_record(mut cx, s, nk) is .Some(i) {
+                prop = cx.ext.map.states[s].records[i].value
+            } else {
+                prop = js_new_array(mut cx)
+                map_add_record(mut cx, s, nk, prop)?
+            }
+        } else {
+            let a = try js_value_to_atom(mut cx, key)
+            let .Ok(atom) = a else {
+                js_iterator_close(mut cx, iter, true)?
+                return UNDEFINED
+            }
+            prop = js_get_property(mut cx, groups, atom)?
+            if prop.is_undef() {
+                prop = js_new_array(mut cx)
+                let _ = js_define_property_value(mut cx, groups, atom, prop, PF_C_W_E)?
+            }
+        }
+        // No script has seen the array yet.
+        let p = prop.payload()
+        cx.objs[p].vals.push(v)
+        cx.alloc += 8
+        set_prop_value(mut cx, p, 0, mk_i64(cx.objs[p].vals.len().to_i64()))
+        cx.release(m)
+        idx += 1
+    }
+}
+
+/// The magic number is an `ITERATOR_KIND_*` times 4, plus `MAGIC_SET`.
+pub fn js_create_map_iterator(mut cx: Rt, this: Val, magic: i32) -> Val fails { Throw } {
+    let s = map_state(mut cx, this, magic & 3)?
+    let o = js_new_object_class(mut cx, CL_MAP_ITERATOR + (magic & 3).to_u16())
+    let it = map_iter_new(mut cx, s)
+    let h = o.payload()
+    cx.objs[h].vals = [this]
+    cx.objs[h].a = it
+    cx.objs[h].b = (magic >> 2).to_u32() | (s << 2)
+    o
+}
+fn js_map_iterator_next(mut cx: Rt, this: Val, magic: i32) -> Val fails { Throw } {
+    let class = CL_MAP_ITERATOR + magic.to_u16()
+    if cx.class_of(this) != class { fail cx.invalid_class(class) }
+    let h = this.payload()
+    cx.iter_done = ITER_DONE
+    if cx.objs[h].vals[0].is_undef() { return UNDEFINED }
+    let s = cx.objs[h].b >> 2
+    let it = cx.objs[h].a
+    let .Some(i) = map_iter_step(mut cx, s, it) else {
+        map_iter_end(mut cx, s, it)
+        cx.objs[h].vals[0] = UNDEFINED
+        return UNDEFINED
+    }
+    cx.iter_done = ITER_VALUE
+    let r = cx.ext.map.states[s].records[i]
+    let kind = (cx.objs[h].b & 3).to_i32()
+    if kind == ITERATOR_KIND_KEY { return r.key }
+    let value = if magic != 0 { r.key } else { r.value }
+    if kind == ITERATOR_KIND_VALUE { value } else { js_create_array(mut cx, [r.key, value]) }
+}
+
+/// What the methods of Set need of their argument.
+@derive(Copy)
+struct SetRecord {
+    obj: Val
+    size: i64
+    has: Val
+    keys: Val
+}
+fn get_set_record(mut cx: Rt, obj: Val) -> SetRecord needs { Host } fails { Throw } {
+    let size: i64 = 0
+    if cx.class_of(obj) == CL_SET {
+        size = map_get_size(cx, cx.objs[obj.payload()].a).to_i64()
+    } else {
+        let v = js_get_property(mut cx, obj, A_size)?
+        let d = js_to_float64(mut cx, v)?
+        if d.is_nan() { fail cx.type_error(".size is not a number") }
+        if d <= -1.0 { fail cx.range_error(".size must be positive") }
+        size = if d >= 9223372036854775808.0 { std.i64.MAX } else { d.to_i64() }
+    }
+    let has = js_get_property(mut cx, obj, A_has)?
+    if has.is_undef() { fail cx.type_error(".has is undefined") }
+    if !js_is_function(cx, has) { fail cx.type_error(".has is not a function") }
+    let keys = js_get_property(mut cx, obj, A_keys)?
+    if keys.is_undef() { fail cx.type_error(".keys is undefined") }
+    if !js_is_function(cx, keys) { fail cx.type_error(".keys is not a function") }
+    SetRecord { obj, size, has, keys }
+}
+/// The iterator that the argument's `keys` returns, and its `next`.
+fn set_record_keys(mut cx: Rt, r: SetRecord) -> (Val, Val) needs { Host } fails { Throw } {
+    let iter = js_call(mut cx, r.keys, r.obj, [])?
+    (iter, js_get_property(mut cx, iter, A_next)?)
+}
+fn set_record_has(mut cx: Rt, r: SetRecord, item: Val) -> bool needs { Host } fails { Throw } {
+    let m = cx.mark()
+    let _ = cx.keep(item)
+    let v = js_call(mut cx, r.has, r.obj, [item])?
+    cx.release(m)
+    js_to_bool(cx, v)
+}
+fn js_new_set(mut cx: Rt) -> Val needs { Host } fails { Throw } { js_map_constructor(mut cx, UNDEFINED, UNDEFINED, MAGIC_SET)? }
+
+/// A new Set with the content of `this`, without side effects.
+fn js_copy_set(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let newset = js_new_set(mut cx)?
+    let t = cx.objs[newset.payload()].a
+    for i in 0..cx.ext.map.states[s].records.len() {
+        let key = cx.ext.map.states[s].records[i].key
+        if !key.is_uninit() { map_add_record(mut cx, t, key, UNDEFINED)? }
+    }
+    newset
+}
+
+/// Calls the argument's `has` with the elements of `s` until the answer is not `go_on`. True: it
+/// got to the end.
+fn set_all_has(mut cx: Rt, s: u32, r: SetRecord, go_on: bool) -> bool needs { Host } fails { Throw } {
+    let it = map_iter_new(mut cx, s)
+    let x = try set_all_has_loop(mut cx, s, it, r, go_on)
+    map_iter_end(mut cx, s, it)
+    x?
+}
+fn set_all_has_loop(mut cx: Rt, s: u32, it: u32, r: SetRecord, go_on: bool) -> bool needs { Host } fails { Throw } {
+    while map_iter_step(mut cx, s, it) is .Some(i) {
+        js_poll_native(mut cx, 0)?
+        if set_record_has(mut cx, r, cx.ext.map.states[s].records[i].key)? != go_on { return false }
+    }
+    true
+}
+/// Looks up the argument's keys in `s` until the answer is not `go_on`. True: it got to the end.
+fn set_all_keys(mut cx: Rt, s: u32, r: SetRecord, go_on: bool) -> bool needs { Host } fails { Throw } {
+    let (iter, next) = set_record_keys(mut cx, r)?
+    loop {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (item, done) = js_iterator_next(mut cx, iter, next)?
+        if done { return true }
+        if (map_find_record(mut cx, s, map_normalize_key(item)) is .Some(_)) != go_on {
+            js_iterator_close(mut cx, iter, false)?
+            return false
+        }
+        cx.release(m)
+    }
+}
+
+fn js_set_is_disjoint_from(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    mk_bool(if map_get_size(cx, s).to_i64() <= r.size { set_all_has(mut cx, s, r, false)? } else { set_all_keys(mut cx, s, r, false)? })
+}
+fn js_set_is_subset_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    if map_get_size(cx, s).to_i64() > r.size { return FALSE }
+    mk_bool(set_all_has(mut cx, s, r, true)?)
+}
+fn js_set_is_superset_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    if map_get_size(cx, s).to_i64() < r.size { return FALSE }
+    mk_bool(set_all_keys(mut cx, s, r, true)?)
+}
+
+fn js_set_intersection(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    if map_get_size(cx, s).to_i64() > r.size {
+        let (iter, next) = set_record_keys(mut cx, r)?
+        let newset = js_new_set(mut cx)?
+        let t = cx.objs[newset.payload()].a
+        loop {
+            js_poll_native(mut cx, 0)?
+            let m = cx.mark()
+            let (x, done) = js_iterator_next(mut cx, iter, next)?
+            if done { return newset }
+            let item = map_normalize_key(x)
+            if map_find_record(mut cx, s, item) is .Some(_) { map_put(mut cx, t, item, UNDEFINED)? }
+            cx.release(m)
+        }
+    }
+    let newset = js_new_set(mut cx)?
+    let it = map_iter_new(mut cx, s)
+    let x = try set_filter(mut cx, s, it, r, cx.objs[newset.payload()].a, true)
+    map_iter_end(mut cx, s, it)
+    x?
+    newset
+}
+/// Goes through the elements of `s` that the argument has: adds them to `t`, or deletes them there.
+fn set_filter(mut cx: Rt, s: u32, it: u32, r: SetRecord, t: u32, add: bool) needs { Host } fails { Throw } {
+    while map_iter_step(mut cx, s, it) is .Some(i) {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let item = cx.keep(cx.ext.map.states[s].records[i].key)
+        if set_record_has(mut cx, r, item)? {
+            if add { map_put(mut cx, t, item, UNDEFINED)? } else { let _ = map_delete_record(mut cx, t, item) }
+        }
+        cx.release(m)
+    }
+}
+fn js_set_difference(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    let newset = js_copy_set(mut cx, this)?
+    let t = cx.objs[newset.payload()].a
+    if map_get_size(cx, s).to_i64() <= r.size {
+        let it = map_iter_new(mut cx, t)
+        let x = try set_filter(mut cx, t, it, r, t, false)
+        map_iter_end(mut cx, t, it)
+        x?
+        return newset
+    }
+    let (iter, next) = set_record_keys(mut cx, r)?
+    loop {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (item, done) = js_iterator_next(mut cx, iter, next)?
+        if done { return newset }
+        let _ = map_delete_record(mut cx, t, item)
+        cx.release(m)
+    }
+}
+fn js_set_symmetric_difference(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let s = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    let (iter, next) = set_record_keys(mut cx, r)?
+    let newset = js_copy_set(mut cx, this)?
+    let t = cx.objs[newset.payload()].a
+    loop {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (x, done) = js_iterator_next(mut cx, iter, next)?
+        if done { return newset }
+        // An element that is in the new set but no longer in `this` was removed by the iterator:
+        // it stays.
+        let item = map_normalize_key(x)
+        if map_find_record(mut cx, s, item) is .Some(_) {
+            let _ = map_delete_record(mut cx, t, item)
+        } else {
+            map_put(mut cx, t, item, UNDEFINED)?
+        }
+        cx.release(m)
+    }
+}
+fn js_set_union(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let _ = map_state(mut cx, this, MAGIC_SET)?
+    let r = get_set_record(mut cx, cx.arg(args, 0))?
+    let (iter, next) = set_record_keys(mut cx, r)?
+    let newset = js_copy_set(mut cx, this)?
+    let t = cx.objs[newset.payload()].a
+    loop {
+        js_poll_native(mut cx, 0)?
+        let m = cx.mark()
+        let (item, done) = js_iterator_next(mut cx, iter, next)?
+        if done { return newset }
+        map_put(mut cx, t, map_normalize_key(item), UNDEFINED)?
+        cx.release(m)
+    }
+}
+
+/// A weakly held value has been marked.
+fn gc_is_marked(cx: Rt, v: Val) -> bool {
+    if v.is_obj() { cx.objs[v.payload()].mark } else if v.is_symbol() { v.payload() < A_END || cx.atoms[v.payload()].mark } else { true }
+}
+/// Marks what the content of a Map, Set, WeakMap, WeakSet or FinalizationRegistry keeps alive. The
+/// value of a WeakMap entry waits for its key.
+pub fn gc_trace_map(mut cx: Rt, h: u32) {
+    let s = cx.objs[h].a
+    if s == 0 { return }
+    if cx.objs[h].class == CL_FINALIZATION_REGISTRY {
+        for i in 0..cx.ext.map.finrecs[s].entries.len() { gc_mark(mut cx, cx.ext.map.finrecs[s].entries[i].held_val) }
+        return
+    }
+    let is_weak = cx.ext.map.states[s].is_weak
+    for i in 0..cx.ext.map.states[s].records.len() {
+        let r = cx.ext.map.states[s].records[i]
+        if !is_weak {
+            gc_mark(mut cx, r.key)
+            gc_mark(mut cx, r.value)
+        } else if r.key.is_uninit() || gc_is_marked(cx, r.key) {
+            gc_mark(mut cx, r.value)
+        } else if r.value.tag() >= TAG_OBJECT {
+            let k = r.key.payload().to_u64()
+            let n = cx.ext.map.waiting.len().to_u32() + 1
+            if r.key.is_obj() {
+                if cx.ext.map.waiting_objs.len() == 0 { cx.ext.map.waiting_objs = Vec.filled<u32>(cx.objs.len(), 0) }
+                cx.ext.map.waiting.push(WaitingValue { value: r.value, next: cx.ext.map.waiting_objs[k] })
+                cx.ext.map.waiting_objs[k] = n
+            } else {
+                if cx.ext.map.waiting_atoms.len() == 0 { cx.ext.map.waiting_atoms = Vec.filled<u32>(cx.atoms.len(), 0) }
+                cx.ext.map.waiting.push(WaitingValue { value: r.value, next: cx.ext.map.waiting_atoms[k] })
+                cx.ext.map.waiting_atoms[k] = n
+            }
+        }
+    }
+}
+/// The object or symbol `key` has just been marked: marks the values that waited for it.
+pub fn gc_mark_waiting(mut cx: Rt, key: Val) {
+    let k = key.payload().to_u64()
+    let i = if key.is_obj() { cx.ext.map.waiting_objs[k] } else { cx.ext.map.waiting_atoms[k] }
+    while i != 0 {
+        let w = cx.ext.map.waiting[i - 1]
+        gc_mark(mut cx, w.value)
+        i = w.next
+    }
+}
+/// After marking: forgets dead weak references, and queues the callbacks of the registries.
+pub fn gc_clear_weak(mut cx: Rt) {
+    cx.ext.map.waiting = []
+    cx.ext.map.waiting_objs = []
+    cx.ext.map.waiting_atoms = []
+    for s in 1..cx.ext.map.states.len() {
+        if !cx.ext.map.states[s].live || !cx.ext.map.states[s].is_weak || !cx.objs[cx.ext.map.states[s].owner].mark { continue }
+        for i in 0..cx.ext.map.states[s].records.len() {
+            let key = cx.ext.map.states[s].records[i].key
+            if !key.is_uninit() && !gc_is_marked(cx, key) { map_delete_at(mut cx.ext.map.states[s], i.to_u32()) }
+        }
+        map_try_compact(mut cx.ext.map.states[s])
+    }
+    let refs = std.mem.take(mut cx.ext.map.weakrefs)
+    for o in refs {
+        if !cx.objs[o].mark { continue }
+        if !gc_is_marked(cx, weakref_target(cx, o)) {
+            cx.objs[o].b = 0
+        } else if cx.objs[o].b != 0 {
+            cx.ext.map.weakrefs.push(o)
+        }
+    }
+    gc_clear_finrecs(mut cx)
+}
+/// The object `h` of one of the classes of this file is freed.
+pub fn gc_free_map(mut cx: Rt, h: u32) {
+    let class = cx.objs[h].class
+    if class == CL_FINALIZATION_REGISTRY {
+        let f = cx.objs[h].a
+        if f == 0 { return }
+        cx.ext.map.finrecs[f] = FinRec { live: false }
+        cx.ext.map.finrecs_free.push(f)
+    } else if class == CL_MAP_ITERATOR || class == CL_SET_ITERATOR {
+        // The map may have been freed first.
+        if cx.objs[h].vals.len() == 0 || !cx.objs[h].vals[0].is_obj() { return }
+        let s = cx.objs[h].b >> 2
+        if cx.ext.map.states[s].live { map_iter_end(mut cx, s, cx.objs[h].a) }
+    } else {
+        let s = cx.objs[h].a
+        if s == 0 { return }
+        cx.ext.map.states[s] = MapState { live: false }
+        cx.ext.map.states_free.push(s)
+    }
+}
+/// Memory in use by maps, in bytes.
+pub fn gc_map_bytes(cx: Rt) -> u64 {
+    let n: u64 = cx.ext.map.weakrefs.len() * 4
+    for i in 0..cx.ext.map.states.len() {
+        if cx.ext.map.states[i].live { n += map_state_bytes(cx.ext.map.states[i]) }
+    }
+    for i in 0..cx.ext.map.finrecs.len() { n += cx.ext.map.finrecs[i].entries.len() * 24 }
+    n
+}

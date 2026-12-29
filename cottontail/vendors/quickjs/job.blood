@@ -1,0 +1,163 @@
+namespace quickjs
+
+/// A queued call of a native function.
+pub struct Job {
+    pub id: u32 = 0
+    pub realm: u32 = 0
+    pub n: u32 = 0
+    pub args: [Val; 5] = [UNDEFINED; 5]
+    /// `js_context` when it was made.
+    pub context: Val = UNDEFINED
+}
+/// The most arguments that a job has.
+const JOB_ARGS: u64 = 5
+/// Pending jobs: `run` from `head` on, then `queue`.
+pub struct JobExt {
+    pub run: Vec<Job> = []
+    pub head: u64 = 0
+    pub queue: Vec<Job> = []
+    pub context: Val = UNDEFINED
+    /// See stopped.blood.
+    pub stopped: Vec<Val> = []
+    pub parked: Vec<Job> = []
+    /// Up to where [[js_sort_stopped]] has seen `run` and `queue`.
+    run_seen: u64 = 0
+    queue_seen: u64 = 0
+    /// How often something began to wait for a promise, and how often it had when `parked` was looked through.
+    pub waits: u64 = 0
+    parked_seen: u64 = 0
+}
+
+/// Queues a call of the native function `id` with `args`, in the current realm and context.
+pub fn js_enqueue_job(mut cx: Rt, id: u32, args: [Val]) {
+    let context = cx.ext.job.context
+    js_enqueue_job_in(mut cx, context, id, args)
+}
+fn js_enqueue_job_in(mut cx: Rt, context: Val, id: u32, args: [Val]) {
+    let v: [Val; 5] = [UNDEFINED; 5]
+    for i in 0..args.len() { v[i] = args[i] }
+    cx.alloc += JOB_BYTES
+    let realm = cx.realm
+    cx.ext.job.queue.push(Job { id, realm, n: args.len().to_u32(), args: v, context })
+}
+/// The value that the host gave the running code with `js_set_context`. What the code leaves for later, such as the
+/// rest of an async function, runs with the same one: `js_next_job_context` tells the host before a job runs.
+pub fn js_context(cx: Rt) -> Val { cx.ext.job.context }
+pub fn js_set_context(mut cx: Rt, v: Val) { cx.ext.job.context = v }
+/// The context of the job that `js_execute_pending_job` runs next. The host sets it before, and the old one after.
+pub fn js_next_job_context(cx: Rt) -> Option<Val> {
+    if cx.ext.job.head < cx.ext.job.run.len() { return .Some(cx.ext.job.run[cx.ext.job.head].context) }
+    if cx.ext.job.queue.len() > 0 { .Some(cx.ext.job.queue[0].context) } else { .None }
+}
+/// The contexts of the pending jobs, each once.
+pub fn js_job_contexts(cx: Rt) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for i in cx.ext.job.head..cx.ext.job.run.len() { if !out.contains(cx.ext.job.run[i].context) { out.push(cx.ext.job.run[i].context) } }
+    for i in 0..cx.ext.job.queue.len() { if !out.contains(cx.ext.job.queue[i].context) { out.push(cx.ext.job.queue[i].context) } }
+    out
+}
+/// Runs the next pending job whose context is a number from `low` up to and without `high`, before older ones of
+/// others, in its context. False: there was none.
+pub fn js_execute_job_in(mut cx: Rt, low: f64, high: f64) -> bool needs { Host } fails { Throw } {
+    let from = cx.ext.job.head
+    let ran = cx.ext.job.run.len()
+    let at = from
+    while at < ran && !is_between(cx.ext.job.run[at].context, low, high) { at += 1 }
+    if at == ran {
+        let k: u64 = 0
+        while k < cx.ext.job.queue.len() && !is_between(cx.ext.job.queue[k].context, low, high) { k += 1 }
+        if k == cx.ext.job.queue.len() { return false }
+        k += ran - from
+        take_queue(mut cx)
+        from = cx.ext.job.head
+        at = from + k
+    }
+    // In front, where the next one is taken from.
+    if at >= cx.ext.job.run_seen { cx.ext.job.run_seen = std.num.min(cx.ext.job.run_seen, from) }
+    while at > from {
+        let j = cx.ext.job.run[at - 1]
+        cx.ext.job.run[at - 1] = cx.ext.job.run[at]
+        cx.ext.job.run[at] = j
+        at -= 1
+    }
+    let context = js_next_job_context(cx) ?? UNDEFINED
+    js_set_context(mut cx, context)
+    js_execute_pending_job(mut cx)?
+}
+/// Moves the jobs of `queue` behind those of `run`.
+fn take_queue(mut cx: Rt) {
+    if cx.ext.job.head == cx.ext.job.run.len() {
+        // The two change places, to use their buffers again.
+        let old = std.mem.take(mut cx.ext.job.run)
+        old.clear()
+        if old.cap() > 1024 { old = [] }
+        cx.ext.job.run = std.mem.replace(mut cx.ext.job.queue, move old)
+        cx.ext.job.run_seen = cx.ext.job.queue_seen
+    } else {
+        let left: Vec<Job> = []
+        for i in cx.ext.job.head..cx.ext.job.run.len() { left.push(cx.ext.job.run[i].clone()) }
+        cx.ext.job.run_seen = if cx.ext.job.run_seen == cx.ext.job.run.len() { left.len() + cx.ext.job.queue_seen } else { cx.ext.job.run_seen - std.num.min(cx.ext.job.head, cx.ext.job.run_seen) }
+        for i in 0..cx.ext.job.queue.len() { left.push(cx.ext.job.queue[i].clone()) }
+        cx.ext.job.queue.clear()
+        cx.ext.job.run = move left
+    }
+    cx.ext.job.head = 0
+    cx.ext.job.queue_seen = 0
+}
+priv fn is_between(v: Val, low: f64, high: f64) -> bool { v.is_number() && v.num() >= low && v.num() < high }
+/// Number of jobs waiting to run.
+pub fn js_pending_job_count(cx: Rt) -> u64 { cx.ext.job.run.len() - cx.ext.job.head + cx.ext.job.queue.len() }
+pub fn js_is_job_pending(cx: Rt) -> bool { js_pending_job_count(cx) > 0 }
+
+/// Runs the next pending job. False: there was none. An exception is the job's own; the jobs
+/// after it can still run.
+pub fn js_execute_pending_job(mut cx: Rt) -> bool needs { Host } fails { Throw } {
+    if cx.ext.job.head == cx.ext.job.run.len() {
+        if cx.ext.job.queue.len() == 0 { return false }
+        take_queue(mut cx)
+    }
+    let at = cx.ext.job.head
+    let n = cx.ext.job.run[at].n
+    cx.need_stack(n + 16)?
+    let id = cx.ext.job.run[at].id
+    let sp = cx.sp
+    let pc = cx.pc
+    let realm = cx.realm
+    let m = cx.mark()
+    for i in 0..n { cx.stack[sp + i] = cx.ext.job.run[at].args[i] }
+    cx.sp = sp + n
+    cx.realm = cx.ext.job.run[at].realm
+    cx.ext.job.head = at + 1
+    let r = try native_dispatch(mut cx, id, UNDEFINED, Args { base: sp, n })
+    cx.release(m)
+    cx.sp = sp
+    cx.pc = pc
+    cx.realm = realm
+    if r is .Err(_) { fail Throw {} }
+    true
+}
+
+const JOB_BYTES: u64 = 64
+
+fn gc_mark_jobs(mut cx: Rt) {
+    gc_mark(mut cx, cx.ext.job.context)
+    for i in cx.ext.job.head..cx.ext.job.run.len() {
+        for k in 0..JOB_ARGS { gc_mark(mut cx, cx.ext.job.run[i].args[k]) }
+        gc_mark(mut cx, cx.ext.job.run[i].context)
+    }
+    for i in 0..cx.ext.job.queue.len() {
+        for k in 0..JOB_ARGS { gc_mark(mut cx, cx.ext.job.queue[i].args[k]) }
+        gc_mark(mut cx, cx.ext.job.queue[i].context)
+    }
+    for i in 0..cx.ext.job.parked.len() { for k in 0..JOB_ARGS { gc_mark(mut cx, cx.ext.job.parked[i].args[k]) } }
+}
+/// Bytes held by the pending jobs. A job that has run keeps its place until its batch is done.
+fn gc_job_bytes(cx: Rt) -> u64 {
+    (cx.ext.job.run.cap() + cx.ext.job.queue.cap() + cx.ext.job.parked.cap()) * JOB_BYTES
+}
+/// The context of the job that [[js_execute_job_in]] runs next.
+pub fn js_next_context_in(cx: Rt, low: f64, high: f64) -> Option<Val> {
+    for i in cx.ext.job.head..cx.ext.job.run.len() { if is_between(cx.ext.job.run[i].context, low, high) { return .Some(cx.ext.job.run[i].context) } }
+    for i in 0..cx.ext.job.queue.len() { if is_between(cx.ext.job.queue[i].context, low, high) { return .Some(cx.ext.job.queue[i].context) } }
+    .None
+}

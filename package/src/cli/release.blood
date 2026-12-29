@@ -1,0 +1,136 @@
+/// The files for a static release host, and the installer app.
+///
+///     CHANNEL-macos-arm64-update.json and .sig   what the newest release is, signed
+///     CHANNEL-macos-arm64-HASH.tar.zst           a whole app
+///     CHANNEL-macos-arm64-OLD-NEW.patch          from an older app straight to the newest
+namespace cli
+
+/// How many older releases get a patch. Others download the whole app.
+const PATCHES: u64 = 3
+
+fn sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+fn save(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { Trouble } { io(try std.sys.Fs.write(path, data), "write $path")? }
+
+fn load(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Trouble } { io(try std.sys.Fs.read_regular_bounded_nofollow(path, extractor.MAX_TAR), "read $path")? }
+
+/// The build's own hash, from the app's version.json.
+fn build_hash(app: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let text = read_file("$app/Contents/Resources/version.json")?
+    let hash = std.json.Cursor.new(text).str_or("hash", "") ?? ""
+    if !extractor.valid_hash(hash) { fail Trouble { text: "$app has no build hash. Run \"dominion bundle\" again" } }
+    hash
+}
+
+struct Older { hash: str, version: str }
+
+/// `CHANNEL-..-releases.json` remembers the older releases of a channel in this folder, newest first. Each channel has its
+/// own, because a beta 2.0.0 says nothing about which stable version may come next.
+fn older(dir: str, start: str) -> Vec<Older> needs { std.sys.Fs } fails { Trouble } {
+    let path = "$dir/$start-releases.json"
+    if !exists(path) { return [] }
+    let out: Vec<Older> = []
+    // A list that can't be read is not an empty one: without it a lower version could go out, and no patch would be made.
+    let text = read_file(path)?
+    try {
+        let list = std.json.Cursor.new(text)
+        while list.next_elem()? is .Some(e) { out.push(Older { hash: e.field("hash")?.as_str()?, version: e.field("version")?.as_str()? }) }
+    } catch { std.json.Bad { .. } => fail Trouble { text: "$path is damaged. Put the last good one back, or remove it to start the channel anew" } }
+    out.filter { o => extractor.valid_hash(o.hash) }
+}
+
+/// The app in `app` was bundled from this config, for this channel. The release document takes the version from the
+/// config and the hash from the app, so the two must be the same build, or every installed app downloads it and refuses it.
+fn same_build(app: str, c: Config, channel: str) needs { std.sys.Fs } fails { Trouble } {
+    let v = std.json.Cursor.new(read_file("$app/Contents/Resources/version.json")?)
+    let (id, built, version) = (v.str_or("identifier", "") ?? "", v.str_or("channel", "") ?? "", v.str_or("version", "") ?? "")
+    if id != c.app.identifier || built != channel || version != c.app.version {
+        fail Trouble { text: "The app in $app is $id $version for $built, but the config says ${c.app.identifier} ${c.app.version} for $channel. Run \"dominion bundle --channel=$channel\" again" }
+    }
+}
+
+/// Writes a release into `dir` and returns the names of its files. `seed` is the private key that signs updates.
+pub fn release_app(app: str, c: Config, channel: str, dir: str, seed: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if channel == "dev" { fail Trouble { text: "A dev build can't be released. Pass --channel=stable" } }
+    if c.release.base_url == "" { fail bad("release.baseUrl is missing, so the app would never look for updates") }
+    let public = extractor.public_key(seed) ?? fail Trouble { text: "The key file has no valid private key" }
+    if public != c.release.public_key { fail Trouble { text: "This key is not the other half of release.publicKey, so no app would accept the update" } }
+    verify_code(app)?
+    same_build(app, c, channel)?
+    make_folder(dir)?
+    let hash = build_hash(app)?
+    let start = extractor.prefix(channel)
+    let past = older(dir, start)?
+    if past.len() > 0 && past[0].hash != hash && !extractor.newer(c.app.version, past[0].version) {
+        fail Trouble { text: "Version ${c.app.version} is not later than ${past[0].version}, so no app would update to it. Raise app.version" }
+    }
+    let tar = packed(app)?
+    let file = "$start-$hash.tar.zst"
+    save("$dir/$file", std.compress.zstd.compress(tar))?
+    let files: Vec<str> = [file.clone()]
+    let patches: Vec<extractor.Patch> = []
+    for o in past {
+        if o.hash == hash || patches.len() >= PATCHES { continue }
+        let from = "$dir/$start-${o.hash}.tar.zst"
+        if !exists(from) { continue }
+        let old = std.compress.zstd.decompress(load(from)?.view_of(), extractor.MAX_TAR) ?? continue
+        let patch = extractor.diff(old, tar)
+        // A patch that isn't there is a full download, but a wrong one costs every user time.
+        let back = extractor.patch(old, patch, tar.len()) ?? continue
+        if back != tar { continue }
+        let name = "$start-${o.hash[0..16]}-${hash[0..16]}.patch"
+        patches.push(extractor.Patch { from: o.hash.clone(), file: name.clone(), sha256: sha(patch) })
+        save("$dir/$name", patch)?
+        files.push(name)
+    }
+    let document = extractor.manifest_json(extractor.Manifest {
+        identifier: c.app.identifier.clone(), channel: channel.clone(), version: c.app.version.clone(), hash: hash.clone(), platform: "macos", arch: "arm64"
+        file, tar_sha256: sha(tar), tar_size: tar.len(), patches
+    })
+    let signature = extractor.sign(std.bytes.of_str(document), seed) ?? fail Trouble { text: "The release could not be signed" }
+    // The way an app will read it. A release that apps refuse must not leave this Mac.
+    let app_before = extractor.Current { identifier: c.app.identifier.clone(), channel: channel.clone(), version: "0.0.0-0", hash: "", public_key: public }
+    let seen = extractor.accept(std.bytes.of_str(document), signature, app_before) ?? .None
+    if seen is .None { fail Trouble { text: "The new release doesn't pass the updater's own checks" } }
+    write_file("$dir/$start-update.json", document)?
+    write_file("$dir/$start-update.json.sig", signature)?
+    files.push("$start-update.json")
+    files.push("$start-update.json.sig")
+    let list: Vec<str> = ["{\"hash\":\"$hash\",\"version\":${std.json.encode(c.app.version)}}"]
+    for o in past { if o.hash != hash { list.push("{\"hash\":\"${o.hash}\",\"version\":${std.json.encode(o.version)}}") } }
+    write_file("$dir/$start-releases.json", "[${std.text.join(list, ",")}]")?
+    files
+}
+
+/// A new private key in `path`, which only the user can read. Returns the public half.
+pub fn new_key(path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let raw = std.sys.Random.bytes(32) ?? fail Trouble { text: "The system gave no random bytes" }
+    let seed = std.enc.hex_str(raw)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384) ?? fail Trouble { text: "Could not make $path. A key that is there is never replaced" }
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(seed))
+    std.sys.Fs.close_quiet(move fd)
+    // An empty or half key file would refuse every later try, because a key that is there is never replaced.
+    if wrote is .Err(_) { let _ = try std.sys.Fs.remove(path) }
+    io(move wrote, "write $path")?
+    extractor.public_key(seed) ?? fail Trouble { text: "The key could not be made" }
+}
+
+/// An app whose only content is the packed app, and a program that unpacks it.
+pub fn installer_app(app: str, c: Config, p: Place, installer: str, identity: Identity) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if !exists(installer) { fail Trouble { text: "The installer program is missing at $installer" } }
+    verify_code(app)?
+    let out = "${p.output()}/${app_name(c, p.channel)} Installer.app"
+    clear(out)?
+    make_folder("$out/Contents/MacOS")?
+    make_folder("$out/Contents/Resources")?
+    copy_tree(installer, "$out/Contents/MacOS/installer")?
+    let tar = packed(app)?
+    write_file("$out/Contents/Resources/payload.json", "{\"schemaVersion\":1,\"identifier\":${std.json.encode(c.app.identifier)},\"channel\":\"${p.channel}\",\"root\":${std.json.encode(base(app))},\"tarSha256\":\"${sha(tar)}\",\"tarSize\":${tar.len()}}")?
+    save("$out/Contents/Resources/payload.tar.zst", std.compress.zstd.compress(tar))?
+    write_file("$out/Contents/Info.plist", plist([
+        text_entry("CFBundleExecutable", "installer"), text_entry("CFBundleIdentifier", "${c.app.identifier}.installer"), text_entry("CFBundleName", "${app_name(c, p.channel)} Installer")
+        text_entry("CFBundlePackageType", "APPL"), text_entry("CFBundleShortVersionString", "1.0"), text_entry("CFBundleVersion", "1"), text_entry("LSMinimumSystemVersion", c.build.mac.minimum)
+    ]))?
+    sign_code(out, identity, "")?
+    out
+}

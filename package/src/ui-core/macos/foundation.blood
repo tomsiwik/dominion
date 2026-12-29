@@ -1,0 +1,51 @@
+/// The Foundation calls that the macOS files here share. Objects are autoreleased unless a function says otherwise.
+namespace ui_mac
+
+
+pub extern service Ns {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn dlsym(handle: i64, name: std.ffi.CStr) -> Option<std.ffi.Ptr<platform_mac.Id>> = "dlsym"
+    @objc_class("NSString") fn string_class() -> platform_mac.Class
+    @objc_class("NSNumber") fn number_class() -> platform_mac.Class
+    @objc_class("NSMutableDictionary") fn dict_class() -> platform_mac.Class
+    @objc_class("NSMutableArray") fn array_class() -> platform_mac.Class
+    @objc_class("NSSet") fn set_class() -> platform_mac.Class
+    @objc("alloc") fn alloc(c: platform_mac.Class) -> platform_mac.Id
+    @objc("autorelease") fn autorelease(o: platform_mac.Id) -> platform_mac.Id
+    @objc("initWithBytes:length:encoding:") fn init_bytes(s: platform_mac.Id, @ptr p: [u8], n: u64, encoding: u64) -> Option<platform_mac.Id>
+    @objc("length") fn length(s: platform_mac.Id) -> u64
+    @objc("characterAtIndex:") fn unit(s: platform_mac.Id, i: u64) -> u16
+    @objc("rangeOfComposedCharacterSequenceAtIndex:") fn cluster(s: platform_mac.Id, i: u64) -> Range
+    @objc("numberWithDouble:") fn double(c: platform_mac.Class, x: f64) -> platform_mac.Id
+    @objc("numberWithInt:") fn int(c: platform_mac.Class, x: i32) -> platform_mac.Id
+    @objc("numberWithUnsignedInt:") fn uint(c: platform_mac.Class, x: u32) -> platform_mac.Id
+    @objc("doubleValue") fn as_double(n: platform_mac.Id) -> f64
+    @objc("unsignedIntValue") fn as_uint(n: platform_mac.Id) -> u32
+    @objc("dictionary") fn dict(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setObject:forKey:") fn put(d: platform_mac.Id, o: platform_mac.Id, key: platform_mac.Id)
+    @objc("objectForKey:") fn at(d: platform_mac.Id, key: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("array") fn array(c: platform_mac.Class) -> platform_mac.Id
+    @objc("addObject:") fn add(a: platform_mac.Id, o: platform_mac.Id)
+    @objc("count") fn count(a: platform_mac.Id) -> u64
+    @objc("objectAtIndex:") fn nth(a: platform_mac.Id, i: u64) -> platform_mac.Id
+    @objc("setWithObject:") fn set_of(c: platform_mac.Class, o: platform_mac.Id) -> platform_mac.Id
+}
+
+/// NSRange
+@derive(Copy) @repr(C) pub struct Range { pub at: u64, pub len: u64 }
+
+/// Autoreleased. Empty when the bytes aren't UTF-8. Unlike platform_mac.nsstring it keeps NUL.
+fn ns_text(b: [u8]) -> platform_mac.Id needs { Ns } {
+    let s = Ns.init_bytes(Ns.alloc(Ns.string_class()), b, b.len(), 4)
+    Ns.autorelease(s ?? Ns.init_bytes(Ns.alloc(Ns.string_class()), b, 0, 4) ?? Ns.alloc(Ns.string_class()))
+}
+fn ns_str(s: str) -> platform_mac.Id needs { Ns } { let b = std.bytes.of_str(s); ns_text(b.view_of()) }
+fn ns_num(x: f64) -> platform_mac.Id needs { Ns } { Ns.double(Ns.number_class(), x) }
+fn ns_dict() -> platform_mac.Id needs { Ns } { Ns.dict(Ns.dict_class()) }
+fn ns_array() -> platform_mac.Id needs { Ns } { Ns.array(Ns.array_class()) }
+
+/// A string constant of a framework, such as kCTFontAttributeName. `name` always exists.
+fn constant(name: std.ffi.CStr) -> platform_mac.Id needs { Ns, std.Unsafe } {
+    match Ns.dlsym(-2, name) { .Some(p) => p.read(), .None => ns_str("") }
+}

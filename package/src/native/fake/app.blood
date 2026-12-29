@@ -1,0 +1,34 @@
+namespace platform_fake
+
+pub struct AppState {
+    pub stopped: bool = false
+    pub exited: Option<u8> = .None
+    pub ticks: Vec<u64> = []
+    pub relaunched: Option<Vec<str>> = .None
+    pub can_relaunch: bool = true
+    pub now: u64 = 1000
+    pub randoms: u64 = 0
+    /// What an election answers, and what it was given.
+    pub election: platform.Election = .Primary
+    pub elected: Vec<(str, Vec<u8>)> = []
+    pub arriving: Vec<Vec<u8>> = []
+    pub answers: Vec<u32> = []
+    pub released: u64 = 0
+}
+
+pub layer App(st: view std.sync.Mutex<AppState>): platform.App {
+    fn stop() { st.with { mut s => s.stopped = true } }
+    fn exit(code: u8) { st.with { mut s => s.exited = .Some(code) } }
+    fn tick(ms: u64) { st.with { mut s => s.ticks.push(ms) } }
+    fn relaunch(args: Vec<str>) -> bool { st.with { mut s => { if s.can_relaunch { s.relaunched = .Some(args.clone()) }; s.can_relaunch } } }
+    fn working_directory() -> str { "/fake" }
+    fn now_ms() -> u64 { st.with { s => s.now } }
+    fn random16() -> Vec<u8> { st.with { mut s => { s.randoms += 1; Vec.filled(16, s.randoms.to_u8()) } } }
+}
+
+pub layer Instance(st: view std.sync.Mutex<AppState>): platform.Instance {
+    fn elect(name: str, frame: Vec<u8>) -> platform.Election { st.with { mut s => { s.elected.push((name.clone(), frame.clone())); s.election.clone() } } }
+    fn next() -> Option<(u64, Vec<u8>)> { st.with { mut s => if s.arriving.len() == 0 { Option<(u64, Vec<u8>)>.None } else { .Some((1, s.arriving.remove(0) ?? [])) } } }
+    fn answer(_to: u64, status: u32) { st.with { mut s => s.answers.push(status) } }
+    fn stop() { st.with { mut s => s.released += 1 } }
+}

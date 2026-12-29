@@ -1,0 +1,9 @@
+/// macOS, through the Objective-C runtime. No C or Objective-C source.
+Package {
+    name: "platform_mac"
+    deps: [Dep { name: "platform" }, Dep { name: "objc", allow_ffi: true }, Dep { name: "extractor" }]
+    ffi: Ffi {
+        symbols: ["*", "_Block_copy", "@indirect"]
+        macos: Link { frameworks: ["AppKit", "WebKit", "UserNotifications", "ServiceManagement", "Security", "Carbon", "IOKit", "QuartzCore", "UniformTypeIdentifiers", "SystemConfiguration", "Network"] }
+    }
+}

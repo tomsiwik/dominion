@@ -1,0 +1,336 @@
+/// The contexts of main and the windows, and the queue of what they sent. Main thread only.
+namespace ui_js
+
+pub struct Message {
+    /// Which context sent it. See `window_of` and `is_preload`.
+    pub ctx: u64
+    /// Whether `text` is the array of an `ops` message rather than a whole message.
+    pub ops: bool
+    pub text: str
+}
+
+@derive(Copy, Eq)
+pub enum Eval { Ran, Unreadable, Threw }
+
+/// The context of a window's isolated preload script. Open it after the window's own and before the
+/// page's script: only then does the page's bridge get `cross`, so its runtime has to look for that when it is needed.
+/// It is a context like the others: close it and drop its queue as well.
+pub fn preload(win: u64) -> u64 { win + PRELOAD }
+
+/// Whether a context, such as `Message.ctx`, is that of a preload script.
+pub fn is_preload(ctx: u64) -> bool { ctx >= PRELOAD }
+
+/// The window of a context. Main's is 0.
+pub fn window_of(ctx: u64) -> u64 { if is_preload(ctx) { ctx - PRELOAD } else { ctx } }
+
+/// What the functions here and their callbacks use. Provide std.Unsafe outside of it.
+pub bundle Js = { platform_mac.Rt, Global, Jsc, Sys, Entries, Wake, Net, NetEntries }
+
+/// The functions of the bridge
+pub extern service Entries {
+    @c_symbol("dm_js_now") fn now() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_random") fn random() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_asset") fn asset() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_send") fn send() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_rejected") fn rejected() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_sync") fn sync() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_cross") fn cross() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_worker") fn worker() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_post") fn post() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_terminate") fn terminate() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_tell") fn tell() -> std.ffi.CFn<fn(Ctx, Val, Option<Val>, u64, Option<std.ffi.Ptr<Val>>, Option<std.ffi.MutPtr<u64>>) -> Val>
+    @c_symbol("dm_js_gone") fn gone() -> std.ffi.CFn<fn(Val) -> ()>
+    @c_symbol("dm_js_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>
+    @indirect fn lay_out(f: u64, ctx: u64, ops: u32, @ptr json: [u8], n: u64, @ptr mut out: [u8], cap: u64) -> u64
+    @indirect fn task(f: u64, js: u64, arg: u64)
+}
+
+/// `uncaught`, or what else happened, on stderr.
+fn report(js: Ctx, id: u64, what: str, e: Val) needs { Jsc, Sys } {
+    let world = if is_preload(id) && id < WORKER { " preload" } else { "" }
+    note("[ctx ${window_of(id)}$world] $what: ${describe(js, e)}")
+}
+
+@c_fn("dm_js_now") pub fn dm_js_now(js: Ctx, _f: Val, _this: Option<Val>, _n: u64, _args: Option<std.ffi.Ptr<Val>>, _e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { Jsc.number(js, root().now()) } }
+}
+@c_fn("dm_js_random") pub fn dm_js_random(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Jsc, Sys } { random(Args { js, n, at: args, e }) } }
+}
+priv fn random(a: Args) -> Val needs { Jsc, Sys, std.Unsafe } {
+    let bad: u64 = 0
+    let want = match a.get(0) { .Some(v) => Jsc.to_number(a.js, v, mut bad), .None => 0.0 }
+    a.fail_with(bad)
+    if !(want >= 0.0 && want <= 65536.0) { return a.refuse("random takes 0 to 65536 bytes") }
+    let n = want.to_u64()
+    let b: Vec<u8> = Vec.filled(n + 1, 0)
+    Sys.random(mut b.view_of_mut(), n) // the system's secure generator
+    b.truncate(n)
+    js_text(a.js, std.text.to_hex(b))
+}
+@c_fn("dm_js_asset") pub fn dm_js_asset(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { asset(root(), Args { js, n, at: args, e }) } }
+}
+priv fn asset(r: Root, a: Args) -> Val needs { Jsc, Sys, std.Unsafe } {
+    let none = Jsc.null(a.js)
+    let .Some(path) = a.string(0) else { return none }
+    let app = r.shared({ h => h.app.clone() })
+    let .Some((fd, _, size)) = app_open(app, path) else { return none }
+    let bytes = read_all(fd, size)
+    if bytes == 0 { return none }
+    let bad: u64 = 0
+    let v = Jsc.buffer(a.js, bytes, size, Jsc.freeing(), 0, mut bad)
+    a.fail_with(bad)
+    v ?? none
+}
+
+/// What windows, main and workers all have.
+fn add_common(r: Root, home: u64, js: Ctx, bridge: Val) needs { Jsc, Sys, Entries, std.Unsafe } {
+    method(js, bridge, "now", Call { raw: Entries.now().raw() })
+    method(js, bridge, "random", Call { raw: Entries.random().raw() })
+    method(js, bridge, "asset", Call { raw: Entries.asset().raw() })
+    net_install(r, home, js, bridge)
+    set(js, bridge, "onmessage", Jsc.null(js))
+    set(js, Jsc.global(js), "__dominion", bridge)
+}
+
+/// Runs the source at the address `src`. False with `e` 0 when it isn't UTF-8.
+fn run_source(js: Ctx, src: u64, path: str, mut e: u64) -> bool needs { Jsc, Sys } {
+    let .Some(code) = Jsc.text(src) else { return false }
+    let url = js_str(path)
+    let _ = Jsc.run(js, code, 0, url, 1, mut e)
+    Jsc.text_free(code)
+    Jsc.text_free(url)
+    e == 0
+}
+
+@c_fn("dm_js_send") pub fn dm_js_send(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let a = Args { js, n, at: args, e }
+        let r = root()
+        if r.page_of(js) is .Some(p) { if a.get(0) is .Some(v) {
+            let bad: u64 = 0
+            if Jsc.to_text(js, v, mut bad) is .Some(text) { r.own({ m => m.sent.push_back(Sent { ctx: p.id, text }) }) }
+            a.fail_with(bad)
+        } }
+        Jsc.undefined(js)
+    } }
+}
+@c_fn("dm_js_rejected") pub fn dm_js_rejected(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let id: u64 = match root().page_of(js) { .Some(p) => p.id, .None => 0 }
+        if (Args { js, n, at: args, e }).get(1) is .Some(why) { report(js, id, "unhandled rejection", why) }
+        Jsc.undefined(js)
+    } }
+}
+
+/// JSON.stringify({ k: 'ops', o }) always starts the same way.
+priv const OPS: str = "{\"k\":\"ops\",\"o\":"
+
+priv fn is_ops(s: Str) -> bool needs { Jsc, std.Unsafe } {
+    let n = OPS.len()
+    if Jsc.units(s) <= n { return false }
+    let p = Jsc.utf16(s)
+    for i in 0..n { if p.read_at(i) != OPS.byte(i).to_u16() { return false } }
+    true
+}
+
+@c_fn("dm_js_sync") pub fn dm_js_sync(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { sync(root(), Args { js, n, at: args, e }) } }
+}
+/// Lays out at once. The ops this window sent before go first, so they leave the queue; other messages stay.
+priv fn sync(r: Root, a: Args) -> Val needs { Jsc, Sys, Entries, std.Unsafe } {
+    let f = r.own({ m => m.sync })
+    let .Some(page) = r.page_of(a.js) else { return a.refuse("There is no layout to ask") }
+    if f == 0 { return a.refuse("There is no layout to ask") }
+    let .Some(ask) = a.string(0) else { return a.refuse("sync takes a string") }
+    let mine: Vec<Str> = []
+    for s in take_sent(r, page.id, true) { mine.push(s) }
+    for s in mine {
+        let b = str_bytes(s)
+        Jsc.text_free(s)
+        let v = b.view_range(OPS.len(), b.len() - 1) // without the last brace
+        let none: Vec<u8> = [0]
+        let _ = Entries.lay_out(f, page.id, 1, v, v.len(), mut none.view_of_mut(), 0)
+    }
+    let q = std.bytes.of_str(ask)
+    let cap: u64 = 4096
+    let out: Vec<u8> = Vec.filled(cap, 0)
+    let got = Entries.lay_out(f, page.id, 0, q.view_of(), q.len(), mut out.view_of_mut(), cap)
+    if got >= cap {
+        cap = got * 2 + 256
+        out = Vec.filled(cap, 0)
+        got = Entries.lay_out(f, page.id, 0, q.view_of(), q.len(), mut out.view_of_mut(), cap)
+    }
+    if got == 0 || got >= cap { return a.refuse("This window has no layout") }
+    out.truncate(got)
+    js_text(a.js, std.bytes.Bytes.from_vec(move out).into_str_lossy())
+}
+/// Takes what `id` sent out of the queue, or only its ops.
+priv fn take_sent(r: Root, id: u64, only_ops: bool) -> Vec<Str> needs { Jsc, std.Unsafe } {
+    let all: Vec<Sent> = r.own({ m => { let all: Vec<Sent> = []; while m.sent.pop_front() is .Some(s) { all.push(s) }; all } })
+    let out: Vec<Str> = []
+    let rest: Vec<Sent> = []
+    for s in all { if s.ctx == id && (!only_ops || is_ops(s.text)) { out.push(s.text) } else { rest.push(s) } }
+    r.own({ m => { for s in rest { m.sent.push_back(s) } } })
+    out
+}
+
+@c_fn("dm_js_cross") pub fn dm_js_cross(js: Ctx, _f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } { cross(root(), Args { js, n, at: args, e }) } }
+}
+/// Bridge.cross, between a page and its preload script. Only characters go over: any value of one context, an exception too,
+/// would lead the other to its global object. The other context may be closed meanwhile, so it is held until the end.
+priv fn cross(r: Root, a: Args) -> Val needs { Jsc, Sys, std.Unsafe } {
+    let none = Jsc.null(a.js)
+    let .Some(said) = a.get(0) else { return a.refuse("cross takes a string") }
+    if !Jsc.is_string(a.js, said) { return a.refuse("cross takes a string") }
+    let .Some(from) = r.page_of(a.js) else { return none }
+    let .Some(to) = r.page(from.id ^ PRELOAD) else { return none }
+    let bad: u64 = 0
+    let .Some(text) = Jsc.to_text(a.js, said, mut bad) else { return none }
+    let other = Jsc.retain(to.js)
+    let answer = Option<Str>.None
+    if callable(other, get(other, to.bridge, "oncross")) is .Some(f) {
+        bad = 0
+        let v = Jsc.call(other, f, .Some(to.bridge), 1, [Jsc.string(other, text)], mut bad)
+        if v is .Some(v) { if bad == 0 && r.page_of(other).is_some() && Jsc.is_string(other, v) { answer = Jsc.to_text(other, v, mut bad) } }
+    }
+    Jsc.text_free(text)
+    Jsc.release(other)
+    let .Some(t) = answer else { return none }
+    let out = Jsc.string(a.js, t)
+    Jsc.text_free(t)
+    out
+}
+
+/// Creates context `ctx` with `__dominion` installed. `info` is JSON. False when the id is taken, the JSON is bad, or a preload script has
+/// no page. Only main, and so its workers, get the `env` of `info`: a page must never see the environment of the app.
+pub fn open(ctx: u64, info: str) -> bool needs { Js, std.Unsafe } {
+    let r = root()
+    let inside = is_preload(ctx)
+    let page = if inside && ctx != PRELOAD { r.page(window_of(ctx)) } else { Option<Page>.None }
+    if r.page(ctx).is_some() || (inside && page.is_none()) { return false }
+    let group = match r.own({ m => m.group }) {
+        .Some(g) => g
+        .None => { let g = Jsc.group(); r.own({ m => m.group = .Some(g) }); g }
+    }
+    let js = Jsc.create(group, 0)
+    let s = js_str(info)
+    let parsed = Jsc.parse(js, s)
+    Jsc.text_free(s)
+    let .Some(v) = parsed else { Jsc.release(js); return false }
+    if ctx != 0 && Jsc.is_object(js, v) { set(js, v, "env", Jsc.object(js, 0, 0)) }
+
+    let bridge = Jsc.object(js, 0, 0)
+    Jsc.protect(js, bridge) // the collector doesn't look into our state, and a page can delete __dominion
+    let e: u64 = 0
+    let kept = match Jsc.json(js, v, 0, mut e) {
+        .Some(t) => { let b = str_bytes(t); Jsc.text_free(t); b.into_str_lossy() }
+        .None => "null"
+    }
+    r.own({ m => { m.pages.push(Page { id: ctx, js, bridge }); m.infos.insert(ctx, kept.clone()) } })
+    if r.shared({ h => h.app.is_empty() }) && Jsc.is_object(js, v) {
+        if get(js, v, "appPath") is .Some(p) {
+            let app = real_dir(text_of(js, p) ?? "")
+            r.shared({ h => h.app = app.clone() })
+            net_manifest(r, app)
+        }
+    }
+    set(js, bridge, "ctx", Jsc.number(js, window_of(ctx).to_f64()))
+    set(js, bridge, "info", v)
+    method(js, bridge, "send", Call { raw: Entries.send().raw() })
+    if page is .Some(p) {
+        let cross = Call { raw: Entries.cross().raw() }
+        set(js, bridge, "world", js_text(js, "preload"))
+        method(js, bridge, "cross", cross)
+        set(js, bridge, "oncross", Jsc.null(js))
+        // The page may have run its runtime already, which sets oncross.
+        method(p.js, p.bridge, "cross", cross)
+        let unset = match get(p.js, p.bridge, "oncross") { .Some(o) => Jsc.is_undefined(p.js, o), .None => false }
+        if unset { set(p.js, p.bridge, "oncross", Jsc.null(p.js)) }
+    } else {
+        method(js, bridge, "worker", Call { raw: Entries.worker().raw() })
+        if ctx != 0 { method(js, bridge, "sync", Call { raw: Entries.sync().raw() }) }
+    }
+    add_common(r, ctx, js, bridge)
+    let f = Sys.symbol(-2, c"JSGlobalContextSetUnhandledRejectionCallback")
+    if f != 0 { Jsc.on_reject(f, js, Jsc.nameless(js, 0, Entries.rejected().raw()), 0) }
+    true
+}
+
+/// Destroys a context. What it already sent still arrives.
+pub fn close(ctx: u64) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let r = root()
+    let .Some(p) = r.page(ctx) else { return }
+    r.own({ m => { m.pages.retain() { x => x.id != ctx }; let _ = m.infos.remove(ctx) } })
+    end_workers(r, p)
+    net_drop(r, ctx, p.js)
+    Jsc.unprotect(p.js, p.bridge)
+    Jsc.release(p.js)
+}
+
+/// Forgets what `ctx` sent and nobody has read yet.
+pub fn drop_queued(ctx: u64) needs { Js, std.Unsafe } { for s in take_sent(root(), ctx, false) { Jsc.text_free(s) } }
+
+/// The JSGlobalContextRef of a context, or 0 when it is gone. For ui_gfx, which adds functions to `__dominion`.
+pub fn context(ctx: u64) -> u64 needs { Js, std.Unsafe } { match root().page(ctx) { .Some(p) => p.js.raw, .None => 0 } }
+
+/// Milliseconds on the clock every context and worker reads with `__dominion.now`. It runs with CACurrentMediaTime.
+pub fn now() -> f64 needs { Js, std.Unsafe } { root().now() }
+
+/// Sets what answers Bridge.sync: ui_mac.sync_address(). An address, so that neither package needs the other.
+pub fn set_sync(address: u64) needs { Js, std.Unsafe } { root().own({ m => m.sync = address }) }
+
+/// Runs the file at `path`. Exceptions go to stderr with their stack.
+pub fn eval(ctx: u64, path: str) -> Eval needs { Js, std.Unsafe } {
+    let r = root()
+    let .Some(p) = r.page(ctx) else { return .Unreadable }
+    let fd = open_file(path, 0)
+    if fd < 0 { return .Unreadable }
+    let .Some(size) = size_of(fd, false) else { let _ = Sys.close(fd); return .Unreadable }
+    let src = read_all(fd, size)
+    if src == 0 { return .Unreadable }
+    r.shared({ h => { if h.runtime.is_empty() { h.runtime = path.clone() } } }) // the core runs it first
+    let e: u64 = 0
+    let js = Jsc.retain(p.js) // the script may lead to closing it
+    let ok = run_source(js, src, path, mut e)
+    Sys.free(src)
+    if e != 0 { report(js, ctx, "uncaught", Val { raw: e }) }
+    Jsc.release(js)
+    if ok { .Ran } else if e != 0 { .Threw } else { .Unreadable }
+}
+
+/// Whether the context has an `onmessage`.
+pub fn listens(ctx: u64) -> bool needs { Js, std.Unsafe } {
+    match root().page(ctx) { .Some(p) => callable(p.js, get(p.js, p.bridge, "onmessage")).is_some(), .None => false }
+}
+
+/// 0 when nobody listens, 2 when the listener returned true, else 1. One that throws still listened.
+priv fn tell_page(ctx: u64, json: str) -> u32 needs { Js, std.Unsafe } {
+    let .Some(p) = root().page(ctx) else { return 0 }
+    let .Some(f) = callable(p.js, get(p.js, p.bridge, "onmessage")) else { return 0 }
+    let js = Jsc.retain(p.js) // the listener may lead to closing it
+    let e: u64 = 0
+    let v = Jsc.call(js, f, .Some(p.bridge), 1, [js_text(js, json)], mut e)
+    if e != 0 { report(js, ctx, "uncaught", Val { raw: e }) }
+    let yes = match v { .Some(v) => Jsc.is_bool(js, v) && Jsc.to_bool(js, v), .None => false }
+    Jsc.release(js)
+    if yes { 2 } else { 1 }
+}
+/// Calls the context's `onmessage` with one JSON message. False when it has none, or the context is gone.
+pub fn send(ctx: u64, json: str) -> bool needs { Js, std.Unsafe } { tell_page(ctx, json) != 0 }
+/// `send` for an input event. True when a handler cancelled the default action.
+pub fn send_input(ctx: u64, json: str) -> bool needs { Js, std.Unsafe } { tell_page(ctx, json) == 2 }
+
+/// The oldest message any context sent. Before that, the owners of workers get what those sent.
+pub fn next() -> Option<Message> needs { Js, std.Unsafe } {
+    let r = root()
+    if r.own({ m => m.sent.is_empty() }) { deliver(r) }
+    let .Some(s) = r.own({ m => m.sent.pop_front() }) else { return .None }
+    let ops = is_ops(s.text)
+    let b = str_bytes(s.text)
+    Jsc.text_free(s.text)
+    if ops { b.truncate(b.len() - 1); b.consume(OPS.len()) }
+    .Some(Message { ctx: s.ctx, ops, text: b.into_str_lossy() })
+}

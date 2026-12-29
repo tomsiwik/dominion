@@ -1,0 +1,47 @@
+namespace cli
+
+const USAGE: str = """
+cottontail — a small JavaScript runtime
+
+Usage:
+  cottontail <file.js> [args...]   Run an ES module
+  cottontail -e <code> [args...]   Evaluate code as an ES module
+  cottontail --version             Print version
+  cottontail --build-info          Print build identity as JSON
+
+Built-in modules: cottontail:process cottontail:fs cottontail:path
+                  cottontail:net cottontail:module
+
+"""
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Env } {
+    let given = std.os.args()
+    if given.is_empty() { say(USAGE); return 1 }
+    let first = given[0].clone()
+    match first {
+        "--version" | "-v" => { say("${cottontail.VERSION}\n"); return 0 }
+        "--help" | "-h" => { say(USAGE); return 0 }
+        "--build-info" => { say("${cottontail.build_info()}\n"); return 0 }
+        _ => {}
+    }
+    let is_text = first == "-e" || first == "eval"
+    if is_text && given.len() < 2 { say(USAGE); return 1 }
+    let args: Vec<str> = ["cottontail"]
+    for a in given { args.push(a.clone()) }
+    provide { cottontail.Sys, objc.BlockSys, objc.DarwinBlockRuntime, cottontail.Extension.None } {
+        // A closed output is an error to the script, not the end of the program.
+        cottontail.ignore_sigpipe()
+        let rt = cottontail.Runtime.new(cottontail.Options { args: move args })
+        if is_text { rt.start_source(given[1]) } else { rt.start_file(first) }
+        loop {
+            match rt.turn() { .Done => { break }, .Wait(until) => { rt.wait(until) } }
+        }
+        let code = rt.exit_code()
+        // Threads may still block, and the system frees the rest.
+        cottontail.quit(code)
+        rt.close()
+        code
+    }
+}

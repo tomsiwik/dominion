@@ -1,0 +1,173 @@
+namespace quickjs
+
+priv fn test_rt() -> Rt {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    cx
+}
+
+test "strings and atoms" {
+    let cx = Rt.bare()
+    let a = cx.str("hello")
+    let b = cx.str("hello")
+    assert cx.atom_of(a) == cx.atom_of(b)
+    let l = cx.str("length")
+    assert cx.atom_of(l) == A_length
+    assert cx.atom("123") == atom_from_u32(123)
+    assert !atom_is_int(cx.atom("0123"))
+    let w = cx.str("h€llo 😀")
+    assert cx.str_len(w) == 8
+    assert cx.text(w) == "h€llo 😀"
+    let r = w
+    for _ in 0..200 { r = js_concat_str(mut cx, r, a)? }
+    assert cx.str_len(r) == 1008
+    assert cx.text(r).len() == 1012
+}
+
+test "shapes are shared and split" {
+    let cx = test_rt()
+    let a = js_new_object(mut cx).payload()
+    let b = js_new_object(mut cx).payload()
+    let x = cx.atom("x")
+    let y = cx.atom("y")
+    add_property(mut cx, a, x, PF_C_W_E, mk_int(1))
+    add_property(mut cx, b, x, PF_C_W_E, mk_int(2))
+    assert cx.objs[a].shape == cx.objs[b].shape
+    add_property(mut cx, a, y, PF_C_W_E, mk_int(3))
+    assert cx.objs[a].shape != cx.objs[b].shape
+    assert find_own_property(cx, b, y) == NO_PROP
+    for i in 0u32..100 {
+        let k = cx.atom("k$i")
+        add_property(mut cx, b, k, PF_C_W_E, mk_u32(i))
+    }
+    let k = cx.atom("k77")
+    assert prop_value(cx, b, find_own_property(cx, b, k)) == mk_int(77)
+    cx.tmp.clear()
+    let n = cx.root(mk_obj(b))
+    js_run_gc(mut cx)
+    assert cx.objs[a].class == CL_FREE
+    k = cx.atom("k78")
+    assert prop_value(cx, b, find_own_property(cx, b, k)) == mk_int(78)
+    cx.unroot(n)
+}
+
+priv layer TestHost: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn random_seed() -> u64 { 1 }
+    /// 1: calls its first argument with the second. 2: throws its argument.
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } {
+        fail cx.type_error("no such extension")
+    }
+    fn call(mut cx: Rt, id: u32, _this: Val, args: Args) -> Val fails { Throw } {
+        let a = cx.arg(args, 0)
+        if id == 2 { fail cx.throw(a) }
+        let b = cx.arg(args, 1)
+        provide { TestHost } { js_call(mut cx, a, UNDEFINED, [b])? }
+    }
+    fn module_name(_base: str, name: str) -> str fails { NoModule } { name.clone() }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn sleep_ns(_ns: u64) {}
+}
+/// The result of a function with the body `src`.
+fn eval_body(mut cx: Rt, src: str) -> Val needs { Host } fails { Throw } {
+    js_eval(mut cx, "(function() { $src })()", "t.js", 0)?
+}
+/// Runs a program, normally and with a collection at every safepoint; its result as text.
+fn run_slice(src: str) -> str {
+    let out = ""
+    for stress in [false, true] {
+        let cx = test_rt()
+        cx.gc_stress = stress
+        cx.max_frames = 300
+        cx.max_depth = 100
+        provide { TestHost } {
+            for i in 1u32..=2 {
+                let n = if i == 1 { "apply" } else { "raise" }
+                let f = js_new_host_function(mut cx, i, n, 1)
+                let a = cx.atom(n)
+                js_init_property(mut cx, cx.realms[1].global_obj, a, f, PF_C_W_E)
+            }
+            cx.tmp.clear()
+            let r = try {
+                let v = eval_body(mut cx, src)?
+                let s = js_to_string(mut cx, v)?
+                cx.text(s)
+            } catch {
+                Throw {} => {
+                    let e = cx.take_exc()
+                    if e.is_obj() {
+                        let i = find_own_property(cx, e.payload(), A_message)
+                        "error: ${cx.text(prop_value(cx, e.payload(), i))}"
+                    } else { "threw ${cx.text(js_to_string(mut cx, e) ?? cx.empty())}" }
+                }
+            }
+            assert cx.sp == 0 && cx.frames.len() == 0 && cx.depth == 0
+            if stress { assert r == out }
+            out = r
+        }
+    }
+    out
+}
+
+test "slice: arithmetic, loops, objects" {
+    assert run_slice("var s = 0; var i = 0; while (i < 100) { s = s + i * 2; i = i + 1; } return s;") == "9900"
+    assert run_slice("var o = {a: 1, b: {c: \"x\"}}; o.d = o.b.c + 2; o[\"e\"] = 5; return o.d + o.e + o.zz;") == "x25undefined"
+    assert run_slice("var a = [1, 2]; a[2] = 7; a[3] = a.length; return a[2] * a[3] + a.length;") == "25"
+    assert run_slice("var s = \"\"; var i = 0; while (i < 300) { s += \"abc\"; i++; } return s.length;") == "900"
+}
+test "slice: closures and calls" {
+    assert run_slice("function f(n) { if (n < 2) { return n } return f(n - 1) + f(n - 2) } return g") == "error: 'g' is not defined"
+    assert run_slice("var f = function(n) { if (n < 2) { return n } return f(n - 1) + f(n - 2) }; return f(15);") == "610"
+    assert run_slice("var mk = function(x) { return {inc: function() { x = x + 1; return x }, get: function() { return x }} }; var a = mk(1); var b = mk(10); a.inc(); a.inc(); b.inc(); return a.get() * 100 + b.get();") == "311"
+    assert run_slice("var P = function(x) { this.x = x }; P.prototype.dbl = function() { return this.x * 2 }; var p = new P(21); return p.dbl();") == "42"
+}
+test "slice: exceptions 1" {
+    assert run_slice("try { throw 5 } catch (e) { return e + 1 }") == "6"
+}
+test "slice: exceptions 2" {
+    assert run_slice("var f = function(x) { throw {v: x} }; try { apply(f, 9) } catch (e) { return e.v } ") == "9"
+}
+test "slice: exceptions 3" {
+    assert run_slice("var f = function(x) { try { raise(x) } catch (e) { return e * 2 } }; return apply(f, 4) + 1;") == "9"
+}
+test "slice: exceptions 4" {
+    assert run_slice("return null.x") == "error: cannot read property 'x' of null"
+}
+test "slice: exceptions 5" {
+    assert run_slice("var f = function() { return f() }; try { f() } catch (e) { return e.message }") == "stack overflow"
+}
+test "slice: exceptions 6" {
+    assert run_slice("var f = function() { return apply(f, 1) }; try { f() } catch (e) { return e.message }") == "stack overflow"
+}
+test "slice: exceptions 7" {
+    assert run_slice("raise(\"up\")") == "threw up"
+}
+test "slice: collector frees garbage" {
+    let cx = test_rt()
+    provide { Host.Null } {
+        let v = eval_body(mut cx, "var i = 0; var o = null; while (i < 1000000) { o = {i: i, a: [i]}; i = i + 1; } return o.i;")?
+        assert v == mk_int(999999)
+        assert cx.gc_count > 5
+        assert cx.objs.len() < 400000
+    }
+}
+test "code of dead functions is compacted, under running and suspended frames" {
+    let cx = test_rt()
+    provide { Host.Null } {
+        cx.gc_stress = true
+        let src = "function* g() { var n = 0; while (true) { try { n = n + (yield n) } finally { n = n + 1 } } }
+            var it = g(); it.next(); var s = 0;
+            for (var i = 0; i < 200; i++) {
+                var f = new Function('a', 'for (var j = 0; j < 3; j++) a += j; return a + ' + i);
+                s += f(1) + it.next(1).value;
+            }
+            return s;"
+        let v = eval_body(mut cx, src)?
+        assert v == mk_int(60900)
+        // 200 functions of about 20 bytes, of which two are alive.
+        assert cx.code.len() < 1000
+    }
+}

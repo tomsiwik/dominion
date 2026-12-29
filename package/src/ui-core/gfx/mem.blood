@@ -1,0 +1,83 @@
+/// Records that outlive a call. A callback from JavaScript or the system gets one address and nothing else, and Blood has no
+/// globals, so everything a window's canvases need lies in memory from malloc, as flat structs. Main thread only.
+namespace ui_gfx
+
+/// Any Core Foundation or Objective-C object. Nothing counts its references for you.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+
+pub extern service Heap {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn copy(to: u64, from: u64, n: u64) -> u64 = "memmove"
+    fn fill(to: u64, byte: i32, n: u64) -> u64 = "memset"
+}
+
+pub fn get<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+pub fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(v) }
+/// Zeroed memory for one T, 0 when there is none.
+pub fn room<T: std.Copy>() -> u64 needs { Heap } { Heap.calloc(1, std.mem.size_of<T>()) }
+
+/// A map from numbers to numbers. 0 is not a value: setting it removes the key.
+@derive(Copy) @repr(C) pub struct Table { slots: u64, size: u64, used: u64 }
+@derive(Copy) @repr(C) priv struct Slot { key: u64, value: u64, state: u64 } // 0 free, 1 taken, 2 removed
+
+priv fn spread(k: u64) -> u64 {
+    let x = k ^ (k >> 33)
+    (x & 0xffffffff) * 0x9E3779B1 ^ (x >> 32)
+}
+priv fn slot_of(t: Table, key: u64) -> u64 needs { std.Unsafe } {
+    if t.size == 0 { return 0 }
+    let i = spread(key) & (t.size - 1)
+    for _ in 0..t.size {
+        let at = t.slots + i * 24
+        let s = get<Slot>(at)
+        if s.state == 0 { return 0 }
+        if s.state == 1 && s.key == key { return at }
+        i = (i + 1) & (t.size - 1)
+    }
+    0
+}
+pub fn table_get(t: Table, key: u64) -> u64 needs { std.Unsafe } {
+    let at = slot_of(t, key)
+    if at == 0 { 0 } else { get<Slot>(at).value }
+}
+pub fn table_set(mut t: Table, key: u64, value: u64) needs { std.Unsafe, Heap } {
+    let at = slot_of(t, key)
+    if at != 0 { put(at, Slot { key, value, state: if value == 0 { 2 } else { 1 } }); return }
+    if value == 0 { return }
+    if (t.used + 1) * 2 > t.size {
+        let old = t
+        let n: u64 = 16
+        while n < table_count(old) * 4 + 16 { n = n * 2 }
+        let slots = Heap.calloc(n, 24)
+        if slots == 0 { return }
+        t = Table { slots, size: n, used: 0 }
+        for i in 0..old.size {
+            let s = get<Slot>(old.slots + i * 24)
+            if s.state == 1 { insert(mut t, s) }
+        }
+        Heap.free(old.slots)
+    }
+    insert(mut t, Slot { key, value, state: 1 })
+}
+priv fn insert(mut t: Table, s: Slot) needs { std.Unsafe } {
+    let i = spread(s.key) & (t.size - 1)
+    while get<Slot>(t.slots + i * 24).state != 0 { i = (i + 1) & (t.size - 1) }
+    put(t.slots + i * 24, s)
+    t.used += 1
+}
+pub fn table_count(t: Table) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    for i in 0..t.size { if get<Slot>(t.slots + i * 24).state == 1 { n += 1 } }
+    n
+}
+/// The keys and values, for going through while the table changes.
+pub fn table_all(t: Table) -> Vec<(u64, u64)> needs { std.Unsafe } {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..t.size {
+        let s = get<Slot>(t.slots + i * 24)
+        if s.state == 1 { out.push((s.key, s.value)) }
+    }
+    out
+}
+pub fn table_free(mut t: Table) needs { Heap } { Heap.free(t.slots); t = Table { slots: 0, size: 0, used: 0 } }

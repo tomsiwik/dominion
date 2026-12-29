@@ -1,0 +1,468 @@
+namespace quickjs
+
+/// Emits `op` with an atom and the scope level where the name is looked up.
+pub fn emit_scope_op(mut s: Parser, op: u8, name: u32, scope: i32) {
+    emit_op(mut s, op)
+    emit_atom(mut s, name)
+    emit_u16(mut s, scope.to_u32())
+}
+/// Emits `op` with a 16-bit operand.
+pub fn emit_op_u16(mut s: Parser, op: u8, val: i32) {
+    emit_op(mut s, op)
+    emit_u16(mut s, val.to_u32())
+}
+
+/// The constructor of a class that defines none. Returns its function.
+pub fn js_parse_class_default_ctor(mut cx: Rt, mut s: Parser, has_super: bool) -> u64 needs { Host } fails { Throw } {
+    let parent = s.fd
+    let fd = js_new_function_def(mut s, parent.to_i64(), false, false, s.token.ptr)
+    s.fd = fd
+    s.fds[fd].has_home_object = true
+    s.fds[fd].super_allowed = true
+    s.fds[fd].has_prototype = false
+    s.fds[fd].has_this_binding = true
+    s.fds[fd].new_target_allowed = true
+
+    let _ = push_scope(mut cx, mut s)?
+    s.fds[fd].body_scope = s.fds[fd].scope_level
+    if has_super {
+        s.fds[fd].is_derived_class_constructor = true
+        s.fds[fd].super_call_allowed = true
+        s.fds[fd].arguments_allowed = true
+        s.fds[fd].has_arguments_binding = true
+        s.fds[fd].func_type = PFT_DERIVED_CLASS_CONSTRUCTOR
+        emit_op(mut s, OP_init_ctor)
+        emit_scope_op(mut s, OP_scope_put_var_init, A_this, 0)
+        emit_class_field_init(mut s)
+    } else {
+        s.fds[fd].func_type = PFT_CLASS_CONSTRUCTOR
+        // error if not invoked as a constructor
+        emit_op(mut s, OP_check_ctor)
+        emit_class_field_init(mut s)
+    }
+    s.fds[fd].func_kind = FK_NORMAL
+    emit_return(mut s, false)
+
+    s.fd = parent
+    // the real object will be set at the end of the compilation
+    let idx = cpool_add(mut s, UNDEFINED)
+    s.fds[fd].parent_cpool_idx = idx
+    fd
+}
+
+/// Finds a private name in the scope `scope_level`; -1: none.
+pub fn find_private_class_field(s: Parser, fd: u64, name: u32, scope_level: i32) -> i32 {
+    let idx = s.fds[fd].scopes[scope_level.to_u64()].first
+    while idx != -1 {
+        let vd = s.fds[fd].vars[idx.to_u64()]
+        if vd.scope_level != scope_level { break }
+        if vd.name == name { return idx }
+        idx = vd.scope_next
+    }
+    -1
+}
+
+/// Emits the call of the class fields initializer, for constructors. super() can be called in an
+/// arrow function, so <this> and <class_fields_init> can be variable references.
+pub fn emit_class_field_init(mut s: Parser) {
+    let scope = s.fds[s.fd].scope_level
+    emit_scope_op(mut s, OP_scope_get_var, A_class_fields_init, scope)
+    // no need to call the class field initializer if not defined
+    emit_op(mut s, OP_dup)
+    let label_next = emit_goto(mut s, OP_if_false, -1)
+    emit_scope_op(mut s, OP_scope_get_var, A_this, 0)
+    emit_op(mut s, OP_swap)
+    emit_op_u16(mut s, OP_call_method, 0)
+    let _ = emit_label(mut s, label_next)
+    emit_op(mut s, OP_drop)
+}
+
+/// The name of the hidden variable for the setter of private name `name`.
+pub fn get_private_setter_name(mut cx: Rt, name: u32) -> u32 {
+    js_atom_concat_str(mut cx, name, "<set>")
+}
+@derive(Copy)
+priv struct ClassFieldsDef {
+    /// Index in `Parser.fds`, or -1.
+    fields_init_fd: i64 = -1
+    computed_fields_count: u32 = 0
+    need_brand: bool = false
+    brand_push_pos: i32 = 0
+    is_static: bool = false
+}
+
+priv fn emit_class_init_start(mut s: Parser, mut cf: ClassFieldsDef) {
+    let parent = s.fd
+    let fd = js_parse_function_class_fields_init(mut s)
+    cf.fields_init_fd = fd.to_i64()
+    s.fd = fd
+    if !cf.is_static {
+        // add the brand to the newly created instance
+        emit_op(mut s, OP_push_false) // patched later
+        cf.brand_push_pos = s.fds[fd].last_opcode_pos
+        let label_add_brand = emit_goto(mut s, OP_if_false, -1)
+        emit_scope_op(mut s, OP_scope_get_var, A_this, 0)
+        emit_scope_op(mut s, OP_scope_get_var, A_home_object, 0)
+        emit_op(mut s, OP_add_brand)
+        let _ = emit_label(mut s, label_add_brand)
+    }
+    s.fd = parent
+}
+
+priv fn emit_class_init_end(mut s: Parser, cf: ClassFieldsDef) {
+    let parent = s.fd
+    let fd = cf.fields_init_fd.to_u64()
+    s.fd = fd
+    emit_op(mut s, OP_return_undef)
+    s.fd = parent
+    let idx = cpool_add(mut s, UNDEFINED)
+    s.fds[fd].parent_cpool_idx = idx
+    emit_op(mut s, OP_fclosure)
+    emit_u32(mut s, idx.to_u32())
+    emit_op(mut s, OP_set_home_object)
+}
+
+/// State of js_parse_class shared by its parts.
+priv struct ClassParse {
+    fd: u64
+    has_heritage: bool = false
+    ctor_fd: i64 = -1
+    instance: ClassFieldsDef = ClassFieldsDef {}
+    statics: ClassFieldsDef = ClassFieldsDef { is_static: true }
+}
+
+priv fn private_field_error(mut cx: Rt, mut s: Parser) -> Throw {
+    js_parse_error(mut cx, mut s, "private class field is already defined")
+}
+
+/// Parses a class from the `class` token on.
+pub fn js_parse_class(mut cx: Rt, mut s: Parser, is_class_expr: bool, export_flag: u8) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let class_name: u32 = 0
+    let class_var_name: u32 = 0
+    let class_start_ptr = s.token.ptr
+    // classes are parsed and executed in strict mode
+    let saved_strict = s.fds[fd].strict
+    s.fds[fd].strict = true
+    next_token(mut cx, mut s)?
+    if s.token.val == TOK_IDENT {
+        if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+        class_name = s.token.atom
+        next_token(mut cx, mut s)?
+    } else if !is_class_expr && export_flag != EXPORT_DEFAULT {
+        fail js_parse_error(mut cx, mut s, "class statement requires a name")
+    }
+    if !is_class_expr { class_var_name = if class_name == 0 { A__default_ } else { class_name } }
+
+    let _ = push_scope(mut cx, mut s)?
+    let c = ClassParse { fd }
+    if s.token.val == TOK_EXTENDS {
+        c.has_heritage = true
+        next_token(mut cx, mut s)?
+        js_parse_left_hand_side_expr(mut cx, mut s)?
+    } else {
+        emit_op(mut s, OP_undefined)
+    }
+
+    // add a 'const' definition for the class name
+    if class_name != 0 { let _ = define_var(mut cx, mut s, fd, class_name, VD_CONST)? }
+
+    js_parse_expect(mut cx, mut s, '{')?
+
+    // this scope contains the private fields
+    let _ = push_scope(mut cx, mut s)?
+
+    emit_op(mut s, OP_push_const)
+    let ctor_cpool_offset = s.fds[fd].code.len().to_i32()
+    emit_u32(mut s, 0) // patched at the end of the class
+
+    let class_name1 = class_name
+    if class_name == 0 { class_name1 = if class_var_name != 0 { A_default } else { A_empty_string } }
+    emit_op(mut s, OP_define_class)
+    emit_atom(mut s, class_name1)
+    emit_u8(mut s, if c.has_heritage { 1 } else { 0 })
+    let define_class_offset = s.fds[fd].last_opcode_pos
+
+    while s.token.val != '}' {
+        if s.token.val == ';' {
+            next_token(mut cx, mut s)?
+            continue
+        }
+        js_parse_class_element(mut cx, mut s, mut c)?
+    }
+
+    if c.ctor_fd < 0 { c.ctor_fd = js_parse_class_default_ctor(mut cx, mut s, c.has_heritage)?.to_i64() }
+    // patch the constant pool index for the constructor
+    let ctor = c.ctor_fd.to_u64()
+    fd_put_u32(mut s, fd, ctor_cpool_offset, s.fds[ctor].parent_cpool_idx.to_u32())
+
+    // store the class source code in the constructor
+    s.fds[ctor].source_start = class_start_ptr
+    s.fds[ctor].source_end = s.at
+
+    // consume the '}'
+    next_token(mut cx, mut s)?
+
+    if c.instance.need_brand {
+        // add a private brand to the prototype
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_null)
+        emit_op(mut s, OP_swap)
+        emit_op(mut s, OP_add_brand)
+        // define the brand field in 'this' of the initializer
+        if c.instance.fields_init_fd < 0 { emit_class_init_start(mut s, mut c.instance) }
+        // enable the OP_add_brand code at the start of the function
+        s.fds[c.instance.fields_init_fd.to_u64()].code[c.instance.brand_push_pos.to_u64()] = OP_push_true
+    }
+
+    // store the function that initializes the fields, for the constructor
+    let _ = define_var(mut cx, mut s, fd, A_class_fields_init, VD_CONST)?
+    if c.instance.fields_init_fd >= 0 {
+        emit_class_init_end(mut s, c.instance)
+    } else {
+        emit_op(mut s, OP_undefined)
+    }
+    emit_scope_op(mut s, OP_scope_put_var_init, A_class_fields_init, s.fds[fd].scope_level)
+
+    // drop the prototype
+    emit_op(mut s, OP_drop)
+
+    if c.statics.need_brand {
+        // add a private brand to the class
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_add_brand)
+    }
+
+    if class_name != 0 {
+        // store the class name in the scoped class name variable (it is independent from the
+        // class statement variable definition)
+        emit_op(mut s, OP_dup)
+        emit_scope_op(mut s, OP_scope_put_var_init, class_name, s.fds[fd].scope_level)
+    }
+
+    // initialize the static fields
+    if c.statics.fields_init_fd >= 0 {
+        emit_op(mut s, OP_dup)
+        emit_class_init_end(mut s, c.statics)
+        emit_op_u16(mut s, OP_call_method, 0)
+        emit_op(mut s, OP_drop)
+    }
+
+    pop_scope(mut s)
+    pop_scope(mut s)
+
+    // the class statements have a block level scope
+    if class_var_name != 0 {
+        let _ = define_var(mut cx, mut s, fd, class_var_name, VD_LET)?
+        emit_scope_op(mut s, OP_scope_put_var_init, class_var_name, s.fds[fd].scope_level)
+    } else if class_name == 0 {
+        // cannot use OP_set_name because the name of the class must be defined before the static
+        // initializers are executed
+        emit_op(mut s, OP_set_class_name)
+        emit_u32(mut s, (s.fds[fd].last_opcode_pos + 1 - define_class_offset).to_u32())
+    }
+
+    if export_flag != EXPORT_NONE {
+        let _ = add_export_entry(mut cx, mut s, s.fds[fd].module, class_var_name,
+            if export_flag == EXPORT_NAMED { class_var_name } else { A_default }, EXP_LOCAL)?
+    }
+    s.fds[fd].strict = saved_strict
+}
+
+priv fn js_parse_class_element(mut cx: Rt, mut s: Parser, mut c: ClassParse) needs { Host } fails { Throw } {
+    let fd = c.fd
+    let is_static = false
+    let name: u32 = 0
+    if s.token.val == TOK_STATIC {
+        let next = peek_token(s, false)
+        is_static = !(next == ';' || next == '}' || next == '(' || next == '=')
+    }
+    let prop_type: i32 = -1
+    if is_static {
+        next_token(mut cx, mut s)?
+        if s.token.val == '{' {
+            js_parse_class_static_block(mut cx, mut s, mut c)?
+            return
+        }
+        // allow "static" field name
+        if s.token.val == ';' || s.token.val == '=' {
+            is_static = false
+            name = A_static
+            prop_type = PROP_TYPE_IDENT
+        }
+    }
+    if is_static { emit_op(mut s, OP_swap) }
+    let start_ptr = s.token.ptr
+    if prop_type < 0 {
+        let r = js_parse_property_name(mut cx, mut s, true, false, true)?
+        prop_type = r.0
+        name = r.1
+    }
+    let is_private = (prop_type & PROP_TYPE_PRIVATE) != 0
+    prop_type = prop_type & ~PROP_TYPE_PRIVATE
+
+    if (name == A_constructor && !is_static && prop_type != PROP_TYPE_IDENT)
+        || (name == A_prototype && is_static) || name == A_hash_constructor {
+        fail js_parse_error(mut cx, mut s, "invalid method name")
+    }
+    if prop_type == PROP_TYPE_GET || prop_type == PROP_TYPE_SET {
+        js_parse_class_accessor(mut cx, mut s, mut c, name, prop_type == PROP_TYPE_SET, is_static, is_private, start_ptr)?
+    } else if prop_type == PROP_TYPE_IDENT && s.token.val != '(' {
+        js_parse_class_field(mut cx, mut s, mut c, name, is_static, is_private)?
+    } else {
+        let func_type = PFT_METHOD
+        let func_kind = FK_NORMAL
+        if prop_type == PROP_TYPE_STAR {
+            func_kind = FK_GENERATOR
+        } else if prop_type == PROP_TYPE_ASYNC {
+            func_kind = FK_ASYNC
+        } else if prop_type == PROP_TYPE_ASYNC_STAR {
+            func_kind = FK_ASYNC_GENERATOR
+        } else if name == A_constructor && !is_static {
+            if c.ctor_fd >= 0 { fail js_parse_error(mut cx, mut s, "property constructor appears more than once") }
+            func_type = if c.has_heritage { PFT_DERIVED_CLASS_CONSTRUCTOR } else { PFT_CLASS_CONSTRUCTOR }
+        }
+        if is_private {
+            if is_static { c.statics.need_brand = true } else { c.instance.need_brand = true }
+        }
+        let method_fd = js_parse_function_decl2(mut cx, mut s, func_type, func_kind, 0, start_ptr, EXPORT_NONE)?
+        if func_type == PFT_DERIVED_CLASS_CONSTRUCTOR || func_type == PFT_CLASS_CONSTRUCTOR {
+            c.ctor_fd = method_fd.to_i64()
+        } else if is_private {
+            s.fds[method_fd].need_home_object = true // needed for brand check
+            if find_private_class_field(s, fd, name, s.fds[fd].scope_level) >= 0 {
+                fail private_field_error(mut cx, mut s)
+            }
+            let _ = add_private_class_field(mut cx, mut s, fd, name, VK_PRIVATE_METHOD, is_static)?
+            emit_op(mut s, OP_set_home_object)
+            emit_op(mut s, OP_set_name)
+            emit_atom(mut s, name)
+            emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[s.fd].scope_level)
+        } else {
+            emit_define_method(mut s, name, OP_DEFINE_METHOD_METHOD)
+        }
+    }
+    if is_static { emit_op(mut s, OP_swap) }
+}
+
+priv fn emit_define_method(mut s: Parser, name: u32, flags: u8) {
+    if name == 0 {
+        emit_op(mut s, OP_define_method_computed)
+    } else {
+        emit_op(mut s, OP_define_method)
+        emit_atom(mut s, name)
+    }
+    emit_u8(mut s, flags)
+}
+
+priv fn js_parse_class_static_block(mut cx: Rt, mut s: Parser, mut c: ClassParse) needs { Host } fails { Throw } {
+    if c.statics.fields_init_fd < 0 { emit_class_init_start(mut s, mut c.statics) }
+    let parent = s.fd
+    s.fd = c.statics.fields_init_fd.to_u64()
+    // stack is now: <empty>
+    let _ = js_parse_function_decl2(mut cx, mut s, PFT_CLASS_STATIC_INIT, FK_NORMAL, 0, s.token.ptr, EXPORT_NONE)?
+    // stack is now: fclosure
+    let _ = push_scope(mut cx, mut s)?
+    emit_scope_op(mut s, OP_scope_get_var, A_this, 0)
+    // stack is now: fclosure this
+    emit_op(mut s, OP_swap)
+    // stack is now: this fclosure
+    emit_op_u16(mut s, OP_call_method, 0)
+    // stack is now: returnvalue
+    emit_op(mut s, OP_drop)
+    pop_scope(mut s)
+    s.fd = parent
+}
+
+priv fn js_parse_class_accessor(mut cx: Rt, mut s: Parser, mut c: ClassParse, name: u32, is_set: bool, is_static: bool, is_private: bool, start_ptr: u32) needs { Host } fails { Throw } {
+    let fd = c.fd
+    if is_private {
+        let own = if is_set { VK_PRIVATE_SETTER } else { VK_PRIVATE_GETTER }
+        let other = if is_set { VK_PRIVATE_GETTER } else { VK_PRIVATE_SETTER }
+        let idx = find_private_class_field(s, fd, name, s.fds[fd].scope_level)
+        if idx >= 0 {
+            let vd = s.fds[fd].vars[idx.to_u64()]
+            if vd.kind == VK_PRIVATE_FIELD || vd.kind == VK_PRIVATE_METHOD || vd.kind == VK_PRIVATE_GETTER_SETTER
+                || vd.kind == own || (vd.kind == other && is_static != vd.is_static_private) {
+                fail private_field_error(mut cx, mut s)
+            }
+            s.fds[fd].vars[idx.to_u64()].kind = VK_PRIVATE_GETTER_SETTER
+        } else {
+            let _ = add_private_class_field(mut cx, mut s, fd, name, own, is_static)?
+        }
+        if is_static { c.statics.need_brand = true } else { c.instance.need_brand = true }
+    }
+    let method_fd = js_parse_function_decl2(mut cx, mut s, if is_set { PFT_SETTER } else { PFT_GETTER }, FK_NORMAL, 0, start_ptr, EXPORT_NONE)?
+    if is_private {
+        s.fds[method_fd].need_home_object = true // needed for brand check
+        emit_op(mut s, OP_set_home_object)
+        emit_op(mut s, OP_scope_put_var_init)
+        if is_set {
+            let setter_name = get_private_setter_name(mut cx, name)
+            emit_atom(mut s, setter_name)
+            let _ = add_private_class_field(mut cx, mut s, fd, setter_name, VK_PRIVATE_SETTER, is_static)?
+        } else {
+            emit_atom(mut s, name)
+        }
+        emit_u16(mut s, s.fds[s.fd].scope_level.to_u32())
+    } else {
+        emit_define_method(mut s, name, if is_set { OP_DEFINE_METHOD_SETTER } else { OP_DEFINE_METHOD_GETTER })
+    }
+}
+
+priv fn js_parse_class_field(mut cx: Rt, mut s: Parser, mut c: ClassParse, name: u32, is_static: bool, is_private: bool) needs { Host } fails { Throw } {
+    let fd = c.fd
+    if name == A_constructor || name == A_prototype { fail js_parse_error(mut cx, mut s, "invalid field name") }
+    if is_private {
+        if find_private_class_field(s, fd, name, s.fds[fd].scope_level) >= 0 {
+            fail private_field_error(mut cx, mut s)
+        }
+        let _ = add_private_class_field(mut cx, mut s, fd, name, VK_PRIVATE_FIELD, is_static)?
+        emit_op(mut s, OP_private_symbol)
+        emit_atom(mut s, name)
+        emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[s.fd].scope_level)
+    }
+    let cf = if is_static { c.statics } else { c.instance }
+    if cf.fields_init_fd < 0 { emit_class_init_start(mut s, mut cf) }
+    let field_var_name: u32 = 0
+    if name == 0 {
+        // save the computed field name into a variable
+        let base = if is_static { A_static_computed_field } else { A_computed_field }
+        field_var_name = js_atom_concat_str(mut cx, base, "${cf.computed_fields_count}")
+        let _ = define_var(mut cx, mut s, fd, field_var_name, VD_CONST)?
+        emit_op(mut s, OP_to_propkey)
+        emit_scope_op(mut s, OP_scope_put_var_init, field_var_name, s.fds[s.fd].scope_level)
+        cf.computed_fields_count += 1
+    }
+    if is_static { c.statics = cf } else { c.instance = cf }
+
+    let parent = s.fd
+    s.fd = cf.fields_init_fd.to_u64()
+    emit_scope_op(mut s, OP_scope_get_var, A_this, 0)
+    if name == 0 {
+        emit_scope_op(mut s, OP_scope_get_var, field_var_name, s.fds[s.fd].scope_level)
+    } else if is_private {
+        emit_scope_op(mut s, OP_scope_get_var, name, s.fds[s.fd].scope_level)
+    }
+    if s.token.val == '=' {
+        next_token(mut cx, mut s)?
+        js_parse_assign_expr(mut cx, mut s)?
+    } else {
+        emit_op(mut s, OP_undefined)
+    }
+    if is_private {
+        set_object_name_computed(mut s)
+        emit_op(mut s, OP_define_private_field)
+    } else if name == 0 {
+        set_object_name_computed(mut s)
+        emit_op(mut s, OP_define_array_el)
+        emit_op(mut s, OP_drop)
+    } else {
+        set_object_name(mut s, name)
+        emit_op(mut s, OP_define_field)
+        emit_atom(mut s, name)
+    }
+    s.fd = parent
+    js_parse_expect_semi(mut cx, mut s)?
+}

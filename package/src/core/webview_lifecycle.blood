@@ -1,0 +1,174 @@
+/// What happened to the main document of each view, as events and as a current state.
+/// Ported from Electrobun (MIT, see NOTICE.md): core/webview_lifecycle.zig. Page messages never enter here.
+namespace core
+
+/// `Refused` is core's own: the answer of the load under way was refused. WebKit says no more about that load, so this
+/// ends it. Who follows the lifecycle reads it as `blocked`, with the number of the load.
+@derive(Copy, Eq, Show)
+pub enum Phase { Started, Redirected, Committed, Finished, Failed, Blocked, RendererGone, Cancelled, Destroyed, Refused }
+
+pub fn Phase.name(p: Phase) -> str {
+    match p {
+        .Started => "started", .Redirected => "redirected", .Committed => "committed", .Finished => "finished", .Failed => "failed"
+        .Blocked | .Refused => "blocked", .RendererGone => "renderer-gone", .Cancelled => "cancelled", .Destroyed => "destroyed"
+    }
+}
+
+pub fn Phase.from_name(s: str) -> Option<Phase> {
+    match s {
+        "started" => .Some(.Started), "redirected" => .Some(.Redirected), "committed" => .Some(.Committed), "finished" => .Some(.Finished)
+        "failed" => .Some(.Failed), "blocked" => .Some(.Blocked), "renderer-gone" => .Some(.RendererGone), "cancelled" => .Some(.Cancelled)
+        "destroyed" => .Some(.Destroyed), _ => .None
+    }
+}
+
+/// Where the main document of a view is. Each view has one such value, `View.load`. Page output, the policy of a
+/// sandboxed page and the events below all ask it, and none keeps a copy.
+@derive(Copy, Eq)
+pub enum Load {
+    /// Nothing loads, and what the view shows is no known document. True when a page is there: the one that a failed or stopped load left.
+    Idle(bool),
+    /// A load began and shows nothing yet. True when a page is still there under it.
+    Provisional(bool),
+    /// The document with this number is shown, and still loads.
+    Committed(u64),
+    /// It is whole.
+    Finished(u64),
+    /// The renderer died. A new load brings the view back.
+    Gone,
+}
+
+/// Every way from one state to the next. `fresh` is the number for a document that appears. None when the phase doesn't
+/// belong to the state: then nothing changes, and nobody hears of it.
+pub fn Load.step(l: Load, phase: Phase, fresh: u64) -> Option<Load> {
+    match (l, phase) {
+        (was, .Started) => .Some(.Provisional(was.shown())),
+        (.Provisional(page), .Redirected) => .Some(.Provisional(page)),
+        (.Provisional(_), .Committed) => .Some(.Committed(fresh)),
+        (.Committed(n), .Finished) => .Some(.Finished(n)),
+        (.Provisional(page), .Failed) => .Some(.Idle(page)),
+        (.Provisional(page), .Cancelled) => .Some(.Idle(page)),
+        (.Provisional(page), .Refused) => .Some(.Idle(page)),
+        (.Committed(_), .Failed) => .Some(.Idle(true)),
+        (.Committed(_), .Cancelled) => .Some(.Idle(true)),
+        (.Gone, .RendererGone) => .None,
+        (_, .RendererGone) => .Some(.Gone),
+        (_, .Destroyed) => .Some(.Gone),
+        // A refused address is news about the address. The load goes on.
+        (same, .Blocked) => .Some(same),
+        _ => .None,
+    }
+}
+
+pub fn Load.after(l: Load, phase: Phase, fresh: u64) -> Load { l.step(phase, fresh) ?? l }
+
+pub fn Load.loading(l: Load) -> bool { match l { .Provisional(_) | .Committed(_) => true, _ => false } }
+/// A page is there.
+pub fn Load.shown(l: Load) -> bool { match l { .Idle(page) => page, .Provisional(page) => page, .Committed(_) | .Finished(_) => true, .Gone => false } }
+/// The number of the whole document, or 0 while there is none.
+pub fn Load.document(l: Load) -> u64 { match l { .Finished(n) => n, _ => 0 } }
+
+pub struct Track { id: u32, sequence: u64 = 0, serial: u64 = 0, navigation: u64 = 0, epoch: u64 = 0, url: str = "" }
+pub struct LifecycleEntry { id: u32, json: str }
+pub struct PageLifecycle { tracks: Vec<Track> = [], entries: Vec<LifecycleEntry> = [] }
+
+const MAX_EVENTS: u64 = 256
+const MAX_EVENTS_PER_VIEW: u64 = 32
+
+/// Text that is too long is left out, never cut: half an address can mislead.
+pub fn bounded(s: str, max: u64) -> str { if s.len() > max { "" } else { s.clone() } }
+
+pub fn PageLifecycle.clear(mut s: PageLifecycle) { s.tracks.clear(); s.entries.clear() }
+
+pub fn PageLifecycle.discard(mut s: PageLifecycle, id: u32) {
+    s.tracks.retain { t => t.id != id }
+    s.entries.retain { e => e.id != id }
+}
+
+priv fn append(mut s: PageLifecycle, i: u64, navigation: u64, phase: Phase, url: str, code: i64, reason: str) {
+    s.tracks[i].sequence = s.tracks[i].sequence + 1
+    let id = s.tracks[i].id
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("webviewId", id.to_u64())
+    w.field_u64("sequence", s.tracks[i].sequence)
+    w.field_u64("navigationId", navigation)
+    w.field_u64("documentEpoch", s.tracks[i].epoch)
+    w.field_str("phase", phase.name())
+    w.field_str("url", url)
+    w.field_i64("code", code)
+    w.field_str("reason", reason)
+    w.end_object()
+    let count: u64 = 0
+    for e in s.entries { if e.id == id { count = count + 1 } }
+    if count == MAX_EVENTS_PER_VIEW {
+        if (s.entries.find_index { e => e.id == id }) is .Some(at) { let _ = try s.entries.remove(at) }
+    } else if s.entries.len() == MAX_EVENTS { let _ = try s.entries.remove(0) }
+    s.entries.push(LifecycleEntry { id, json: std.json.Writer.finish(move w) })
+}
+
+/// `was` is the view's state before the phase. What doesn't belong to it is dropped.
+pub fn PageLifecycle.record(mut s: PageLifecycle, id: u32, was: Load, phase: Phase, raw_url: str, code: i64, raw_reason: str) {
+    let .Some(now) = was.step(phase, 0) else { return }
+    let i = match (s.tracks.find_index { t => t.id == id }) {
+        .Some(i) => i
+        // A load that began before anyone listened gets a number too.
+        .None => { s.tracks.push(if was.loading() { Track { id, serial: 1, navigation: 1 } } else { Track { id } }); s.tracks.len() - 1 }
+    }
+    let url = bounded(raw_url, 4096)
+    let reason = bounded(raw_reason, 256)
+    match phase {
+        .Started | .RendererGone | .Destroyed => {
+            if was.loading() {
+                let nav = s.tracks[i].navigation
+                append(mut s, i, nav, .Cancelled, "", 0, if phase == .Started { "superseded" } else { phase.name() })
+            }
+            if phase == .Started {
+                s.tracks[i].serial = s.tracks[i].serial + 1
+                s.tracks[i].navigation = s.tracks[i].serial
+            } else { s.tracks[i].url = "" }
+        }
+        .Blocked => {
+            // A refused address gets a number of its own and leaves the current load alone.
+            s.tracks[i].serial = s.tracks[i].serial + 1
+            let nav = s.tracks[i].serial
+            append(mut s, i, nav, phase, url, code, reason)
+            return
+        }
+        .Committed => {
+            s.tracks[i].epoch = s.tracks[i].epoch + 1
+            s.tracks[i].url = url.clone()
+        }
+        .Redirected | .Finished | .Failed | .Cancelled | .Refused => {}
+    }
+    let nav = if now == .Gone { 0 } else { s.tracks[i].navigation }
+    append(mut s, i, nav, phase, url, code, reason)
+    if phase == .Destroyed { let _ = try s.tracks.remove(i) }
+}
+
+/// The oldest unread event of a view.
+pub fn PageLifecycle.read(mut s: PageLifecycle, id: u32, live: bool) -> Result<str, Status> {
+    match (s.entries.find_index { e => e.id == id }) {
+        .Some(at) => try { .Ok(s.entries.remove(at)?.json.clone()) } catch { _ => .Err(.WouldBlock) }
+        .None => .Err(if live { .WouldBlock } else { .InvalidHandle })
+    }
+}
+
+/// The current state. It consumes nothing. `at` is the view's state, or None when the view is gone.
+pub fn PageLifecycle.snapshot(s: PageLifecycle, id: u32, at: Option<Load>) -> Result<str, Status> {
+    let .Some(load) = at else { return .Err(.InvalidHandle) }
+    let .Some(i) = (s.tracks.find_index { t => t.id == id }) else { return .Err(.WouldBlock) }
+    let t = s.tracks[i]
+    if t.sequence == 0 { return .Err(.WouldBlock) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("webviewId", id.to_u64())
+    w.field_u64("sequence", t.sequence)
+    w.field_u64("navigationId", if load.loading() { t.navigation } else { 0 })
+    w.field_u64("documentEpoch", t.epoch)
+    w.field_bool("loading", load.loading())
+    w.field_bool("rendererGone", load == .Gone)
+    w.field_str("committedURL", t.url)
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}

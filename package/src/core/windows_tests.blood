@@ -1,0 +1,277 @@
+namespace core
+
+const PLAIN: str = "{\"title\":\"One\",\"x\":10,\"y\":20,\"width\":300,\"height\":200,\"styleMask\":15}"
+
+priv fn ask_window(mut st: Windows, name: str, args: str) -> str needs { platform.Windows } {
+    try { windows(mut st, name, std.json.Cursor.new(args))? ?? "nobody" } catch { std.json.Bad { .. } => "bad" }
+}
+
+/// What JavaScript would get for every waiting event.
+priv fn seen_windows(mut st: Windows, quit: bool) -> Vec<str> needs { platform.Events } {
+    let out: Vec<str> = []
+    while platform.Events.next() is .Some(e) {
+        match windows_event(mut st, quit, e) { .Deliver(j) => out.push(j.clone()), .Drop => {}, .NotMine => out.push(e) }
+    }
+    out
+}
+
+test "a window is created, shown, changed and read back" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "getWindowStyle", "{\"Borderless\":false,\"Titled\":true,\"Closable\":true,\"Resizable\":true,\"FullSizeContentView\":true}") == "32779"
+        assert ask_window(mut c, "getWindowStyle", "{\"Miniaturizable\":true,\"UtilityWindow\":true,\"DocModalWindow\":true,\"NonactivatingPanel\":true,\"UnifiedTitleAndToolbar\":true,\"HUDWindow\":true,\"FullScreen\":true}") == "28884"
+        assert ask_window(mut c, "createWindow", PLAIN) == "1"
+        assert seen_windows(mut c, false) == ["{\"type\":\"windowFocus\",\"id\":1}"]
+        assert ask_window(mut c, "isWindowVisible", "{\"id\":1}") == "true"
+        assert ask_window(mut c, "getWindowPointer", "{\"id\":1}") == "1"
+        assert ask_window(mut c, "createWindow", "{\"title\":\"Two\",\"hidden\":true,\"width\":0,\"height\":-1,\"x\":null,\"titleBarStyle\":\"hiddenInset\",\"transparent\":true,\"trafficLightOffsetX\":3,\"trafficLightOffsetY\":4,\"shouldClose\":true}") == "2"
+        assert ask_window(mut c, "getWindowFrame", "{\"id\":2}") == "{\"x\":100.0,\"y\":100.0,\"width\":800.0,\"height\":600.0}"
+        assert ask_window(mut c, "createWindow", "{\"width\":440,\"height\":300,\"centered\":true,\"activate\":false}") == "3"
+        assert ask_window(mut c, "getWindowContentOrigin", "{\"id\":3}") == "{\"x\":500.0,\"y\":300.0}"
+        assert ask_window(mut c, "electrobunListWindowIds", "{}") == "[1,2,3]"
+        let _ = seen_windows(mut c, false)
+
+        assert ask_window(mut c, "setWindowTitle", "{\"id\":1,\"title\":\"New\"}") == "null"
+        assert ask_window(mut c, "setWindowPosition", "{\"id\":1,\"x\":-5,\"y\":6}") == "null"
+        assert ask_window(mut c, "setWindowSize", "{\"id\":1,\"width\":400,\"height\":328}") == "null"
+        assert ask_window(mut c, "getWindowFrame", "{\"id\":1}") == "{\"x\":-5.0,\"y\":6.0,\"width\":400.0,\"height\":328.0}"
+        assert ask_window(mut c, "getWindowContentSize", "{\"id\":1}") == "{\"width\":400.0,\"height\":300.0}"
+        assert ask_window(mut c, "setWindowFrame", "{\"id\":1,\"x\":1,\"y\":2,\"width\":500,\"height\":428}") == "null"
+        assert seen_windows(mut c, false) == [
+            "{\"type\":\"windowMove\",\"id\":1,\"x\":-5.0,\"y\":6.0}"
+            "{\"type\":\"windowResize\",\"id\":1,\"x\":-5.0,\"y\":6.0,\"width\":400.0,\"height\":300.0}"
+            "{\"type\":\"windowResize\",\"id\":1,\"x\":1.0,\"y\":2.0,\"width\":500.0,\"height\":400.0}"
+        ]
+        assert ask_window(mut c, "centerWindow", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "getWindowContentOrigin", "{\"id\":1}") == "{\"x\":470.0,\"y\":236.0}"
+        assert ask_window(mut c, "setWindowButtonPosition", "{\"id\":1,\"x\":14,\"y\":15}") == "null"
+        assert ask_window(mut c, "getWindowButtonPosition", "{\"id\":1}") == "{\"x\":14.0,\"y\":15.0}"
+        assert ask_window(mut c, "hideWindow", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "isWindowVisible", "{\"id\":1}") == "false"
+        assert ask_window(mut c, "showWindow", "{\"id\":1,\"activate\":false}") == "null"
+        assert ask_window(mut c, "isWindowVisible", "{\"id\":1}") == "true"
+        let _ = seen_windows(mut c, false)
+        assert ask_window(mut c, "activateWindow", "{\"id\":3}") == "null"
+        assert seen_windows(mut c, false) == ["{\"type\":\"windowBlur\",\"id\":1}", "{\"type\":\"windowFocus\",\"id\":3}"]
+    }
+    let s = w.into_inner()
+    assert s.list[0].title == "New"
+    assert s.list[0].spec.style == 15
+    assert s.list[1].spec.title_bar_style == "hiddenInset"
+    assert s.list[1].spec.transparent && s.list[1].spec.ask_before_close
+    assert s.list[1].spec.button_offset == platform.Point { x: 3.0, y: 4.0 }
+    let _ = q.into_inner()
+}
+
+test "each window state can be turned on, read and turned off" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "createWindow", PLAIN) == "1"
+        let states: [(str, str, str, str); 5] = [
+            ("isWindowMinimized", "minimizeWindow", "restoreWindow", "x")
+            ("isWindowMaximized", "maximizeWindow", "unmaximizeWindow", "x")
+            ("isWindowFullScreen", "setWindowFullScreen", "setWindowFullScreen", "fullScreen")
+            ("isWindowAlwaysOnTop", "setWindowAlwaysOnTop", "setWindowAlwaysOnTop", "alwaysOnTop")
+            ("isWindowVisibleOnAllWorkspaces", "setWindowVisibleOnAllWorkspaces", "setWindowVisibleOnAllWorkspaces", "visibleOnAllWorkspaces")
+        ]
+        for (read, on, off, key) in states {
+            assert ask_window(mut c, read, "{\"id\":1}") == "false"
+            assert ask_window(mut c, on, "{\"id\":1,\"$key\":true}") == "null"
+            assert ask_window(mut c, read, "{\"id\":1}") == "true"
+            assert ask_window(mut c, off, "{\"id\":1,\"$key\":false}") == "null"
+            assert ask_window(mut c, read, "{\"id\":1}") == "false"
+        }
+        assert ask_window(mut c, "setWindowFullScreen", "{\"id\":1}") == "bad"
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "a closed window is an error to change and false to ask about" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        let gone = "{\"error\":\"invalid_handle\",\"message\":\"Window 1 not found\"}"
+        assert ask_window(mut c, "createWindow", PLAIN) == "1"
+        assert ask_window(mut c, "closeWindow", "{\"id\":1}") == "null"
+        // Its event is still waiting.
+        assert ask_window(mut c, "electrobunListWindowIds", "{}") == "[]"
+        assert ask_window(mut c, "getWindowPointer", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "isWindowVisible", "{\"id\":1}") == "false"
+        assert ask_window(mut c, "closeWindow", "{\"id\":1}") == gone
+        assert ask_window(mut c, "getWindowFrame", "{\"id\":1}") == gone
+        assert ask_window(mut c, "setWindowTitle", "{\"id\":1,\"title\":\"x\"}") == gone
+        assert seen_windows(mut c, false) == ["{\"type\":\"windowFocus\",\"id\":1}", "{\"type\":\"windowClose\",\"id\":1}"]
+        assert c.list.len() == 0
+        assert ask_window(mut c, "setWindowTitle", "{\"id\":\"x\"}") == "bad"
+        assert ask_window(mut c, "showWindow", "{\"id\":4294967296}") == "bad"
+        assert ask_window(mut c, "notAWindowFunction", "{\"id\":1}") == "nobody"
+        assert ask_window(mut c, "notAWindowFunction", "{\"id\":\"text\"}") == "nobody"
+        assert ask_window(mut c, "endWindowMove", "{}") == "null"
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "the close button asks first, and a rolled back window closes without a word" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true,\"shouldClose\":true}") == "1"
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true}") == "2"
+        assert ask_window(mut c, "requestWindowClose", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "requestWindowClose", "{\"id\":2}") == "null"
+        assert seen_windows(mut c, false) == ["{\"type\":\"windowShouldClose\",\"id\":1}", "{\"type\":\"windowClose\",\"id\":2}"]
+        assert ask_window(mut c, "electrobunListWindowIds", "{}") == "[1]"
+        assert ask_window(mut c, "electrobunRollbackWindow", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "electrobunRollbackWindow", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "electrobunListWindowIds", "{}") == "[]"
+        assert seen_windows(mut c, true).len() == 0
+        assert c.list.len() == 0
+        // A window core never made is not JavaScript's business.
+        platform.Events.push("{\"type\":\"windowFocus\",\"id\":77}")
+        platform.Events.push("{\"type\":\"other\"}")
+        assert seen_windows(mut c, false) == ["{\"type\":\"other\"}"]
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "ids are never 0 and never reused while a window lives" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true}") == "1"
+        c.next_id = 4294967295
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true}") == "4294967295"
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true}") == "2"
+        w.with { mut s => s.refuse_create = true }
+        assert ask_window(mut c, "createWindow", "{\"hidden\":true}") == "{\"error\":\"failed\",\"message\":\"Failed to create window\"}"
+        assert ask_window(mut c, "electrobunListWindowIds", "{}") == "[1,2,4294967295]"
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "limits are checked, then kept" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "createWindow", PLAIN) == "1"
+        for l in ["-1,0,0,0", "0,0,1000001,0", "50,0,40,0", "0,50,0,40"] {
+            let v = l.split(",")
+            assert ask_window(mut c, "electrobunSetWindowContentLimits", "{\"id\":9,\"minWidth\":${v[0]},\"minHeight\":${v[1]},\"maxWidth\":${v[2]},\"maxHeight\":${v[3]}}").contains("invalid_argument")
+        }
+        assert ask_window(mut c, "electrobunSetWindowContentLimits", "{\"id\":9,\"minWidth\":0,\"minHeight\":0,\"maxWidth\":0,\"maxHeight\":0}").contains("invalid_handle")
+        assert ask_window(mut c, "electrobunSetWindowContentLimits", "{\"id\":1,\"minWidth\":350,\"minHeight\":10,\"maxWidth\":0,\"maxHeight\":150}") == "null"
+        assert ask_window(mut c, "getWindowFrame", "{\"id\":1}") == "{\"x\":10.0,\"y\":20.0,\"width\":350.0,\"height\":178.0}"
+        assert ask_window(mut c, "setWindowSize", "{\"id\":1,\"width\":5,\"height\":5}") == "null"
+        assert ask_window(mut c, "getWindowContentSize", "{\"id\":1}") == "{\"width\":350.0,\"height\":10.0}"
+        assert ask_window(mut c, "electrobunSetWindowResizable", "{\"id\":1,\"enabled\":false}") == "null"
+        assert w.with { s => !s.list[0].resizable }
+        w.with { mut s => s.outcome = .Busy }
+        assert ask_window(mut c, "electrobunSetWindowResizable", "{\"id\":1,\"enabled\":true}").contains("would_block")
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "parents: no cycles, one modal child at a time, children outlive their parent" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        for _ in 0..4 { let _ = ask_window(mut c, "createWindow", "{\"hidden\":true}") }
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":2,\"parent\":1,\"modal\":true}") == "null"
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":3,\"parent\":2}") == "null"
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":1,\"parent\":3}").contains("invalid_argument")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":1,\"parent\":1}").contains("invalid_argument")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":1,\"parent\":0,\"modal\":true}").contains("invalid_argument")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":1,\"parent\":8}").contains("invalid_handle")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":8,\"parent\":1}").contains("invalid_handle")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":4,\"parent\":1,\"modal\":true}").contains("would_block")
+        // Setting it again is fine, and letting go makes room.
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":2,\"parent\":1,\"modal\":true}") == "null"
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":2,\"parent\":0}") == "null"
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":4,\"parent\":1,\"modal\":true}") == "null"
+        // Refused by the system: nothing changes.
+        w.with { mut s => s.outcome = .Refused }
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":4,\"parent\":0}").contains("failed")
+        w.with { mut s => s.outcome = .Ok }
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":2,\"parent\":1,\"modal\":true}").contains("would_block")
+        // Closing the modal window makes room too, even before its event has been handled. Closing a parent frees its children.
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":4}")
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":3,\"parent\":1,\"modal\":true}") == "null"
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":3,\"parent\":2}") == "null"
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":2}")
+        let _ = seen_windows(mut c, false)
+        assert c.list.len() == 2 && c.list[1].id == 3 && c.list[1].owner == .None
+        assert ask_window(mut c, "electrobunSetWindowParent", "{\"child\":3,\"parent\":1,\"modal\":true}") == "null"
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}
+
+test "dragging names one press, or takes the current one" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        assert ask_window(mut c, "createWindow", PLAIN) == "1"
+        assert ask_window(mut c, "beginWindowMove", "{\"id\":1,\"mouseDownTimestamp\":1700000000123.5,\"clickCount\":2}") == "null"
+        assert ask_window(mut c, "beginWindowMove", "{\"id\":1}") == "null"
+        assert ask_window(mut c, "beginWindowMove", "{\"id\":1,\"mouseDownTimestamp\":5,\"clickCount\":1.5}") == "null"
+        assert ask_window(mut c, "beginWindowMove", "{\"id\":3}").contains("invalid_handle")
+    }
+    let s = w.into_inner()
+    assert s.list[0].moves == [.Some((1700000000123.5, 2)), .None, .None]
+    let _ = q.into_inner()
+}
+
+test "a window of the native renderer keeps the program open" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let quit = "{\"type\":\"quitRequested\"}"
+    let _ = fake_call(m, mut c, "setQuitRequestedHandler", "{\"enabled\":true}")
+    let _ = fake_call(m, mut c, "createWindow", "{\"hidden\":true}")
+    c.windows.elsewhere = 1
+    let _ = fake_call(m, mut c, "closeWindow", "{\"id\":1}")
+    assert fake_next(m, mut c) == "{\"type\":\"windowClose\",\"id\":1}"
+    assert fake_next(m, mut c) == "none"
+    provide { platform_fake.Events(m.events) } { renderer_ended(mut c) }
+    assert fake_next(m, mut c) == quit
+    // With a window of core's own it stays.
+    let _ = fake_call(m, mut c, "createWindow", "{\"hidden\":true}")
+    provide { platform_fake.Events(m.events) } { renderer_ended(mut c) }
+    assert fake_next(m, mut c) == "none"
+    m.drop()
+}
+
+test "closing the last window asks to quit once, when someone listens" {
+    let w = std.sync.Mutex.new(platform_fake.WindowState {})
+    let q: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { platform_fake.Windows(w), platform_fake.Events(q) } {
+        let c = Windows {}
+        for _ in 0..2 { let _ = ask_window(mut c, "createWindow", "{\"hidden\":true}") }
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":1}")
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":2}")
+        assert seen_windows(mut c, true) == ["{\"type\":\"windowClose\",\"id\":1}", "{\"type\":\"windowClose\",\"id\":2}", "{\"type\":\"quitRequested\"}"]
+        let _ = ask_window(mut c, "createWindow", "{\"hidden\":true}")
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":3}")
+        assert seen_windows(mut c, false).len() == 1
+        assert ask_window(mut c, "setExitOnLastWindowClosed", "{\"enabled\":false}") == "null"
+        let _ = ask_window(mut c, "createWindow", "{\"hidden\":true}")
+        let _ = ask_window(mut c, "closeWindow", "{\"id\":4}")
+        assert seen_windows(mut c, true).len() == 1
+    }
+    let _ = w.into_inner()
+    let _ = q.into_inner()
+}

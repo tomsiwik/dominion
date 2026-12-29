@@ -1,0 +1,216 @@
+namespace quickjs
+
+// The expected output is that of the C engine.
+
+/// Superinstructions: every operation with operands of every type, from every kind of variable,
+/// against the same operation on the results of calls.
+const SEQUENCES_SRC: str = """
+function eq(a,b){ return a===b || (a!==a && b!==b) ? Object.is(a,b) : typeof a==='object' && ''+a===''+b }
+function show(f){ try { return f() } catch(e) { return 'E:'+e } }
+var vals=[0,1,-1,5,127,128,-128,-129,1000,40000,2147483647,-2147483648,1.5,-0,NaN,1/0,'7','x',true,null,undefined,10n,{valueOf(){return 3}},[1,2,3]];
+var consts=['0','1','7','8','-1','100','-100','127','128','1023','-1000','32767','32768','2147483647','-2147483647'];
+var ops={add:'+',sub:'-',mul:'*',mod:'%',and:'&',sar:'>>',lt:'<'};
+var bad=0,n=0;
+// variable forms: args, locals by number, let
+var forms=[
+ (b)=>`return function(a,b){ return $${b} }`,
+ (b)=>`return function(x,y,z,a,b){ return $${b} }`,
+ (b)=>`return function(p,q){ var a=p,b=q; return $${b} }`,
+ (b)=>`return function(p,q){ var c,d,e,f,g,a=p,b=q; return $${b} }`,
+ (b)=>`return function(p,q){ { let c=1,d=2,a=p; for(let b=q;;){ return $${b} } } }`,
+ (b)=>`return function(p,q){ let r; for(let a=p;;){ let b=q; if($${b}) r=$${b}; else r=$${b}; return r } }`,
+];
+function build(f,src){ return new Function(forms[f](src))() }
+function call(fn,f,x,y){ return f===1 ? fn(0,0,0,x,y) : fn(x,y) }
+var slow={};
+for(var o in ops) slow[o]=new Function('x','y',`var i=(v)=>v; return i(x) $${ops[o]} i(y)`);
+for(var f=0;f<forms.length;f++) for(var o in ops) {
+  var fn=build(f,`a $${ops[o]} b`), cond=build(f,`a $${ops[o]} b ? 'T' : 'F'`);
+  for(var x of vals) for(var y of vals) {
+    var w=show(()=>slow[o](x,y)); n++;
+    if(!eq(show(()=>call(fn,f,x,y)),w)) bad++;
+    if(typeof w!=='string'||w[0]!='E') if(show(()=>call(cond,f,x,y))!==(w?'T':'F')) bad++;
+  }
+  for(var c of consts) {
+    var g=build(f,`a $${ops[o]} $${c}`), h=build(f,`a $${ops[o]} $${c} ? 'T' : 'F'`), k=build(f,`(b,a) $${ops[o]} $${c}`);
+    for(var x of vals) {
+      var w=show(()=>slow[o](x,+c)); n++;
+      if(!eq(show(()=>call(g,f,x,0)),w)) bad++;
+      if(!eq(show(()=>call(k,f,x,0)),w)) bad++;
+      if(typeof w!=='string'||w[0]!='E') if(show(()=>call(h,f,x,0))!==(w?'T':'F')) bad++;
+    }
+  }
+}
+print('operators',n,bad);
+bad=0;
+for(var f=0;f<forms.length;f++) {
+  var el=build(f,'a[b]'), fl=build(f,'a.length'), nm=build(f,'a.name'), mt=build(f,'a.at(b)');
+  var objs=[[1,2,3],[,1],'abc',new Uint8Array([4,5]),{0:7,1:8,name:'o',length:9},null,undefined,5,(function(){return arguments})(3,4)];
+  for(var x of objs) for(var y of [0,1,2,3,-1,1.5,'0','length',true]) {
+    if(!eq(show(()=>call(el,f,x,y)),show(()=>Reflect.get(Object(x),y)))&&x!=null) bad++;
+    if(x==null&&!/TypeError/.test(show(()=>call(el,f,x,y)))) bad++;
+    if(show(()=>call(fl,f,x,y))!==(x==null?show(()=>call(fl,f,x,y)):Object(x).length)) bad++;
+    if(show(()=>call(nm,f,x,y))!==(x==null?show(()=>call(nm,f,x,y)):Object(x).name)) bad++;
+    if(Array.isArray(x)&&y===1&&call(mt,f,x,y)!==x[1]) bad++;
+  }
+}
+print('elements',bad);
+// v++ in all sizes and types
+var r=[];
+for(var pre of ['','c,','c,d,e,f,']) for(var start of ['0','2147483646','1.5','"4"','5n','null','undefined','{valueOf(){return 6}}','true'])
+  for(var kw of ['var','let']) {
+    var F=new Function(`$${kw} $${pre} i=$${start}; i++; i++; for(var q=0;q<3;q++) i++; return i`);
+    r.push(String(F()));
+    var G=new Function(`var s='';for($${kw} $${pre} i=0;i<3;i++) s+=i; return s`); r.push(G());
+  }
+print(r.join());
+// jumps into the middle of a sequence
+print((function(a,b,c){ return (a?b:c)+1 })(1,2,3),(function(a,b,c){ return (a?b:c)<b })(0,2,1),(function(a,b,c){ return b-(a&&c) })(1,9,4),(function(a,o){ return (a||o).x })(0,{x:6}));
+// limits of a loop
+for(var lim of ['3','200','1000','40000']) { var F=new Function(`var n=0; for(var i=0;i<$${lim};i++) n++; for(let i=0;i<$${lim};i++) n++; for(let i=-$${lim};i<0;i++) n++; return n`); print(F()) }
+// uninitialized variables
+var tdz=[
+ 'x; let x=1','x=1; let x','let y=x+1; let x','for(var i=0;i<2;i++){ if(i) x; let x=1 }','for(var i=0;i<3;i++){ if(i==2) return x; let x=1; if(i==1) continue }',
+ 'switch(1){ case 0: let x=1; case 1: return x }','switch(0){ case 0: let x=5; case 1: return x }',
+ 'try { x; let x=1 } catch(e) { return "c "+e }','{ try { throw 1; } catch(e) { return x } let x=1 }','try { try { throw 1 } finally { x } let x } catch(e){ return ""+e }',
+ 'lab: { if(1) break lab; let x=3 } { let x=4; return x }','x++; let x=1','let x=1; { x; let y=x; return y }','let a=[1]; let b=0; return a[b]',
+ 'for(;;){ let r=0; for(let i=0;i<4;i++){ let q=i; if(q<2) continue; r+=q } return r }','if(0) { let z } let z=2; z=z+z; return z','const k=4; return k<5','k<5; const k=4','const k=1; k=2',
+ 'typeof x; let x','let x=x','let f; try { f=1; y } catch(e) { f=2 } let y=f; return y','do { let x=1; if(x<2) break } while(x)','for(let i of [1,2]) { if(i<2) continue; return i }',
+ 'try { return 1 } finally { let x=2; if(x<3) return x }','let s=0; for(let i=0;i<3;i++) try { if(i<1) continue; s+=i } finally { s+=10; let t=s; s=t } return s',
+];
+for(var t of tdz) print(show(new Function(t)));
+var gen=function*(n){ for(let i=0;i<n;i++){ let j=i; yield j+1; j++; yield j } }; print([...gen(3)].join());
+"""
+const SEQUENCES_WANT: [str; 35] = [
+    "operators 39312 0",
+    "elements 0",
+    "5,012,5,012,2147483651,012,2147483651,012,6.5,012,6.5,012,9,012,9,012,10,012,10,012,5,012,5,012,NaN,012,NaN,012,11,012,11,012,6,012,6,012,5,012,5,012,2147483651,012,2147483651,012,6.5,012,6.5,012,9,012,9,012,10,012,10,012,5,012,5,012,NaN,012,NaN,012,11,012,11,012,6,012,6,012,5,012,5,012,2147483651,012,2147483651,012,6.5,012,6.5,012,9,012,9,012,10,012,10,012,5,012,5,012,NaN,012,NaN,012,11,012,11,012,6,012,6,012",
+    "3 true 5 6",
+    "9",
+    "600",
+    "3000",
+    "120000",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "5",
+    "c ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "ReferenceError: x is not initialized",
+    "4",
+    "E:ReferenceError: x is not initialized",
+    "1",
+    "1",
+    "5",
+    "4",
+    "true",
+    "E:ReferenceError: k is not initialized",
+    "E:TypeError: 'k' is read-only",
+    "E:ReferenceError: x is not initialized",
+    "E:ReferenceError: x is not initialized",
+    "2",
+    "undefined",
+    "2",
+    "2",
+    "33",
+    "1,1,2,2,3,3",
+]
+
+/// Changes to objects and prototypes that inline caches know. Each function that accesses a
+/// property is one place in the code, used before and after the change.
+const CACHES_SRC: str = """
+(function(){ 'use strict';
+function show(f){ try { return f() } catch(e) { return e.name } }
+// each access is one place in the code, run before and after the change
+function getx(o){ return o.x } function callm(o){ return o.m() } function setx(o,v){ o.x=v }
+function P(){} 
+function warm(o){ for(var i=0;i<3;i++) getx(o); return getx(o) }
+function mk(){ return {x:1,y:2} }
+var o=mk(), r=[];
+warm(o); delete o.x; r.push(getx(o), getx(mk()));                              // delete
+o=mk(); warm(o); Object.defineProperty(o,'x',{get(){return 'g'}}); r.push(getx(o), getx(mk()));
+o=mk(); setx(o,5); Object.defineProperty(o,'x',{set(v){this.z=v}}); setx(o,6); r.push(o.z, getx(o));
+o=mk(); setx(o,5); Object.freeze(o); r.push(show(()=>setx(o,6)), o.x);
+o=mk(); setx(o,5); Object.defineProperty(o,'x',{writable:false}); r.push(show(()=>setx(o,6)), o.x);
+print('own', r.join());
+// prototypes
+r=[]; var pr={x:'p',m(){return 'm'}}; o=Object.create(pr); r.push(warm(o));
+pr.x='q'; r.push(getx(o)); o.x='own'; r.push(getx(o)); delete o.x; r.push(getx(o));
+delete pr.x; r.push(getx(o)); pr.x='again'; r.push(warm(o));
+Object.defineProperty(pr,'x',{get(){return 'getter'},configurable:true}); r.push(getx(o));
+Object.setPrototypeOf(o,{x:'other'}); r.push(warm(o)); Object.setPrototypeOf(o,null); r.push(getx(o));
+print('proto', r.join());
+r=[]; var a={x:'a'}, b=Object.create(a), c=Object.create(b), d=Object.create(c);
+r.push(warm(d)); b.x='b'; r.push(warm(d)); c.x='c'; r.push(warm(d)); delete c.x; r.push(warm(d)); delete b.x; r.push(warm(d));
+Object.setPrototypeOf(b,{x:'new'}); r.push(warm(d)); Object.setPrototypeOf(c,{}); r.push(warm(d)); Object.prototype.x='root'; r.push(warm(d)); delete Object.prototype.x; r.push(warm(d));
+print('chain', r.join());
+r=[]; class A{ m(){return 'A'} } class B extends A{} var i1=new B; r.push(callm(i1),callm(i1)); B.prototype.m=function(){return 'B'}; r.push(callm(i1));
+A.prototype.m=()=>'A2'; r.push(callm(i1)); delete B.prototype.m; r.push(callm(i1),callm(i1)); i1.m=()=>'own'; r.push(callm(i1),callm(new B));
+print('methods', r.join());
+// adding properties
+r=[]; function add(o,v){ o.k=v; return o }
+var pp={}; function N(){} N.prototype=pp; add(new N,1); add(new N,2); r.push(add(new N,3).k);
+Object.defineProperty(pp,'k',{set(v){ this._k=v*10 },configurable:true}); var n=add(new N,4); r.push(n.k,n._k,Object.keys(n));
+delete pp.k; n=add(new N,5); r.push(n.k,Object.keys(n)); Object.defineProperty(pp,'k',{value:0,configurable:true}); r.push(show(()=>add(new N,6)));
+delete pp.k; add(new N,1); Object.defineProperty(Object.prototype,'k',{set(v){},configurable:true}); r.push(Object.keys(add(new N,6)).length); delete Object.prototype.k;
+n=new N; add(new N,1); Object.preventExtensions(n); r.push(show(()=>add(n,7))); r.push(add(Object.seal(add(new N,1)),8).k);
+n=add(new N,1); n.w=2; delete n.k; r.push(add(n,9).k,Object.keys(n)); 
+var px=new Proxy({},{set(t,k,v){ r.push('trap '+k); return true }}); n=Object.create(px); add(n,1); add(n,2); add(px,3); N.prototype=px; add(new N,4);
+print('add', r.join());
+function lit(i){ return {a:i,b:i+1,a:i+2,['c'+i%2]:i} } r=[]; for(var i=0;i<4;i++) r.push(JSON.stringify(lit(i))); print('literal', r.join());
+// one place, many shapes
+r=0; for(var i=0;i<200;i++){ var q={}; for(var j=0;j<i%7;j++) q['p'+j]=j; q.x=i; if(i%3==0) delete q.p1; q.x+=1; r+=getx(q); if(i%5==0) delete q.x; q.x=1; r+=getx(q) } print('shapes', r);
+// exotic objects with the shape of ordinary ones
+r=[]; var pr2=Uint8Array.prototype; var plain=Object.create(pr2), ta=new Uint8Array(3); r.push(show(()=>plain.length), ta.length);
+var sp=Object.create(String.prototype), so=new String('abc'); function len(o){ return o.length } r.push(len(sp),len(so),len(sp),len('abcd'),len([1,2]),len({length:7}));
+function at0(o){ return o.foo } r.push(at0(so),at0(sp),at0('s')); String.prototype.foo='F'; r.push(at0(so),at0(sp),at0('s'),at0(5)); Number.prototype.foo='N'; r.push(at0(5)); delete String.prototype.foo; r.push(at0('s'),at0(so));
+r.push(show(()=>at0(null)),show(()=>at0(undefined)));
+print('exotic', r.join());
+var arr=[1,2,3]; function push(a,v){ return a.push(v) } push(arr,4); push(arr,5); var op=Array.prototype.push; Array.prototype.push=function(){ return 'mine' }; r=[push(arr,6)]; Array.prototype.push=op; r.push(push(arr,6)); arr.push=()=>'o'; r.push(push(arr,1),push([],1)); print('array', r.join());
+// shapes freed and used again
+r=[]; function churn(k){ var s=0; for(var i=0;i<k;i++){ var t={}; t['u'+i]=i; t['v'+i%13]=1; t.x=i; s+=getx(t); delete t['u'+i]; s+=getx(t); t.y=2; s+=t.y; setx(t,1); s+=getx(t) } return s }
+r.push(churn(60)); var junk=[]; for(var i=0;i<300;i++) junk.push({x:i,['z'+i%50]:[i]}); junk=null; r.push(churn(100)); r.push(getx(mk()),callm(new A)); print('reuse', r.join());
+// private shape that grows while it is cached
+var big={x:1}; r=0; for(var i=0;i<100;i++){ big['g'+i]=i; r+=big.x; if(i%2) delete big['g'+i]; big.x=i; r+=getx(big) } print('grow', r, Object.keys(big).length);
+var proto2={}; var inst=Object.create(proto2); r=[]; for(var i=0;i<5;i++){ proto2['f'+i]=i; proto2.x=i; r.push(getx(inst)); delete proto2['f'+i]; r.push(getx(inst)) } print('busy prototype', r.join());
+globalThis.gg=1; function gget(){ return globalThis.gg } gget(); gget(); r=[gget()]; Object.defineProperty(globalThis,'gg',{get(){return 'G'},configurable:true}); r.push(gget()); delete globalThis.gg; r.push(gget()); print('global', r.join());
+function args(){ return arguments } var ar=args(1,2); function al(o){ return o.length } r=[al(ar),al(ar)]; ar.length=9; r.push(al(ar)); print('arguments', r.join());
+})()
+"""
+const CACHES_WANT: [str; 14] = [
+    "own ,1,g,1,6,,TypeError,5,TypeError,5",
+    "proto p,q,own,q,,again,getter,other,",
+    "chain a,b,c,b,a,new,,root,",
+    "methods A,A,B,B,A2,A2,own,A2",
+    "add 3,,40,_k,5,k,TypeError,0,TypeError,8,9,w,k,trap k,trap k,trap k,trap k",
+    "literal {\"a\":2,\"b\":1,\"c0\":0},{\"a\":3,\"b\":2,\"c1\":1},{\"a\":4,\"b\":3,\"c0\":2},{\"a\":5,\"b\":4,\"c1\":3}",
+    "shapes 20300",
+    "exotic TypeError,3,0,3,0,4,2,7,,,,F,F,F,,N,,,TypeError,TypeError",
+    "array mine,6,o,1",
+    "reuse 3720,10200,1,A2",
+    "grow 9802 51",
+    "busy prototype 0,0,1,1,2,2,3,3,4,4",
+    "global 1,G,",
+    "arguments 2,2,9",
+]
+
+test "superinstructions" {
+    let got = run_script([SEQUENCES_SRC], false)
+    let lines = got.lines()
+    for i in 0..SEQUENCES_WANT.len() { assert (if i < lines.len() { lines[i] } else { got }) == SEQUENCES_WANT[i] }
+}
+
+test "inline caches after changes" { check_script([CACHES_SRC], CACHES_WANT) }
+
+/// Code moves when dead functions are dropped: the caches and superinstructions are made again.
+test "quickened code after compaction" {
+    check_script(["""
+function f(o){ var s=0; for(let i=0;i<3;i++) s+=o.x+o.y; o.y=s; return s }
+f({x:1,y:2});
+for(var i=0;i<300;i++) (0,eval)('(function(a){ var z='+i+'; for(var k=0;k<3;k++) z+=a.q; a.q=z; return z })({q:'+i+'})');
+setTimeout0(()=>{}); function setTimeout0(g){ Promise.resolve().then(()=>{ g(); print(f({x:3,y:4}), f({y:1,x:5})) }) }
+"""], ["21 18"])
+}

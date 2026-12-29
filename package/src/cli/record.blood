@@ -1,0 +1,57 @@
+/// The installer's record: ROOT/.electrobun-uninstall.json says which bundle is the installed app. Secrets answers only that bundle.
+// Follows Electrobun (package/src/extractor/main.zig), MIT License.
+namespace cli
+
+fn record_file(root: str) -> str { "$root/.electrobun-uninstall.json" }
+
+/// What the installer's record says about the app at a path. It is asked in one place, `record_of`. Only an install makes a
+/// record; an update writes the one that is there again, for the version that is there then.
+enum Record {
+    /// There is none: the app was never installed.
+    Missing,
+    /// It names this app. The nonce, and the app's path as it is written there.
+    Ours(str, str),
+    /// It names another bundle.
+    Others,
+    /// It can't be read.
+    Damaged,
+}
+
+fn record_of(root: str, me: extractor.Current, app: str) -> Record needs { std.sys.Fs } {
+    let file = record_file(root)
+    if !exists(file) { return .Missing }
+    let c = std.json.Cursor.new(std.sys.Fs.read_text(file) ?? return .Damaged)
+    // An install writes the path without links, and the app may be named through one.
+    let real = std.sys.Fs.resolve(app) ?? app.clone()
+    try {
+        let nonce = c.str_or("install_nonce", "")?
+        let at = c.str_or("app_bundle_path", "")?
+        if c.u64_or("schema_version", 0)? != 1 || nonce == "" { return .Damaged }
+        if c.str_or("identifier", "")? == me.identifier && c.str_or("channel", "")? == me.channel && (at == app || at == real) { .Ours(nonce, at) } else { .Others }
+    } catch { std.json.Bad { .. } => .Damaged }
+}
+
+/// In one step, so there is never half a record.
+priv fn put_record(root: str, me: Own, at: str, nonce: str) needs { std.sys.Fs } fails { Trouble } {
+    let text = extractor.record_text(me.now.identifier, me.name[0..me.name.len() - 4], me.now.channel, me.now.version, at, nonce)
+    let file = record_file(root)
+    write_file("$file.new", text)?
+    move_to("$file.new", file)?
+}
+
+/// Records the app at `app` as the installed one, under the path it has without links: that is what the running app sees.
+fn write_record(root: str, app: str, nonce: str) needs { std.sys.Fs } fails { Trouble } {
+    let me = own(app)?
+    put_record(root, me, io(try std.sys.Fs.resolve(app), "read $app")?, nonce)?
+}
+
+/// After the app at `app` was replaced: the record gets the version that is there now, and keeps its nonce and its path. A record
+/// of another bundle stays as it is, and an app that was never installed gets none.
+fn refresh_record(root: str, app: str) needs { std.sys.Fs } fails { Trouble } {
+    if !exists(record_file(root)) { return }
+    let me = own(app)?
+    match record_of(root, me.now, app) {
+        .Ours(nonce, at) => put_record(root, me, at, nonce)?,
+        _ => {},
+    }
+}

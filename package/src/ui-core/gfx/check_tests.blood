@@ -1,0 +1,31 @@
+namespace ui_gfx
+
+test "numbers from a page" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert whole(nan) == 0
+    assert whole(inf) == 9007199254740991
+    assert whole(-inf) == -9007199254740991
+    assert whole(-2.9) == -2
+    assert low(nan, 3.0) == 3.0 && low(3.0, nan) == 3.0 && high(nan, 3.0) == 3.0 && high(4.0, nan) == 4.0
+    assert !finite(nan) && !finite(inf) && finite(1.0)
+    assert within(3, 4, 7) && !within(3, 5, 7) && !within(8, 0, 7)
+    assert !within(18446744073709551615, 2, 7) && !within(2, 18446744073709551615, 7)
+    assert bits(-1) == 4294967295
+    assert !within(size_of_whole(-1), 1, 1000)
+}
+
+test "a table keeps what is put in, through growth and removal" {
+    provide { std.Unsafe, Heap } {
+        let t = Table { slots: 0, size: 0, used: 0 }
+        assert table_get(t, 5) == 0
+        for i in 0..1000 { table_set(mut t, i * 7, i + 1) }
+        for i in 0..1000 { assert table_get(t, i * 7) == i + 1 }
+        assert table_count(t) == 1000
+        for i in 0..900 { table_set(mut t, i * 7, 0) }
+        assert table_get(t, 7) == 0 && table_get(t, 6300) == 901
+        for i in 0..5000 { table_set(mut t, 100000 + i, 1); table_set(mut t, 100000 + i, 0) }
+        assert table_count(t) == 100 && table_all(t).len() == 100
+        table_free(mut t)
+    }
+}

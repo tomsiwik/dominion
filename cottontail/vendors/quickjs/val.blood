@@ -1,0 +1,135 @@
+namespace quickjs
+
+/// A JavaScript value: a double, or a tag in the top 16 bits and a 32-bit payload.
+/// Doubles are every bit pattern below `TAG_INT << 48`; NaN is always `NAN_BITS`.
+@derive(Copy, Eq)
+pub struct Val {
+    pub bits: u64
+}
+
+/// The value thrown is in `Rt.exc`.
+pub struct Throw {}
+
+pub const TAG_INT: u64 = 0xfff9
+/// undefined, null, false, true and the engine's own markers.
+pub const TAG_CONST: u64 = 0xfffa
+pub const TAG_OBJECT: u64 = 0xfffb
+pub const TAG_STRING: u64 = 0xfffc
+/// Payload: the symbol's atom.
+pub const TAG_SYMBOL: u64 = 0xfffd
+/// Payload: a `Rt.bigs` handle, or an inline i32 when bit 32 is set.
+pub const TAG_BIGINT: u64 = 0xfffe
+/// Engine-internal references; never visible to JavaScript. The kind is in bits 32..39.
+pub const TAG_CELL: u64 = 0xffff
+
+pub const NAN_BITS: u64 = 0x7ff8_0000_0000_0000
+pub const UNDEFINED: Val = Val { bits: 0xfffa_0000_0000_0000 }
+pub const NULL: Val = Val { bits: 0xfffa_0000_0000_0001 }
+pub const FALSE: Val = Val { bits: 0xfffa_0000_0000_0002 }
+pub const TRUE: Val = Val { bits: 0xfffa_0000_0000_0003 }
+/// The temporal dead zone, array holes in internal lists, and "no value" results.
+pub const UNINIT: Val = Val { bits: 0xfffa_0000_0000_0004 }
+
+pub const CELL_VREF: u8 = 1
+pub const CELL_GETSET: u8 = 2
+pub const CELL_FUNCB: u8 = 3
+pub const CELL_AUTOINIT: u8 = 4
+pub const CELL_MODULE: u8 = 5
+/// Payload: a bytecode offset, relative to the function's start (0: iterator marker, no handler).
+pub const CELL_CATCH: u8 = 6
+/// An atom kept alive on the temporary root stack.
+pub const CELL_ATOM: u8 = 7
+pub const CELL_SHAPE: u8 = 8
+/// Payload: a `Rt.ext.gen.states` index (the saved frame of a generator or async function).
+pub const CELL_ASYNC: u8 = 9
+
+@inline(always)
+pub fn Val.tag(v: Val) -> u64 { v.bits >> 48 }
+@inline(always)
+pub fn Val.payload(v: Val) -> u32 { v.bits.to_u32() }
+
+@inline(always)
+pub fn mk_int(i: i32) -> Val { Val { bits: (TAG_INT << 48) | i.to_u32().to_u64() } }
+@inline(always)
+pub fn mk_bool(b: bool) -> Val { if b { TRUE } else { FALSE } }
+@inline(always)
+pub fn mk_obj(h: u32) -> Val { Val { bits: (TAG_OBJECT << 48) | h.to_u64() } }
+/// `null` for handle 0.
+@inline(always)
+pub fn mk_obj_or_null(h: u32) -> Val { if h == 0 { NULL } else { mk_obj(h) } }
+@inline(always)
+pub fn mk_str(h: u32) -> Val { Val { bits: (TAG_STRING << 48) | h.to_u64() } }
+@inline(always)
+pub fn mk_symbol(atom: u32) -> Val { Val { bits: (TAG_SYMBOL << 48) | atom.to_u64() } }
+@inline(always)
+pub fn mk_bigint(h: u32) -> Val { Val { bits: (TAG_BIGINT << 48) | h.to_u64() } }
+@inline(always)
+pub fn mk_bigint32(i: i32) -> Val {
+    Val { bits: (TAG_BIGINT << 48) | (1u64 << 32) | i.to_u32().to_u64() }
+}
+@inline(always)
+pub fn mk_cell(kind: u8, h: u32) -> Val {
+    Val { bits: (TAG_CELL << 48) | (kind.to_u64() << 32) | h.to_u64() }
+}
+/// Always stored as a double, even when integral.
+@inline(always)
+pub fn mk_f64(d: f64) -> Val {
+    if d == d { Val { bits: std.f64.to_bits(d) } } else { Val { bits: NAN_BITS } }
+}
+/// An int32 value when `d` is one (and not -0), else a double.
+@inline(always)
+pub fn mk_num(d: f64) -> Val {
+    if d >= -2147483648.0 && d <= 2147483647.0 {
+        let i = d.to_i32()
+        if i.to_f64() == d && (i != 0 || std.f64.to_bits(d) == 0) { return mk_int(i) }
+    }
+    mk_f64(d)
+}
+@inline(always)
+pub fn mk_i64(i: i64) -> Val {
+    if i == i.to_i32().to_i64() { mk_int(i.to_i32()) } else { mk_f64(i.to_f64()) }
+}
+@inline(always)
+pub fn mk_u32(i: u32) -> Val { mk_i64(i.to_i64()) }
+
+@inline(always)
+pub fn Val.is_int(v: Val) -> bool { v.tag() == TAG_INT }
+@inline(always)
+pub fn Val.is_f64(v: Val) -> bool { v.tag() < TAG_INT }
+@inline(always)
+pub fn Val.is_number(v: Val) -> bool { v.tag() <= TAG_INT }
+@inline(always)
+pub fn Val.is_obj(v: Val) -> bool { v.tag() == TAG_OBJECT }
+@inline(always)
+pub fn Val.is_str(v: Val) -> bool { v.tag() == TAG_STRING }
+@inline(always)
+pub fn Val.is_symbol(v: Val) -> bool { v.tag() == TAG_SYMBOL }
+@inline(always)
+pub fn Val.is_bigint(v: Val) -> bool { v.tag() == TAG_BIGINT }
+@inline(always)
+pub fn Val.is_cell(v: Val) -> bool { v.tag() == TAG_CELL }
+@inline(always)
+pub fn Val.is_bool(v: Val) -> bool { v == TRUE || v == FALSE }
+@inline(always)
+pub fn Val.is_undef(v: Val) -> bool { v == UNDEFINED }
+@inline(always)
+pub fn Val.is_null(v: Val) -> bool { v == NULL }
+@inline(always)
+pub fn Val.is_nullish(v: Val) -> bool { v == UNDEFINED || v == NULL }
+@inline(always)
+pub fn Val.is_uninit(v: Val) -> bool { v == UNINIT }
+@inline(always)
+pub fn both_int(a: Val, b: Val) -> bool { a.tag() == TAG_INT && b.tag() == TAG_INT }
+
+@inline(always)
+pub fn Val.as_int(v: Val) -> i32 { v.bits.to_u32().to_i32() }
+@inline(always)
+pub fn Val.as_f64(v: Val) -> f64 { std.f64.from_bits(v.bits) }
+/// The numeric value of an int or a double.
+@inline(always)
+pub fn Val.num(v: Val) -> f64 { if v.is_int() { v.as_int().to_f64() } else { v.as_f64() } }
+/// The object handle; 0 when `v` is not an object.
+@inline(always)
+pub fn Val.obj(v: Val) -> u32 { if v.is_obj() { v.payload() } else { 0 } }
+@inline(always)
+pub fn Val.cell_kind(v: Val) -> u8 { if v.is_cell() { (v.bits >> 32).to_u8() } else { 0 } }

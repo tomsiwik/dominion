@@ -1,0 +1,1216 @@
+/// WebGPU on Metal. JavaScript checks and records (packages/canvas/src/webgpu.ts), and a submit arrives as one stream of 32-bit numbers.
+/// Shaders arrive as Metal source, translated from WGSL there. JavaScript picks the ids of objects.
+///
+/// Metal hardly checks what it is given, and a wrong call can take the window system down, so everything is checked here, against our own
+/// records of what each object is. A submit is walked twice: first only to check it, and only when all of it is fine to encode it. One wrong
+/// command drops the whole submit, as WebGPU has it. What a shader does with its buffers is up to the translator.
+/// Ported from Dominion's earlier Objective-C version, webgpu.m.
+namespace ui_gfx
+
+priv const SIZES: u64 = 22 // the slot that tells a shader how long its buffers are, as in wgsl.ts
+priv const STAGE_BYTES: u64 = 124 // 31 slots
+priv const NO: u64 = 4294967295
+
+// WebGPU's usages
+priv const COPY_SRC: u64 = 4
+priv const COPY_DST: u64 = 8
+priv const INDEX: u64 = 16
+priv const VERTEX: u64 = 32
+priv const BINDABLE: u64 = 192
+priv const INDIRECT: u64 = 256
+priv const RESOLVE: u64 = 512
+priv const T_SRC: u64 = 1
+priv const T_DST: u64 = 2
+priv const T_BIND: u64 = 12 // sampled or storage
+priv const T_STORAGE: u64 = 8
+priv const T_DRAW: u64 = 16
+
+/// One for each window.
+@derive(Copy) @repr(C) priv struct Gpu {
+    queue: u64, buffers: Table, textures: Table, samplers: Table, pipelines: Table, // id to record. A sampler has none, it is the object
+    pending: u64, blit: u64, // writes that go before the next submit
+    last: u64,               // the newest command buffer that was committed
+    open: u64,               // the encoder of a pass, for ending it after an exception
+}
+@derive(Copy) @repr(C) priv struct BufferRec { o: u64, size: u64, usage: u64 }
+/// `kind`: MTLTextureType. Sizes are those of the first level. `root`, `mip`, `layer`: where a view lies in its texture.
+@derive(Copy) @repr(C) priv struct TextureRec { o: u64, format: u64, kind: u64, w: u64, h: u64, depth: u64, layers: u64, mips: u64, samples: u64, usage: u64, root: u64, mip: u64, layer: u64, view: bool, writes: bool }
+/// The formats of a pass and of a pipeline have to be the same.
+@derive(Copy, Eq) @repr(C) priv struct Target { color: [u64; 8], depth: u64, stencil: u64, samples: u64 }
+@derive(Copy) @repr(C) priv struct PipeRec {
+    render: u64, compute: u64, depth: u64, primitive: u64, cull: u64, front: u64, clip: u64, bias: f32, slope: f32, clamp: f32, group: [u64; 3], target: Target,
+    needs_: u64, needs_n: u64, fetches: u64, fetches_n: u64,
+}
+/// What a shader reads: stage, 0 buffer, 1 texture or 2 sampler, slot, and least bytes.
+@derive(Copy) @repr(C) priv struct Need { stage: u64, kind: u64, slot: u64, size: u64 }
+/// A vertex buffer: slot, whether it goes by instance, stride, where the last attribute ends.
+@derive(Copy) @repr(C) priv struct Fetch { slot: u64, instance: u64, stride: u64, last: u64 }
+@derive(Copy) @repr(C) priv struct GpuCanvas { gpu: u64, current: u64, id: i32, usage: u64 }
+
+priv const FORMATS: [(str, u64); 57] = [("r8unorm", 10), ("r8snorm", 12), ("r8uint", 13), ("r8sint", 14), ("r16uint", 23), ("r16sint", 24), ("r16float", 25),
+    ("rg8unorm", 30), ("rg8snorm", 32), ("rg8uint", 33), ("rg8sint", 34), ("r32uint", 53), ("r32sint", 54), ("r32float", 55), ("rg16uint", 63), ("rg16sint", 64), ("rg16float", 65),
+    ("rgba8unorm", 70), ("rgba8unorm-srgb", 71), ("rgba8snorm", 72), ("rgba8uint", 73), ("rgba8sint", 74), ("bgra8unorm", 80), ("bgra8unorm-srgb", 81), ("rgb10a2unorm", 90), ("rgb10a2uint", 91),
+    ("rg11b10ufloat", 92), ("rgb9e5ufloat", 93), ("rg32uint", 103), ("rg32sint", 104), ("rg32float", 105), ("rgba16uint", 113), ("rgba16sint", 114), ("rgba16float", 115),
+    ("rgba32uint", 123), ("rgba32sint", 124), ("rgba32float", 125), ("bc1-rgba-unorm", 130), ("bc1-rgba-unorm-srgb", 131), ("bc2-rgba-unorm", 132), ("bc2-rgba-unorm-srgb", 133),
+    ("bc3-rgba-unorm", 134), ("bc3-rgba-unorm-srgb", 135), ("bc4-r-unorm", 140), ("bc4-r-snorm", 141), ("bc5-rg-unorm", 142), ("bc5-rg-snorm", 143), ("bc6h-rgb-float", 150), ("bc6h-rgb-ufloat", 151),
+    ("bc7-rgba-unorm", 152), ("bc7-rgba-unorm-srgb", 153), ("depth16unorm", 250), ("depth24plus", 252), ("depth32float", 252), ("stencil8", 253), ("depth24plus-stencil8", 260), ("depth32float-stencil8", 260)]
+priv const X32_STENCIL: u64 = 261 // a view of the stencil half
+/// 0 when there is no such format.
+pub fn format_of(name: str) -> u64 { for f in FORMATS { if f.0 == name { return f.1 } }; 0 }
+pub fn is_depth(f: u64) -> bool { f == 250 || f == 252 || f == 260 }
+pub fn is_stencil(f: u64) -> bool { f == 253 || f == 260 || f == X32_STENCIL }
+pub fn compressed(f: u64) -> bool { f >= 130 && f <= 153 }
+pub fn renderable(f: u64) -> bool { f != 0 && f != 93 && !compressed(f) }
+pub fn is_integer(f: u64) -> bool {
+    match f { 13 | 14 | 23 | 24 | 33 | 34 | 53 | 54 | 63 | 64 | 73 | 74 | 91 | 103 | 104 | 113 | 114 | 123 | 124 => true, _ => false }
+}
+/// Bytes of a texel, or of a block of 4x4. `part`: 0 all, 1 depth, 2 stencil.
+pub fn texel(f: u64, part: u64) -> u64 {
+    match f {
+        260 => if part == 2 { 1 } else { 4 }
+        10 | 12 | 13 | 14 | 253 | 261 => 1
+        23 | 24 | 25 | 30 | 32 | 33 | 34 | 250 => 2
+        103 | 104 | 105 | 113 | 114 | 115 | 130 | 131 | 140 | 141 => 8
+        123 | 124 | 125 => 16
+        _ => if compressed(f) { 16 } else { 4 }
+    }
+}
+priv fn srgb(f: u64) -> bool { f == 71 || f == 81 || f == 131 || f == 133 || f == 135 || f == 153 }
+/// Formats that differ only in sRGB.
+pub fn same_bits(a: u64, b: u64) -> bool { (if srgb(a) { a - 1 } else { a }) == (if srgb(b) { b - 1 } else { b }) }
+priv fn block(f: u64) -> u64 { if compressed(f) { 4 } else { 1 } }
+priv fn level(n: u64, mip: u64) -> u64 { std.num.max(n >> std.num.min(mip, 63), 1) }
+priv fn up(n: u64, b: u64) -> u64 { (n + b - 1) / b * b }
+/// What a pixel of a color target counts for in WebGPU's limit of 32 bytes, and what it is aligned to.
+priv fn cost(f: u64) -> (u64, u64) {
+    match f { 70 | 71 | 80 | 81 => (8, 1), 90 | 91 | 92 => (8, 4), 10 | 12 | 13 | 14 | 30 | 32 | 33 | 34 | 72 | 73 | 74 => (texel(f, 0), 1), 23 | 24 | 25 | 63 | 64 | 65 | 113 | 114 | 115 => (texel(f, 0), 2), _ => (texel(f, 0), 4) }
+}
+pub fn fits_a_pixel(colors: [u64; 8]) -> bool {
+    let n: u64 = 0
+    for f in colors { if f != 0 { let c = cost(f); n = up(n, c.1) + c.0 } }
+    n <= 32
+}
+
+/// Whether a copy lies inside of a level. A compressed level ends at a whole block.
+priv fn in_texture(t: TextureRec, mip: u64, x: u64, y: u64, z: u64, w: u64, h: u64, d: u64) -> bool {
+    if mip >= t.mips { return false }
+    let b = block(t.format)
+    let layers = if t.kind == 7 { level(t.depth, mip) } else { t.layers }
+    w != 0 && h != 0 && d != 0 && within(x, w, up(level(t.w, mip), b)) && within(y, h, up(level(t.h, mip), b)) && within(z, d, layers) && x % b == 0 && y % b == 0 && w % b == 0 && h % b == 0
+}
+/// Whether the rows of a copy lie inside of `length` bytes and don't overlap. The size is one that `in_texture` accepts.
+priv fn in_buffer(length: u64, offset: u64, row: u64, image: u64, t: TextureRec, w: u64, h: u64, d: u64, part: u64) -> bool {
+    let b = block(t.format)
+    let px = texel(t.format, part)
+    let across = (w + b - 1) / b * px
+    let rows = (h + b - 1) / b
+    if t.samples > 1 || part > 2 || row > 32767 * px || row < across || row % px != 0 || offset % px != 0 || image > NO || image < row * rows { return false }
+    within(offset, image * (d - 1) + row * (rows - 1) + across, length)
+}
+/// Which half of a combined format is copied. A part the format doesn't have is refused by `has_part`.
+priv fn part_of(t: TextureRec, part: u64) -> u64 { if t.format != 260 { 0 } else if part == 2 { 2 } else { 1 } }
+priv fn has_part(f: u64, part: u64) -> bool { part == 0 && f != 260 || part == 1 && is_depth(f) || part == 2 && is_stencil(f) }
+
+priv fn refused(why: str) needs { Cf } { log("webgpu: refused $why") }
+priv fn send(c: Cmd) needs { Metal } { let _ = Metal.run(c) }
+
+priv fn commands(at: u64) -> u64 needs { Metal, std.Unsafe } {
+    let g = get<Gpu>(at)
+    if g.pending == 0 { g.pending = Metal.run(.Commands { queue: g.queue }); put(at, g) }
+    g.pending
+}
+priv fn blit(at: u64) -> u64 needs { Metal, std.Unsafe } {
+    let c = commands(at)
+    let g = get<Gpu>(at)
+    if g.blit == 0 && c != 0 { g.blit = Metal.run(.Blit { commands: c }); put(at, g) }
+    g.blit
+}
+priv fn end_blit(at: u64) needs { Metal, std.Unsafe } {
+    let g = get<Gpu>(at)
+    if g.blit != 0 { send(.End { encoder: g.blit }); g.blit = 0; put(at, g) }
+}
+priv fn flush(at: u64) needs { Metal, std.Unsafe } {
+    end_blit(at)
+    let g = get<Gpu>(at)
+    if g.pending == 0 { return }
+    send(.Commit { commands: g.pending })
+    if g.last != 0 { send(.Release { o: g.last }) }
+    g.last = g.pending
+    g.pending = 0
+    put(at, g)
+}
+/// Whether the GPU has nothing of this window's left to do. A queue finishes its command buffers in order.
+priv fn idle(g: Gpu) -> bool needs { Metal } { g.pending == 0 && (g.last == 0 || Metal.run(.Finished { commands: g.last }) != 0) }
+
+priv fn copy_layers(e: u64, b: u64, offset: u64, row: u64, image: u64, t: TextureRec, mip: u64, x: u64, y: u64, z: u64, w0: u64, h0: u64, d: u64, part: u64, back: bool) needs { Metal } {
+    let volume = t.kind == 7
+    let w = std.num.min(w0, level(t.w, mip) - x) // Metal wants the texels of the last block that there are
+    let h = std.num.min(h0, level(t.h, mip) - y)
+    let one = part_of(t, part)
+    for i in 0..(if volume { 1 } else { d }) {
+        let layer = if volume { 0 } else { z + i }
+        let deep = if volume { z } else { 0 }
+        let n = if volume { d } else { 1 }
+        let each = if volume { image } else { 0 }
+        if back { send(.CopyOut { e, texture: t.o, layer, mip, x, y, z: deep, w, h, d: n, buffer: b, offset: offset + i * image, row, image: each, part: one }) }
+        else { send(.CopyIn { e, buffer: b, offset: offset + i * image, row, image: each, w, h, d: n, texture: t.o, layer, mip, x, y, z: deep, part: one }) }
+    }
+}
+
+/// WebGPU's textures start as zeros and Metal's as anything.
+priv fn clear_texture(root: u64, at: u64, t: TextureRec) needs { Metal, Heap, std.Unsafe } {
+    if !(renderable(t.format) && t.kind != 0) {
+        let b = block(t.format)
+        let row = up(t.w, b) / b * texel(t.format, 0)
+        let image = row * (up(t.h, b) / b)
+        let zeros = shared_buffer(root, image * t.depth)
+        if zeros == 0 { return }
+        for mip in 0..t.mips { for layer in 0..t.layers {
+            copy_layers(blit(at), zeros, 0, row, image, t, mip, 0, 0, if t.kind == 7 { 0 } else { layer }, up(level(t.w, mip), b), up(level(t.h, mip), b), if t.kind == 7 { level(t.depth, mip) } else { 1 }, 0, false)
+        } }
+        send(.Release { o: zeros })
+        return
+    }
+    end_blit(at)
+    for mip in 0..t.mips { for layer in 0..t.layers { for z in 0..level(t.depth, mip) {
+        let s = empty_pass()
+        if is_depth(t.format) { s.depth = t.o; s.dload = 2; s.dstore = 1; s.dmip = mip; s.dlayer = layer }
+        if is_stencil(t.format) { s.stencil = t.o; s.sload = 2; s.sstore = 1; s.dmip = mip; s.dlayer = layer }
+        if !is_depth(t.format) && !is_stencil(t.format) { s.colors[0] = ColorPass { texture: t.o, resolve: 0, plane: z, mip, layer, load: 2, store: 1, r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+        let e = render(commands(at), s)
+        if e != 0 { send(.End { encoder: e }) }
+    } } }
+}
+priv fn empty_pass() -> PassSpec {
+    let none = ColorPass { texture: 0, resolve: 0, plane: 0, mip: 0, layer: 0, load: 0, store: 0, r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    PassSpec { colors: [none; 8], depth: 0, dload: 0, dstore: 0, dclear: 0.0, dmip: 0, dlayer: 0, stencil: 0, sload: 0, sstore: 0, sclear: 0, queries: 0 }
+}
+priv fn render(c: u64, s: PassSpec) -> u64 needs { Metal, Heap, std.Unsafe } {
+    let at = room<PassSpec>()
+    put(at, s)
+    let e = if c == 0 { 0 } else { Metal.run(.Render { commands: c, spec: at }) }
+    Heap.free(at)
+    e
+}
+/// Zeroed memory that the GPU can read.
+priv fn shared_buffer(root: u64, size: u64) -> u64 needs { Metal, Heap, std.Unsafe } {
+    let b = Metal.run(.Buffer { device: get<Root>(root).device, size, shared: true })
+    if b != 0 { let _ = Heap.fill(Metal.run(.Contents { buffer: b }), 0, size) }
+    b
+}
+priv fn buffer_with(root: u64, from: u64, size: u64) -> u64 needs { Metal, Heap, std.Unsafe } {
+    let b = Metal.run(.Buffer { device: get<Root>(root).device, size, shared: true })
+    if b != 0 { let _ = Heap.copy(Metal.run(.Contents { buffer: b }), from, size) }
+    b
+}
+
+/// The window's Gpu, made on first use. 0 when there is no GPU, or the window is gone.
+priv fn gpu_of(root: u64, js: Js) -> u64 needs { All } {
+    let window = window_of(root, js)
+    if window == 0 { return 0 }
+    let r = get<Root>(root)
+    if r.device_made == 0 {
+        r.device_made = 1
+        r.device = Metal.run(.Device)
+        if r.device != 0 {
+            let to = Heap.calloc(8, 8)
+            send(.Facts { device: r.device, to })
+            for i in 0..8 { r.limits[i] = get<f64>(to + i * 8) }
+            Heap.free(to)
+        }
+        put(root, r)
+    }
+    if r.device == 0 { return 0 }
+    let w = get<Window>(window)
+    if w.gpu == 0 {
+        let queue = Metal.run(.Queue { device: r.device })
+        if queue == 0 { return 0 }
+        let none = Table { slots: 0, size: 0, used: 0 }
+        w.gpu = room<Gpu>()
+        put(w.gpu, Gpu { queue, buffers: none, textures: none, samplers: none, pipelines: none, pending: 0, blit: 0, last: 0, open: 0 })
+        put(window, w)
+    }
+    w.gpu
+}
+
+priv fn free_pipeline(at: u64) needs { Metal, Heap, std.Unsafe } {
+    let p = get<PipeRec>(at)
+    for o in [p.render, p.compute, p.depth] { if o != 0 { send(.Release { o }) } }
+    Heap.free(p.needs_)
+    Heap.free(p.fetches)
+    Heap.free(at)
+}
+priv fn release_first(at: u64) needs { Metal, Heap, std.Unsafe } { send(.Release { o: get<u64>(at) }); Heap.free(at) }
+
+/// Sets one object of a window, and lets go of the one that had its id.
+priv fn name_object(at: u64, kind: u64, id: i32, o: u64) needs { Metal, Heap, std.Unsafe } {
+    let g = get<Gpu>(at)
+    let key = bits(id)
+    let old: u64 = 0
+    match kind {
+        0 => { old = table_get(g.buffers, key); table_set(mut g.buffers, key, o) }
+        1 => { old = table_get(g.textures, key); table_set(mut g.textures, key, o) }
+        2 => { old = table_get(g.samplers, key); table_set(mut g.samplers, key, o) }
+        _ => { old = table_get(g.pipelines, key); table_set(mut g.pipelines, key, o) }
+    }
+    put(at, g)
+    if old == 0 { return }
+    if kind == 2 { send(.Release { o: old }) } else if kind == 3 { free_pipeline(old) } else { release_first(old) }
+}
+
+pub fn free_gpu(at: u64) needs { All } {
+    flush(at)
+    let g = get<Gpu>(at)
+    for b in table_all(g.buffers) { release_first(b.1) }
+    for t in table_all(g.textures) { release_first(t.1) }
+    for s in table_all(g.samplers) { send(.Release { o: s.1 }) }
+    for p in table_all(g.pipelines) { free_pipeline(p.1) }
+    table_free(mut g.buffers); table_free(mut g.textures); table_free(mut g.samplers); table_free(mut g.pipelines)
+    if g.last != 0 { send(.Release { o: g.last }) }
+    send(.Release { o: g.queue })
+    Heap.free(at)
+}
+
+// Descriptions of pipelines come as JSON, in which anything can be anything.
+priv fn kid(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let k = c.get_field(key) ?? .None
+    match k { .Some(v) => if (v.kind() ?? .Null) == .Null { .None } else { k }, .None => .None }
+}
+priv fn words(c: Option<std.json.Cursor>, key: str) -> str { match c { .Some(o) => match kid(o, key) { .Some(v) => v.as_str() ?? "", .None => "" }, .None => "" } }
+priv fn amount(c: Option<std.json.Cursor>, key: str, other: f64) -> f64 {
+    let .Some(o) = c else { return other }
+    let .Some(v) = kid(o, key) else { return other }
+    match v.kind() ?? .Null { .Number => v.as_f64() ?? other, .Bool => if v.as_bool() ?? false { 1.0 } else { 0.0 }, _ => other }
+}
+priv fn object(c: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let .Some(o) = c else { return .None }
+    let .Some(v) = kid(o, key) else { return .None }
+    if (v.kind() ?? .Null) == .Object { .Some(v) } else { .None }
+}
+priv fn items(c: Option<std.json.Cursor>, key: str) -> Vec<std.json.Cursor> {
+    let out: Vec<std.json.Cursor> = []
+    let .Some(o) = c else { return out }
+    let .Some(v) = kid(o, key) else { return out }
+    if (v.kind() ?? .Null) != .Array { return out }
+    for i in 0..1001 {
+        let x: Option<std.json.Cursor> = try { .Some(v.index(i)?) } catch { _ => .None }
+        match x { .Some(e) => out.push(e), .None => { return out } }
+    }
+    out
+}
+/// The place of a name in a list in the order of Metal's values.
+priv fn one_of(name: str, all: str, other: u64) -> u64 {
+    let i: u64 = 0
+    for x in all.split(" ") { if x == name { return i }; i += 1 }
+    other
+}
+priv const COMPARES: str = "never less equal less-equal greater not-equal greater-equal always"
+priv const FACTORS: str = "zero one src one-minus-src src-alpha one-minus-src-alpha dst one-minus-dst dst-alpha one-minus-dst-alpha src-alpha-saturated constant one-minus-constant x x src1 one-minus-src1 src1-alpha one-minus-src1-alpha"
+priv const BLENDS: str = "add subtract reverse-subtract min max"
+priv const STENCILS: str = "keep zero replace increment-clamp decrement-clamp invert increment-wrap decrement-wrap"
+priv fn small_float(v: f64) -> f32 { let f = v.to_f32(); if finite(f.to_f64()) { f } else { 0.0 } }
+
+priv fn taken(error: u64) -> str needs { Cf, Heap, std.Unsafe } {
+    let e = get<u64>(error)
+    if e == 0 { return "Metal refused it." }
+    let s = text_of(Obj { raw: e })
+    Cf.release(Obj { raw: e })
+    s
+}
+/// A function of a shader, or why there is none.
+priv fn function(root: u64, source: str, kind: u64) -> (u64, str) needs { All } {
+    if source == "" { return (0, "The shader has no source.") }
+    let s = cf_text(source)
+    let name = cf_text("dm_main")
+    let error = Heap.calloc(1, 8)
+    let f = Metal.run(.Function { device: get<Root>(root).device, source: s.raw, invariant: source.contains(", invariant]]"), name: name.raw, kind, error })
+    let bad = if f == 0 { taken(error) } else { "" }
+    Heap.free(error)
+    Cf.release(name)
+    Cf.release(s)
+    (f, bad)
+}
+/// What the shaders read, as [stage, kind, slot, bytes] and vertex buffers as [slot, by instance, stride, end]. None for one out of range.
+priv fn read_needs(d: Option<std.json.Cursor>, mut p: PipeRec) -> bool needs { Heap, std.Unsafe } {
+    for pair in [("needs", true), ("fetches", false)] {
+        let all = items(d, pair.0)
+        if all.len() == 0 { continue }
+        if all.len() > 1000 { return false }
+        let at = Heap.calloc(all.len(), 32)
+        if pair.1 { p.needs_ = at } else { p.fetches = at }
+        for i in 0..all.len() {
+            let v: [u64; 4] = [0; 4]
+            for k in 0..4 { v[k] = size_of_whole(whole((all[i].index(k) ?? all[i]).as_f64() ?? -1.0)) }
+            let fine = if pair.1 { v[0] <= 2 && v[1] <= 2 && v[2] < (if v[1] == 0 { SIZES } else if v[1] == 1 { 128 } else { 16 }) && v[3] <= NO } else { v[0] <= 7 && v[1] <= 1 && v[2] <= 2048 && v[3] <= 2048 }
+            if !fine { return false }
+            put(at + i * 32, v)
+        }
+        if pair.1 { p.needs_n = all.len() } else { p.fetches_n = all.len() }
+    }
+    true
+}
+
+priv fn no_target() -> Target { Target { color: [0; 8], depth: 0, stencil: 0, samples: 0 } }
+priv fn no_pipe() -> PipeRec {
+    PipeRec { render: 0, compute: 0, depth: 0, primitive: 3, cull: 0, front: 1, clip: 0, bias: 0.0, slope: 0.0, clamp: 0.0, group: [1, 1, 1], target: no_target(), needs_: 0, needs_n: 0, fetches: 0, fetches_n: 0 }
+}
+
+/// "" when it worked, otherwise what is wrong. Everything is checked before a shader is compiled.
+priv fn render_pipeline(root: u64, at: u64, id: i32, json: str) -> str needs { All } {
+    let top = std.json.Cursor.new(json)
+    if (top.kind() ?? .Null) != .Object { return "The description isn't an object." }
+    let d: Option<std.json.Cursor> = .Some(top)
+    let device = get<Root>(root).device
+    let out = no_pipe()
+    let none = ColorSpec { format: 0, mask: 0, blend: 0, from: 0, to: 0, op: 0, afrom: 0, ato: 0, aop: 0 }
+    let spec = PipeSpec { vertex: 0, fragment: 0, colors: [none; 8], depth: 0, stencil: 0, topology: 0, samples: 1, coverage: 0 }
+    let side = SideSpec { compare: 7, fail_: 0, depth_fail: 0, pass_: 0, read: NO, write: NO }
+    let deep = DepthSpec { compare: 7, write: 0, stencil: 0, sides: [side; 2] }
+    let targets = items(d, "targets")
+    if targets.len() > 8 { return "A pipeline can have 8 color targets." }
+    for i in 0..targets.len() {
+        if (targets[i].kind() ?? .Null) != .Object { continue }
+        let t: Option<std.json.Cursor> = .Some(targets[i])
+        let f = format_of(words(t, "format"))
+        if !renderable(f) || is_depth(f) || is_stencil(f) { return "The format of a color target can't be drawn to." }
+        out.target.color[i] = f
+        let m = whole(amount(t, "writeMask", 15.0))
+        let c = none
+        c.format = f
+        c.mask = ((m & 1) * 8 + (m & 2) * 2 + (m & 4) / 2 + (m & 8) / 8).to_u64() // Metal has them the other way round
+        if object(t, "blend") is .Some(b) {
+            if is_integer(f) { return "Integers can't be blended." }
+            let color = object(.Some(b), "color")
+            let alpha = object(.Some(b), "alpha")
+            c.blend = 1
+            c.from = one_of(words(color, "srcFactor"), FACTORS, 1)
+            c.to = one_of(words(color, "dstFactor"), FACTORS, 0)
+            c.op = one_of(words(color, "operation"), BLENDS, 0)
+            c.afrom = one_of(words(alpha, "srcFactor"), FACTORS, 1)
+            c.ato = one_of(words(alpha, "dstFactor"), FACTORS, 0)
+            c.aop = one_of(words(alpha, "operation"), BLENDS, 0)
+        }
+        spec.colors[i] = c
+    }
+    if !fits_a_pixel(out.target.color) { return "The color targets have more than 32 bytes for each sample." }
+    out.primitive = one_of(words(d, "topology"), "point-list line-list line-strip triangle-list triangle-strip", 3)
+    spec.topology = if out.primitive == 0 { 1 } else if out.primitive <= 2 { 2 } else { 3 }
+    out.cull = one_of(words(d, "cullMode"), "none front back", 0)
+    out.front = if words(d, "frontFace") == "cw" { 0 } else { 1 }
+    out.clip = if amount(d, "unclippedDepth", 0.0) != 0.0 { 1 } else { 0 }
+    let samples = amount(d, "samples", 1.0)
+    if samples != 1.0 && samples != 4.0 { return "A pipeline can have 1 or 4 samples." }
+    out.target.samples = samples.to_u64()
+    spec.samples = out.target.samples
+    for f in out.target.color { if samples > 1.0 && !multisampled(f) { return "The format of a color target can't have samples." } }
+    spec.coverage = if samples > 1.0 && out.target.color[0] != 0 && !is_integer(out.target.color[0]) && amount(d, "alphaToCoverage", 0.0) != 0.0 { 1 } else { 0 }
+    let z = object(d, "depth")
+    if z is .Some(_) {
+        let f = format_of(words(z, "format"))
+        if !is_depth(f) && !is_stencil(f) { return "This isn't a depth or stencil format." }
+        if is_depth(f) {
+            out.target.depth = f
+            deep.compare = one_of(words(z, "depthCompare"), COMPARES, 7)
+            deep.write = if amount(z, "depthWriteEnabled", 0.0) != 0.0 { 1 } else { 0 }
+        }
+        if is_stencil(f) {
+            out.target.stencil = f
+            deep.stencil = 1
+            for i in 0..2 {
+                let from = object(z, if i == 0 { "stencilFront" } else { "stencilBack" })
+                deep.sides[i] = SideSpec { compare: one_of(words(from, "compare"), COMPARES, 7), fail_: one_of(words(from, "failOp"), STENCILS, 0), depth_fail: one_of(words(from, "depthFailOp"), STENCILS, 0),
+                    pass_: one_of(words(from, "passOp"), STENCILS, 0), read: size_of_whole(whole(amount(z, "stencilReadMask", 4294967295.0))) & NO, write: size_of_whole(whole(amount(z, "stencilWriteMask", 4294967295.0))) & NO }
+            }
+        }
+        spec.depth = out.target.depth
+        spec.stencil = out.target.stencil
+        out.bias = small_float(amount(z, "depthBias", 0.0))
+        out.slope = small_float(amount(z, "depthBiasSlopeScale", 0.0))
+        out.clamp = small_float(amount(z, "depthBiasClamp", 0.0))
+    } else if targets.len() == 0 { return "The pipeline draws to nothing." }
+    let fragment = kid(top, "fragment") is .Some(_)
+    if words(d, "vertex") == "" || (fragment && words(d, "fragment") == "") { return "The shader has no source." }
+    if !read_needs(d, mut out) { Heap.free(out.needs_); Heap.free(out.fetches); return "The pipeline reads what can't be bound." }
+
+    let v = function(root, words(d, "vertex"), 1)
+    let bad = v.1
+    let f: (u64, str) = if bad == "" && fragment { function(root, words(d, "fragment"), 2) } else { (0, "") }
+    if bad == "" { bad = f.1 }
+    if bad == "" {
+        spec.vertex = v.0
+        spec.fragment = f.0
+        if z is .Some(_) {
+            let s = room<DepthSpec>()
+            put(s, deep)
+            out.depth = Metal.run(.DepthState { device, spec: s })
+            Heap.free(s)
+        }
+        let s = room<PipeSpec>()
+        let error = Heap.calloc(1, 8)
+        put(s, spec)
+        out.render = Metal.run(.RenderPipeline { device, spec: s, error })
+        if out.render == 0 { bad = taken(error) }
+        Heap.free(error)
+        Heap.free(s)
+    }
+    for o in [v.0, f.0] { if o != 0 { send(.Release { o }) } }
+    let rec = room<PipeRec>()
+    put(rec, out)
+    if bad == "" { name_object(at, 3, id, rec) } else { free_pipeline(rec) }
+    bad
+}
+/// Formats a texture with 4 samples can have.
+priv fn multisampled(f: u64) -> bool { f == 0 || (renderable(f) && !(f == 53 || f == 54 || (f >= 103 && f <= 105) || (f >= 123 && f <= 125))) }
+
+/// id, source, x, y, z, needs
+priv fn compute_pipeline(root: u64, at: u64, a: Args) -> str needs { All } {
+    let r = get<Root>(root)
+    let g = [a.uint(3), a.uint(4), a.uint(5)]
+    let most = [r.limits[4].to_u64(), r.limits[6].to_u64(), r.limits[7].to_u64()]
+    for i in 0..3 { if g[i] == 0 || g[i] > most[i] || g[i] > 65535 { return "The workgroup has no size, or a larger one than the ${most[i]} there can be." } }
+    let p = no_pipe()
+    let json = a.str(6)
+    let d = std.json.Cursor.new(json)
+    if !read_needs(if (d.kind() ?? .Null) == .Object { .Some(d) } else { .None }, mut p) { Heap.free(p.needs_); Heap.free(p.fetches); return "The pipeline reads what can't be bound." }
+    p.group = g
+    let f = function(root, a.str(2), 3)
+    let bad = f.1
+    if bad == "" {
+        let error = Heap.calloc(1, 8)
+        p.compute = Metal.run(.ComputePipeline { device: r.device, function: f.0, error })
+        send(.Release { o: f.0 })
+        if p.compute == 0 { bad = taken(error) } else {
+            let n = Metal.run(.MostThreads { pipeline: p.compute })
+            if g[0] * g[1] * g[2] > n { bad = "The workgroup is larger than the $n this shader can have." }
+        }
+        Heap.free(error)
+    }
+    let rec = room<PipeRec>()
+    put(rec, p)
+    if bad == "" { name_object(at, 3, a.i32(1), rec) } else { free_pipeline(rec) }
+    bad
+}
+
+/// How many numbers follow an opcode of a submit. None when it isn't known, or the stream ends before. `p`: reads one of the `left` that come after it.
+pub fn operands_gpu(op: i32, left: u64, p: u64 -> i32) -> Option<u64> {
+    let all: [u64; 27] = [0, 0, 0, 1, 1, 5, 3, 3, 4, 4, 4, 5, 2, 2, 3, 2, 6, 4, 4, 1, 5, 13, 13, 13, 3, 1, 0]
+    if op < 0 || op >= 27 { return .None }
+    let n = all[op.to_u64()]
+    if op == 0 {
+        if left == 0 || p(0) < 0 || p(0) > 8 { return .None }
+        n = 1 + p(0).to_u64() * 9 + 8
+    }
+    if n <= left { .Some(n) } else { .None }
+}
+
+/// Where an attachment lies in its texture.
+@derive(Copy) priv struct Place { root: u64, mip: u64, layer: u64, plane: u64 }
+@derive(Copy) priv struct Indexes { o: u64, at: u64, unit: u64, count: u64 } // `count` from `at` on
+@derive(Copy) @repr(C) priv struct Submit { root: u64, gpu: u64, stream: u64, count: u64 }
+
+priv fn buffer_in(g: Gpu, id: i32) -> Option<BufferRec> needs { std.Unsafe } { let at = table_get(g.buffers, bits(id)); if at == 0 { .None } else { .Some(get<BufferRec>(at)) } }
+priv fn texture_in(g: Gpu, id: i32) -> Option<TextureRec> needs { std.Unsafe } { let at = table_get(g.textures, bits(id)); if at == 0 { .None } else { .Some(get<TextureRec>(at)) } }
+
+/// Right before their use, arguments that the GPU may have written are copied to where nothing else can write. What doesn't fit becomes a draw of nothing.
+priv const CHECKER: str = "#include <metal_stdlib>
+using namespace metal;
+kernel void dm_main(const device uint* in [[buffer(28)]], device uint* out [[buffer(29)]], constant uint2& k [[buffer(30)]]) {
+  uint a[5]; for (uint i = 0; i < k.x; i++) a[i] = in[i];
+  bool fine = k.x == 3 ? max3(a[0], a[1], a[2]) <= 65535 : k.x == 4 ? true : a[2] <= k.y && a[0] <= k.y - a[2];
+  for (uint i = 0; i < k.x; i++) out[i] = fine ? a[i] : 0;
+}
+"
+priv fn checker(root: u64) -> u64 needs { All } {
+    let r = get<Root>(root)
+    if r.checker == 0 {
+        let f = function(root, CHECKER, 3)
+        if f.0 != 0 {
+            let error = Heap.calloc(1, 8)
+            r.checker = Metal.run(.ComputePipeline { device: r.device, function: f.0, error })
+            if r.checker == 0 { let _ = taken(error) }
+            send(.Release { o: f.0 })
+            Heap.free(error)
+            put(root, r)
+        }
+    }
+    r.checker
+}
+priv fn check_arguments(root: u64, e: u64, from: u64, offset: u64, to: u64, at: u64, operands: u64, indexes: u64) needs { All } {
+    let k = Heap.calloc(2, 4)
+    put(k, operands.to_u32())
+    put(k + 4, std.num.min(indexes, NO).to_u32())
+    send(.SetCompute { e, pipeline: checker(root) })
+    send(.SetBuffer { e, stage: 2, buffer: from, offset, slot: 28 })
+    send(.SetBuffer { e, stage: 2, buffer: to, offset: at, slot: 29 })
+    send(.SetBytes { e, stage: 2, at: k, size: 8, slot: 30 })
+    send(.Dispatch { e, x: 1, y: 1, z: 1, gx: 1, gy: 1, gz: 1 })
+    Heap.free(k)
+}
+
+priv fn indexes_of(g: Gpu, p: [i32; 13]) -> Option<Indexes> needs { std.Unsafe } { // buffer, 32 bits, offset, size
+    let .Some(b) = buffer_in(g, p[0]) else { return .None }
+    let unit: u64 = if p[1] != 0 { 4 } else { 2 }
+    if (b.usage & INDEX) == 0 || bits(p[2]) % unit != 0 || !within(bits(p[2]), bits(p[3]), b.size) { return .None }
+    .Some(Indexes { o: b.o, at: bits(p[2]), unit, count: bits(p[3]) / unit })
+}
+
+priv fn i32_at(p: u64, i: u64) -> i32 needs { std.Unsafe } { get<i32>(p + i * 4) }
+priv fn float_at(p: u64, i: u64) -> f64 needs { std.Unsafe } { get<f32>(p + i * 4).to_f64() }
+
+/// Everything that changes on the way through a stream.
+priv struct Walk {
+    e: u64, kind: u64, // the open pass: 0 none, 1 render, 2 compute
+    now: PipeRec, target: Target, w: u64, h: u64, queries: u64, counting: bool, counted: Vec<u64>,
+    index: Indexes, arguments: u64, checked: u64, drawn: Vec<Place>,
+    sizes: u64, bound: [[bool; 31]; 3], textures: [[bool; 128]; 3], samplers: [[bool; 16]; 3], fresh: [bool; 3], // sizes: three times 31 numbers of 32 bits
+}
+priv fn Walk.reset(mut s: Walk) needs { Heap } {
+    s.now = no_pipe()
+    s.index = Indexes { o: 0, at: 0, unit: 2, count: 0 }
+    s.bound = [[false; 31]; 3]
+    s.textures = [[false; 128]; 3]
+    s.samplers = [[false; 16]; 3]
+    s.fresh = [true; 3]
+    s.counting = false
+    s.counted = []
+    s.drawn = []
+    s.queries = 0
+    let _ = Heap.fill(s.sizes, 0, STAGE_BYTES * 3)
+}
+
+/// A render pass that starts at `p`: a count, 9 numbers for each color, 7 for depth, and the queries. The error, or "".
+priv fn pass_of(g: Gpu, p: u64, mut s: Walk, mut d: PassSpec) -> str needs { std.Unsafe } {
+    let n = i32_at(p, 0).to_u64()
+    s.target = no_target()
+    s.w = 0
+    s.h = 0
+    for i in 0..n + 1 {
+        let q = 1 + i * 9
+        if i32_at(p, q) == 0 { continue }
+        let .Some(t) = texture_in(g, i32_at(p, q)) else { return "an attachment that isn't there" }
+        if !renderable(t.format) || t.kind == 0 || (t.usage & T_DRAW) == 0 { return "an attachment that can't be drawn to" }
+        if t.mips != 1 || (t.kind != 7 && t.layers != 1) { return "an attachment with more than one level or layer" }
+        if s.target.samples != 0 && (t.w != s.w || t.h != s.h || t.samples != s.target.samples) { return "attachments of different sizes or samples" }
+        s.w = t.w
+        s.h = t.h
+        s.target.samples = t.samples
+        if i == n { // view, clear, store, value, stencil clear, store, value
+            if !is_depth(t.format) && !is_stencil(t.format) || t.kind == 7 { return "a depth attachment of another format" }
+            if is_depth(t.format) {
+                s.target.depth = t.format
+                d.depth = t.o
+                d.dload = if i32_at(p, q + 1) != 0 { 2 } else { 1 }
+                d.dstore = if i32_at(p, q + 2) != 0 { 1 } else { 0 }
+                let v = float_at(p, q + 3)
+                d.dclear = if v >= 0.0 && v <= 1.0 { v } else { 1.0 }
+            }
+            if is_stencil(t.format) {
+                s.target.stencil = t.format
+                d.stencil = t.o
+                d.sload = if i32_at(p, q + 4) != 0 { 2 } else { 1 }
+                d.sstore = if i32_at(p, q + 5) != 0 { 1 } else { 0 }
+                d.sclear = bits(i32_at(p, q + 6))
+            }
+            continue
+        }
+        let plane = bits(i32_at(p, q + 8)) // view, resolve, clear, store, r, g, b, a, depth slice
+        if is_depth(t.format) || is_stencil(t.format) || plane >= t.depth { return "a color attachment of another format, or a slice that isn't there" }
+        for o in s.drawn { if o.root == t.root && o.mip == t.mip && o.layer == t.layer && o.plane == plane { return "one texture as two attachments" } }
+        s.drawn.push(Place { root: t.root, mip: t.mip, layer: t.layer, plane })
+        let resolve: u64 = 0
+        if i32_at(p, q + 1) != 0 {
+            let .Some(to) = texture_in(g, i32_at(p, q + 1)) else { return "a resolve target that isn't there" }
+            if !renderable(to.format) || (to.usage & T_DRAW) == 0 || t.samples < 2 || to.samples > 1 || to.format != t.format || to.w != t.w || to.h != t.h || is_integer(t.format) || to.kind == 7 || to.kind == 0 || to.mips != 1 || to.layers != 1 { return "a resolve target that doesn't fit" }
+            for o in s.drawn { if o.root == to.root && o.mip == to.mip && o.layer == to.layer { return "one texture as two attachments" } }
+            s.drawn.push(Place { root: to.root, mip: to.mip, layer: to.layer, plane: 0 })
+            resolve = to.o
+        }
+        s.target.color[i] = t.format
+        let store = i32_at(p, q + 3) != 0
+        d.colors[i] = ColorPass { texture: t.o, resolve, plane, mip: 0, layer: 0, load: if i32_at(p, q + 2) != 0 { 2 } else { 1 }, store: if resolve != 0 { if store { 3 } else { 2 } } else if store { 1 } else { 0 },
+            r: or_zero(float_at(p, q + 4)), g: or_zero(float_at(p, q + 5)), b: or_zero(float_at(p, q + 6)), a: or_zero(float_at(p, q + 7)) }
+    }
+    if !fits_a_pixel(s.target.color) { return "color attachments of more than 32 bytes for each sample" }
+    let queries = i32_at(p, 1 + n * 9 + 7)
+    if queries != 0 {
+        let .Some(b) = buffer_in(g, queries) else { return "queries that aren't there" }
+        d.queries = b.o
+        s.queries = b.size / 8
+    }
+    if s.target.samples == 0 { "a pass that draws to nothing" } else { "" }
+}
+
+priv fn size_at(s: Walk, stage: u64, slot: u64) -> u64 needs { std.Unsafe } { get<u32>(s.sizes + stage * STAGE_BYTES + slot * 4).to_u64() }
+/// Whether everything the pipeline reads is there. "" or what isn't. `first`, `count`: None when only the GPU knows them.
+priv fn ready(s: Walk, count: Option<u64>, instances: u64) -> str needs { std.Unsafe } {
+    for i in 0..s.now.needs_n {
+        let n = get<Need>(s.now.needs_ + i * 32)
+        let there = if n.kind == 0 { s.bound[n.stage][n.slot] && size_at(s, n.stage, n.slot) >= n.size } else if n.kind == 1 { s.textures[n.stage][n.slot] } else { s.samplers[n.stage][n.slot] }
+        if !there { return "a draw or dispatch without all that its shader reads" }
+    }
+    for i in 0..s.now.fetches_n {
+        let f = get<Fetch>(s.now.fetches + i * 32)
+        if !s.bound[0][30 - f.slot] { return "a draw without a vertex buffer" }
+        let n = if f.instance != 0 { instances } else { count ?? 0 }
+        if n != 0 && (n - 1) * f.stride + f.last > size_at(s, 0, 30 - f.slot) { return "a draw with more vertices or instances than there are" }
+    }
+    ""
+}
+priv fn tell_sizes(mut s: Walk) needs { Metal } {
+    for stage in 0..3 {
+        let here = if s.kind == 2 { stage == 2 } else { stage < 2 }
+        if here && s.fresh[stage] { send(.SetBytes { e: s.e, stage, at: s.sizes + stage * STAGE_BYTES, size: STAGE_BYTES, slot: SIZES }); s.fresh[stage] = false }
+    }
+}
+
+/// Goes through a stream. Without `go` it only checks, and Metal hears nothing. What is wrong, or "".
+priv fn walk(root: u64, at: u64, stream: u64, count: u64, go: bool, mut s: Walk) -> str needs { All } {
+    let i: u64 = 0
+    while i < count {
+        let g = get<Gpu>(at)
+        let op = i32_at(stream, i)
+        let start = i + 1
+        let .Some(n) = operands_gpu(op, count - start) { k => i32_at(stream, start + k) } else { return "a stream with the unknown command $op, or one that ends too early" }
+        i = start + n
+        let p: [i32; 13] = [0; 13]
+        if op != 0 { for k in 0..n { p[k] = i32_at(stream, start + k) } }
+        let u: [u64; 13] = [0; 13]
+        for k in 0..13 { u[k] = bits(p[k]) }
+        match op {
+            0 => { // a render pass
+                if s.kind != 0 { return "a pass inside of another one" }
+                s.reset()
+                let d = empty_pass()
+                let bad = pass_of(g, stream + start * 4, mut s, mut d)
+                if bad != "" { return bad }
+                s.kind = 1
+                s.checked = 0
+                if !go { continue }
+                end_blit(at)
+                // The arguments of its indirect draws are checked before it starts.
+                let indirect: Vec<(u64, u64, u64, u64)> = [] // buffer, offset, operands, indexes
+                let x = Indexes { o: 0, at: 0, unit: 2, count: 0 }
+                let q = i
+                while q < count && i32_at(stream, q) != 2 {
+                    let k = operands_gpu(i32_at(stream, q), count - q - 1) { j => i32_at(stream, q + 1 + j) } ?? 0
+                    let v: [i32; 13] = [0; 13]
+                    for j in 0..std.num.min(k, 13) { v[j] = i32_at(stream, q + 1 + j) }
+                    if i32_at(stream, q) == 9 { x = indexes_of(g, v) ?? x }
+                    if i32_at(stream, q) == 12 || i32_at(stream, q) == 13 { if buffer_in(g, v[0]) is .Some(b) { indirect.push((b.o, bits(v[1]), if i32_at(stream, q) == 12 { 4 } else { 5 }, x.count)) } }
+                    q += k + 1
+                }
+                if s.arguments != 0 { send(.Release { o: s.arguments }); s.arguments = 0 }
+                let c = commands(at)
+                if indirect.len() != 0 {
+                    s.arguments = shared_buffer(root, indirect.len() * 20)
+                    let e = if s.arguments == 0 || checker(root) == 0 { 0 } else { Metal.run(.Compute { commands: c }) }
+                    if e == 0 { return "indirect draws: there is no memory to check them" }
+                    for k in 0..indirect.len() { let a = indirect[k]; check_arguments(root, e, a.0, a.1, s.arguments, k * 20, a.2, a.3) }
+                    send(.End { encoder: e })
+                }
+                s.e = render(c, d)
+                if s.e == 0 { return "a pass that Metal couldn't start" }
+                keep_open(at, s.e)
+            }
+            1 => { // a compute pass
+                if s.kind != 0 { return "a pass inside of another one" }
+                s.reset()
+                s.kind = 2
+                if go { end_blit(at); s.e = Metal.run(.Compute { commands: commands(at) }); if s.e == 0 { return "a pass that Metal couldn't start" }; keep_open(at, s.e) }
+            }
+            2 => {
+                if s.kind == 0 { return "the end of a pass that wasn't started" }
+                if s.counting { return "an occlusion query that doesn't end" }
+                s.kind = 0
+                if go { send(.End { encoder: s.e }); keep_open(at, 0) }
+            }
+            3 | 4 => {
+                let rec = table_get(g.pipelines, u[0])
+                if rec == 0 || s.kind != (if op == 3 { 1 } else { 2 }) { return "a pipeline that isn't there, or outside of a pass" }
+                s.now = get<PipeRec>(rec)
+                let x = s.now
+                if op == 3 {
+                    if x.render == 0 || x.target != s.target { return "a pipeline that doesn't fit the pass" }
+                    if go { send(.SetRender { e: s.e, pipeline: x.render, depth: x.depth, cull: x.cull, front: x.front, clip: x.clip, bias: x.bias, slope: x.slope, clamp: x.clamp }) }
+                } else {
+                    if x.compute == 0 { return "a pipeline that doesn't fit the pass" }
+                    if go { send(.SetCompute { e: s.e, pipeline: x.compute }) }
+                }
+            }
+            5 => { // stage, slot, buffer, offset, size
+                let .Some(b) = buffer_in(g, p[2]) else { return "a buffer that isn't there" }
+                if u[0] > 2 || u[1] >= SIZES || (u[0] == 2) != (s.kind == 2) || s.kind == 0 { return "a binding to a slot that isn't there" }
+                if (b.usage & BINDABLE) == 0 || u[3] % 4 != 0 || !within(u[3], u[4], b.size) { return "a buffer binding outside of its buffer, or of another usage" }
+                if go { send(.SetBuffer { e: s.e, stage: u[0], buffer: b.o, offset: u[3], slot: u[1] }) }
+                bind(mut s, u[0], u[1], p[4])
+            }
+            6 | 7 => { // stage, slot, object
+                if u[0] > 2 || (u[0] == 2) != (s.kind == 2) || s.kind == 0 || u[1] >= (if op == 7 { 16 } else { 128 }) { return "a binding to a slot that isn't there" }
+                if op == 7 {
+                    let o = table_get(g.samplers, u[2])
+                    if o == 0 { return "a sampler that isn't there" }
+                    if go { send(.SetSampler { e: s.e, stage: u[0], sampler: o, slot: u[1] }) }
+                    s.samplers[u[0]][u[1]] = true
+                } else {
+                    let .Some(t) = texture_in(g, p[2]) else { return "a texture that isn't there" }
+                    if (t.usage & T_BIND) == 0 { return "a texture of another usage" }
+                    for o in s.drawn { if o.root == t.root && within(t.mip, 1, o.mip + 1) && o.mip < t.mip + t.mips && (t.kind == 7 || t.layer <= o.layer && o.layer < t.layer + t.layers) { return "a texture that the same pass draws to" } }
+                    if go { send(.SetTexture { e: s.e, stage: u[0], texture: t.o, slot: u[1] }) }
+                    s.textures[u[0]][u[1]] = true
+                }
+            }
+            8 => { // slot, buffer, offset, size
+                let .Some(b) = buffer_in(g, p[1]) else { return "a vertex buffer that isn't there" }
+                if s.kind != 1 || u[0] > 7 || (b.usage & VERTEX) == 0 || u[2] % 4 != 0 || !within(u[2], u[3], b.size) { return "a vertex buffer outside of its buffer, or of another usage" }
+                if go { send(.SetBuffer { e: s.e, stage: 0, buffer: b.o, offset: u[2], slot: 30 - u[0] }) }
+                bind(mut s, 0, 30 - u[0], p[3])
+            }
+            9 => {
+                let .Some(x) = indexes_of(g, p) else { return "an index buffer outside of its buffer, or of another usage" }
+                if s.kind != 1 { return "an index buffer outside of a pass" }
+                s.index = x
+            }
+            10 | 11 => { // vertices, instances, first vertex, first instance. Or indexes, instances, first index, base vertex, first instance
+                if s.kind != 1 || s.now.render == 0 { return "a draw without a pipeline" }
+                let base = if op == 10 { u[3] } else { u[4] }
+                let bad = ready(s, if op == 10 { .Some(u[0] + u[2]) } else { .None }, u[1] + base)
+                if bad != "" { return bad }
+                if op == 11 && (s.index.o == 0 || !within(u[2], u[0], s.index.count)) { return "a draw with more indexes than there are" }
+                if !go || u[0] == 0 || u[1] == 0 { continue }
+                tell_sizes(mut s)
+                if op == 10 { send(.Draw { e: s.e, kind: s.now.primitive, first: u[2], count: u[0], instances: u[1], base }) }
+                else { send(.DrawIndexed { e: s.e, kind: s.now.primitive, count: u[0], wide: if s.index.unit == 4 { 1 } else { 0 }, buffer: s.index.o, offset: s.index.at + u[2] * s.index.unit, instances: u[1], vertex: p[3].to_i64(), base }) }
+            }
+            12 | 13 => { // buffer, offset
+                let .Some(b) = buffer_in(g, p[0]) else { return "indirect arguments that aren't there" }
+                if s.kind != 1 || s.now.render == 0 { return "a draw without a pipeline" }
+                if (b.usage & INDIRECT) == 0 || u[1] % 4 != 0 || !within(u[1], if op == 12 { 16 } else { 20 }, b.size) { return "indirect arguments outside of their buffer, or of another usage" }
+                if op == 13 && s.index.o == 0 { return "a draw without indexes" }
+                let bad = ready(s, .None, 0)
+                if bad != "" { return bad }
+                let from = s.checked * 20
+                s.checked += 1
+                if !go { continue }
+                tell_sizes(mut s)
+                if op == 12 { send(.DrawIndirect { e: s.e, kind: s.now.primitive, from: s.arguments, at: from }) }
+                else { send(.DrawIndexedIndirect { e: s.e, kind: s.now.primitive, wide: if s.index.unit == 4 { 1 } else { 0 }, buffer: s.index.o, offset: s.index.at, from: s.arguments, at: from }) }
+            }
+            14 | 15 => {
+                if s.kind != 2 || s.now.compute == 0 { return "a dispatch without a pipeline" }
+                let bad = ready(s, .None, 0)
+                if bad != "" { return bad }
+                let each = s.now.group
+                if op == 14 {
+                    if u[0] > 65535 || u[1] > 65535 || u[2] > 65535 { return "a dispatch of more than 65535 workgroups" }
+                    if !go || u[0] == 0 || u[1] == 0 || u[2] == 0 { continue }
+                    tell_sizes(mut s)
+                    send(.Dispatch { e: s.e, x: u[0], y: u[1], z: u[2], gx: each[0], gy: each[1], gz: each[2] })
+                    continue
+                }
+                let .Some(b) = buffer_in(g, p[0]) else { return "indirect arguments that aren't there" }
+                if (b.usage & INDIRECT) == 0 || u[1] % 4 != 0 || !within(u[1], 12, b.size) { return "indirect arguments outside of their buffer, or of another usage" }
+                if !go { continue }
+                let safe = if checker(root) == 0 { 0 } else { Metal.run(.Buffer { device: get<Root>(root).device, size: 16, shared: false }) }
+                if safe == 0 { return "an indirect dispatch: there is no memory to check it" }
+                check_arguments(root, s.e, b.o, u[1], safe, 0, 3, 0)
+                send(.SetCompute { e: s.e, pipeline: s.now.compute })
+                tell_sizes(mut s)
+                send(.DispatchIndirect { e: s.e, from: safe, at: 0, gx: each[0], gy: each[1], gz: each[2] })
+                send(.Release { o: safe }) // the command buffer keeps it
+            }
+            16 => {
+                let f: [f64; 6] = [0.0; 6]
+                for k in 0..6 { f[k] = get<f32>(stream + (start + k) * 4).to_f64() }
+                for k in 0..6 { if !(magnitude(f[k]) <= (if k < 4 { 32768.0 } else { 1.0 })) { return "a viewport out of range" } }
+                if s.kind != 1 || f[2] < 0.0 || f[3] < 0.0 || f[4] < 0.0 || f[4] > f[5] { return "a viewport out of range" }
+                if go { send(.Viewport { e: s.e, x: f[0], y: f[1], w: f[2], h: f[3], near: f[4], far: f[5] }) }
+            }
+            17 => {
+                if s.kind != 1 || !within(u[0], u[2], s.w) || !within(u[1], u[3], s.h) { return "a scissor rectangle outside of the attachments" }
+                if go { send(.Scissor { e: s.e, x: u[0], y: u[1], w: u[2], h: u[3] }) }
+            }
+            18 => {
+                if s.kind != 1 { return "a blend color outside of a pass" }
+                let f: [f32; 4] = [0.0; 4]
+                for k in 0..4 { f[k] = small_float(float_at(stream, start + k)) }
+                if go { send(.Blend { e: s.e, r: f[0], g: f[1], b: f[2], a: f[3] }) }
+            }
+            19 => {
+                if s.kind != 1 { return "a stencil reference outside of a pass" }
+                if go { send(.Stencil { e: s.e, v: p[0].to_u32() }) }
+            }
+            20 => { // from, offset, to, offset, size
+                let .Some(a) = buffer_in(g, p[0]) else { return "a copy from a buffer that isn't there" }
+                let .Some(b) = buffer_in(g, p[2]) else { return "a copy to a buffer that isn't there" }
+                if s.kind != 0 || (a.usage & (COPY_SRC | RESOLVE)) == 0 || (b.usage & (COPY_DST | RESOLVE)) == 0 || (u[1] | u[3] | u[4]) % 4 != 0 || !within(u[1], u[4], a.size) || !within(u[3], u[4], b.size) || a.o == b.o { return "a copy between buffers" }
+                if go && u[4] != 0 { send(.CopyBuffer { e: blit(at), from: a.o, at: u[1], to: b.o, there: u[3], size: u[4] }) }
+            }
+            21 | 22 => { // buffer, offset, row, image, texture, mip, x, y, z, w, h, d, part
+                let .Some(b) = buffer_in(g, p[0]) else { return "a copy with a buffer that isn't there" }
+                let .Some(t) = texture_in(g, p[4]) else { return "a copy with a texture that isn't there" }
+                let in_ = op == 21
+                if s.kind != 0 || t.view || (b.usage & (if in_ { COPY_SRC } else { COPY_DST })) == 0 || (t.usage & (if in_ { T_DST } else { T_SRC })) == 0 || !has_part(t.format, if u[12] == 0 && t.format == 260 { 3 } else { u[12] })
+                    || !in_texture(t, u[5], u[6], u[7], u[8], u[9], u[10], u[11]) || !in_buffer(b.size, u[1], u[2], u[3], t, u[9], u[10], u[11], u[12]) { return "a copy between a buffer and a texture" }
+                if go { copy_layers(blit(at), b.o, u[1], u[2], u[3], t, u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], !in_) }
+            }
+            23 => { // texture, mip, x, y, z twice, then w, h, d
+                let .Some(a) = texture_in(g, p[0]) else { return "a copy from a texture that isn't there" }
+                let .Some(b) = texture_in(g, p[5]) else { return "a copy to a texture that isn't there" }
+                let d = u[12]
+                if s.kind != 0 || a.view || b.view || (a.usage & T_SRC) == 0 || (b.usage & T_DST) == 0 || !in_texture(a, u[1], u[2], u[3], u[4], u[10], u[11], d) || !in_texture(b, u[6], u[7], u[8], u[9], u[10], u[11], d)
+                    || !same_bits(a.format, b.format) || a.samples != b.samples { return "a copy between textures" }
+                if a.o == b.o && u[1] == u[6] && (a.kind == 7 || !(u[4] + d <= u[9] || u[9] + d <= u[4])) { return "a copy of a texture onto itself" }
+                // Metal copies depth and multisampled textures only whole.
+                if (is_depth(a.format) || is_stencil(a.format) || a.samples > 1) && !(u[2] == 0 && u[3] == 0 && u[7] == 0 && u[8] == 0 && u[10] == level(a.w, u[1]) && u[11] == level(a.h, u[1]) && u[10] == level(b.w, u[6]) && u[11] == level(b.h, u[6])) { return "a copy of a part of a depth or multisampled texture" }
+                if !go { continue }
+                let w = std.num.min(u[10], std.num.min(level(a.w, u[1]) - u[2], level(b.w, u[6]) - u[7]))
+                let h = std.num.min(u[11], std.num.min(level(a.h, u[1]) - u[3], level(b.h, u[6]) - u[8]))
+                for k in 0..d {
+                    send(.CopyTexture { e: blit(at), from: a.o, layer: if a.kind == 7 { 0 } else { u[4] + k }, mip: u[1], x: u[2], y: u[3], z: if a.kind == 7 { u[4] + k } else { 0 }, w, h,
+                        to: b.o, tlayer: if b.kind == 7 { 0 } else { u[9] + k }, tmip: u[6], tx: u[7], ty: u[8], tz: if b.kind == 7 { u[9] + k } else { 0 } })
+                }
+            }
+            24 => { // buffer, offset, size
+                let .Some(b) = buffer_in(g, p[0]) else { return "clearing a buffer that isn't there" }
+                if s.kind != 0 || (b.usage & COPY_DST) == 0 || (u[1] | u[2]) % 4 != 0 || !within(u[1], u[2], b.size) { return "clearing a buffer outside of it" }
+                if go && u[2] != 0 { send(.Fill { e: blit(at), buffer: b.o, offset: u[1], size: u[2] }) }
+            }
+            25 => {
+                if s.kind != 1 || s.counting || u[0] >= s.queries || u[0] >= 4096 || s.counted.contains(u[0]) { return "an occlusion query that isn't there, or that runs already" }
+                s.counting = true
+                s.counted.push(u[0])
+                if go { send(.Count { e: s.e, mode: 2, offset: u[0] * 8 }) }
+            }
+            _ => {
+                if !s.counting { return "the end of an occlusion query that wasn't started" }
+                s.counting = false
+                if go { send(.Count { e: s.e, mode: 0, offset: 0 }) }
+            }
+        }
+    }
+    if s.kind != 0 { "a pass that doesn't end" } else { "" }
+}
+priv fn bind(mut s: Walk, stage: u64, slot: u64, size: i32) needs { std.Unsafe } {
+    put(s.sizes + stage * STAGE_BYTES + slot * 4, size)
+    s.bound[stage][slot] = true
+    s.fresh[stage] = true
+}
+priv fn keep_open(at: u64, e: u64) needs { std.Unsafe } { let g = get<Gpu>(at); g.open = e; put(at, g) }
+
+/// A walk with everything it borrows.
+priv fn go_through(root: u64, at: u64, stream: u64, count: u64, go: bool) -> str needs { All } {
+    let s = Walk { e: 0, kind: 0, now: no_pipe(), target: no_target(), w: 0, h: 0, queries: 0, counting: false, counted: [], index: Indexes { o: 0, at: 0, unit: 2, count: 0 }, arguments: 0, checked: 0, drawn: [],
+        sizes: Heap.calloc(3, STAGE_BYTES), bound: [[false; 31]; 3], textures: [[false; 128]; 3], samplers: [[false; 16]; 3], fresh: [true; 3] }
+    let bad = walk(root, at, stream, count, go, mut s)
+    if s.arguments != 0 { send(.Release { o: s.arguments }) }
+    Heap.free(s.sizes)
+    bad
+}
+/// Encodes a submit that was checked. Runs inside of `Metal.guarded`.
+pub fn encode_submit(at: u64) needs { All } {
+    let s = get<Submit>(at)
+    let bad = go_through(s.root, s.gpu, s.stream, s.count, true)
+    if bad != "" { refused(bad) }
+}
+/// What was wrong with it, or "".
+priv fn submit(root: u64, at: u64, stream: u64, count: u64) -> str needs { All } {
+    let bad = go_through(root, at, stream, count, false)
+    if bad == "" {
+        let s = room<Submit>()
+        put(s, Submit { root, gpu: at, stream, count })
+        match Metal.guarded(s) { .None => encode_submit(s), .Some(fine) => if !fine { bad = "a submit: Metal raised an exception" } }
+        Heap.free(s)
+        let g = get<Gpu>(at)
+        if g.open != 0 { send(.End { encoder: g.open }); g.open = 0; put(at, g) }
+    }
+    flush(at) // writes that were made before it stay
+    if bad != "" { refused(bad) }
+    bad
+}
+
+// The canvas. A script draws into one of the canvas's surfaces, which is then shown without a copy.
+
+pub fn free_gpu_canvas(at: u64) needs { All } { gpu_resized(at); Heap.free(at) }
+pub fn gpu_resized(at: u64) needs { All } {
+    let s = get<GpuCanvas>(at)
+    if s.current != 0 { Cf.release(Obj { raw: s.current }); s.current = 0; put(at, s) }
+}
+/// The surface that was drawn into, which is the caller's. 0 when nothing was.
+pub fn gpu_take_surface(root: u64, at: u64) -> u64 needs { All } {
+    let source = get<Canvas>(at).source
+    let s = get<GpuCanvas>(source)
+    let taken_ = s.current
+    if taken_ == 0 { return 0 }
+    s.current = 0
+    put(source, s)
+    flush(s.gpu)
+    let last = get<Gpu>(s.gpu).last
+    if last != 0 { send(.WaitScheduled { commands: last }) } // from then on whoever reads the surface waits for the GPU
+    taken_
+}
+/// The canvas's next texture, 0 when there is none.
+priv fn next_texture(root: u64, canvas: u64) -> u64 needs { All } {
+    let c = get<Canvas>(canvas)
+    let s = get<GpuCanvas>(c.source)
+    let slot = free_slot(c.pool, c.shown) { o => Metal.run(.SurfaceUsed { surface: o }) != 0 }
+    if c.pool[slot] == 0 { c.pool[slot] = Metal.run(.Surface { w: c.w, h: c.h }); put(canvas, c) }
+    if c.pool[slot] == 0 { return 0 }
+    let usage = 1 | 4 | 16 | (if (s.usage & T_STORAGE) != 0 { 2 } else { 0 })
+    let o = Metal.run(.Texture { device: get<Root>(root).device, format: 80, kind: 2, w: c.w, h: c.h, depth: 1, layers: 1, mips: 1, samples: 1, usage, shared: true, surface: c.pool[slot] })
+    if o == 0 { return 0 }
+    s.current = Cf.retain(Obj { raw: c.pool[slot] }).raw
+    put(c.source, s)
+    let t = room<TextureRec>()
+    put(t, TextureRec { o, format: 80, kind: 2, w: c.w, h: c.h, depth: 1, layers: 1, mips: 1, samples: 1, usage: s.usage | T_DRAW, root: o, mip: 0, layer: 0, view: false, writes: (s.usage & T_STORAGE) != 0 })
+    clear_texture(root, s.gpu, get<TextureRec>(t))
+    t
+}
+pub fn gpu_copy_to(root: u64, at: u64, surface: u64) needs { All } {
+    let c = get<Canvas>(at)
+    let s = get<GpuCanvas>(c.source)
+    let from = if s.current != 0 { s.current } else { c.shown }
+    let to = Obj { raw: surface }
+    let _ = Cf.surface_lock(to, 0, 0)
+    let bytes = Cf.surface_bytes(to)
+    let row = Cf.surface_row(to)
+    let _ = Heap.fill(bytes, 0, row * c.h)
+    if from != 0 && Cf.surface_width(Obj { raw: from }) == c.w && Cf.surface_height(Obj { raw: from }) == c.h {
+        flush(s.gpu)
+        let last = get<Gpu>(s.gpu).last
+        if last != 0 { send(.WaitFinished { commands: last }) }
+        let o = Obj { raw: from }
+        let _ = Cf.surface_lock(o, 1, 0)
+        for y in 0..c.h { let _ = Heap.copy(bytes + y * row, Cf.surface_bytes(o) + y * Cf.surface_row(o), c.w * 4) }
+        let _ = Cf.surface_unlock(o, 1, 0)
+        if c.opaque { for y in 0..c.h { for x in 0..c.w { let p = bytes + y * row + x * 4; put(p, get<u32>(p) | 0xff000000) } } }
+    }
+    let _ = Cf.surface_unlock(to, 0, 0)
+}
+
+/// Someone waiting for the GPU.
+@derive(Copy) @repr(C) priv struct Waiting { root: u64, js: Js, done: Val }
+pub fn finish_waiting(at: u64) needs { Jsc, Heap, std.Unsafe } {
+    let w = get<Waiting>(at)
+    if window_of(w.root, w.js) != 0 { let _ = Jsc.call(w.js, w.done, 0, 0, [], 0) }
+    Jsc.unprotect(w.js, w.done)
+    Jsc.context_release(w.js)
+    Heap.free(at)
+}
+@c_fn("dm_gfx_cb_done") pub fn on_done(at: u64) { provide { Jsc, Heap, std.Unsafe } { finish_waiting(at) } }
+@c_fn("dm_gfx_cb_encode") pub fn on_encode(at: Option<std.ffi.Ptr<u8>>) {
+    provide { std.Unsafe } { provide { Live } { if at is .Some(p) { encode_submit(p.raw()) } } }
+}
+
+/// id, format, dimension, w, h, layers, mips, samples, usage. Metal ends the process for most of what this refuses.
+priv fn new_texture(root: u64, at: u64, a: Args) -> bool needs { All } {
+    let f = format_of(a.str(2))
+    let dim = a.uint(3)
+    let w = a.uint(4)
+    let h = a.uint(5)
+    let z = a.uint(6)
+    let mips = a.uint(7)
+    let samples = a.uint(8)
+    let usage = a.uint(9)
+    let r = get<Root>(root)
+    let most: u64 = if dim == 3 { 2048 } else { 16384 }
+    let drawn = renderable(f) && dim != 1
+    let deep = is_depth(f) || is_stencil(f)
+    let b = block(f)
+    if f == 0 || dim < 1 || dim > 3 || w == 0 || h == 0 || z == 0 || mips == 0 || w > most || h > most || z > 2048 || mips > 15 || usage == 0 || usage > 31 { return false }
+    if (std.num.max(w, std.num.max(h, if dim == 3 { z } else { 1 })) >> (mips - 1)) == 0 { return false }
+    if dim == 1 && (h > 1 || z > 1 || mips > 1) || dim != 2 && (deep || compressed(f)) || compressed(f) && (r.limits[1] == 0.0 || w % b != 0 || h % b != 0) { return false }
+    if samples != 1 && (samples != 4 || dim != 2 || z > 1 || mips > 1 || !drawn || !multisampled(f) || (usage & T_STORAGE) != 0 || (usage & T_DRAW) == 0) { return false }
+    if (usage & T_DRAW) != 0 && !drawn || (usage & T_STORAGE) != 0 && (deep || compressed(f) || srgb(f) || f == 93) { return false }
+    if w * h * z * samples / (b * b) * texel(f, 0) > r.limits[0].to_u64() { return false }
+    let kind: u64 = if dim == 1 { 0 } else if dim == 3 { 7 } else if samples > 1 { 4 } else if z > 1 { 3 } else { 2 }
+    let depth = if dim == 3 { z } else { 1 }
+    let layers = if dim == 3 { 1 } else { z }
+    let writes = (usage & T_STORAGE) != 0
+    let o = Metal.run(.Texture { device: r.device, format: f, kind, w, h, depth, layers, mips, samples, usage: 1 | 16 | (if writes { 2 } else { 0 }) | (if drawn { 4 } else { 0 }), shared: false, surface: 0 })
+    if o == 0 { return false }
+    let t = room<TextureRec>()
+    put(t, TextureRec { o, format: f, kind, w, h, depth, layers, mips, samples, usage, root: o, mip: 0, layer: 0, view: false, writes })
+    clear_texture(root, at, get<TextureRec>(t))
+    name_object(at, 1, a.i32(1), t)
+    true
+}
+
+/// id, texture, format, dimension, mip, mips, layer, layers, part
+priv fn new_view(at: u64, a: Args) -> bool needs { All } {
+    let .Some(t) = texture_in(get<Gpu>(at), a.i32(2)) else { return false }
+    let dim = a.str(4)
+    let kind: u64 = match dim { "1d" => 0, "3d" => 7, "cube" => 5, "cube-array" => 6, "2d-array" => 3, "2d" => if t.samples > 1 { 4 } else { 2 }, _ => 99 }
+    let mip = a.uint(5)
+    let mips = a.uint(6)
+    let layer = a.uint(7)
+    let layers = a.uint(8)
+    let part = a.uint(9)
+    let f = format_of(a.str(3))
+    if t.format == 260 { f = if part == 2 { X32_STENCIL } else { 260 } }
+    if t.view || kind == 99 || part > 2 || (part != 0 && !has_part(t.format, part)) { return false }
+    if mips == 0 || layers == 0 || !within(mip, mips, t.mips) || !within(layer, layers, t.layers) || (t.kind == 0) != (kind == 0) || (t.kind == 7) != (kind == 7) || (f != X32_STENCIL && !same_bits(f, t.format)) { return false }
+    if (kind == 5 || kind == 6) && (t.w != t.h || layers % 6 != 0 || (kind == 5 && layers != 6)) || t.samples > 1 && kind != 4 || kind == 2 && layers != 1 { return false }
+    if srgb(f) && !srgb(t.format) && (t.usage & T_STORAGE) != 0 && t.writes { t.usage = t.usage & 23 } // a view that is written to can't be sRGB
+    let o = Metal.run(.View { texture: t.o, format: f, kind, mip, mips, layer, layers })
+    if o == 0 { return false }
+    let v = room<TextureRec>()
+    put(v, TextureRec { o, format: f, kind, w: level(t.w, mip), h: level(t.h, mip), depth: if t.kind == 7 { level(t.depth, mip) } else { 1 }, layers, mips, samples: t.samples, usage: t.usage, root: t.o, mip, layer, view: true, writes: t.writes })
+    name_object(at, 1, a.i32(1), v)
+    true
+}
+
+priv fn mode(a: Args, i: u64) -> u64 needs { Jsc, std.Unsafe } { match a.uint(i) { 1 => 2, 2 => 3, _ => 0 } } // clamp, repeat, mirror
+priv fn flag(a: Args, i: u64) -> u64 needs { Jsc, std.Unsafe } { if a.int(i) != 0 { 1 } else { 0 } }
+
+/// gpu(call, ...)
+pub fn gpu_call(root: u64, js: Js, a: Args) -> Val needs { All } {
+    let null = Jsc.null(js)
+    let nothing = Jsc.undefined(js)
+    if a.n == 0 { return null }
+    let what = a.int(0)
+    if what < 0 || what > 16 { return null }
+    let at = gpu_of(root, js)
+    if at == 0 { return null }
+    let device = get<Root>(root).device
+    let g = get<Gpu>(at)
+    match what {
+        0 => { let l = get<Root>(root).limits; js_list(js, [l[0], l[1], l[2], l[3], l[4], l[5]]) }
+        1 => { let n = Metal.run(.Name { device }); let v = js_text(js, text_of(Obj { raw: n })); Cf.release(Obj { raw: n }); v }
+        2 => { // id, size, usage. A buffer without one, such as a query set's, can be used for anything
+            let size = a.num(2)
+            if !(size >= 0.0) || size > low(get<Root>(root).limits[0], 4294967295.0) { return Jsc.boolean(js, false) }
+            let n = std.num.max(size_of_whole(whole(size)), 16)
+            let usage = if a.n > 3 { a.uint(3) & 1023 } else { 1023 }
+            let o = if usage == 0 { 0 } else { shared_buffer(root, n) }
+            if o == 0 { return Jsc.boolean(js, false) }
+            let b = room<BufferRec>()
+            put(b, BufferRec { o, size: n, usage })
+            name_object(at, 0, a.i32(1), b)
+            Jsc.boolean(js, true)
+        }
+        3 => Jsc.boolean(js, new_texture(root, at, a))
+        4 => Jsc.boolean(js, new_view(at, a))
+        5 => { // id, u, v, w, mag, min, mip, min lod, max lod, compare, anisotropy
+            let least = low(high(a.num(8), 0.0), 32.0) // these skip NaN
+            let smooth = flag(a, 5) == 1 && flag(a, 6) == 1 && flag(a, 7) == 1
+            let o = Metal.run(.Sampler { device, u: mode(a, 2), v: mode(a, 3), w: mode(a, 4), mag: flag(a, 5), min: flag(a, 6), mip: 1 + flag(a, 7), low: least.to_f32(), high: low(high(a.num(9), least), 32.0).to_f32(),
+                compare: if a.uint(10) < 8 { a.uint(10) } else { 0 }, anisotropy: if smooth && a.num(11) >= 1.0 { std.num.min(a.uint(11), 16) } else { 1 } })
+            if o != 0 { name_object(at, 2, a.i32(1), o) }
+            nothing
+        }
+        6 => { let bad = render_pipeline(root, at, a.i32(1), a.str(2)); if bad == "" { null } else { js_text(js, bad) } } // id, JSON: null, or what is wrong
+        7 => { let bad = compute_pipeline(root, at, a); if bad == "" { null } else { js_text(js, bad) } }
+        8 => { for kind in 0..4 { name_object(at, kind, a.i32(1), 0) }; nothing }
+        9 => { // buffer, offset, data
+            let from = a.memory(3)
+            let .Some(b) = buffer_in(g, a.i32(1)) else { return nothing }
+            if from.at == 0 || from.size == 0 { return nothing }
+            let offset = a.uint(2)
+            if offset % 4 != 0 || from.size % 4 != 0 || !within(offset, from.size, b.size) || (b.usage & COPY_DST) == 0 { refused("a write outside of its buffer, or of another usage"); return nothing }
+            // Straight into memory when the GPU has nothing to do, otherwise in order with its work.
+            if idle(g) { let _ = Heap.copy(Metal.run(.Contents { buffer: b.o }) + offset, from.at, from.size); return nothing }
+            let copy = buffer_with(root, from.at, from.size)
+            if copy != 0 { send(.CopyBuffer { e: blit(at), from: copy, at: 0, to: b.o, there: offset, size: from.size }); send(.Release { o: copy }) }
+            nothing
+        }
+        10 => { // texture, mip, x, y, z, w, h, d, row, image, part, data
+            let from = a.memory(12)
+            let v: [u64; 12] = [0; 12]
+            for i in 0..12 { v[i] = a.uint(i) }
+            let .Some(t) = texture_in(g, a.i32(1)) else { refused("a write to a texture that isn't there"); return nothing }
+            if from.at == 0 || t.view || (t.usage & T_DST) == 0 || !has_part(t.format, if v[11] == 0 && t.format == 260 { 3 } else { v[11] }) || !in_texture(t, v[2], v[3], v[4], v[5], v[6], v[7], v[8]) || !in_buffer(from.size, 0, v[9], v[10], t, v[6], v[7], v[8], v[11]) {
+                refused("a write outside of its texture or data")
+                return nothing
+            }
+            let copy = buffer_with(root, from.at, from.size)
+            if copy != 0 { copy_layers(blit(at), copy, 0, v[9], v[10], t, v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[11], false); send(.Release { o: copy }) }
+            nothing
+        }
+        11 => { // stream, count
+            let m = a.memory(1)
+            if m.at == 0 { return nothing }
+            let bad = submit(root, at, m.at, std.num.min(a.uint(2), m.size / 4))
+            if bad == "" { nothing } else { js_text(js, bad) }
+        }
+        12 => { // buffer, offset, size: an ArrayBuffer on the buffer's own memory
+            let .Some(b) = buffer_in(g, a.i32(1)) else { return null }
+            if !within(a.uint(2), a.uint(3), b.size) { return null }
+            send(.Retain { o: b.o })
+            Jsc.buffer_over(js, Metal.run(.Contents { buffer: b.o }) + a.uint(2), a.uint(3), Metal.unmapper(), b.o, 0) ?? null
+        }
+        13 => { // a callback, once everything sent so far is finished
+            let done = a.val(1)
+            if !Jsc.is_object(js, done) || !Jsc.is_function(js, done) { return nothing }
+            flush(at)
+            let c = Metal.run(.Commands { queue: g.queue })
+            if c == 0 { return nothing }
+            let global = Jsc.context_retain(Jsc.global(js))
+            Jsc.protect(global, done)
+            let w = room<Waiting>()
+            put(w, Waiting { root, js: global, done })
+            send(.Notify { commands: c, at: w })
+            send(.Commit { commands: c })
+            send(.Release { o: c })
+            nothing
+        }
+        14 => { // canvas, format, opaque, usage
+            let canvas = canvas_in(root, js, a.num(1))
+            if canvas == 0 { return nothing }
+            let c = get<Canvas>(canvas)
+            let usage = a.uint(4)
+            if (c.kind != 0 && c.kind != 3) || a.str(2) != "bgra8unorm" || usage == 0 || usage > 31 { return nothing }
+            if c.kind == 0 { c.kind = 3; c.source = room<GpuCanvas>() }
+            c.opaque = a.int(3) != 0
+            put(canvas, c)
+            gpu_resized(c.source)
+            put(c.source, GpuCanvas { gpu: at, current: 0, id: 0, usage })
+            nothing
+        }
+        15 => { // canvas, id for a new texture: the id that the canvas's texture has, 0 when there is none
+            let none = Jsc.number(js, 0.0)
+            let canvas = canvas_in(root, js, a.num(1))
+            if canvas == 0 { return none }
+            let c = get<Canvas>(canvas)
+            if c.kind != 3 || c.w == 0 || c.h == 0 || c.w > 16384 || c.h > 16384 { return none }
+            let s = get<GpuCanvas>(c.source)
+            if s.current == 0 {
+                let t = next_texture(root, canvas)
+                if t == 0 { return none }
+                s = get<GpuCanvas>(c.source)
+                s.id = a.i32(2)
+                put(c.source, s)
+                name_object(at, 1, s.id, t)
+            }
+            touched(root, canvas)
+            Jsc.number(js, s.id.to_f64())
+        }
+        _ => Jsc.boolean(js, copy_picture(root, js, at, a))
+    }
+}
+/// canvas, texture, mip, x, y, z, w, h, source x, source y, flip, premultiplied
+priv fn copy_picture(root: u64, js: Js, at: u64, a: Args) -> bool needs { All } {
+    let canvas = canvas_in(root, js, a.num(1))
+    if canvas == 0 { return false }
+    let .Some(t) = texture_in(get<Gpu>(at), a.i32(2)) else { return false }
+    let c = get<Canvas>(canvas)
+    let w = a.uint(7)
+    let h = a.uint(8)
+    let sx = a.uint(9)
+    let sy = a.uint(10)
+    let swap = t.format == 80 || t.format == 81
+    if !swap && t.format != 70 && t.format != 71 || t.view || (t.usage & T_DST) == 0 || t.samples > 1 || !within(sx, w, c.w) || !within(sy, h, c.h) || !in_texture(t, a.uint(3), a.uint(4), a.uint(5), a.uint(6), w, h, 1) { return false }
+    let p = pixels_of(root, canvas, false, a.int(12) != 0)
+    if p == 0 { return false }
+    let from = shared_buffer(root, w * h * 4)
+    if from != 0 {
+        let to = Metal.run(.Contents { buffer: from })
+        for y in 0..h { for x in 0..w {
+            let v = get<u32>(p + ((if a.int(11) != 0 { sy + h - 1 - y } else { sy + y }) * c.w + sx + x) * 4)
+            put(to + (y * w + x) * 4, if swap { (v & 0xff00ff00) | ((v & 255) << 16) | ((v >> 16) & 255) } else { v })
+        } }
+        copy_layers(blit(at), from, 0, w * 4, w * h * 4, t, a.uint(3), a.uint(4), a.uint(5), a.uint(6), w, h, 1, 0, false)
+        send(.Release { o: from })
+    }
+    Heap.free(p)
+    from != 0
+}

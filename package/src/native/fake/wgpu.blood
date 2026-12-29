@@ -1,0 +1,92 @@
+namespace platform_fake
+
+pub struct FakeGpuView {
+    pub id: u32
+    pub window: u32
+    pub frame: Vec<f64>
+    pub auto_resize: bool
+    pub masks: Vec<f64> = []
+    pub hidden: bool = false
+    pub transparent: bool = false
+    pub passthrough: bool = false
+    pub blending: bool = false
+}
+pub struct GpuState {
+    pub views: Vec<FakeGpuView> = []
+    /// Windows that don't exist.
+    pub gone: Vec<u32> = []
+    /// Every canvas call as text: `gpu [2,1,16,8] 0`, `attach 1 1001`, `stop`.
+    pub calls: Vec<str> = []
+    pub canvases: u32 = 0
+    /// What a buffer would hold: the last bytes written to it.
+    pub memory: Vec<u8> = []
+}
+
+priv fn on_gpu(st: view std.sync.Mutex<GpuState>, id: u32, f: (mut FakeGpuView) -> ()) {
+    st.with { mut s => for i in 0..s.views.len() { if s.views[i].id == id { f(mut s.views[i]) } } }
+}
+
+pub layer GpuViews(st: view std.sync.Mutex<GpuState>): platform.GpuViews {
+    fn create(v: platform.GpuView) -> bool {
+        st.with { mut s =>
+            let there = !s.gone.contains(v.window)
+            if there { s.views.push(FakeGpuView { id: v.id, window: v.window, frame: [v.x, v.y, v.width, v.height], auto_resize: v.auto_resize, transparent: v.transparent, passthrough: v.passthrough }) }
+            there
+        }
+    }
+    fn remove(id: u32) { st.with { mut s => s.views.retain { v => v.id != id } } }
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64) { on_gpu(st, id) { mut v => v.frame = [x, y, width, height] } }
+    fn set_masks(id: u32, rects: Vec<f64>) { on_gpu(st, id) { mut v => v.masks = rects.clone() } }
+    fn set_hidden(id: u32, on: bool) { on_gpu(st, id) { mut v => v.hidden = on } }
+    fn set_transparent(id: u32, on: bool) { on_gpu(st, id) { mut v => v.transparent = on } }
+    fn set_passthrough(id: u32, on: bool) { on_gpu(st, id) { mut v => v.passthrough = on } }
+    fn set_blending(id: u32, on: bool) { on_gpu(st, id) { mut v => v.blending = on } }
+    fn layer(id: u32) -> u64 { st.with { s => if s.views.any({ v => v.id == id }) { 1000 + id.to_u64() } else { 0 } } }
+}
+
+priv fn as_json(text: str) -> Vec<u8> { let b: Vec<u8> = [0]; for c in std.bytes.of_str(text) { b.push(c) }; b }
+
+/// A device that accepts everything, and draws nothing.
+pub layer Canvases(st: view std.sync.Mutex<GpuState>): platform.Canvases needs { platform.Events } {
+    fn run(name: str, args: str, data: [u8]) -> Vec<u8> {
+        if name != "fake.views" { st.with { mut s => s.calls.push("$name $args ${data.len()}") } }
+        if args.contains("{\"$$done\":") {
+            let from = (args.find("{\"$$done\":") ?? 0) + 9
+            let to = from
+            let b = std.bytes.of_str(args)
+            while to < b.len() && b[to] >= 48 && b[to] <= 57 { to += 1 }
+            platform.Events.push("{\"type\":\"canvasDone\",\"id\":${args[from..to]},\"result\":${if name == "decode" { "[7,2,2]" } else { "[]" }}}")
+        }
+        match name {
+            "create" => as_json(st.with { mut s => s.canvases += 1; "${s.canvases}" })
+            "readMapped" => { // as long as asked, zeros after what was written
+                let b: Vec<u8> = [1]
+                st.with { s => for c in s.memory { b.push(c) } }
+                let list = args[1..args.len() - 1].clone()
+                let size: u64 = 0
+                for part in list.split(",") { size = std.num.parse_u64("$part") ?? 0 }
+                while b.len() < size + 1 { b.push(0) }
+                b
+            }
+            "writeMapped" => { st.with { mut s => { s.memory = []; for c in data { s.memory.push(c) } } }; as_json("true") }
+            "gpu" => {
+                let texture = "0"
+                let n: u32 = 0
+                let list = args[1..args.len() - 1].clone()
+                for part in list.split(",") { if n == 2 { texture = "$part" }; n += 1 }
+                let op = args[1..args.find(",") ?? args.len() - 1].clone()
+                if op == "9" { st.with { mut s => { s.memory = []; for c in data { s.memory.push(c) } } } }
+                as_json(match op { "0" => "[1000000000,1,1,32768,1024,1]", "1" => "\"Fake GPU\"", "2" | "3" | "4" | "16" => "true", "15" => texture, _ => "null" })
+            }
+            // For the SDK's tests, through the launcher. Core refuses the name.
+            "fake.views" => as_json(st.with { s =>
+                let list: Vec<str> = []
+                for v in s.views { list.push("{\"id\":${v.id},\"window\":${v.window},\"frame\":${std.json.encode(v.frame)},\"masks\":${std.json.encode(v.masks)},\"autoResize\":${v.auto_resize},\"hidden\":${v.hidden},\"transparent\":${v.transparent},\"passthrough\":${v.passthrough},\"blending\":${v.blending}}") }
+                "[${std.text.join(list, ",")}]"
+            })
+            _ => as_json("null")
+        }
+    }
+    fn attach(canvas: u32, layer: u64) { st.with { mut s => s.calls.push("attach $canvas $layer") } }
+    fn stop() { st.with { mut s => s.calls.push("stop") } }
+}

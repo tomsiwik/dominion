@@ -1,0 +1,101 @@
+/// Dark mode, the accent color and the accessibility settings, after Electrobun's native/macos/system_appearance.h.
+/// Copyright Blackboard Technologies Inc., MIT license; see NOTICE.md. Main thread only.
+namespace platform_mac
+
+pub extern service AppearanceSys {
+    @c_symbol("dm_appearance_changed") fn changed_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc_class("NSUserDefaults") fn defaults_class() -> Class
+    @objc_class("NSDistributedNotificationCenter") fn distributed_class() -> Class
+    @objc_class("NSAppearance") fn appearance_class() -> Class
+    @objc_class("NSColor") fn color_class() -> Class
+    @objc_class("NSColorSpace") fn space_class() -> Class
+    @objc("standardUserDefaults") fn defaults(c: Class) -> Id
+    @objc("persistentDomainForName:") fn domain(d: Id, name: Id) -> Option<Id>
+    @objc("accessibilityDisplayShouldIncreaseContrast") fn contrast(w: Id) -> bool
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(w: Id) -> bool
+    @objc("accessibilityDisplayShouldReduceTransparency") fn reduce_transparency(w: Id) -> bool
+    @objc("accessibilityDisplayShouldDifferentiateWithoutColor") fn without_color(w: Id) -> bool
+    @objc("accessibilityDisplayShouldInvertColors") fn inverted(w: Id) -> bool
+    @objc("appearanceNamed:") fn named(c: Class, name: Id) -> Option<Id>
+    @objc("setAppearance:") fn set_appearance(app: Id, a: Option<Id>)
+    @objc("performAsCurrentDrawingAppearance:") fn perform(a: Id, b: objc.ObjcBlock<fn() -> ()>)
+    @objc_block("repeatable") fn block(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc("controlAccentColor") fn accent(c: Class) -> Id
+    @objc("sRGBColorSpace") fn srgb(c: Class) -> Id
+    @objc("colorUsingColorSpace:") fn in_space(c: Id, s: Id) -> Option<Id>
+    @objc("redComponent") fn red(c: Id) -> f64
+    @objc("greenComponent") fn green(c: Id) -> f64
+    @objc("blueComponent") fn blue(c: Id) -> f64
+    @objc("alphaComponent") fn alpha(c: Id) -> f64
+}
+
+@c_fn("dm_appearance_changed")
+pub fn on_appearance_changed(_this: Id, _cmd: Sel, _n: Option<Id>) { provide { Rt } { post("{\"type\":\"appearance\"}") } }
+
+/// The accent color as the system itself draws it, whatever appearance the app forces on its windows.
+priv fn accent_color(dark: bool, contrast: bool) -> Option<[f64; 4]> needs { Rt, DeskSys, AppearanceSys, objc.BlockRuntime } {
+    let name = match (dark, contrast) {
+        (false, false) => "NSAppearanceNameAqua"
+        (true, false) => "NSAppearanceNameDarkAqua"
+        (false, true) => "NSAppearanceNameAccessibilityAqua"
+        (true, true) => "NSAppearanceNameAccessibilityDarkAqua"
+    }
+    let .Some(look) = AppearanceSys.named(AppearanceSys.appearance_class(), nsstring(name)) else { return .None }
+    // Blocks can't change what they capture, so the color comes back in an array.
+    let out = DeskSys.array(Rt.array_class())
+    let b = AppearanceSys.block({ =>
+        if AppearanceSys.in_space(AppearanceSys.accent(AppearanceSys.color_class()), AppearanceSys.srgb(AppearanceSys.space_class())) is .Some(c) { Rt.array_add(out, c) }
+    })
+    AppearanceSys.perform(look, b)
+    objc.block_release(move b)
+    if Rt.array_count(out) == 0 { return .None }
+    let c = Rt.array_at(out, 0)
+    .Some([AppearanceSys.red(c), AppearanceSys.green(c), AppearanceSys.blue(c), AppearanceSys.alpha(c)])
+}
+
+priv fn appearance_target() -> Id needs { Rt, AppearanceSys } {
+    if kept_object(c"dm_appearance_target") is .Some(t) { return t }
+    let c = Rt.allocate(Rt.object_class(), c"DominionAppearanceTarget", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+    let _ = Rt.add_method(c, Rt.sel(c"dmChanged:"), AppearanceSys.changed_ptr(), c"v@:@")
+    Rt.register(c)
+    let t = Rt.new_of(c)
+    keep_object(c"dm_appearance_target", .Some(t))
+    t
+}
+
+pub layer SystemAppearance: platform.SystemAppearance needs { Rt, DeskSys, AppearanceSys, objc.BlockRuntime } {
+    fn read() -> platform.Appearance {
+        // Asked of the user's settings, because the app may force its own appearance.
+        let .Some(d) = AppearanceSys.domain(AppearanceSys.defaults(AppearanceSys.defaults_class()), nsstring("NSGlobalDomain")) else { return platform.Appearance {} }
+        let style: Option<str> = match DeskSys.dict_get(d, nsstring("AppleInterfaceStyle")) { .Some(s) => Rt.utf8(s), .None => .None }
+        let w = DeskSys.workspace(DeskSys.workspace_class())
+        let contrast = AppearanceSys.contrast(w)
+        platform.Appearance {
+            readable: true, style, contrast, reduce_motion: AppearanceSys.reduce_motion(w), accent: accent_color(style == .Some("Dark"), contrast)
+            reduce_transparency: AppearanceSys.reduce_transparency(w), without_color: AppearanceSys.without_color(w), inverted: AppearanceSys.inverted(w)
+        }
+    }
+    fn force(look: u32) {
+        let a: Option<Id> = match look {
+            1 => AppearanceSys.named(AppearanceSys.appearance_class(), nsstring("NSAppearanceNameAqua"))
+            2 => AppearanceSys.named(AppearanceSys.appearance_class(), nsstring("NSAppearanceNameDarkAqua"))
+            _ => .None
+        }
+        AppearanceSys.set_appearance(DeskSys.shared(DeskSys.app_class()), a)
+    }
+    fn watch(on: bool) -> u32 {
+        let t = appearance_target()
+        let app = DeskSys.default_center(DeskSys.center_class())
+        let work = DeskSys.workspace_center(DeskSys.workspace(DeskSys.workspace_class()))
+        let all = DeskSys.default_center(AppearanceSys.distributed_class())
+        for c in [app, work, all] { DeskSys.unobserve(c, t) }
+        if on {
+            let s = Rt.sel(c"dmChanged:")
+            DeskSys.observe(app, t, s, nsstring("NSSystemColorsDidChangeNotification"), .None)
+            DeskSys.observe(app, t, s, nsstring("NSApplicationDidBecomeActiveNotification"), .None)
+            DeskSys.observe(work, t, s, nsstring("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"), .None)
+            DeskSys.observe(all, t, s, nsstring("AppleInterfaceThemeChangedNotification"), .None)
+        }
+        0
+    }
+}

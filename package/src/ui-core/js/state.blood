@@ -1,0 +1,128 @@
+/// Blood has no globals, so everything here hangs on one block of memory, whose address belongs to the NSObject class object.
+/// `Main` is for the main thread only. `Hub` is what threads share, behind the lock.
+namespace ui_js
+
+/// Never changes once it is made, so any thread may read it.
+@derive(Copy) @repr(C) pub struct Root {
+    /// pthread_mutex_t
+    lock: u64
+    /// Boxes of `Hub` and `Main`.
+    hub: u64
+    main: u64
+    /// The pthread key of the `Self_` that a worker's thread keeps.
+    mine: u64
+    /// CLOCK_UPTIME_RAW when it all began.
+    start: u64
+    /// The NSOperationQueue and the NSURLSession.
+    queue: platform_mac.Id
+    session: platform_mac.Id
+    /// Box of `Nets`, for the queue only.
+    nets: u64
+    /// The classes of the functions fetch, socket, abort, send and close.
+    kinds: u64
+    /// Where AppKit keeps NSApp. Looking it up takes longer than a message.
+    app: u64
+    /// The class of what `worker` returns.
+    worker: u64
+}
+
+/// A context: 0 for main, a window's id, or a worker's own number with WORKER set.
+/// A window's isolated preload script has the window's id with PRELOAD set.
+pub const WORKER: u64 = 9223372036854775808
+pub const PRELOAD: u64 = 4611686018427387904
+
+@derive(Copy) pub struct Page { id: u64, js: Ctx, bridge: Val }
+/// A message that waits for `next`. It stays a JSString, so a large batch is encoded once.
+@derive(Copy) pub struct Sent { ctx: u64, text: Str }
+pub struct Main {
+    pages: Vec<Page>
+    /// What `__dominion.info` was, for workers.
+    infos: Map<u64, str>
+    sent: std.VecDeque<Sent>
+    group: Option<Group>
+    /// What answers Bridge.sync, 0 when nothing does.
+    sync: u64
+}
+
+pub struct Hub {
+    workers: Map<u64, Worker>
+    mail: std.VecDeque<Mail>
+    /// The last number given to a worker or request.
+    last: u64
+    /// Requests and sockets that aren't over: the context that made each, and its function there, protected.
+    ears: Map<u64, (u64, Val)>
+    /// The real path of the app's directory.
+    app: str
+    /// The first file that ran: the runtime. Workers run it too.
+    runtime: str
+}
+pub struct Worker {
+    owner: u64
+    /// The owner's functions, protected as long as it is `listed`.
+    on_message: Val
+    on_error: Val
+    path: str
+    info: str
+    /// Not ended by its owner.
+    listed: bool
+    /// The thread takes nothing more.
+    closed: bool
+    /// The thread, the JavaScript object, the list and mail that waits.
+    refs: u64
+    inbox: std.VecDeque<Task>
+    /// pthread_cond_t
+    wake: u64
+}
+/// JSON for `onmessage`, or a function `void (JSGlobalContextRef or NULL, void *arg)` when `run` isn't 0.
+pub struct Task { json: str, run: u64, arg: u64 }
+/// From a worker, or a task for a window or main when `worker` is 0.
+pub struct Mail { worker: u64, text: str, bad: bool, home: u64, run: u64, arg: u64 }
+
+pub extern service Global {
+    @objc_class("NSObject") fn object_class() -> platform_mac.Class
+    @objc_class("NSNumber") fn number_class() -> platform_mac.Class
+    @objc("numberWithUnsignedLongLong:") fn number(c: platform_mac.Class, n: u64) -> platform_mac.Id
+    @objc("unsignedLongLongValue") fn value(n: platform_mac.Id) -> u64
+}
+
+/// Makes the state, or returns what there is. The main thread calls it first.
+fn root() -> Root needs { Js, std.Unsafe } {
+    let key = platform_mac.Rt.sel(c"dm_js")
+    if platform_mac.Rt.associated(Global.object_class(), key) is .Some(n) { return std.ffi.Ptr<Root>.from_raw(Global.value(n)).read() }
+    let lock = Sys.calloc(1, 64)
+    let _ = Sys.lock_init(lock, 0)
+    let mine: u64 = 0
+    let _ = Sys.key_create(mut mine, 0)
+    let (queue, session) = open_session()
+    let r = Root {
+        lock, mine, start: Sys.uptime(8), queue, session, kinds: function_kinds(), worker: worker_kind(), app: Sys.symbol(-2, c"NSApp")
+        nets: std.hot.box_new_shared<Nets>(Nets { connect: [], all: Map.new() })
+        hub: std.hot.box_new_shared<Hub>(Hub { workers: Map.new(), mail: std.VecDeque.new(), last: 0, ears: Map.new(), app: "", runtime: "" })
+        main: std.hot.box_new_shared<Main>(Main { pages: [], infos: Map.new(), sent: std.VecDeque.new(), group: .None, sync: 0 })
+    }
+    let p = Sys.calloc(1, std.mem.size_of<Root>())
+    std.ffi.MutPtr<Root>.from_raw(p).write(r)
+    platform_mac.Rt.set_associated(Global.object_class(), key, .Some(Global.number(Global.number_class(), p)), 1)
+    r
+}
+
+/// Runs `f` on what the threads share. It must not call JavaScriptCore, whose collector may come back here.
+fn Root.shared<R: ?Discard>(r: Root, f: |mut Hub| -> R from { f }) -> R needs { Sys } {
+    let _ = Sys.lock(r.lock)
+    let out = std.hot.with_box_mut<Hub, R>(r.hub, f)
+    let _ = Sys.unlock(r.lock)
+    out
+}
+fn Root.own<R: ?Discard>(r: Root, f: |mut Main| -> R from { f }) -> R { std.hot.with_box_mut<Main, R>(r.main, f) }
+
+/// Milliseconds since the start, on the clock CACurrentMediaTime uses.
+fn Root.now(r: Root) -> f64 needs { Sys } { (Sys.uptime(8) - r.start).to_f64() / 1000000.0 }
+
+fn Root.page(r: Root, id: u64) -> Option<Page> {
+    r.own({ m => { for p in m.pages { if p.id == id { return Option<Page>.Some(p) } }; Option<Page>.None } })
+}
+/// The page or preload script that `js` belongs to.
+fn Root.page_of(r: Root, js: Ctx) -> Option<Page> needs { Jsc } {
+    let g = Jsc.global_context(js).raw
+    r.own({ m => { for p in m.pages { if p.js.raw == g { return Option<Page>.Some(p) } }; Option<Page>.None } })
+}

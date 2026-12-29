@@ -1,0 +1,9 @@
+/// `__dominion.native`: lets the main JavaScript context call C functions and Objective-C methods. packages/native wraps and documents it.
+Package {
+    name: "ui_bridge"
+    deps: [Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["*", "_Block_copy", "@indirect"]
+        macos: Link { frameworks: ["JavaScriptCore", "Foundation"], libs: ["ffi"] }
+    }
+}

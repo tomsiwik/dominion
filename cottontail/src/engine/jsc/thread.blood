@@ -1,0 +1,348 @@
+namespace engine
+
+// JavaScript's thread. JavaScriptCore calls back through plain C functions, which cannot reach the runtime's services;
+// so the runtime stays on its own thread and answers from there. The two take turns.
+
+fn js_string(s: [u8]) -> u64 needs { Sys } {
+    let plain = true
+    for c in s { if c == 0 { plain = false; break } }
+    if plain {
+        let z = s.to_vec()
+        z.push(0)
+        return Sys.str_utf8(z)
+    }
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let text = std.text.from_utf8_slice(s) ?? ""
+    for c in text.chars() {
+        if c < 0x10000 { out.push(c.to_u16()) } else { out.push((0xd7c0 + (c >> 10)).to_u16()); out.push((0xdc00 | (c & 0x3ff)).to_u16()) }
+    }
+    Sys.str_utf16(out, out.len())
+}
+fn js_text(cx: u64, s: [u8]) -> u64 needs { Sys } {
+    let j = js_string(s)
+    let v = Sys.string(cx, j)
+    Sys.str_free(j)
+    v
+}
+
+/// Value from bytes.
+fn to_js(c: Cell, mut r: Reader) -> u64 needs { Sys } {
+    let cx = c.cx
+    match r.byte() {
+        W_NULL => Sys.null(cx)
+        W_FALSE => Sys.boolean(cx, false)
+        W_TRUE => Sys.boolean(cx, true)
+        W_NUMBER => Sys.number(cx, std.f64.from_bits(r.word()))
+        W_TEXT => js_text(cx, r.span())
+        W_BYTES => {
+            let b = r.span()
+            let o = Sys.bytes_new(cx, 3, b.len(), 0)
+            if b.len() > 0 { let _ = Sys.copy_out(Sys.buffer_ptr(cx, Sys.bytes_buffer(cx, o, 0), 0), b, b.len()) }
+            o
+        }
+        W_LIST => {
+            // Kept in the array from the start: the collector does not look into a Vec.
+            let n = r.word()
+            let none: Vec<u64> = []
+            let o = Sys.array(cx, 0, none, 0)
+            let exc: u64 = 0
+            for i in 0..n { let x = to_js(c, mut r); Sys.set_at(cx, o, i.to_u32(), x, mut exc) }
+            o
+        }
+        W_OBJECT => {
+            let n = r.word()
+            let o = Sys.object(cx, 0, 0)
+            for _ in 0..n {
+                let _ = r.byte()
+                let name = js_string(r.span())
+                let x = to_js(c, mut r)
+                Sys.set(cx, o, name, x, 0, 0)
+                Sys.str_free(name)
+            }
+            o
+        }
+        W_FUNCTION => made(c, false, r.word())
+        W_LATER => made(c, true, r.word())
+        _ => Sys.undefined(cx)
+    }
+}
+fn made(c: Cell, later: bool, id: u64) -> u64 needs { Sys } {
+    let exc: u64 = 0
+    Sys.call(c.cx, c.make, 0, 2, [Sys.boolean(c.cx, later), Sys.number(c.cx, id.to_f64())], mut exc)
+}
+
+/// Bytes from a value. `depth`: how many more levels of arrays and objects to follow. False: a getter threw, see `exc`.
+fn from_js(c: Cell, v: u64, depth: u32, hold: bool, mut out: std.bytes.Bytes, mut exc: u64) -> bool needs { Sys } {
+    let cx = c.cx
+    match Sys.type_of(cx, v) {
+        1 => { out.push_byte(W_NULL) }
+        2 => { out.push_byte(if Sys.to_bool(cx, v) { W_TRUE } else { W_FALSE }) }
+        3 => { put(mut out, W_NUMBER, Sys.to_number(cx, v, 0).to_bits()) }
+        4 => { put_js_text(cx, v, mut out) }
+        5 => {
+            let kind = Sys.array_type(cx, v, 0)
+            // kJSTypedArrayTypeArrayBuffer is 9, kJSTypedArrayTypeNone 10; the views are around them.
+            // An empty one may be detached; boot.js looks.
+            if kind == 9 && Sys.buffer_len(cx, v, 0) > 0 { put_span(cx, v, 0, Sys.buffer_len(cx, v, 0), mut out); return true }
+            if kind != 9 && kind != 10 {
+                put_span(cx, Sys.bytes_buffer(cx, v, 0), Sys.bytes_at(cx, v, 0), Sys.bytes_len(cx, v, 0), mut out)
+                return true
+            }
+            if Sys.is_function(cx, v) {
+                if !hold { out.push_byte(W_UNDEFINED); return true }
+                let id = Sys.call(cx, c.hold, 0, 1, [v], mut exc)
+                put(mut out, W_FUNCTION, Sys.to_number(cx, id, 0).to_u64())
+                return true
+            }
+            if depth == 0 { out.push_byte(W_UNDEFINED); return true }
+            if Sys.is_array(cx, v) {
+                let n = length(cx, v, mut exc)
+                put(mut out, W_LIST, n)
+                for i in 0..n {
+                    let x = Sys.get_at(cx, v, i.to_u32(), mut exc)
+                    if exc != 0 || !from_js(c, x, depth - 1, false, mut out, mut exc) { return false }
+                }
+                return true
+            }
+            let parts = Sys.call(cx, c.parts, 0, 1, [v], mut exc)
+            if exc != 0 { return false }
+            if Sys.array_type(cx, parts, 0) != 10 { return from_js(c, parts, 0, false, mut out, mut exc) }
+            let n = length(cx, parts, mut exc)
+            put(mut out, W_OBJECT, n / 2)
+            for i in 0..n {
+                let x = Sys.get_at(cx, parts, i.to_u32(), mut exc)
+                if exc != 0 || !from_js(c, x, depth - 1, false, mut out, mut exc) { return false }
+            }
+        }
+        _ => { out.push_byte(W_UNDEFINED) }
+    }
+    true
+}
+fn length(cx: u64, o: u64, mut exc: u64) -> u64 needs { Sys } {
+    let name = js_string(std.bytes.of_str("length"))
+    let v = Sys.get(cx, o, name, mut exc)
+    Sys.str_free(name)
+    if exc != 0 { 0 } else { Sys.to_number(cx, v, 0).to_u64() }
+}
+fn put_js_text(cx: u64, v: u64, mut out: std.bytes.Bytes) needs { Sys } {
+    let s = Sys.to_string(cx, v, 0)
+    if s == 0 { put(mut out, W_TEXT, 0); return }
+    let room = Sys.str_max(s)
+    let b = Vec.filled<u8>(room, 0)
+    let n = Sys.str_get(s, mut b, room)
+    if n <= 1 && Sys.str_len(s) > 0 {
+        // It has half of a surrogate pair somewhere.
+        let units = Vec.filled<u16>(Sys.str_len(s), 0)
+        let size = units.len() * 2
+        let _ = Sys.units_in(mut units, Sys.str_units(s), size)
+        Sys.str_free(s)
+        let text = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < units.len() {
+            let u = units[i].to_u32()
+            i += 1
+            if u >= 0xd800 && u < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+                u = 0x10000 + ((u - 0xd800) << 10) + (units[i].to_u32() - 0xdc00)
+                i += 1
+            } else if u >= 0xd800 && u < 0xe000 {
+                u = 0xfffd
+            }
+            push_utf8(mut text, u)
+        }
+        put(mut out, W_TEXT, text.len())
+        out.push_bytes(text.view_of())
+        return
+    }
+    Sys.str_free(s)
+    // The count includes the zero at the end.
+    n -= 1
+    put(mut out, W_TEXT, n)
+    out.push_bytes(b.view_of()[0..n])
+}
+fn put_span(cx: u64, buffer: u64, at: u64, n: u64, mut out: std.bytes.Bytes) needs { Sys } {
+    put(mut out, W_BYTES, n)
+    if n == 0 { return }
+    let b = Vec.filled<u8>(n, 0)
+    let _ = Sys.copy_in(mut b, Sys.buffer_ptr(cx, buffer, 0) + at, n)
+    out.push_bytes(b)
+}
+
+/// Hands the turn to the runtime and waits for it.
+fn turn_over(at: u64) needs { Sys } {
+    let c = cell_get(at)
+    let _ = Sys.signal(c.to_runtime)
+    let _ = Sys.wait(c.to_js, FOREVER)
+}
+
+fn argument(args: u64, n: u64, i: u64) -> u64 needs { Sys } {
+    let v: Vec<u64> = [0]
+    if i < n { let _ = Sys.word_read(mut v, args + i * 8, 8) }
+    v[0]
+}
+fn give(to: u64, v: u64) needs { Sys } { let _ = Sys.word_write(to, [v], 8) }
+
+/// `host(cell, op, args)`: asks the runtime. If the answer is to stop, this never returns, and no JavaScript runs again.
+@c_fn("cottontail_jsc_host")
+pub fn host(cx: u64, _f: u64, _this: u64, n: u64, args: u64, exc: u64) -> u64 {
+    provide { Sys } {
+        let at = Sys.to_number(cx, argument(args, n, 0), 0).to_u64()
+        let list = argument(args, n, 2)
+        let c = cell_get(at)
+        // The context of the caller is as good as the global one.
+        let e: u64 = 0
+        let out = std.bytes.Bytes.new()
+        out.push_u64_le(Sys.to_number(cx, argument(args, n, 1), 0).to_u64())
+        let count = length(cx, list, mut e)
+        put(mut out, W_LIST, count)
+        for i in 0..count {
+            let x = Sys.get_at(cx, list, i.to_u32(), mut e)
+            if e != 0 || !from_js(c, x, 4, true, mut out, mut e) {
+                give(exc, e)
+                return Sys.undefined(cx)
+            }
+        }
+        cell_send(at, FROM_ASK, out)
+        turn_over(at)
+        let (_, r) = cell_take(at)
+        let plain = r.byte() == 0
+        let v = to_js(c, mut r)
+        if plain { return v }
+        let result = Sys.call(cx, c.answer, 0, 2, [v, list], mut e)
+        if e != 0 { give(exc, e); return Sys.undefined(cx) }
+        result
+    }
+}
+/// `evaluate(text, url)`: the value of a script.
+@c_fn("cottontail_jsc_evaluate")
+pub fn evaluate(cx: u64, _f: u64, _this: u64, n: u64, args: u64, exc: u64) -> u64 {
+    provide { Sys } {
+        let text = Sys.to_string(cx, argument(args, n, 0), 0)
+        let url = Sys.to_string(cx, argument(args, n, 1), 0)
+        let e: u64 = 0
+        let v = Sys.evaluate(cx, text, 0, url, 1, mut e)
+        Sys.str_free(text)
+        Sys.str_free(url)
+        if e != 0 { give(exc, e); return Sys.undefined(cx) }
+        v
+    }
+}
+@c_fn("cottontail_jsc_collect")
+pub fn collect_now(cx: u64, _f: u64, _this: u64, _n: u64, _args: u64, _exc: u64) -> u64 {
+    provide { Sys } { Sys.collect(cx); Sys.undefined(cx) }
+}
+/// `flag(cell, bit)`.
+@c_fn("cottontail_jsc_flag")
+pub fn flag(cx: u64, _f: u64, _this: u64, n: u64, args: u64, _exc: u64) -> u64 {
+    provide { Sys } {
+        let at = Sys.to_number(cx, argument(args, n, 0), 0).to_u64()
+        let c = cell_get(at)
+        c.flags |= Sys.to_number(cx, argument(args, n, 1), 0).to_u64()
+        cell_put(at, c)
+        Sys.undefined(cx)
+    }
+}
+
+/// The module loader asks for a module: `context:fetchModuleForIdentifier:withResolveHandler:andRejectHandler:`.
+@c_fn("cottontail_jsc_fetch")
+pub fn fetch(this: Id, _cmd: Sel, context: Id, name: Id, resolve: Id, reject: Id) {
+    provide { Sys } {
+        let pool = Sys.pool_push()
+        let c = cell_get(Sys.associated(this, Sys.sel(c"cottontail_cell")))
+        let e: u64 = 0
+        let text = Sys.call(c.cx, c.source, 0, 1, [Sys.value_ref(name)], mut e)
+        let ignored: u64 = 0
+        if e != 0 {
+            let _ = Sys.call(c.cx, Sys.value_ref(reject), 0, 1, [e], mut ignored)
+        } else if Sys.class_named(c"JSValue") is .Some(value) && Sys.class_named(c"JSScript") is .Some(scripts) && Sys.class_named(c"NSURL") is .Some(urls) {
+            if Sys.url_of(urls, Sys.text_of(name)) is .Some(url) {
+                let source = Sys.text_of(Sys.wrap_value(value, text, context))
+                // 1 is kJSScriptTypeModule.
+                if Sys.script(scripts, 1, source, url, .None, Sys.machine(context), mut ignored) is .Some(s) {
+                    let v = Sys.value_ref(Sys.value_of(value, s, context))
+                    let _ = Sys.call(c.cx, Sys.value_ref(resolve), 0, 1, [v], mut ignored)
+                }
+            }
+        }
+        Sys.pool_pop(pool)
+    }
+}
+
+/// Makes the context and runs boot.js.
+fn boot(at: u64) needs { Sys } {
+    let cx = Sys.context_new(0)
+    let c = cell_get(at)
+    c.cx = cx
+    let e: u64 = 0
+    let text = js_string(std.bytes.of_str(BOOT_JS))
+    let url = js_string(std.bytes.of_str("cottontail:engine"))
+    let f = Sys.evaluate(cx, text, 0, url, 1, mut e)
+    Sys.str_free(text)
+    Sys.str_free(url)
+    let args = [Sys.function(cx, 0, Sys.host_entry()), Sys.number(cx, at.to_f64()), Sys.function(cx, 0, Sys.evaluate_entry()),
+        Sys.function(cx, 0, Sys.collect_entry()), Sys.function(cx, 0, Sys.flag_entry()), Sys.global(cx)]
+    let all = Sys.call(cx, f, 0, 6, args, mut e)
+    let made: Vec<u64> = []
+    for i in 0..7 { let x = Sys.get_at(cx, all, i.to_u32(), mut e); Sys.protect(cx, x); made.push(x) }
+    Sys.on_rejection(cx, made[6], mut e)
+    c.command = made[0]
+    c.answer = made[1]
+    c.hold = made[2]
+    c.make = made[3]
+    c.parts = made[4]
+    c.source = made[5]
+    cell_put(at, c)
+
+    let pool = Sys.pool_push()
+    if Sys.class_named(c"JSContext") is .Some(contexts) && delegate_class() is .Some(class) {
+        let d = Sys.new_of(class)
+        Sys.associate(d, Sys.sel(c"cottontail_cell"), at, 0)
+        let wrapped = Sys.wrap_context(contexts, cx)
+        Sys.set_loader(wrapped, d)
+        // Nobody else keeps these two.
+        c.context = Sys.retain(wrapped)
+        c.loader = Sys.retain(d)
+        cell_put(at, c)
+        Sys.release(c.loader)
+    }
+    Sys.pool_pop(pool)
+}
+fn delegate_class() -> Option<Id> needs { Sys } {
+    if Sys.class_named(c"CottontailModuleLoader") is .Some(c) { return .Some(c) }
+    let .Some(parent) = Sys.class_named(c"NSObject") else { return .None }
+    // Another thread can win between the look and this.
+    let .Some(c) = Sys.class_new(parent, c"CottontailModuleLoader", 0) else { return Sys.class_named(c"CottontailModuleLoader") }
+    let _ = Sys.class_method(c, Sys.sel(c"context:fetchModuleForIdentifier:withResolveHandler:andRejectHandler:"), Sys.fetch_entry(), c"v@:@@@@")
+    Sys.class_done(c)
+    .Some(c)
+}
+
+@c_fn("cottontail_jsc_thread")
+pub fn thread_main(at: u64) -> u64 {
+    provide { Sys } {
+        boot(at)
+        loop {
+            turn_over(at)
+            let (kind, r) = cell_take(at)
+            if kind == TO_CLOSE { break }
+            let pool = Sys.pool_push()
+            let c = cell_get(at)
+            let e: u64 = 0
+            let name = to_js(c, mut r)
+            let args = to_js(c, mut r)
+            let out = std.bytes.Bytes.new()
+            // Pending jobs run before this returns.
+            let v = Sys.call(c.cx, c.command, 0, 2, [name, args], mut e)
+            if e != 0 || !from_js(c, v, 6, false, mut out, mut e) {
+                out.clear()
+                put_value(mut out, Value.List([Value.Bool(false), Value.Text("Error: the engine failed"), Value.Bool(true)]))
+            }
+            cell_send(at, FROM_DONE, out)
+            Sys.pool_pop(pool)
+        }
+        let c = cell_get(at)
+        Sys.context_free(c.cx)
+        Sys.release(c.context)
+        Sys.release(c.loader)
+    }
+    0
+}

@@ -1,0 +1,44 @@
+namespace platform_fake
+
+/// The state behind every fake layer. A feature with a new service adds a field here, and a line in `new` and `drop`, and the layer
+/// to the two `provide` lists: core/machine_tests.blood and launcher/headless.blood.
+pub struct Machine {
+    pub dock: std.sync.Mutex<DockState>
+    pub events: std.sync.Mutex<Vec<str>>
+    pub windows: std.sync.Mutex<WindowState>
+    pub displays: std.sync.Mutex<DisplayState>
+    pub app: std.sync.Mutex<AppState>
+    pub updates: std.sync.Mutex<UpdatesState>
+    pub records: std.sync.Mutex<RecordsState>
+    pub telemetry: std.sync.Mutex<TelemetryState>
+    pub sidecars: std.sync.Mutex<SidecarsState>
+    pub webviews: std.sync.Mutex<WebviewState>
+    pub webview_host: std.sync.Mutex<WebviewHostState>
+    pub gpu: std.sync.Mutex<GpuState>
+    pub desktop: DesktopMachine
+}
+
+pub fn Machine.new() -> Machine {
+    Machine {
+        dock: std.sync.Mutex.new(DockState {})
+        events: std.sync.Mutex.new([])
+        windows: std.sync.Mutex.new(WindowState {})
+        displays: std.sync.Mutex.new(DisplayState {})
+        app: std.sync.Mutex.new(AppState {})
+        updates: std.sync.Mutex.new(UpdatesState {})
+        records: std.sync.Mutex.new(RecordsState {})
+        telemetry: std.sync.Mutex.new(TelemetryState {})
+        sidecars: std.sync.Mutex.new(SidecarsState {})
+        webviews: std.sync.Mutex.new(WebviewState {})
+        webview_host: std.sync.Mutex.new(WebviewHostState {})
+        gpu: std.sync.Mutex.new(GpuState {})
+        desktop: DesktopMachine.new()
+    }
+}
+
+/// Ends the machine. Its mutexes must be consumed.
+pub fn Machine.drop(move m: Machine) {
+    let Machine { dock, events, windows, displays, app, updates, records, telemetry, sidecars, webviews, webview_host, gpu, desktop } = m
+    drop_desktop(move desktop)
+    let _ = (dock.into_inner(), events.into_inner(), windows.into_inner(), displays.into_inner(), app.into_inner(), updates.into_inner(), records.into_inner(), telemetry.into_inner(), sidecars.into_inner(), webviews.into_inner(), webview_host.into_inner(), gpu.into_inner())
+}

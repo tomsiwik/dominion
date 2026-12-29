@@ -1,0 +1,47 @@
+/// The whole native renderer but its windows, which are fakes: a page draws, asks about its layout and gets measured text and canvases.
+namespace ui_program
+
+test "a page draws and measures without a window" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide {
+        Sys, platform_mac.AppSys, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys
+        ui_mac.Mac, ui_mac.Own, objc.BlockSys, objc.DarwinBlockRuntime
+    } { provide { ui_js.Js } { provide { ui_gfx.Live, ui_gfx.Kept } { provide { ui_bridge.Live } {
+        ui_js.set_sync(ui_mac.sync_address())
+        let r = ui_mac.rig_open(ui_gfx.attach_hook())
+        let dir = std.r#test.TempDir.with_prefix("dm-page")?
+        let m = platform_fake.Machine.new()
+        let went = provide {
+            ui_mac.MacText(r.fonts), ui_mac.MacShapes(r.fonts), ui_mac.MacScreen(r), ui_mac.MacImages(r), ui_mac.MacInput(r), ui_mac.MacBoard(r), ui_mac.MacField(r), ui_mac.MacProbe(r)
+            platform_fake.Events(m.events), platform_fake.Windows(m.windows), platform_fake.SystemAppearance(m.desktop.appearance), platform_fake.Dock(m.dock)
+            platform_fake.Shell(m.desktop.shell), platform_fake.Notifications(m.desktop.notifications)
+            Desk(r)
+        } { try run_page(dir.path()) }
+        m.drop()
+        dir.close()?
+        let out = went?
+        // No native calls for a page. The text has its width from CoreText.
+        assert out.starts_with("undefined object [[0.0,0.0,300.0,200.0],[0.0,0.0,")
+        assert out.contains("Hello") && !out.contains(",0.0,16.0] Hello")
+    } } } } } }
+}
+
+/// What the page told main, and then its dump.
+priv fn run_page(dir: str) -> str needs { ui_host.Os } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/dominion.json", "{\"name\":\"ui-page-test\",\"version\":\"1\",\"main\":\"main.js\",\"runtime\":\"runtime.js\",\"pages\":{\"index.html\":\"page.js\"}}")?
+    std.sys.write_text("$dir/runtime.js", "var send = m => __dominion.send(JSON.stringify(m))")?
+    std.sys.write_text("$dir/main.js", "
+        const call = (id, m, a) => send({ k: 'call', id, m, a })
+        __dominion.onmessage = j => { const m = JSON.parse(j); if (m.k === 'post') call(3, 'fs.writeText', { path: ${std.json.encode("$dir/out")}, text: m.d }) }
+        call(1, 'window.create', { id: 1, width: 300, height: 200 }); call(2, 'window.load', { id: 1, page: 'index.html' })")?
+    std.sys.write_text("$dir/page.js", "
+        send({ k: 'ops', o: [['c', 1, 'view', { y: { disp: 'flow-root' } }], ['c', 2, 'text', { t: 'Hello' }], ['k', 1, [2]], ['r', 1]] })
+        send({ k: 'post', to: 0, d: [typeof __dominion.native, typeof __dominion.gfx, __dominion.sync(JSON.stringify({ q: 'rects', ids: [1, 2] }))].join(' ') })")?
+    let .Some(host) = ui_host.start(ui_host.Options { dir: dir.clone(), exe: "/bin/test" }) else { return "it did not start" }
+    for _ in 0..20 {
+        while platform.Events.next() is .Some(e) { let _ = host.event(e) }
+        let _ = host.turn()
+    }
+    let dump = ui_view.dump(1)
+    host.stop()
+    "${std.sys.Fs.read_text("$dir/out") ?? "-"}\n$dump"
+}

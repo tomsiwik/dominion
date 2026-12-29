@@ -1,0 +1,256 @@
+namespace extractor
+
+/// A tar of one app bundle. It is deterministic: names are sorted, times and owners are zero, and a file's mode is
+/// 0755 or 0644. So an installed app packs to the same bytes as the release it came from, which a patch needs.
+@derive(Eq, Show, Copy)
+pub enum ArchiveError { Truncated, BadChecksum, UnsafePath, UnsafeLink, Unsupported, Duplicate, TooLarge, WrongRoot, Io }
+
+const TAR_BLOCK: u64 = 512
+const MAX_ENTRIES: u64 = 200000
+
+fn octal(mut h: Vec<u8>, at: u64, width: u64, value: u64) {
+    let v = value
+    let i = width - 1
+    h[at + i] = 0
+    while i > 0 { i = i - 1; h[at + i] = 48u8 + (v % 8).to_u8(); v = v / 8 }
+}
+
+fn put(mut h: Vec<u8>, at: u64, text: str) { for i in 0u64..text.len() { h[at + i] = text.byte(i) } }
+
+fn header(name: str, kind: u8, mode: u64, size: u64, link: str) -> Vec<u8> {
+    let h = Vec.filled<u8>(TAR_BLOCK, 0)
+    put(mut h, 0, name)
+    octal(mut h, 100, 8, mode)
+    octal(mut h, 108, 8, 0)
+    octal(mut h, 116, 8, 0)
+    octal(mut h, 124, 12, size)
+    octal(mut h, 136, 12, 0)
+    for i in 148u64..156 { h[i] = 32 }
+    h[156] = kind
+    put(mut h, 157, link)
+    put(mut h, 257, "ustar")
+    h[263] = 48
+    h[264] = 48
+    let sum = 0u64
+    for b in h { sum = sum + b.to_u64() }
+    octal(mut h, 148, 7, sum)
+    h[155] = 32
+    h
+}
+
+fn pad(mut out: std.bytes.Bytes, size: u64) {
+    let rest = size % TAR_BLOCK
+    if rest != 0 { for _ in rest..TAR_BLOCK { out.push_byte(0) } }
+}
+
+/// One PAX record: its length, which counts itself, then `key=value` and a newline.
+fn pax_record(key: str, value: str) -> str {
+    let body = key.len() + value.len() + 3
+    let len = body + 1
+    while "$len".len() + body != len { len = "$len".len() + body }
+    "$len $key=$value\n"
+}
+
+fn push_entry(mut out: std.bytes.Bytes, name: str, kind: u8, mode: u64, link: str, data: [u8]) {
+    if name.len() > 100 || link.len() > 100 {
+        let records = ""
+        if name.len() > 100 { records.push(pax_record("path", name)) }
+        if link.len() > 100 { records.push(pax_record("linkpath", link)) }
+        out.push_bytes(header("pax", 120, 420, records.len(), ""))
+        out.push_str(records)
+        pad(mut out, records.len())
+    }
+    let short_name = if name.len() > 100 { "long" } else { name.clone() }
+    let short_link = if link.len() > 100 { "long" } else { link.clone() }
+    out.push_bytes(header(short_name, kind, mode, data.len(), short_link))
+    out.push_bytes(data)
+    pad(mut out, data.len())
+}
+
+fn pack_into(mut out: std.bytes.Bytes, disk: str, name: str) needs { std.sys.Fs } fails { ArchiveError, std.sys.IoError } {
+    let st = std.sys.Fs.stat(disk)?
+    match st.kind {
+        std.sys.FileKind.Symlink => {
+            let target = std.sys.Fs.read_link(disk)?
+            push_entry(mut out, name, 50, 493, target, b"")
+        }
+        std.sys.FileKind.Dir => {
+            push_entry(mut out, "$name/", 53, 493, "", b"")
+            let names: Vec<str> = []
+            let listing = std.sys.Fs.list_lossless(disk)?
+            if listing.invalid.len() > 0 { fail ArchiveError.UnsafePath }
+            for e in listing.entries { names.push(e.name.clone()) }
+            names.sort()
+            for n in names { pack_into(mut out, "$disk/$n", "$name/$n")? }
+        }
+        std.sys.FileKind.File => {
+            let mode = if st.mode.to_u64() & 64 != 0 { 493u64 } else { 420u64 }
+            push_entry(mut out, name, 48, mode, "", std.sys.Fs.read(disk)?)
+        }
+        std.sys.FileKind.Other => fail ArchiveError.Unsupported
+    }
+}
+
+/// Packs the directory at `dir` under the name `root`.
+pub fn pack(dir: str, root: str) -> Vec<u8> needs { std.sys.Fs } fails { ArchiveError, std.sys.IoError } {
+    if !safe_component(root) { fail ArchiveError.UnsafePath }
+    let out = std.bytes.Bytes.new()
+    pack_into(mut out, dir, root)?
+    for _ in 0u64..TAR_BLOCK * 2 { out.push_byte(0) }
+    out.into_vec()
+}
+
+pub fn safe_component(p: str) -> bool {
+    if p.len() == 0 || p.len() > 255 || p == "." || p == ".." { return false }
+    for i in 0u64..p.len() {
+        let c = p.byte(i)
+        if c < 32 || c == 127 || c == 47 || c == 92 { return false }
+    }
+    true
+}
+
+/// A link may only point inside the archive's root. `depth` counts the folders between the link and the root's parent.
+fn safe_link(target: str, depth: u64) -> bool {
+    if target.len() == 0 || target.starts_with("/") { return false }
+    let at = depth
+    for part in target.split("/") {
+        if part == ".." {
+            if at <= 1 { return false }
+            at = at - 1
+        } else if part == "." { } else if safe_component(part) { at = at + 1 } else { return false }
+    }
+    true
+}
+
+fn read_octal(d: [u8], at: u64, width: u64) -> u64 fails { ArchiveError } {
+    let v = 0u64
+    let digits = 0u64
+    for i in 0u64..width {
+        let c = d[at + i]
+        if c == 0 || c == 32 { if digits > 0 { break } else { continue } }
+        if c < 48 || c > 55 { fail .Unsupported }
+        v = v * 8 + (c - 48).to_u64()
+        digits = digits + 1
+    }
+    v
+}
+
+fn text_at(d: [u8], at: u64, width: u64) -> str fails { ArchiveError } {
+    let end = at
+    while end < at + width && d[end] != 0 { end = end + 1 }
+    std.text.from_utf8_slice(d[at..end]) ?? fail ArchiveError.UnsafePath
+}
+
+struct Entry { name: str, kind: u8, exec: bool, link: str, from: u64, to: u64 }
+
+/// Reads and checks every entry before anything is written.
+fn entries(tar: [u8], root: str) -> Vec<Entry> fails { ArchiveError } {
+    let out: Vec<Entry> = []
+    let seen = Map.new<str, u8>()
+    let at = 0u64
+    let long_name: Option<str> = .None
+    let long_link: Option<str> = .None
+    loop {
+        if tar.len() - at < TAR_BLOCK * 2 { fail .Truncated }
+        let h = tar[at..at + TAR_BLOCK]
+        let sum = 0u64
+        for i in 0u64..TAR_BLOCK { sum = sum + (if i >= 148 && i < 156 { 32u64 } else { h[i].to_u64() }) }
+        if sum == 256 {
+            // The end: nothing but zeros may follow.
+            for b in tar[at..tar.len()] { if b != 0 { fail .Unsupported } }
+            if long_name is .Some(_) || long_link is .Some(_) { fail .Truncated }
+            break
+        }
+        if read_octal(h, 148, 8)? != sum { fail .BadChecksum }
+        let size = read_octal(h, 124, 12)?
+        at = at + TAR_BLOCK
+        if size > tar.len() - at { fail .Truncated }
+        let from = at
+        let to = at + size
+        let padded = (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
+        if padded > tar.len() - at { fail .Truncated }
+        at = at + padded
+        let kind = h[156]
+        if kind == 120 {
+            let p = from
+            while p < to {
+                let sp = std.bytes.find_byte(tar, p, to, 32)
+                if sp == to { fail .Unsupported }
+                let digits = std.text.from_utf8_slice(tar[p..sp]) ?? fail ArchiveError.Unsupported
+                let len = std.num.parse_u64(digits) ?? fail ArchiveError.Unsupported
+                if len > to - p || len < sp - p + 4 || tar[p + len - 1] != 10 { fail .Unsupported }
+                let eq = std.bytes.find_byte(tar, sp + 1, p + len - 1, 61)
+                if eq == p + len - 1 { fail .Unsupported }
+                let key = std.text.from_utf8_slice(tar[sp + 1..eq]) ?? fail ArchiveError.Unsupported
+                let value = std.text.from_utf8_slice(tar[eq + 1..p + len - 1]) ?? fail ArchiveError.UnsafePath
+                match key {
+                    "path" => { long_name = .Some(value.clone()) }
+                    "linkpath" => { long_link = .Some(value.clone()) }
+                    _ => fail .Unsupported
+                }
+                p = p + len
+            }
+            continue
+        }
+        // This tar writer never splits names into ustar's prefix field.
+        if h[345] != 0 { fail .Unsupported }
+        let name = std.mem.take(mut long_name) ?? text_at(h, 0, 100)?
+        let link = std.mem.take(mut long_link) ?? text_at(h, 157, 100)?
+        if kind == 53 && name.ends_with("/") { name = name[0..name.len() - 1].clone() }
+        let parts = name.split("/")
+        for part in parts { if !safe_component(part) { fail .UnsafePath } }
+        if parts[0] != root { fail .WrongRoot }
+        if parts.len() == 1 && kind != 53 { fail .WrongRoot }
+        if kind != 48 && kind != 50 && kind != 53 { fail .Unsupported }
+        if kind != 48 && size != 0 { fail .Unsupported }
+        if kind == 50 && !safe_link(link, parts.len() - 1) { fail .UnsafeLink }
+        // Every parent must have come before as a folder, so nothing is ever written through a link.
+        // Names are compared without case, as macOS volumes usually do.
+        if parts.len() > 1 {
+            let parent = std.path.parent(name) ?? ""
+            if (seen.lookup(parent.lower()) ?? 0u8) != 53 { fail .UnsafePath }
+        }
+        let folded = name.lower()
+        if seen.contains(folded) { fail .Duplicate }
+        seen.insert(folded, kind)
+        if out.len() >= MAX_ENTRIES { fail .TooLarge }
+        out.push(Entry { name, kind, exec: read_octal(h, 100, 8)? & 64 != 0, link, from, to })
+    }
+    if out.len() == 0 { fail .Truncated }
+    out
+}
+
+/// Writes a file that must not exist yet.
+fn write_new(path: str, exec: bool, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, if exec { 493u32 } else { 420u32 })?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Unpacks into `parent`, which must exist, and answers the path of the new root folder. That folder must not exist yet.
+/// Hostile input is refused before the first write.
+pub fn unpack(tar: [u8], parent: str, root: str) -> str needs { std.sys.Fs } fails { ArchiveError, std.sys.IoError } {
+    let list = entries(tar, root)?
+    let top = "$parent/$root"
+    if std.sys.Fs.exists(top)? { fail ArchiveError.Duplicate }
+    for e in list {
+        let path = "$parent/${e.name}"
+        match e.kind {
+            53 => std.sys.Fs.create_dir_mode(path, 493)?
+            50 => std.sys.Fs.symlink(e.link, path)?
+            _ => write_new(path, e.exec, tar[e.from..e.to])?
+        }
+    }
+    // A chain of links can leave the root although each one looks fine on its own.
+    let base = std.sys.Fs.resolve(top)?
+    for e in list {
+        if e.kind == 50 {
+            let end = std.sys.Fs.resolve("$parent/${e.name}")?
+            if end != base && !end.starts_with("$base/") {
+                std.sys.Fs.remove_tree(top)?
+                fail ArchiveError.UnsafeLink
+            }
+        }
+    }
+    top
+}

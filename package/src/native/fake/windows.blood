@@ -1,0 +1,163 @@
+namespace platform_fake
+
+pub struct FakeWindow {
+    pub id: u32
+    pub spec: platform.WindowSpec
+    pub title: str = ""
+    pub visible: bool = false
+    pub key: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub full_screen: bool = false
+    pub on_top: bool = false
+    pub all_workspaces: bool = false
+    pub resizable: bool = false
+    pub buttons: platform.Point = platform.Point { x: 7.0, y: 6.0 }
+    pub min: platform.Point = platform.Point {}
+    pub max: platform.Point = platform.Point {}
+    pub parent: u32 = 0
+    pub modal: bool = false
+    pub moves: Vec<Option<(f64, u32)>> = []
+}
+
+/// Windows on a screen of 1440 by 900 points. Like the system, closing and moving post events at once.
+pub struct WindowState {
+    pub list: Vec<FakeWindow> = []
+    pub refuse_create: bool = false
+    /// What the next set_resizable and set_parent answer.
+    pub outcome: platform.Outcome = .Ok
+}
+
+priv fn at(s: WindowState, id: u32) -> Option<u64> {
+    for i in 0..s.list.len() { if s.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The height of a title bar, which only titled windows have.
+priv fn bar(style: u32) -> f64 { if style & 1 != 0 { 28.0 } else { 0.0 } }
+
+priv fn geometry(kind: str, id: u32, r: platform.Rect, bar: Option<f64>) -> str {
+    let e = "{\"type\":\"$kind\",\"id\":$id,\"x\":${std.json.encode(r.x)},\"y\":${std.json.encode(r.y)}"
+    if bar is .Some(b) { e.push(",\"width\":${std.json.encode(r.width)},\"height\":${std.json.encode(r.height - b)}") }
+    e.push("}")
+    e
+}
+
+priv fn limit(x: f64, min: f64, max: f64) -> f64 { std.f64.max(min, if max > 0.0 { std.f64.min(x, max) } else { x }) }
+
+priv fn frame_of(st: view std.sync.Mutex<WindowState>, id: u32) -> platform.Rect {
+    st.with { s => match at(s, id) { .Some(i) => s.list[i].spec.rect, .None => platform.Rect {} } }
+}
+
+priv fn drop_window(st: view std.sync.Mutex<WindowState>, id: u32) needs { platform.Events } {
+    let gone = st.with { mut s => match at(s, id) { .Some(_) => { s.list = s.list.filter({ x => x.id != id }); true }, .None => false } }
+    if gone { platform.Events.push("{\"type\":\"windowClose\",\"id\":$id}") }
+}
+
+priv fn move_to(st: view std.sync.Mutex<WindowState>, id: u32, r: platform.Rect) needs { platform.Events } {
+    let done = st.with { mut s =>
+        match at(s, id) {
+            .Some(i) => {
+                let old = s.list[i].spec.rect
+                let (min, max) = (s.list[i].min, s.list[i].max)
+                let b = bar(s.list[i].spec.style)
+                let now = platform.Rect { width: limit(r.width, min.x, max.x), height: limit(r.height - b, min.y, max.y) + b, ..r }
+                s.list[i].spec.rect = now
+                Option<(platform.Rect, platform.Rect, f64)>.Some((old, now, b))
+            }
+            .None => Option<(platform.Rect, platform.Rect, f64)>.None
+        }
+    }
+    if done is .Some(d) {
+        // AppKit reports a change of both as a resize.
+        if d.0.width != d.1.width || d.0.height != d.1.height { platform.Events.push(geometry("windowResize", id, d.1, .Some(d.2))) }
+        else if d.0 != d.1 { platform.Events.push(geometry("windowMove", id, d.1, .None)) }
+    }
+}
+
+priv fn focus(st: view std.sync.Mutex<WindowState>, id: u32) needs { platform.Events } {
+    let old = st.with { mut s =>
+        let old: Vec<u32> = []
+        for w in mut s.list { if w.key && w.id != id { old.push(w.id) }; w.key = w.id == id }
+        old
+    }
+    for o in old { platform.Events.push("{\"type\":\"windowBlur\",\"id\":$o}") }
+    platform.Events.push("{\"type\":\"windowFocus\",\"id\":$id}")
+}
+
+pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs { platform.Events } {
+    fn create(id: u32, spec: platform.WindowSpec) -> bool {
+        st.with { mut s =>
+            if s.refuse_create { false } else {
+                // `spec` has the size of the content.
+                let spec = platform.WindowSpec { rect: platform.Rect { height: spec.rect.height + bar(spec.style), ..spec.rect }, ..spec.clone() }
+                s.list.push(FakeWindow { id, spec, resizable: spec.style & 8 != 0 })
+                true
+            }
+        }
+    }
+    fn exists(id: u32) -> bool { st.with { s => at(s, id) is .Some(_) } }
+    fn close(id: u32) { drop_window(st, id) }
+    fn request_close(id: u32) {
+        let ask = st.with { s => match at(s, id) { .Some(i) => s.list[i].spec.ask_before_close, .None => true } }
+        if ask { platform.Events.push("{\"type\":\"windowShouldClose\",\"id\":$id}") } else { drop_window(st, id) }
+    }
+    fn show(id: u32, activate: bool) {
+        st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].visible = true } } }
+        if activate { focus(st, id) }
+    }
+    fn hide(id: u32) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].visible = false } } } }
+    fn activate(id: u32) { if st.with({ s => match at(s, id) { .Some(i) => s.list[i].visible, .None => false } }) { focus(st, id) } }
+    fn set_title(id: u32, title: str) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].title = title.clone() } } } }
+    fn set_flag(id: u32, f: platform.WindowFlag, on: bool) {
+        st.with { mut s =>
+            if at(s, id) is .Some(i) {
+                match f {
+                    .Minimized => { s.list[i].minimized = on }
+                    .Maximized => { s.list[i].maximized = on }
+                    .FullScreen => { s.list[i].full_screen = on }
+                    .AlwaysOnTop => { s.list[i].on_top = on }
+                    .AllWorkspaces => { s.list[i].all_workspaces = on }
+                    .Visible => {}
+                }
+            }
+        }
+    }
+    fn flag(id: u32, f: platform.WindowFlag) -> bool {
+        st.with { s =>
+            match at(s, id) {
+                .Some(i) => match f {
+                    .Minimized => s.list[i].minimized
+                    .Maximized => s.list[i].maximized
+                    .FullScreen => s.list[i].full_screen
+                    .AlwaysOnTop => s.list[i].on_top
+                    .AllWorkspaces => s.list[i].all_workspaces
+                    .Visible => s.list[i].visible
+                }
+                .None => false
+            }
+        }
+    }
+    fn frame(id: u32) -> platform.Rect { frame_of(st, id) }
+    fn set_frame(id: u32, r: platform.Rect) { move_to(st, id, r) }
+    fn content(id: u32) -> platform.Point { 
+        st.with { s => match at(s, id) {
+            .Some(i) => { let w: view FakeWindow = s.list[i]; platform.Point { x: w.spec.rect.width, y: w.spec.rect.height - bar(w.spec.style) } }
+            .None => platform.Point {}
+        } }
+    }
+    fn center(id: u32) { let r = frame_of(st, id); move_to(st, id, platform.Rect { x: (1440.0 - r.width) / 2.0, y: (900.0 - r.height) / 2.0, ..r }) }
+    fn buttons(id: u32) -> platform.Point { st.with { s => match at(s, id) { .Some(i) => s.list[i].buttons, .None => platform.Point {} } } }
+    fn set_buttons(id: u32, p: platform.Point) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].buttons = p } } } }
+    fn set_limits(id: u32, min: platform.Point, max: platform.Point) {
+        st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].min = min; s.list[i].max = max } } }
+        move_to(st, id, frame_of(st, id))
+    }
+    fn set_resizable(id: u32, on: bool) -> platform.Outcome {
+        st.with { mut s => { if s.outcome == .Ok { if at(s, id) is .Some(i) { s.list[i].resizable = on } }; s.outcome } }
+    }
+    fn set_parent(id: u32, parent: u32, modal: bool) -> platform.Outcome {
+        st.with { mut s => { if s.outcome == .Ok { if at(s, id) is .Some(i) { s.list[i].parent = parent; s.list[i].modal = modal } }; s.outcome } }
+    }
+    fn begin_move(id: u32, press: Option<(f64, u32)>) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].moves.push(press) } } } }
+}

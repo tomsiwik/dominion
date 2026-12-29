@@ -1,0 +1,280 @@
+/// Flex containers, after CSS Flexible Box Layout section 9. "main" runs along flex-direction, "cross" across it.
+namespace ui_view
+
+struct FlexItem {
+    n: u64
+    /// Margins before and after, along main and across.
+    m0: f64, m1: f64, c0: f64, c1: f64
+    auto_m0: bool, auto_m1: bool, auto_c0: bool, auto_c1: bool
+    grow: f64, shrink: f64
+    base: f64, lo: f64, hi: f64
+    main: f64 = 0.0, cross: f64 = 0.0
+    align: Al = .Stretch
+    frozen: bool = false
+}
+
+/// In-flow children in `order`. Absolute ones only learn where they would have been.
+fn members(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge) -> Vec<u32> {
+    let all: Vec<u32> = []
+    boxes(t, ss, n, mut all)
+    let out: Vec<u32> = []
+    let ordered = false
+    for k in all {
+        let i = k.to_u64()
+        if t.nodes[i].kind == .Text {
+            // Bare text would need a box of its own. White space between items makes none.
+            if t.nodes[i].text.any({ b => !blank(b) }) {
+                t.nodes[i].style = t.nodes[t.nodes[i].parent.to_u64() - 1].style + 1u32
+                t.nodes[i].item = true
+                out.push(k)
+            }
+            continue
+        }
+        let s: view Style = style_of(t, ss, i)
+        if s.is_abs() { t.nodes[i].holder = n.to_u32(); t.nodes[i].still_x = e.l; t.nodes[i].still_y = e.t; continue }
+        if s.order != 0i64 { ordered = true }
+        t.nodes[i].item = true
+        out.push(k)
+    }
+    if ordered { out.sort_by_key { k => style_of(t, ss, k.to_u64()).order } }
+    out
+}
+
+fn flex_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    let kids = members(mut t, ss, n, ss[0].edge(0.0))
+    let s: view Style = style_of(t, ss, n)
+    let gap = s.len(s.col_gap, 0.0)
+    let (lo, hi) = (0.0f64, 0.0f64)
+    for i in 0..kids.len() {
+        let (a, b) = outer_intrinsic(mut t, ss, kids[i].to_u64())
+        if s.col { lo = at_least(lo, a); hi = at_least(hi, b); continue }
+        let g = if i > 0 { gap } else { 0.0 }
+        hi += b + g
+        if s.wrap { lo = at_least(lo, a) } else { lo += a + g }
+    }
+    (lo, hi)
+}
+
+fn auto_height(s: Style, ch: f64) -> bool { s.h.k != .Len || none(ch) && s.has_pct(s.h.len) }
+
+fn lay_flex(mut t: Tree, ss: Vec<Style>, n: u64, e: Edge, iw: f64, ih: f64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let kids = members(mut t, ss, n, e)
+    let row = !s.col
+    let avail = if row { iw } else { ih }
+    let gap = s.len(if row { s.col_gap } else { s.row_gap }, or(avail, 0.0))
+    let cross_gap = s.len(if row { s.row_gap } else { s.col_gap }, or(if row { ih } else { iw }, 0.0))
+    let items: Vec<FlexItem> = []
+    for kid in kids {
+        let k = kid.to_u64()
+        let c: view Style = style_of(t, ss, k)
+        let ce = c.edge(iw)
+        let (a, b, d, f) = if row { (3u64, 1u64, 0u64, 2u64) } else { (0u64, 2u64, 3u64, 1u64) }
+        let align = self_al(s, c)
+        let it = FlexItem {
+            n: k, m0: c.mar(a, iw), m1: c.mar(b, iw), c0: c.mar(d, iw), c1: c.mar(f, iw)
+            auto_m0: c.margin[a].k == .Auto, auto_m1: c.margin[b].k == .Auto, auto_c0: c.margin[d].k == .Auto, auto_c1: c.margin[f].k == .Auto
+            grow: c.grow, shrink: c.shrink, base: 0.0, lo: 0.0, hi: std.f64.INFINITY
+            align: if align == .Normal { .Stretch } else { align }
+        }
+        let sum = if row { ce.l + ce.r } else { ce.t + ce.b }
+        let own = if row { c.w } else { c.h }
+        let base = fixed_size(c, if c.basis.k == .Auto { own } else { c.basis }, sum, avail)
+        if row {
+            let room = at_least(iw - it.m0 - it.m1, 0.0)
+            if none(base) { base = if c.basis.k == .Content || c.basis.k == .Auto && own.k == .Auto && c.ratio == 0.0 && !replaced(t.nodes[k].kind) { intrinsic(mut t, ss, k).1 } else { used_w(mut t, ss, k, iw, ih, std.f64.INFINITY, true) } }
+            it.hi = or(width_of(mut t, ss, k, c.max_w, ce, iw, room), std.f64.INFINITY)
+            it.lo = if c.min_w.k != .Auto { or(width_of(mut t, ss, k, c.min_w, ce, iw, room), 0.0) } else if c.clips() && c.ox != .Clip { 0.0 } else {
+                // Automatic minimum: not below the content, but no more than a width it asked for.
+                let small = intrinsic(mut t, ss, k).0
+                let set = fixed_size(c, c.w, sum, iw)
+                std.f64.min(if none(set) { small } else { std.f64.min(small, set) }, it.hi)
+            }
+        } else {
+            let w = item_width(mut t, ss, k, it, iw, ih)
+            it.cross = w
+            let need_content = c.min_h.k == .Auto && !(c.clips() && c.oy != .Clip)
+            let content = 0.0
+            if none(base) || need_content && c.shrink > 0.0 && !none(ih) {
+                lay(mut t, ss, k, w, NAN, iw, ih)
+                content = t.nodes[k].h
+            }
+            if none(base) { base = content }
+            it.hi = or(fixed_size(c, c.max_h, sum, ih), std.f64.INFINITY)
+            it.lo = or(fixed_size(c, c.min_h, sum, ih), 0.0)
+            if need_content && !none(ih) {
+                let set = fixed_size(c, c.h, sum, ih)
+                it.lo = std.f64.min(if none(set) { content } else { std.f64.min(content, set) }, it.hi)
+            }
+        }
+        it.lo = at_least(it.lo, sum)
+        it.base = base
+        it.main = at_least(std.f64.min(base, it.hi), it.lo)
+        items.push(it)
+    }
+
+    // Lines, as ranges of items.
+    let lines: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let used = 0.0f64
+    for i in 0..items.len() {
+        let size = items[i].main + items[i].m0 + items[i].m1
+        if s.wrap && i > start && !none(avail) && used + gap + size > avail + 0.01 { lines.push((start, i)); start = i; used = 0.0 }
+        used += size + if i > start { gap } else { 0.0 }
+    }
+    if start < items.len() { lines.push((start, items.len())) }
+
+    let sizes: Vec<f64> = []
+    let bases: Vec<f64> = []
+    let longest = 0.0f64
+    for (from, to) in lines {
+        let gaps = gap * (to - from - 1).to_f64()
+        if !none(avail) { resolve(mut items, from, to, avail - gaps) }
+        let (across, above, below, total) = (0.0f64, 0.0f64, 0.0f64, gaps)
+        for i in from..to {
+            let k = items[i].n
+            if row { lay(mut t, ss, k, items[i].main, NAN, iw, ih) } else { lay(mut t, ss, k, items[i].cross, items[i].main, iw, ih) }
+            let size = if row { t.nodes[k].h } else { items[i].cross }
+            items[i].cross = size
+            total += items[i].main + items[i].m0 + items[i].m1
+            if row && items[i].align == .Baseline && !items[i].auto_c0 && !items[i].auto_c1 {
+                let b = or(t.nodes[k].base, size) + items[i].c0
+                above = at_least(above, b)
+                below = at_least(below, size + items[i].c0 + items[i].c1 - b)
+            } else { across = at_least(across, size + items[i].c0 + items[i].c1) }
+        }
+        longest = at_least(longest, total)
+        sizes.push(at_least(across, above + below))
+        bases.push(above)
+    }
+
+    let room = if row { ih } else { iw }
+    let all = cross_gap * at_least(lines.len().to_f64() - 1.0, 0.0)
+    for x in sizes { all += x }
+    if !none(room) && lines.len() > 0 {
+        if !s.wrap { sizes[0] = room; all = room } else if room > all && (s.ac == .Normal || s.ac == .Stretch) {
+            let each = (room - all) / lines.len().to_f64()
+            for i in 0..sizes.len() { sizes[i] += each }
+            all = room
+        }
+    } else if !s.wrap && lines.len() > 0 && row {
+        // One line can't be smaller or larger than the container's own limits allow.
+        let limit = clamp_h(s, e, sizes[0] + e.t + e.b, NAN) - e.t - e.b
+        sizes[0] = limit
+        all = limit
+    }
+
+    // What the main axis measures when nobody set it.
+    let main = or(avail, at_least(longest, clamp_h(s, e, longest + e.t + e.b, NAN) - e.t - e.b))
+    let (c_at, c_step) = share(s.ac, if none(room) { 0.0f64 } else { room - all }, lines.len())
+    let cross_at = c_at
+    let order: Vec<u64> = [i for i in 0..lines.len()]
+    if s.wrap_reverse { order.reverse() }
+    for li in order {
+        let (from, to) = lines[li]
+        let size = sizes[li]
+        let free = main - gap * (to - from - 1).to_f64()
+        let autos = 0.0f64
+        for i in from..to {
+            free -= items[i].main + items[i].m0 + items[i].m1
+            if items[i].auto_m0 { autos += 1.0 }
+            if items[i].auto_m1 { autos += 1.0 }
+        }
+        let each = if autos > 0.0 { at_least(free, 0.0) / autos } else { 0.0 }
+        let (at, step) = if autos > 0.0f64 { (0.0f64, 0.0f64) } else { share(s.jc, free, to - from) }
+        for i in from..to {
+            let it: view FlexItem = items[i]
+            let k = it.n
+            let c: view Style = style_of(t, ss, k)
+            let cross = it.cross
+            let stretch = it.align == .Stretch && !it.auto_c0 && !it.auto_c1
+            if row && stretch && c.h.k == .Auto && c.ratio == 0.0 && t.nodes[k].kind != .Svg {
+                cross = clamp_h(c, c.edge(iw), at_least(size - it.c0 - it.c1, 0.0), ih)
+                lay(mut t, ss, k, it.main, cross, iw, ih)
+            }
+            let spare = size - cross - it.c0 - it.c1
+            let off = if it.auto_c0 || it.auto_c1 { if !it.auto_c0 { 0.0 } else if it.auto_c1 { at_least(spare / 2.0, 0.0) } else { at_least(spare, 0.0) } } else {
+                match it.align {
+                    .End => spare
+                    .Center => spare / 2.0
+                    .Baseline => if row { bases[li] - or(t.nodes[k].base, cross) - it.c0 } else { 0.0 }
+                    _ => if s.wrap_reverse { spare } else { 0.0 }
+                }
+            }
+            at += it.m0 + if it.auto_m0 { each } else { 0.0 }
+            let along = if s.reverse { main - at - it.main } else { at }
+            let over = cross_at + off + it.c0
+            if row { place(mut t, ss, k, n, e.l + along, e.t + over, iw, ih) } else { place(mut t, ss, k, n, e.l + over, e.t + along, iw, ih) }
+            at += it.main + it.m1 + (if it.auto_m1 { each } else { 0.0 }) + gap + step
+        }
+        cross_at += size + cross_gap + c_step
+    }
+    if items.len() > 0 {
+        let k = items[0].n
+        t.nodes[n].base = t.nodes[k].y + or(t.nodes[k].base, t.nodes[k].h)
+        t.nodes[n].base_last = t.nodes[n].base
+    }
+    if row { all } else { main }
+}
+
+/// A column item's border box width.
+priv fn item_width(mut t: Tree, ss: Vec<Style>, k: u64, it: FlexItem, iw: f64, ih: f64) -> f64 needs { Native } {
+    let stretch = it.align == .Stretch && !it.auto_c0 && !it.auto_c1
+    let avail = at_least(iw - it.c0 - it.c1, 0.0)
+    if stretch { stretched_w(mut t, ss, k, iw, ih, avail) } else { used_w(mut t, ss, k, iw, ih, avail, true) }
+}
+
+/// Section 9.7: shares what is left, or missing, by grow or shrink factors, and freezes items that reach a limit.
+priv fn resolve(mut items: Vec<FlexItem>, from: u64, to: u64, avail: f64) {
+    let sum = 0.0
+    for i in from..to { sum += items[i].main + items[i].m0 + items[i].m1 }
+    let growing = sum < avail
+    let first_free = avail
+    for i in from..to {
+        let it: view FlexItem = items[i]
+        let factor = if growing { it.grow } else { it.shrink }
+        items[i].frozen = factor == 0.0 || growing && it.base > it.main || !growing && it.base < it.main
+        first_free -= (if items[i].frozen { items[i].main } else { items[i].base }) + items[i].m0 + items[i].m1
+    }
+    loop {
+        let (free, factors, scaled, live) = (avail, 0.0f64, 0.0f64, false)
+        for i in from..to {
+            let it: view FlexItem = items[i]
+            free -= (if it.frozen { it.main } else { it.base }) + it.m0 + it.m1
+            if it.frozen { continue }
+            live = true
+            factors += if growing { it.grow } else { it.shrink }
+            scaled += it.shrink * it.base
+        }
+        if !live { return }
+        if factors < 1.0 && std.f64.abs(first_free * factors) < std.f64.abs(free) { free = first_free * factors }
+        let wrong = 0.0
+        for i in from..to {
+            if items[i].frozen { continue }
+            let x = items[i].base + if growing { if factors > 0.0 { free * items[i].grow / factors } else { 0.0 } } else if scaled > 0.0 { free * items[i].shrink * items[i].base / scaled } else { 0.0 }
+            let fit = at_least(std.f64.min(x, items[i].hi), items[i].lo)
+            items[i].main = fit
+            wrong += fit - x
+        }
+        for i in from..to {
+            if items[i].frozen { continue }
+            let x = items[i].main
+            // All when the changes cancel out, else those that hit a minimum, or a maximum.
+            if std.f64.abs(wrong) < 0.0001 || wrong > 0.0 && x == items[i].lo || wrong < 0.0 && x == items[i].hi { items[i].frozen = true }
+        }
+    }
+}
+
+/// Where the first of `count` goes and what is added between them, for justify-content and align-content.
+fn share(a: Al, free: f64, count: u64) -> (f64, f64) {
+    let n = count.to_f64()
+    if count == 0 { return (0.0, 0.0) }
+    match a {
+        .Center => (free / 2.0, 0.0)
+        .End => (free, 0.0)
+        .Between if free > 0.0 && count > 1 => (0.0, free / (n - 1.0))
+        .Around if free > 0.0 => (free / n / 2.0, free / n)
+        .Evenly if free > 0.0 => (free / (n + 1.0), free / (n + 1.0))
+        _ => (0.0, 0.0)
+    }
+}

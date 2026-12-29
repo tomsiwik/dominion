@@ -1,0 +1,150 @@
+/// Ported from Electrobun (native/macos/global_shortcuts.h). Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md.
+namespace core
+
+pub struct Shortcut { pub id: u32, pub accelerator: str, pub key: u32, pub modifiers: u32 }
+pub struct Shortcuts { pub on: bool = false, pub list: Vec<Shortcut> = [], pub last_id: u32 = 0 }
+
+pub fn shortcuts(mut st: Shortcuts, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Shortcuts } fails { std.json.Bad } {
+    match name {
+        "setGlobalShortcutCallback" => {
+            let on = args.field("enabled")?.as_bool()?
+            if !on { clear_shortcuts(mut st) }
+            st.on = on
+            .Some("null")
+        }
+        "registerGlobalShortcut" => .Some(true_or_false(register_shortcut(mut st, args.field("accelerator")?.as_str()?)))
+        "unregisterGlobalShortcut" => {
+            let text = args.field("accelerator")?.as_str()?
+            let .Some(i) = st.list.find_index({ s => s.accelerator == text }) else { return .Some("false") }
+            if !platform.Shortcuts.unregister(st.list[i].id) { return .Some("false") }
+            let _ = st.list.try_remove(i)
+            .Some("true")
+        }
+        "unregisterAllGlobalShortcuts" => { clear_shortcuts(mut st); .Some("null") }
+        "isGlobalShortcutRegistered" => {
+            let text = args.field("accelerator")?.as_str()?
+            .Some(true_or_false(st.list.any({ s => s.accelerator == text })))
+        }
+        _ => .None
+    }
+}
+
+/// Another spelling of a registered combination is refused, not swapped in.
+priv fn register_shortcut(mut st: Shortcuts, text: str) -> bool needs { platform.Shortcuts } {
+    if !st.on || text.is_empty() { return false }
+    let a = parse_accelerator(text)
+    let .Some(key) = key_code(a.key) else { return false }
+    let modifiers: u32 = 0
+    if a.command_or_control || a.command || a.super { modifiers = modifiers | 256 }
+    if a.shift { modifiers = modifiers | 512 }
+    if a.alt { modifiers = modifiers | 2048 }
+    if a.control { modifiers = modifiers | 4096 }
+    if st.list.any({ s => s.key == key && s.modifiers == modifiers }) { return false }
+    let id = st.last_id + 1
+    st.last_id = id
+    if !platform.Shortcuts.register(id, key, modifiers) { return false }
+    st.list.push(Shortcut { id, accelerator: text.clone(), key, modifiers })
+    true
+}
+
+/// One that can't be removed stays in the list.
+pub fn clear_shortcuts(mut st: Shortcuts) needs { platform.Shortcuts } {
+    let kept: Vec<Shortcut> = []
+    for s in st.list { if !platform.Shortcuts.unregister(s.id) { kept.push(s.clone()) } }
+    st.list = kept
+}
+
+pub fn shortcut_event(st: Shortcuts, e: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let id = e.field("id")?.as_u64()?
+    let .Some(i) = st.list.find_index({ s => s.id.to_u64() == id }) else { return .Drop }
+    if !st.on { return .Drop }
+    .Deliver("{\"type\":\"global-shortcut\",\"accelerator\":${quoted(st.list[i].accelerator)}}")
+}
+
+/// Where the key is on the keyboard, in Carbon's numbers.
+pub fn key_code(key: str) -> Option<u32> {
+    .Some(match key {
+        "a" => 0x00
+        "b" => 0x0b
+        "c" => 0x08
+        "d" => 0x02
+        "e" => 0x0e
+        "f" => 0x03
+        "g" => 0x05
+        "h" => 0x04
+        "i" => 0x22
+        "j" => 0x26
+        "k" => 0x28
+        "l" => 0x25
+        "m" => 0x2e
+        "n" => 0x2d
+        "o" => 0x1f
+        "p" => 0x23
+        "q" => 0x0c
+        "r" => 0x0f
+        "s" => 0x01
+        "t" => 0x11
+        "u" => 0x20
+        "v" => 0x09
+        "w" => 0x0d
+        "x" => 0x07
+        "y" => 0x10
+        "z" => 0x06
+        "0" => 0x1d
+        "1" => 0x12
+        "2" => 0x13
+        "3" => 0x14
+        "4" => 0x15
+        "5" => 0x17
+        "6" => 0x16
+        "7" => 0x1a
+        "8" => 0x1c
+        "9" => 0x19
+        "f1" => 0x7a
+        "f2" => 0x78
+        "f3" => 0x63
+        "f4" => 0x76
+        "f5" => 0x60
+        "f6" => 0x61
+        "f7" => 0x62
+        "f8" => 0x64
+        "f9" => 0x65
+        "f10" => 0x6d
+        "f11" => 0x67
+        "f12" => 0x6f
+        "f13" => 0x69
+        "f14" => 0x6b
+        "f15" => 0x71
+        "f16" => 0x6a
+        "f17" => 0x40
+        "f18" => 0x4f
+        "f19" => 0x50
+        "f20" => 0x5a
+        "space" | " " => 0x31
+        "return" | "enter" => 0x24
+        "tab" => 0x30
+        "escape" | "esc" => 0x35
+        "backspace" | "delete" => 0x33
+        "up" => 0x7e
+        "down" => 0x7d
+        "left" => 0x7b
+        "right" => 0x7c
+        "home" => 0x73
+        "end" => 0x77
+        "pageup" => 0x74
+        "pagedown" => 0x79
+        "-" => 0x1b
+        "=" => 0x18
+        "[" => 0x21
+        "]" => 0x1e
+        "\\" => 0x2a
+        ";" => 0x29
+        "'" => 0x27
+        "," => 0x2b
+        "." => 0x2f
+        "/" => 0x2c
+        "`" => 0x32
+        _ => return .None
+    })
+}

@@ -1,0 +1,87 @@
+/// Drives the app for tests. The environment variable DOMINION_AUTOMATION names a JSON file with an array of steps:
+/// {"move":[x,y]} {"down":[x,y]} {"up":[x,y]} {"wheel":[x,y,dx,dy]} {"key":"ArrowDown"}, with "mods" adding up shift 1, ctrl 2, alt 4, meta 8,
+/// and "button" (0, 1 middle, 2 right) and "clicks" for the mouse.
+/// {"wait":ms} {"click":[x,y]} {"clickText":"About"} {"type":"text"} {"dump":"path"} {"selected":"path"} {"screenshot":"path"} {"quit":true}
+/// {"access":"path"} writes what a screen reader gets, {"press":"name"} presses one of those as a screen reader does.
+/// {"copied":"path"} writes the text on the clipboard, and {"clipboard":"text"} puts one there, with "concealed":true as password managers do.
+/// Both mean a clipboard of the app's own, which it uses instead of the user's while it is driven like this.
+/// Each can have "win", which is 1 when left out.
+namespace ui_host
+
+pub struct Automation {
+    pub text: str = "[]"
+    /// Steps done.
+    at: u64 = 0
+    resume: u64 = 0
+}
+
+pub fn Automation.load() -> Automation needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = std.sys.Env.var("DOMINION_AUTOMATION") else { return Automation {} }
+    let text = try { read_text(path)? } catch {
+        Refused { message, .. } => { std.sys.Stdio.eprintln("automation: $message"); "[]" }
+    }
+    Automation { text }
+}
+
+/// Does one step if it is time to, and returns when to call again, 0 for at once. One step a turn, so that each sees the last one's effect.
+pub fn Automation.turn(mut a: Automation, mut c: Core) -> Option<u64> needs { Os } {
+    let now = std.sys.Clock.now()
+    if now < a.resume { return .Some(a.resume) }
+    let step = try { std.json.Cursor.new(a.text).index(a.at)? } catch { _ => return .None }
+    a.at += 1
+    try {
+        if step.opt_u64("wait")? is .Some(ms) {
+            a.resume = now + ms * 1000000
+            return .Some(a.resume)
+        }
+        if !a.run(step, mut c)? { std.sys.Stdio.eprintln("automation: step ${a.at} failed") }
+    } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("automation: step ${a.at} is not valid") }
+    .Some(0)
+}
+
+priv fn Automation.run(a: Automation, step: std.json.Cursor, mut c: Core) -> bool needs { Os } fails { std.json.Bad } {
+    let win = step.u64_or("win", 1)?
+    if step.bool_or("quit", false)? {
+        c.exit = .Some(0)
+        return true
+    }
+    let .Some(i) = c.find(win) else { return false }
+    // Traced as the click enters the app's queue, so that the time to the next frame covers all of the handling.
+    if c.trace && (step.get_field("click")? is .Some(_) || step.get_field("clickText")? is .Some(_)) { c.trace_line("click:$win") }
+    if step.opt_str("clipboard")? is .Some(text) { ui_view.write_board(text); if step.bool_or("concealed", false)? { ui_view.conceal_board() }; return true }
+    if step.opt_str("copied")? is .Some(path) { return (try std.sys.write_text(path, ui_view.read_board())).is_ok() }
+    let mods = step.u64_or("mods", 0)?.to_u32()
+    let button = step.u64_or("button", 0)?.to_u32()
+    let clicks = step.u64_or("clicks", 1)?.to_u32()
+    for (name, kind) in [("down", 1u32), ("move", 2u32), ("up", 3u32), ("wheel", 4u32), ("click", 5u32)] {
+        let .Some(p) = step.get_field(name)? else { continue }
+        let (x, y) = (p.index(0)?.as_f64()?, p.index(1)?.as_f64()?)
+        let (dx, dy) = if kind == 4u32 { (p.index(2)?.as_f64()?, p.index(3)?.as_f64()?) } else { (0.0f64, 0.0f64) }
+        if kind != 5u32 { return ui_view.Probe.mouse(win, kind, x, y, dx, dy, button, clicks, mods) == 1i32 }
+        let _ = ui_view.Probe.mouse(win, 1u32, x, y, 0.0, 0.0, button, clicks, mods)
+        return ui_view.Probe.mouse(win, 3u32, x, y, 0.0, 0.0, button, clicks, mods) == 1i32
+    }
+    if step.opt_str("key")? is .Some(key) { let b = std.bytes.of_str(key); return ui_view.Probe.key(win, b.view_of(), mods) == 1i32 }
+    if step.opt_str("type")? is .Some(text) {
+        // One press for each character: UTF-8 goes on while the top bits are 10.
+        let b = std.bytes.of_str(text)
+        let from: u64 = 0
+        for i in 1..b.len() + 1 {
+            if i < b.len() && b.byte(i) & 0xc0u8 == 0x80u8 { continue }
+            let _ = ui_view.Probe.key(win, b.view_of()[from..i], 0u32)
+            from = i
+        }
+        return true
+    }
+    if step.opt_str("clickText")? is .Some(text) {
+        let .Some((x, y)) = ui_view.find_text(win, text) else { return false }
+        let _ = ui_view.Probe.mouse(win, 1u32, x, y, 0.0, 0.0, 0u32, 1u32, 0u32)
+        return ui_view.Probe.mouse(win, 3u32, x, y, 0.0, 0.0, 0u32, 1u32, 0u32) == 1i32
+    }
+    if step.opt_str("access")? is .Some(path) { let b = std.bytes.of_str(path); return ui_view.Probe.access(win, b.view_of(), 0u32) == 1i32 }
+    if step.opt_str("press")? is .Some(name) { let b = std.bytes.of_str(name); return ui_view.Probe.access(win, b.view_of(), 1u32) == 1i32 }
+    if step.opt_str("selected")? is .Some(path) { return (try std.sys.write_text(path, ui_view.selected(win))).is_ok() }
+    if step.opt_str("dump")? is .Some(path) { return (try std.sys.write_text(path, ui_view.dump(win))).is_ok() }
+    if step.opt_str("screenshot")? is .Some(path) { let b = std.bytes.of_str(path); return ui_view.Screen.png(win, b.view_of()) == 1i32 }
+    false
+}

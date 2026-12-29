@@ -1,0 +1,484 @@
+namespace quickjs
+
+pub const ITERATOR_KIND_KEY: i32 = 0
+pub const ITERATOR_KIND_VALUE: i32 = 1
+pub const ITERATOR_KIND_KEY_AND_VALUE: i32 = 2
+
+const M_OBJ: u32 = MOD_OBJECT << 16
+
+const OBJECT_FUNCS: [Def; 23] = [
+    Def { name: "create", len: 2, id: M_OBJ | 1 },
+    Def { name: "getPrototypeOf", len: 1, id: M_OBJ | 2 },
+    Def { name: "setPrototypeOf", len: 2, id: M_OBJ | 3 },
+    Def { name: "defineProperty", len: 3, id: M_OBJ | 4 },
+    Def { name: "defineProperties", len: 2, id: M_OBJ | 5 },
+    Def { name: "getOwnPropertyNames", len: 1, id: M_OBJ | 6 },
+    Def { name: "getOwnPropertySymbols", len: 1, id: M_OBJ | 7 },
+    Def { name: "groupBy", len: 2, id: M_OBJ | 8 },
+    Def { name: "keys", len: 1, id: M_OBJ | 9, magic: 0 },
+    Def { name: "values", len: 1, id: M_OBJ | 9, magic: 1 },
+    Def { name: "entries", len: 1, id: M_OBJ | 9, magic: 2 },
+    Def { name: "isExtensible", len: 1, id: M_OBJ | 10 },
+    Def { name: "preventExtensions", len: 1, id: M_OBJ | 11 },
+    Def { name: "getOwnPropertyDescriptor", len: 2, id: M_OBJ | 12 },
+    Def { name: "getOwnPropertyDescriptors", len: 1, id: M_OBJ | 13 },
+    Def { name: "is", len: 2, id: M_OBJ | 14 },
+    Def { name: "assign", len: 2, id: M_OBJ | 15 },
+    Def { name: "seal", len: 1, id: M_OBJ | 16, magic: 0 },
+    Def { name: "freeze", len: 1, id: M_OBJ | 16, magic: 1 },
+    Def { name: "isSealed", len: 1, id: M_OBJ | 17, magic: 0 },
+    Def { name: "isFrozen", len: 1, id: M_OBJ | 17, magic: 1 },
+    Def { name: "fromEntries", len: 1, id: M_OBJ | 18 },
+    Def { name: "hasOwn", len: 2, id: M_OBJ | 19 },
+]
+const OBJECT_PROTO_FUNCS: [Def; 11] = [
+    Def { name: "toString", len: 0, id: M_OBJ | 20 },
+    Def { name: "toLocaleString", len: 0, id: M_OBJ | 21 },
+    Def { name: "valueOf", len: 0, id: M_OBJ | 22 },
+    Def { name: "hasOwnProperty", len: 1, id: M_OBJ | 23 },
+    Def { name: "isPrototypeOf", len: 1, id: M_OBJ | 24 },
+    Def { name: "propertyIsEnumerable", len: 1, id: M_OBJ | 25 },
+    Def { name: "__proto__", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_OBJ | 26, set: M_OBJ | 27 },
+    Def { name: "__defineGetter__", len: 2, id: M_OBJ | 28, magic: 0 },
+    Def { name: "__defineSetter__", len: 2, id: M_OBJ | 28, magic: 1 },
+    Def { name: "__lookupGetter__", len: 1, id: M_OBJ | 29, magic: 0 },
+    Def { name: "__lookupSetter__", len: 1, id: M_OBJ | 29, magic: 1 },
+]
+
+pub fn b_object_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_OBJECT, "Object", M_OBJ, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED, OBJECT_FUNCS, OBJECT_PROTO_FUNCS, NEW_CTOR_PROTO_EXIST)
+}
+pub fn b_object_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_object_constructor(mut cx, this, args)?,
+        1 => js_object_create(mut cx, this, args)?,
+        2 => js_object_get_prototype_of(mut cx, this, args)?,
+        3 => js_object_set_prototype_of(mut cx, this, args)?,
+        4 => js_object_define_property(mut cx, this, args)?,
+        5 => js_object_define_properties(mut cx, this, args)?,
+        6 => js_get_own_property_names2(mut cx, cx.arg(args, 0), GPN_STRING_MASK, ITERATOR_KIND_KEY)?,
+        7 => js_get_own_property_names2(mut cx, cx.arg(args, 0), GPN_SYMBOL_MASK, ITERATOR_KIND_KEY)?,
+        8 => js_object_group_by(mut cx, this, args)?,
+        9 => js_get_own_property_names2(mut cx, cx.arg(args, 0), GPN_ENUM_ONLY | GPN_STRING_MASK, args.magic)?,
+        10 => js_object_is_extensible(mut cx, this, args)?,
+        11 => js_object_prevent_extensions(mut cx, this, args)?,
+        12 => js_object_get_own_property_descriptor(mut cx, cx.arg(args, 0), cx.arg(args, 1), args.magic)?,
+        13 => js_object_get_own_property_descriptors(mut cx, this, args)?,
+        14 => {
+            let a = cx.arg(args, 0)
+            let b = cx.arg(args, 1)
+            mk_bool(js_same_value(mut cx, a, b))
+        },
+        15 => js_object_assign(mut cx, this, args)?,
+        16 => js_object_seal(mut cx, cx.arg(args, 0), args.magic != 0)?,
+        17 => js_object_is_sealed(mut cx, this, args)?,
+        18 => js_object_from_entries(mut cx, this, args)?,
+        19 => js_object_has_own(mut cx, this, args)?,
+        20 => js_object_to_string(mut cx, this, args)?,
+        21 => js_invoke(mut cx, this, A_toString, [])?,
+        22 => js_to_object(mut cx, this)?,
+        23 => js_object_has_own_property(mut cx, this, args)?,
+        24 => js_object_is_prototype_of(mut cx, this, args)?,
+        25 => js_object_property_is_enumerable(mut cx, this, args)?,
+        26 => {
+            let o = js_to_object(mut cx, this)?
+            js_get_prototype(mut cx, o)?
+        },
+        27 => js_object_set_proto(mut cx, this, args)?,
+        28 => js_object_define_getter(mut cx, this, args)?,
+        29 => js_object_lookup_getter(mut cx, this, args)?,
+        _ => UNDEFINED,
+    }
+}
+
+/// The object for a value: a wrapper for a primitive one.
+pub fn js_to_object(mut cx: Rt, v: Val) -> Val fails { Throw } {
+    if v.is_obj() { return v }
+    if v.is_nullish() { fail cx.type_error("cannot convert to object") }
+    if v.is_str() {
+        let s = cx.flat(v)
+        let o = js_new_object_class(mut cx, CL_STRING)
+        let n = mk_u32(cx.str_len(s))
+        js_init_property(mut cx, o, A_length, n, 0)
+        js_set_object_data(mut cx, o, s)?
+        return o
+    }
+    let class = if v.is_number() { CL_NUMBER } else if v.is_bool() { CL_BOOLEAN } else if v.is_symbol() { CL_SYMBOL } else if v.is_bigint() { CL_BIG_INT } else {
+        fail cx.type_error("cannot convert to object")
+    }
+    let o = js_new_object_class(mut cx, class)
+    js_set_object_data(mut cx, o, v)?
+    o
+}
+
+/// Throws "not a function" unless `v` can be called.
+pub fn check_function(mut cx: Rt, v: Val) fails { Throw } {
+    if !js_is_function(cx, v) { fail cx.type_error("not a function") }
+}
+
+/// Reads a property descriptor object. `flags` has the `PF_HAS_*` bits of what it holds.
+pub fn js_obj_to_desc(mut cx: Rt, desc: Val) -> PropDesc needs { Host } fails { Throw } {
+    if !desc.is_obj() { fail cx.not_an_object() }
+    let d = PropDesc {}
+    if js_try_get_property(mut cx, desc, A_enumerable)? is .Some(v) {
+        d.flags |= PF_HAS_ENUMERABLE
+        if js_to_bool(cx, v) { d.flags |= PF_ENUMERABLE }
+    }
+    if js_try_get_property(mut cx, desc, A_configurable)? is .Some(v) {
+        d.flags |= PF_HAS_CONFIGURABLE
+        if js_to_bool(cx, v) { d.flags |= PF_CONFIGURABLE }
+    }
+    if js_try_get_property(mut cx, desc, A_value)? is .Some(v) {
+        d.flags |= PF_HAS_VALUE
+        d.value = v
+    }
+    if js_try_get_property(mut cx, desc, A_writable)? is .Some(v) {
+        d.flags |= PF_HAS_WRITABLE
+        if js_to_bool(cx, v) { d.flags |= PF_WRITABLE }
+    }
+    if js_try_get_property(mut cx, desc, A_get)? is .Some(v) {
+        d.flags |= PF_HAS_GET
+        d.getter = v
+        if !v.is_undef() && !js_is_function(cx, v) { fail cx.type_error("invalid getter") }
+    }
+    if js_try_get_property(mut cx, desc, A_set)? is .Some(v) {
+        d.flags |= PF_HAS_SET
+        d.setter = v
+        if !v.is_undef() && !js_is_function(cx, v) { fail cx.type_error("invalid setter") }
+    }
+    if (d.flags & (PF_HAS_SET | PF_HAS_GET)) != 0 && (d.flags & (PF_HAS_VALUE | PF_HAS_WRITABLE)) != 0 {
+        fail cx.type_error("cannot have setter/getter and value or writable")
+    }
+    d
+}
+/// Defines property `prop` as descriptor object `desc` says.
+pub fn js_define_property_desc(mut cx: Rt, obj: Val, prop: u32, desc: Val, flags: u32) -> bool needs { Host } fails { Throw } {
+    let d = js_obj_to_desc(mut cx, desc)?
+    js_define_property(mut cx, obj, prop, d.value, d.getter, d.setter, d.flags | flags)?
+}
+fn js_object_define_props(mut cx: Rt, obj: Val, properties: Val) needs { Host } fails { Throw } {
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let props = js_to_object(mut cx, properties)?
+    let p = props.payload()
+    let atoms = js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    let descs = Vec.with_capacity<Val>(atoms.len())
+    for i in 0..atoms.len() {
+        let atom = atoms[i].atom
+        // The specification reads every descriptor before it defines anything.
+        let e = js_get_own_property_internal(mut cx, p, atom)?
+        if e is .Some(d) && (d.flags & PF_ENUMERABLE) != 0 {
+            descs.push(js_get_property(mut cx, props, atom)?)
+        } else {
+            descs.push(UNINIT)
+        }
+    }
+    for i in 0..atoms.len() {
+        if !descs[i].is_uninit() {
+            let m = cx.mark()
+            let _ = js_define_property_desc(mut cx, obj, atoms[i].atom, descs[i], PF_THROW)?
+            cx.release(m)
+        }
+    }
+}
+
+fn js_object_constructor(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !args.nt.is_undef() && args.nt != args.func { return js_create_from_constructor(mut cx, args.nt, CL_OBJECT)? }
+    let v = cx.arg(args, 0)
+    if v.is_nullish() { return js_new_object(mut cx) }
+    js_to_object(mut cx, v)?
+}
+fn js_object_create(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let proto = cx.arg(args, 0)
+    if !proto.is_obj() && !proto.is_null() { fail cx.type_error("not a prototype") }
+    let obj = js_new_object_proto(mut cx, proto)
+    let props = cx.arg(args, 1)
+    if !props.is_undef() { js_object_define_props(mut cx, obj, props)? }
+    obj
+}
+/// Magic 1: Reflect.getPrototypeOf.
+pub fn js_object_get_prototype_of(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    if !v.is_obj() && (args.magic != 0 || v.is_nullish()) { fail cx.not_an_object() }
+    js_get_prototype(mut cx, v)?
+}
+fn js_object_set_prototype_of(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    let proto = cx.arg(args, 1)
+    let _ = js_set_prototype_internal(mut cx, obj, proto, true)?
+    obj
+}
+/// Magic 1: Reflect.defineProperty.
+pub fn js_object_define_property(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    let desc = cx.arg(args, 2)
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let prop = cx.arg(args, 1)
+    let atom = js_value_to_atom(mut cx, prop)?
+    let ret = js_define_property_desc(mut cx, obj, atom, desc, if args.magic != 0 { 0 } else { PF_THROW })?
+    if args.magic != 0 { mk_bool(ret) } else { obj }
+}
+fn js_object_define_properties(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    let props = cx.arg(args, 1)
+    js_object_define_props(mut cx, obj, props)?
+    obj
+}
+/// Magic 1: __defineSetter__.
+fn js_object_define_getter(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let prop = cx.arg(args, 0)
+    let value = cx.arg(args, 1)
+    let obj = js_to_object(mut cx, this)?
+    check_function(mut cx, value)?
+    let atom = js_value_to_atom(mut cx, prop)?
+    let flags = PF_THROW | PF_HAS_ENUMERABLE | PF_ENUMERABLE | PF_HAS_CONFIGURABLE | PF_CONFIGURABLE
+    if args.magic != 0 {
+        let _ = js_define_property(mut cx, obj, atom, UNDEFINED, UNDEFINED, value, flags | PF_HAS_SET)?
+    } else {
+        let _ = js_define_property(mut cx, obj, atom, UNDEFINED, value, UNDEFINED, flags | PF_HAS_GET)?
+    }
+    UNDEFINED
+}
+/// The descriptor object of a property, or undefined. `magic` 1: Reflect's.
+pub fn js_object_get_own_property_descriptor(mut cx: Rt, obj1: Val, prop: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    if magic != 0 && !obj1.is_obj() { fail cx.not_an_object() }
+    let obj = js_to_object(mut cx, obj1)?
+    let atom = js_value_to_atom(mut cx, prop)?
+    let .Some(d) = js_get_own_property_internal(mut cx, obj.payload(), atom)? else { return UNDEFINED }
+    let ret = js_new_object(mut cx)
+    if (d.flags & PF_GETSET) != 0 {
+        js_init_property(mut cx, ret, A_get, d.getter, PF_C_W_E)
+        js_init_property(mut cx, ret, A_set, d.setter, PF_C_W_E)
+    } else {
+        js_init_property(mut cx, ret, A_value, d.value, PF_C_W_E)
+        js_init_property(mut cx, ret, A_writable, mk_bool((d.flags & PF_WRITABLE) != 0), PF_C_W_E)
+    }
+    js_init_property(mut cx, ret, A_enumerable, mk_bool((d.flags & PF_ENUMERABLE) != 0), PF_C_W_E)
+    js_init_property(mut cx, ret, A_configurable, mk_bool((d.flags & PF_CONFIGURABLE) != 0), PF_C_W_E)
+    ret
+}
+fn js_object_get_own_property_descriptors(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, cx.arg(args, 0))?
+    let props = js_get_own_property_names_internal(mut cx, obj.payload(), GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    let r = js_new_object(mut cx)
+    let m = cx.mark()
+    for p in props {
+        let key = cx.atom_value(p.atom)
+        let desc = js_object_get_own_property_descriptor(mut cx, obj, key, 0)?
+        if !desc.is_undef() { let _ = js_define_property_value(mut cx, r, p.atom, desc, PF_C_W_E | PF_THROW)? }
+        cx.release(m)
+        js_poll_native(mut cx, props.len() * 8)?
+    }
+    r
+}
+
+/// An array of the own keys of `obj1`, or their values, or pairs of both. `kind`: `ITERATOR_KIND_*`.
+pub fn js_get_own_property_names2(mut cx: Rt, obj1: Val, flags: u32, kind: i32) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, obj1)?
+    let p = obj.payload()
+    let atoms = js_get_own_property_names_internal(mut cx, p, flags & ~GPN_ENUM_ONLY)?
+    let r = js_new_array(mut cx)
+    let j: i64 = 0
+    let m = cx.mark()
+    for e in atoms {
+        cx.release(m)
+        js_poll_native(mut cx, atoms.len() * 8)?
+        if (flags & GPN_ENUM_ONLY) != 0 {
+            // A getter or a proxy can have changed it.
+            let .Some(d) = js_get_own_property_internal(mut cx, p, e.atom)? else { continue }
+            if (d.flags & PF_ENUMERABLE) == 0 { continue }
+        }
+        let v = UNDEFINED
+        if kind == ITERATOR_KIND_VALUE {
+            v = js_get_property(mut cx, obj, e.atom)?
+        } else if kind == ITERATOR_KIND_KEY_AND_VALUE {
+            let key = cx.atom_value(e.atom)
+            let value = js_get_property(mut cx, obj, e.atom)?
+            v = js_create_array(mut cx, [key, value])
+        } else {
+            v = cx.atom_value(e.atom)
+        }
+        let _ = js_create_data_property_uint32(mut cx, r, j, v, 0)?
+        j += 1
+    }
+    r
+}
+
+/// Magic 1: Reflect.isExtensible.
+pub fn js_object_is_extensible(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() {
+        if args.magic != 0 { fail cx.not_an_object() }
+        return FALSE
+    }
+    mk_bool(js_is_extensible(mut cx, obj)?)
+}
+/// Magic 1: Reflect.preventExtensions.
+pub fn js_object_prevent_extensions(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() {
+        if args.magic != 0 { fail cx.not_an_object() }
+        return obj
+    }
+    let ret = js_prevent_extensions(mut cx, obj)?
+    if args.magic != 0 { return mk_bool(ret) }
+    if !ret { fail cx.type_error("proxy preventExtensions handler returned false") }
+    obj
+}
+fn js_object_has_own_property(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    // The key is converted first.
+    let key = cx.arg(args, 0)
+    let atom = js_value_to_atom(mut cx, key)?
+    let obj = js_to_object(mut cx, this)?
+    mk_bool(js_has_own_property(mut cx, obj.payload(), atom)?)
+}
+fn js_object_has_own(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, cx.arg(args, 0))?
+    let key = cx.arg(args, 1)
+    let atom = js_value_to_atom(mut cx, key)?
+    mk_bool(js_has_own_property(mut cx, obj.payload(), atom)?)
+}
+
+fn js_object_to_string(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    if this.is_null() { return cx.str("[object Null]") }
+    if this.is_undef() { return cx.str("[object Undefined]") }
+    let obj = js_to_object(mut cx, this)?
+    let class = cx.objs[obj.payload()].class
+    let atom = A_Object
+    if js_is_array(mut cx, obj)? {
+        atom = A_Array
+    } else if js_is_function(cx, obj) {
+        atom = A_Function
+    } else if class == CL_STRING || class == CL_ARGUMENTS || class == CL_MAPPED_ARGUMENTS || class == CL_ERROR || class == CL_BOOLEAN
+        || class == CL_NUMBER || class == CL_DATE || class == CL_REGEXP {
+        atom = js_class_name(class)
+    }
+    let tag = js_get_property(mut cx, obj, A_Symbol_toStringTag)?
+    if !tag.is_str() { tag = cx.atom_str(atom) }
+    js_concat_string3(mut cx, "[object ", tag, "]")?
+}
+
+fn js_object_assign(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, cx.arg(args, 0))?
+    for i in 1..args.n {
+        let src = cx.arg(args, i)
+        js_copy_data_properties(mut cx, obj, src, UNDEFINED, true)?
+    }
+    obj
+}
+
+/// Object.seal, or Object.freeze when `freeze`.
+pub fn js_object_seal(mut cx: Rt, obj: Val, freeze: bool) -> Val needs { Host } fails { Throw } {
+    if !obj.is_obj() { return obj }
+    if !js_prevent_extensions(mut cx, obj)? { fail cx.type_error("proxy preventExtensions handler returned false") }
+    let p = obj.payload()
+    let props = js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    let m = cx.mark()
+    for e in props {
+        let desc_flags = PF_THROW | PF_HAS_CONFIGURABLE
+        if freeze {
+            if js_get_own_property_internal(mut cx, p, e.atom)? is .Some(d) && (d.flags & PF_WRITABLE) != 0 { desc_flags |= PF_HAS_WRITABLE }
+        }
+        let _ = js_define_property(mut cx, obj, e.atom, UNDEFINED, UNDEFINED, UNDEFINED, desc_flags)?
+        cx.release(m)
+    }
+    obj
+}
+/// Magic 1: Object.isFrozen.
+fn js_object_is_sealed(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = cx.arg(args, 0)
+    if !obj.is_obj() { return TRUE }
+    if js_is_extensible(mut cx, obj)? { return FALSE }
+    let p = obj.payload()
+    let props = js_get_own_property_names_internal(mut cx, p, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    let m = cx.mark()
+    for e in props {
+        if js_get_own_property_internal(mut cx, p, e.atom)? is .Some(d) {
+            if (d.flags & PF_CONFIGURABLE) != 0 || (args.magic != 0 && (d.flags & PF_WRITABLE) != 0) { return FALSE }
+        }
+        cx.release(m)
+    }
+    TRUE
+}
+
+fn js_object_from_entries(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let iterable = cx.arg(args, 0)
+    let obj = js_new_object(mut cx)
+    let iter = js_get_iterator(mut cx, iterable, false)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    let m = cx.mark()
+    while true {
+        let n = js_iterator_next(mut cx, iter, next_method)?
+        if n.1 { break }
+        let d = try from_entry(mut cx, obj, n.0)
+        if d is .Err(_) { js_iterator_close(mut cx, iter, true)? }
+        cx.release(m)
+    }
+    obj
+}
+fn from_entry(mut cx: Rt, obj: Val, item: Val) needs { Host } fails { Throw } {
+    if !item.is_obj() { fail cx.not_an_object() }
+    let key = js_get_property_uint32(mut cx, item, 0)?
+    let value = js_get_property_uint32(mut cx, item, 1)?
+    let _ = js_define_property_value_value(mut cx, obj, key, value, PF_C_W_E | PF_THROW)?
+}
+
+/// The constructor for objects made from `obj`: `obj.constructor[Symbol.species]`, or the default.
+pub fn js_species_constructor(mut cx: Rt, obj: Val, default_constructor: Val) -> Val needs { Host } fails { Throw } {
+    if !obj.is_obj() { fail cx.not_an_object() }
+    let ctor = js_get_property(mut cx, obj, A_constructor)?
+    if ctor.is_undef() { return default_constructor }
+    if !ctor.is_obj() { fail cx.not_an_object() }
+    let species = js_get_property(mut cx, ctor, A_Symbol_species)?
+    if species.is_nullish() { return default_constructor }
+    if !js_is_constructor(cx, species) { fail cx.not_a_constructor(species) }
+    species
+}
+
+fn js_object_set_proto(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let proto = cx.arg(args, 0)
+    if this.is_nullish() { fail cx.not_an_object() }
+    if !proto.is_obj() && !proto.is_null() { return UNDEFINED }
+    let _ = js_set_prototype_internal(mut cx, this, proto, true)?
+    UNDEFINED
+}
+fn js_object_is_prototype_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    if !v.is_obj() { return FALSE }
+    let obj = js_to_object(mut cx, this)?
+    let m = cx.mark()
+    while true {
+        v = js_get_prototype(mut cx, v)?
+        if v.is_null() { return FALSE }
+        if v == obj { return TRUE }
+        cx.release(m)
+        let _ = cx.keep(v)
+        js_poll_interrupts(mut cx)?
+    }
+    FALSE
+}
+fn js_object_property_is_enumerable(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let key = cx.arg(args, 0)
+    let prop = js_value_to_atom(mut cx, key)?
+    let obj = js_to_object(mut cx, this)?
+    let r = js_get_own_property_internal(mut cx, obj.payload(), prop)?
+    if r is .Some(d) { mk_bool((d.flags & PF_ENUMERABLE) != 0) } else { FALSE }
+}
+/// Magic 1: __lookupSetter__.
+fn js_object_lookup_getter(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, this)?
+    let key = cx.arg(args, 0)
+    let prop = js_value_to_atom(mut cx, key)?
+    let m = cx.mark()
+    while true {
+        if js_get_own_property_internal(mut cx, obj.payload(), prop)? is .Some(d) {
+            if (d.flags & PF_GETSET) == 0 { return UNDEFINED }
+            return if args.magic != 0 { d.setter } else { d.getter }
+        }
+        obj = js_get_prototype(mut cx, obj)?
+        if obj.is_null() { return UNDEFINED }
+        cx.release(m)
+        let _ = cx.keep(obj)
+        js_poll_interrupts(mut cx)?
+    }
+    UNDEFINED
+}

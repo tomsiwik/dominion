@@ -1,0 +1,7 @@
+namespace cottontail
+
+fn fits_at(x: u64) -> bool { let f = Vec.filled<u64>(256, 0); f[255] = x; dsa_fits(f, 100) }
+test "the ML-DSA bound counts both signs and excludes the limit" {
+    assert fits_at(0) && fits_at(99) && fits_at(DQ - 99)
+    assert !fits_at(100) && !fits_at(DQ - 100) && !fits_at(DQ / 2) && !fits_at(DQ / 2 + 1)
+}

@@ -1,0 +1,93 @@
+namespace cottontail
+
+fn turned_at(n: u64) -> Turned { match n { 0 => .Wait(5), _ => .Exit(.Some(256)) } }
+fn fate_at(n: u64) -> Fate { match n { 0 => .Runs, 1 => .Awaited(4), 2 => .Ended(.Some(0)), _ => .Told(.Some(0)) } }
+
+test "a child goes from one named state to the next, and nowhere else" {
+    assert Fate.Runs.after(.Wait(5)) == Fate.Awaited(5) && Fate.Runs.after(.Exit(.Some(256))) == Fate.Ended(.Some(256))
+    assert Fate.Awaited(5).after(.Exit(.Some(9))) == Fate.Told(.Some(9)) && Fate.Ended(.None).after(.Wait(5)) == Fate.Told(.None)
+    // Every other pair changes nothing: of these 8 pairs, 4 are legal.
+    let legal: u64 = 0
+    for f in 0u64..4 { for t in 0u64..2 { if fate_at(f).after(turned_at(t)) != fate_at(f) { legal += 1 } } }
+    assert legal == 4
+    // A second wait does not take the place of the first, and a child does not end twice.
+    assert Fate.Awaited(4).after(.Wait(5)) == Fate.Awaited(4) && Fate.Told(.Some(0)).after(.Wait(5)) == Fate.Told(.Some(0))
+    assert Fate.Ended(.Some(0)).after(.Exit(.Some(256))) == Fate.Ended(.Some(0)) && Fate.Told(.Some(0)).after(.Exit(.None)) == Fate.Told(.Some(0))
+    assert !Fate.Runs.ended() && !Fate.Awaited(4).ended() && Fate.Ended(.None).ended() && Fate.Told(.None).ended()
+}
+
+test "a child whose status cannot be taken has not ended well" {
+    provide { Sys } {
+        let s = State {}
+        // Process 1 is not ours: waiting for it fails.
+        s.children.push(Child { id: 1, pid: 1, pipes: [Pipe.Closed, Pipe.Closed, Pipe.Closed] })
+        let reply = try child_wait(mut s, 1)
+        assert reply.is_ok() && s.settled.is_empty()
+        s.reap(1)
+        assert s.settled.len() == 1
+        let .Ok(.Object(fields)) = s.settled[0].result else { assert false; return }
+        assert fields.len() == 2 && fields[0].value is .Null && fields[1].value is .Null
+        // Told, and no pipe is open: it is forgotten.
+        assert s.children.is_empty()
+    }
+}
+
+fn flow_at(n: u64) -> Flow { match n { 0 => .Read(5), 1 => .Write(6, [1, 2, 3]), 2 => .Wrote(2), 3 => .Answered, _ => .Close } }
+fn pipe_at(n: u64) -> Pipe { match n { 0 => .Closed, 1 => .Open(7), 2 => .Reading(7, 4), _ => .Writing(7, 4, [9, 9, 9], 1) } }
+
+test "a child's pipe goes from one named state to the next, and nowhere else" {
+    assert Pipe.Open(7).after(.Read(5)) == Pipe.Reading(7, 5) && Pipe.Reading(7, 5).after(.Answered) == Pipe.Open(7)
+    assert Pipe.Open(7).after(.Write(6, [1, 2, 3])) == Pipe.Writing(7, 6, [1, 2, 3], 0)
+    assert Pipe.Writing(7, 6, [1, 2, 3], 0).after(.Wrote(2)).after(.Wrote(1)) == Pipe.Writing(7, 6, [1, 2, 3], 3)
+    assert Pipe.Writing(7, 6, [1, 2, 3], 3).after(.Answered) == Pipe.Open(7)
+    assert Pipe.Open(7).after(.Close) == Pipe.Closed && Pipe.Reading(7, 5).after(.Close) == Pipe.Closed && Pipe.Writing(7, 6, [1], 0).after(.Close) == Pipe.Closed
+    // Every other pair changes nothing: of these 20 pairs, 8 are legal.
+    let legal: u64 = 0
+    for p in 0u64..4 { for e in 0u64..5 { if pipe_at(p).after(flow_at(e)) != pipe_at(p) { legal += 1 } } }
+    assert legal == 8
+    // One waits at a time, and its promise keeps its place; a closed pipe takes nothing.
+    assert Pipe.Reading(7, 4).after(.Read(5)) == Pipe.Reading(7, 4) && Pipe.Reading(7, 4).after(.Write(6, [1])) == Pipe.Reading(7, 4)
+    assert Pipe.Writing(7, 4, [9], 0).after(.Write(6, [1])) == Pipe.Writing(7, 4, [9], 0) && Pipe.Reading(7, 4).after(.Wrote(1)) == Pipe.Reading(7, 4)
+    assert Pipe.Closed.after(.Read(5)) == Pipe.Closed && Pipe.Closed.after(.Write(6, [1])) == Pipe.Closed && Pipe.Closed.after(.Answered) == Pipe.Closed
+    assert Pipe.Closed.fd().is_none() && Pipe.Reading(7, 4).fd() == .Some(7) && Pipe.Open(7).waiting().is_none() && Pipe.Writing(7, 4, [9], 0).waiting() == .Some(4)
+}
+
+test "a pipe of a child takes a write in pieces, answers it once, and a close answers the read that waits" {
+    provide { Sys } {
+        let s = State { kq: Sys.kqueue() catch { std.os.Errno { .. } => -1 } }
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        assert (try Sys.pipe(mut pair)).is_ok()
+        let out = std.sys.PipePair { read: -1, write: -1 }
+        assert (try Sys.pipe(mut out)).is_ok()
+        let _ = try Sys.fcntl(pair.write, F_SETFL, O_NONBLOCK)
+        s.children.push(Child { id: 1, pid: 1, pipes: [Pipe.Open(pair.write), Pipe.Open(out.read), Pipe.Closed] })
+        // More than a pipe holds: the write waits for room.
+        let reply = try child_write(mut s, 1, Vec.filled<u8>(200_000, 7))
+        assert reply.is_ok() && s.settled.is_empty()
+        let .Writing(_, op, data, at) = s.children[0].pipes[0] else { assert false; return }
+        assert data.len() == 200_000 && at > 0 && at < 200_000
+        assert (try child_write(mut s, 1, [1])).is_err()
+        // The other side reads, and the rest follows.
+        let got: u64 = 0
+        while got < 200_000 {
+            let r = try read_some(pair.read, 65536)
+            let .Ok(b) = move r else { assert false; return }
+            got += b.len()
+            s.write_more(0)
+        }
+        assert s.children[0].pipes[0] == Pipe.Open(pair.write) && s.settled.len() == 1 && s.settled[0].op == op && s.settled[0].result.is_ok()
+        s.write_more(0)
+        assert s.settled.len() == 1
+        // A read that waits is answered with the end when the pipe is closed, and the pipe forgets it.
+        assert (try child_read(mut s, 1, 1)).is_ok() && s.children[0].pipes[1].waiting().is_some()
+        assert (try child_read(mut s, 1, 1)).is_err()
+        s.close_pipe(0, 1)
+        assert s.children[0].pipes[1] == Pipe.Closed && s.settled.len() == 2 && s.settled[1].result is .Ok(.Null)
+        s.close_pipe(0, 1)
+        assert s.settled.len() == 2
+        s.close_pipe(0, 0)
+        close_quiet(pair.read)
+        close_quiet(out.write)
+        close_quiet(s.kq)
+    }
+}

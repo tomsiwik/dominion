@@ -1,0 +1,439 @@
+{
+ "startedAt": "2026-12-28T17:37:24.782Z",
+ "provisional": true,
+ "maxLoad": 41.8505859375,
+ "loadLimit": 4,
+ "runs": 1,
+ "quick": false,
+ "measuredSteps": [
+  "create1k",
+  "replace1k",
+  "update10th",
+  "select",
+  "swap",
+  "remove",
+  "append1k",
+  "clear1k",
+  "create10k",
+  "clear10k"
+ ],
+ "machine": {
+  "cpu": "Apple M5 Pro",
+  "cores": 18,
+  "memoryGB": 48,
+  "macos": "27.3.1 (26C91)",
+  "node": "v26.12.1",
+  "power": "AC Power",
+  "lowPowerMode": false,
+  "loadBefore": [
+   38.78173828125,
+   44.09619140625,
+   53.5654296875
+  ],
+  "loadAfter": [
+   46.17236328125,
+   44.67822265625,
+   52.76416015625
+  ]
+ },
+ "versions": {
+  "electron": "45.8.2",
+  "react": "19.3.1"
+ },
+ "sizes": [
+  {
+   "side": "electron",
+   "app": "hello",
+   "bytes": 264048022,
+   "zipped": 119406401
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "bytes": 264050473,
+   "zipped": 119404931
+  },
+  {
+   "side": "electron",
+   "app": "start",
+   "bytes": 264373022,
+   "zipped": 119483224
+  }
+ ],
+ "discarded": 0,
+ "results": [
+  {
+   "side": "electron",
+   "app": "hello",
+   "kind": "open",
+   "load": 36.4765625,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479448132.9,
+    "startTime": 168,
+    "paintTime": 116.70000000298023,
+    "presentationTime": 168,
+    "visible": true
+   },
+   "firstFrameMs": 474.69091796875,
+   "firstPaintMs": 423.390869140625,
+   "displayHz": 120,
+   "tookFocus": false,
+   "memory": {
+    "footprint": 89543288,
+    "rss": 358072320,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 40830560,
+      "rss": 149667840
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 17695944,
+      "rss": 91045888
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7324488,
+      "rss": 46202880
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 23692296,
+      "rss": 71155712
+     }
+    ]
+   },
+   "idle": {
+    "cpuPercent": 0.012042157136043969,
+    "wakeupsPerS": 1.367224706937518
+   }
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "kind": "open",
+   "load": 41.8505859375,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479466217.7,
+    "startTime": 136,
+    "paintTime": 105,
+    "presentationTime": 136,
+    "visible": true
+   },
+   "firstFrameMs": 469.35693359375,
+   "firstPaintMs": 438.35693359375,
+   "displayHz": 120,
+   "tookFocus": false,
+   "memory": {
+    "footprint": 89608752,
+    "rss": 359284736,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 39896672,
+      "rss": 149880832
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 18465944,
+      "rss": 91963392
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7373640,
+      "rss": 46170112
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 23872496,
+      "rss": 71270400
+     }
+    ]
+   },
+   "idle": {
+    "cpuPercent": 0.02913904159782004,
+    "wakeupsPerS": 1.5545572221461548
+   }
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "kind": "rows1k",
+   "load": 41.2021484375,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479484292.9,
+    "startTime": 128,
+    "paintTime": 82.90000000596046,
+    "presentationTime": 128,
+    "visible": true
+   },
+   "firstFrameMs": 410.11181640625,
+   "firstPaintMs": 365.01171875,
+   "displayHz": 120,
+   "tookFocus": false,
+   "memory": {
+    "footprint": 129946208,
+    "rss": 319537152,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 40896120,
+      "rss": 125403136
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 40649928,
+      "rss": 94650368
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7324464,
+      "rss": 39092224
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 41075696,
+      "rss": 60391424
+     }
+    ]
+   },
+   "idle": {
+    "cpuPercent": 1.586709131138084,
+    "wakeupsPerS": 4.310185644593654
+   }
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "kind": "ops",
+   "load": 41.0869140625,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479510649.2,
+    "startTime": 120,
+    "paintTime": 92.20000000298023,
+    "presentationTime": 120,
+    "visible": true
+   },
+   "firstFrameMs": 443.9208984375,
+   "firstPaintMs": 416.120849609375,
+   "displayHz": 120,
+   "tookFocus": false,
+   "steps": [
+    {
+     "name": "step",
+     "step": "create1k",
+     "click": "#run",
+     "ms": 18,
+     "fromHandlerMs": 17.599999994039536,
+     "presentedMs": 32,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "replace1k",
+     "click": "#run",
+     "ms": 18.5,
+     "fromHandlerMs": 18.30000001192093,
+     "presentedMs": 32,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "update10th",
+     "click": "#update",
+     "ms": 3,
+     "fromHandlerMs": 2.5999999940395355,
+     "presentedMs": 16,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "select",
+     "click": ".row:nth-child(2) .label .link",
+     "ms": 2,
+     "fromHandlerMs": 0.9000000059604645,
+     "presentedMs": 16,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "swap",
+     "click": "#swaprows",
+     "ms": 13.899999991059303,
+     "fromHandlerMs": 13.599999994039536,
+     "presentedMs": 32,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "remove",
+     "click": ".row:nth-child(3) .del .link",
+     "ms": 4.5999999940395355,
+     "fromHandlerMs": 3.2000000029802322,
+     "presentedMs": 16,
+     "rows": 999,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "append1k",
+     "click": "#add",
+     "ms": 17.099999994039536,
+     "fromHandlerMs": 16.69999998807907,
+     "presentedMs": 24,
+     "rows": 2000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "clear1k",
+     "click": "#clear",
+     "ms": 4.600000008940697,
+     "fromHandlerMs": 4.100000008940697,
+     "presentedMs": 16,
+     "rows": 0,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "create10k",
+     "click": "#runlots",
+     "ms": 380.90000000596046,
+     "fromHandlerMs": 380.59999999403954,
+     "presentedMs": 400,
+     "rows": 10000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "clear10k",
+     "click": "#clear",
+     "ms": 25.200000002980232,
+     "fromHandlerMs": 24.80000001192093,
+     "presentedMs": 40,
+     "rows": 0,
+     "visible": true
+    }
+   ],
+   "memoryAfter": {
+    "footprint": 471438256,
+    "rss": 591249408,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 41240160,
+      "rss": 150667264
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 233965008,
+      "rss": 315047936
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7390024,
+      "rss": 46268416
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 188843064,
+      "rss": 79265792
+     }
+    ]
+   }
+  },
+  {
+   "side": "electron",
+   "app": "start",
+   "kind": "open",
+   "load": 39.6572265625,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479524501,
+    "startTime": 116,
+    "paintTime": 79,
+    "presentationTime": 116,
+    "visible": true
+   },
+   "firstFrameMs": 468.697021484375,
+   "firstPaintMs": 431.697021484375,
+   "displayHz": 120,
+   "tookFocus": false,
+   "memory": {
+    "footprint": 296850136,
+    "rss": 420380672,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 45303440,
+      "rss": 160628736
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 34505904,
+      "rss": 119832576
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7422792,
+      "rss": 46071808
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 209618000,
+      "rss": 93847552
+     }
+    ]
+   },
+   "idle": {
+    "cpuPercent": 0.026906128779476707,
+    "wakeupsPerS": 1.573697482456229
+   }
+  }
+ ]
+}

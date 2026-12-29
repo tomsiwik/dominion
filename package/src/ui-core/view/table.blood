@@ -1,0 +1,650 @@
+/// Tables, after CSS Tables 3 and what Chromium does where that is silent. Missing: heights in percent, `visibility: collapse`,
+/// background images of rows and columns behind each cell when cells are spaced, and boxes for stray content between rows, which counts as a cell.
+namespace ui_view
+
+const NOBODY: u64 = 0xffffffffffffffffu64
+
+/// A cell, the first row and column it covers, and how many. `real` when it has `display: table-cell`.
+struct TableCell { n: u64, r: u64, c: u64, rs: u64, cs: u64, real: bool }
+/// `n` and `up` are NOBODY for a row, or a row group, that no node stands for.
+struct TableRow { n: u64, up: u64, y: f64 = 0.0, h: f64 = 0.0, base: f64 = std.f64.NAN }
+struct TableGroup { n: u64, from: u64, to: u64 }
+/// Nodes of a column and its group.
+struct TableCol { n: u64, up: u64 }
+/// One edge between cells where borders collapse. k orders the styles: 9 is hidden, 0 is none.
+@derive(Copy)
+struct Rim { w: f64 = 0.0, color: u32 = 0u32, k: u8 = 0u8 }
+/// Edges in a row that look alike. `line` counts from the top or left; the ends move by `e0` and `e1` to meet what crosses them.
+@derive(Copy)
+struct Rule { rim: Rim, across: bool, line: u64, from: u64, to: u64, e0: f64, e1: f64 }
+
+struct TableBox {
+    cells: Vec<TableCell> = Vec.new()
+    rows: Vec<TableRow> = Vec.new()
+    groups: Vec<TableGroup> = Vec.new()
+    cols: Vec<TableCol> = Vec.new()
+    captions: Vec<u64> = Vec.new()
+    gap_x: f64 = 0.0
+    gap_y: f64 = 0.0
+    rules: Vec<Rule> = Vec.new()
+    /// Where columns start, and the end of the last one, from the table's border box. Rows have theirs in `rows`.
+    xs: Vec<f64> = Vec.new()
+    /// Heights of the captions, which lie outside the table's background and border.
+    above: f64 = 0.0
+    below: f64 = 0.0
+}
+
+/// What a column asks for. pct is NaN without a width in percent, `fixed` says that it has one in points.
+@derive(Copy)
+struct ColWant { min: f64 = 0.0, max: f64 = 0.0, pct: f64 = std.f64.NAN, fixed: bool = false }
+
+fn Style.is_table(s: Style) -> bool { s.disp == .Table || s.disp == .InlineTable }
+/// Rows, columns and their groups: boxes without padding and borders of their own.
+fn Style.is_track(s: Style) -> bool { match s.disp { .Row | .RowGroup | .Head | .Foot | .Column | .ColGroup => true, _ => false } }
+
+/// Whether a table holds anything of a table. If not, it is a block that shrinks to its content.
+fn has_rows(t: Tree, ss: Vec<Style>, n: u64) -> bool { t.nodes[n].kind == .View && style_of(t, ss, n).is_table() && any_part(t, ss, n) }
+priv fn any_part(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    for k in t.nodes[n].kids {
+        let k = k.to_u64()
+        if t.nodes[k].kind == .Text || t.nodes[k].kind == .Missing { continue }
+        let s: view Style = style_of(t, ss, k)
+        if s.is_track() || s.disp == .Cell || s.disp == .Caption || s.disp == .Contents && any_part(t, ss, k) { return true }
+    }
+    false
+}
+
+/// Padding and border as the table decides them: collapsed borders count half, and rows and columns have none.
+fn own_edge(t: Tree, ss: Vec<Style>, n: u64, cw: f64) -> Edge {
+    let e = style_of(t, ss, n).edge(cw)
+    let r = t.nodes[n].rim
+    if r.a < 0.0 { return e }
+    let cell = style_of(t, ss, n).disp == .Cell
+    let (pt, pr, pb, pl) = if cell { (e.t - e.bt, e.r - e.br, e.b - e.bb, e.l - e.bl) } else { (0.0f64, 0.0f64, 0.0f64, 0.0f64) }
+    Edge { t: pt + r.a, r: pr + r.b, b: pb + r.c, l: pl + r.d, bt: r.a, br: r.b, bb: r.c, bl: r.d }
+}
+
+priv fn set_rim(mut n: Node, q: Quad) {
+    if n.rim.a == q.a && n.rim.b == q.b && n.rim.c == q.c && n.rim.d == q.d { return }
+    n.rim = q
+    n.dirty = true
+    n.min = -1.0
+}
+
+/// Sorts what a table holds into its grid, unless that is known. Collapsed borders are settled here, since every size follows from them.
+fn arrange_table(mut t: Tree, ss: Vec<Style>, n: u64) {
+    if t.nodes[n].ready && t.tables.contains(n) { return }
+    t.nodes[n].ready = true
+    let s: view Style = style_of(t, ss, n)
+    let g = TableBox { gap_x: if s.collapse { 0.0 } else { s.gap_x }, gap_y: if s.collapse { 0.0 } else { s.gap_y } }
+    let kids: Vec<u32> = []
+    boxes(t, ss, n, mut kids)
+    // Each group with its rows, and each row with its cells.
+    let parts: Vec<(u64, Vec<(u64, Vec<u64>)>)> = []
+    let (head, foot) = (NOBODY, NOBODY)
+    let stray: Vec<u32> = []
+    for k in kids {
+        let i = k.to_u64()
+        let d: Disp = if t.nodes[i].kind == .Text { .Block } else { style_of(t, ss, i).disp }
+        match d {
+            .Caption => g.captions.push(i)
+            .Column => for _ in 0..t.nodes[i].cs { g.cols.push(TableCol { n: i, up: NOBODY }) }
+            .ColGroup => {
+                let some = false
+                let inner: Vec<u32> = []
+                boxes(t, ss, i, mut inner)
+                for c in inner {
+                    let c = c.to_u64()
+                    if t.nodes[c].kind == .Text || style_of(t, ss, c).disp != .Column { continue }
+                    some = true
+                    set_rim(mut t.nodes[c], Quad {})
+                    for _ in 0..t.nodes[c].cs { g.cols.push(TableCol { n: c, up: i }) }
+                }
+                if !some { for _ in 0..t.nodes[i].cs { g.cols.push(TableCol { n: NOBODY, up: i }) } }
+            }
+            .RowGroup | .Head | .Foot => {
+                if !stray.is_empty() { parts.push((NOBODY, rows_in(mut t, ss, n, stray))); stray.clear() }
+                if d == .Head && head == NOBODY { head = i } else if d == .Foot && foot == NOBODY { foot = i }
+                let inner: Vec<u32> = []
+                boxes(t, ss, i, mut inner)
+                let rows = rows_in(mut t, ss, i, inner)
+                parts.push((i, move rows))
+            }
+            _ => { stray.push(k); continue }
+        }
+        if d != .Caption { set_rim(mut t.nodes[i], Quad {}) }
+    }
+    if !stray.is_empty() { parts.push((NOBODY, rows_in(mut t, ss, n, stray))) }
+    // The first head comes first and the first foot last, wherever they were written.
+    for turn in 0..3 {
+        for part in parts {
+            let place = if part.0 == NOBODY { 1 } else if part.0 == head { 0 } else if part.0 == foot { 2 } else { 1 }
+            if place == turn { fill_rows(mut t, mut g, ss, part.0, part.1) }
+        }
+    }
+    let count = g.cols.len()
+    for c in g.cells { count = std.num.max(count, c.c + c.cs) }
+    while g.cols.len() < count { g.cols.push(TableCol { n: NOBODY, up: NOBODY }) }
+    if s.collapse { collapse(mut t, ss, mut g, n) } else {
+        if t.nodes[n].rim.a >= 0.0 { set_rim(mut t.nodes[n], Quad { a: -1.0 }) }
+        // With space between cells, each cell shows its column's background, so it has to know the column.
+        for c in g.cells { set_rim(mut t.nodes[c.n], Quad { a: -1.0, b: if c.c < g.cols.len() { (if g.cols[c.c].n != NOBODY && seen_bg(style_of(t, ss, g.cols[c.c].n)) { g.cols[c.c].n } else { g.cols[c.c].up }).to_f64() } else { -1.0 }, c: if g.gap_x + g.gap_y > 0.0 { 1.0 } else { 0.0 } }) }
+        if g.gap_x + g.gap_y > 0.0 {
+            for r in g.rows { if r.n != NOBODY { t.nodes[r.n].spaced = true } }
+            for r in g.groups { if r.n != NOBODY { t.nodes[r.n].spaced = true } }
+            for c in g.cols { if c.n != NOBODY { t.nodes[c.n].spaced = true }; if c.up != NOBODY { t.nodes[c.up].spaced = true } }
+        }
+    }
+    t.tables.insert(n, move g)
+}
+fn seen_bg(s: Style) -> bool { s.bg & 255u32 != 0u32 }
+
+/// Rows, with cells that have none in one made up for them.
+priv fn rows_in(mut t: Tree, ss: Vec<Style>, holder: u64, kids: Vec<u32>) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    let loose: Vec<u64> = []
+    for k in kids {
+        let i = k.to_u64()
+        if t.nodes[i].kind != .Text && style_of(t, ss, i).disp == .Row {
+            if !loose.is_empty() { out.push((NOBODY, loose.clone())); loose.clear() }
+            let inner: Vec<u32> = []
+            boxes(t, ss, i, mut inner)
+            let cells: Vec<u64> = []
+            for c in inner { if a_cell(mut t, ss, i, c.to_u64()) { cells.push(c.to_u64()) } }
+            set_rim(mut t.nodes[i], Quad {})
+            t.nodes[i].spaced = false
+            out.push((i, move cells))
+        } else if a_cell(mut t, ss, holder, i) { loose.push(i) }
+    }
+    if !loose.is_empty() { out.push((NOBODY, move loose)) }
+    out
+}
+
+/// False for what takes no part: white space, and absolute boxes, which only learn where they would have been.
+priv fn a_cell(mut t: Tree, ss: Vec<Style>, holder: u64, k: u64) -> bool {
+    if t.nodes[k].kind == .Text {
+        if !t.nodes[k].text.any({ b => !blank(b) }) { return false }
+        t.nodes[k].style = t.nodes[t.nodes[k].parent.to_u64() - 1].style + 1u32
+        return true
+    }
+    if !style_of(t, ss, k).is_abs() { return true }
+    t.nodes[k].holder = holder.to_u32()
+    t.nodes[k].still_x = 0.0
+    t.nodes[k].still_y = 0.0
+    false
+}
+
+/// Gives a group's cells their places. Cells that span rows push later ones to the right, and end with the group.
+priv fn fill_rows(mut t: Tree, mut g: TableBox, ss: Vec<Style>, up: u64, rows: Vec<(u64, Vec<u64>)>) {
+    let from = g.rows.len()
+    let end = from + rows.len()
+    // The first free row of each column.
+    let busy: Vec<u64> = []
+    for q in 0..rows.len() {
+        let r = from + q
+        let c: u64 = 0
+        g.rows.push(TableRow { n: rows[q].0, up })
+        for k in rows[q].1 {
+            while c < busy.len() && busy[c] > r { c += 1 }
+            let cs = std.num.min(std.num.max(t.nodes[k].cs, 1), 1000)
+            let rs = if t.nodes[k].rs == 0 { end - r } else { std.num.min(t.nodes[k].rs, end - r) }
+            while busy.len() < c + cs { busy.push(0) }
+            for i in c..c + cs { busy[i] = r + rs }
+            g.cells.push(TableCell { n: k, r, c, rs, cs, real: t.nodes[k].kind != .Text && style_of(t, ss, k).disp == .Cell })
+            t.nodes[k].in_table = g.cells[g.cells.len() - 1].real
+            c += cs
+        }
+    }
+    if up != NOBODY { t.nodes[up].spaced = false }
+    g.groups.push(TableGroup { n: up, from, to: end })
+}
+
+priv fn rim_of(s: Style, side: u64) -> Rim {
+    let name = if side < s.bs.len() { s.bs[side].clone() } else { "solid" }
+    if name == "hidden" { return Rim { k: 9u8 } }
+    if s.bw[side] <= 0.0 { return Rim {} }
+    Rim { w: s.bw[side], color: s.bc[side], k: match name { "none" => 0u8, "double" => 8u8, "dashed" => 6u8, "dotted" => 5u8, "ridge" => 4u8, "outset" => 3u8, "groove" => 2u8, "inset" => 1u8, _ => 7u8 } }
+}
+/// The wider border wins, then the style. Whoever comes first wins a draw.
+priv fn contest(mut old: Rim, new: Rim) {
+    if new.k == 0u8 || old.k == 9u8 { return }
+    if new.k == 9u8 || new.w > old.w || new.w == old.w && new.k > old.k { old = new }
+}
+priv fn alike(a: Rim, b: Rim) -> bool { a.w == b.w && a.color == b.color && a.k == b.k }
+
+/// Settles which border shows at every edge, and gives each cell half of it.
+priv fn collapse(mut t: Tree, ss: Vec<Style>, mut g: TableBox, n: u64) {
+    let (rows, cols) = (g.rows.len(), g.cols.len())
+    // Edge r * cols + c lies above cell r, c in `h`, and r * (cols + 1) + c left of it in `v`.
+    let h: Vec<Rim> = Vec.filled((rows + 1) * cols, Rim {})
+    let v: Vec<Rim> = Vec.filled(rows * (cols + 1), Rim {})
+    let owner: Vec<u32> = Vec.filled(rows * cols, 0u32)
+    for i in 0..g.cells.len() {
+        let c: view TableCell = g.cells[i]
+        for r in c.r..c.r + c.rs { for q in c.c..c.c + c.cs { owner[r * cols + q] = i.to_u32() + 1u32 } }
+        if !c.real { continue }
+        let s: view Style = style_of(t, ss, c.n)
+        let (top, right, bottom, left) = (rim_of(s, 0), rim_of(s, 1), rim_of(s, 2), rim_of(s, 3))
+        for q in c.c..c.c + c.cs { contest(mut h[c.r * cols + q], top); contest(mut h[(c.r + c.rs) * cols + q], bottom) }
+        for r in c.r..c.r + c.rs { contest(mut v[r * (cols + 1) + c.c], left); contest(mut v[r * (cols + 1) + c.c + c.cs], right) }
+    }
+    for i in 0..rows { if g.rows[i].n != NOBODY { enter_borders(mut h, mut v, owner, cols, style_of(t, ss, g.rows[i].n), i, i + 1, 0, cols) } }
+    for q in g.groups { if q.n != NOBODY && q.to > q.from { enter_borders(mut h, mut v, owner, cols, style_of(t, ss, q.n), q.from, q.to, 0, cols) } }
+    if rows > 0 {
+        for c in 0..cols { if g.cols[c].n != NOBODY { enter_borders(mut h, mut v, owner, cols, style_of(t, ss, g.cols[c].n), 0, rows, c, c + 1) } }
+        let c: u64 = 0
+        while c < cols {
+            let end = c + 1
+            while end < cols && g.cols[end].up == g.cols[c].up { end += 1 }
+            if g.cols[c].up != NOBODY { enter_borders(mut h, mut v, owner, cols, style_of(t, ss, g.cols[c].up), 0, rows, c, end) }
+            c = end
+        }
+        if cols > 0 { enter_borders(mut h, mut v, owner, cols, style_of(t, ss, n), 0, rows, 0, cols) }
+    }
+    let all = Quad {}
+    for c in g.cells {
+        let q = Quad {}
+        for i in c.c..c.c + c.cs { q.a = at_least(q.a, h[c.r * cols + i].w / 2.0); q.c = at_least(q.c, h[(c.r + c.rs) * cols + i].w / 2.0) }
+        for r in c.r..c.r + c.rs { q.d = at_least(q.d, v[r * (cols + 1) + c.c].w / 2.0); q.b = at_least(q.b, v[r * (cols + 1) + c.c + c.cs].w / 2.0) }
+        if c.r == 0 { all.a = at_least(all.a, q.a) }
+        if c.r + c.rs == rows { all.c = at_least(all.c, q.c) }
+        if c.c == 0 { all.d = at_least(all.d, q.d) }
+        if c.c + c.cs == cols { all.b = at_least(all.b, q.b) }
+        set_rim(mut t.nodes[c.n], q)
+    }
+    set_rim(mut t.nodes[n], all)
+    join_edges(mut g.rules, h, v, rows, cols)
+}
+
+/// Enters the borders of a box over rows r0 to r1 and columns c0 to c1, except where a cell spans its edge.
+priv fn enter_borders(mut h: Vec<Rim>, mut v: Vec<Rim>, owner: Vec<u32>, cols: u64, s: Style, r0: u64, r1: u64, c0: u64, c1: u64) {
+    if !s.bw.any({ b => b > 0.0 }) && !s.bs.any({ b => b == "hidden" }) { return }
+    let rows = owner.len() / cols
+    for (line, side) in [(r0, 0u64), (r1, 2u64)] {
+        let rim = rim_of(s, side)
+        for c in c0..c1 {
+            if line > 0 && line < rows && owner[line * cols + c] != 0u32 && owner[line * cols + c] == owner[(line - 1) * cols + c] { continue }
+            contest(mut h[line * cols + c], rim)
+        }
+    }
+    for (line, side) in [(c0, 3u64), (c1, 1u64)] {
+        let rim = rim_of(s, side)
+        for r in r0..r1 {
+            if line > 0 && line < cols && owner[r * cols + line] != 0u32 && owner[r * cols + line] == owner[r * cols + line - 1] { continue }
+            contest(mut v[r * (cols + 1) + line], rim)
+        }
+    }
+}
+
+/// Puts edges that continue each other into one rule. Where lines cross, the wider one goes on, or the one across.
+priv fn join_edges(mut out: Vec<Rule>, h: Vec<Rim>, v: Vec<Rim>, rows: u64, cols: u64) {
+    for across in [false, true] {
+        let (lines, len) = if across { (rows + 1, cols) } else { (cols + 1, rows) }
+        for line in 0..lines {
+            // The widest border that crosses this line at joint i.
+            let i: u64 = 0
+            while i < len {
+                let rim = if across { h[line * cols + i] } else { v[i * (cols + 1) + line] }
+                let from = i
+                i += 1
+                if rim.w <= 0.0 || rim.color & 255u32 == 0u32 { continue }
+                while i < len {
+                    if !alike(rim, if across { h[line * cols + i] } else { v[i * (cols + 1) + line] }) { break }
+                    // Two translucent lines must not lie on each other.
+                    if rim.color & 255u32 != 255u32 && !wins(rim.w, cross_w(h, v, rows, cols, across, line, i), across) { break }
+                    i += 1
+                }
+                let (a, b) = (cross_w(h, v, rows, cols, across, line, from), cross_w(h, v, rows, cols, across, line, i))
+                out.push(Rule { rim, across, line, from, to: i, e0: if wins(rim.w, a, across) { a / 2.0 } else { -a / 2.0 }, e1: if wins(rim.w, b, across) { b / 2.0 } else { -b / 2.0 } })
+            }
+        }
+    }
+    out.sort_by_key { r => (r.rim.w * 64.0).to_i64() }
+}
+/// The widest border that crosses a line at joint i.
+priv fn cross_w(h: Vec<Rim>, v: Vec<Rim>, rows: u64, cols: u64, across: bool, line: u64, i: u64) -> f64 {
+    if across { std.f64.max(if line > 0 { v[(line - 1) * (cols + 1) + i].w } else { 0.0 }, if line < rows { v[line * (cols + 1) + i].w } else { 0.0 }) }
+    else { std.f64.max(if line > 0 { h[i * cols + line - 1].w } else { 0.0 }, if line < cols { h[i * cols + line].w } else { 0.0 }) }
+}
+priv fn wins(w: f64, other: f64, across: bool) -> bool { w > other || across && w == other }
+
+/// Width in percent, or NaN.
+priv fn percent(x: Extent) -> f64 { if x.k == .Len && x.len.calc == 0u32 && x.len.pct != 0.0 && x.len.px == 0.0 { x.len.pct } else { NAN } }
+
+/// Whether only the first row and the columns decide the widths.
+priv fn is_fixed(s: Style) -> bool { s.fixed_cols && s.w.k != .Auto }
+
+priv fn col_asks(mut t: Tree, ss: Vec<Style>, n: u64, g: TableBox) -> Vec<ColWant> needs { Native } {
+    let out: Vec<ColWant> = Vec.filled(g.cols.len(), ColWant {})
+    let fixed = is_fixed(style_of(t, ss, n))
+    for i in 0..g.cols.len() {
+        for k in [g.cols[i].n, g.cols[i].up] {
+            if k == NOBODY || out[i].fixed || !none(out[i].pct) { continue }
+            let s: view Style = style_of(t, ss, k)
+            out[i].pct = percent(s.w)
+            let w = fixed_size(s, s.w, 0.0, NAN)
+            if none(out[i].pct) && !none(w) { out[i].max = w; out[i].fixed = true; if fixed { out[i].min = w } }
+            let least = fixed_size(s, s.min_w, 0.0, NAN)
+            if !none(least) { out[i].min = at_least(out[i].min, least) }
+        }
+    }
+    if fixed {
+        for c in g.cells {
+            if c.r != 0 || !c.real { continue }
+            let s: view Style = style_of(t, ss, c.n)
+            let e = own_edge(t, ss, c.n, 0.0)
+            let (pct, w) = (percent(s.w), fixed_size(s, s.w, e.l + e.r, NAN))
+            for i in c.c..c.c + c.cs {
+                if out[i].fixed || !none(out[i].pct) { continue }
+                if !none(pct) { out[i].pct = pct / c.cs.to_f64() } else if !none(w) {
+                    let each = at_least(w - g.gap_x * (c.cs - 1).to_f64(), 0.0) / c.cs.to_f64()
+                    out[i] = ColWant { min: each, max: each, fixed: true }
+                }
+            }
+        }
+        return out
+    }
+    let wide: Vec<u64> = []
+    for i in 0..g.cells.len() {
+        if g.cells[i].cs > 1 { wide.push(i); continue }
+        let a = cell_asks(mut t, ss, g.cells[i])
+        let c = g.cells[i].c
+        out[c].min = at_least(out[c].min, a.min)
+        out[c].max = at_least(out[c].max, a.max)
+        if a.fixed { out[c].fixed = true }
+        if !none(a.pct) { out[c].pct = at_least(or(out[c].pct, 0.0), a.pct) }
+    }
+    for i in 0..out.len() { out[i].max = at_least(out[i].max, out[i].min) }
+    wide.sort_by_key { i => g.cells[i].cs * 65536 + g.cells[i].c }
+    for i in wide {
+        let a = cell_asks(mut t, ss, g.cells[i])
+        let (from, to) = (g.cells[i].c, g.cells[i].c + g.cells[i].cs)
+        let gaps = g.gap_x * (g.cells[i].cs - 1).to_f64()
+        if !none(a.pct) {
+            let (had, free, sum) = (0.0f64, 0.0f64, 0.0f64)
+            for q in from..to { if none(out[q].pct) { free += 1.0; sum += out[q].max } else { had += out[q].pct } }
+            if a.pct > had && free > 0.0 { for q in from..to { if none(out[q].pct) { out[q].pct = (a.pct - had) * if sum > 0.0 { out[q].max / sum } else { 1.0 / free } } } }
+        }
+        let part: Vec<ColWant> = []
+        for q in from..to { part.push(out[q]) }
+        let (lo, hi) = (share_width(part, a.min - gaps), share_width(part, a.max - gaps))
+        for q in from..to {
+            out[q].min = at_least(out[q].min, lo[q - from])
+            out[q].max = at_least(at_least(out[q].max, hi[q - from]), out[q].min)
+        }
+    }
+    let left = 100.0f64
+    for i in 0..out.len() { if !none(out[i].pct) { out[i].pct = std.f64.min(out[i].pct, left); left -= out[i].pct } }
+    out
+}
+
+/// A cell's own demands. Its width doesn't make it smaller than its content, unlike any other box's.
+priv fn cell_asks(mut t: Tree, ss: Vec<Style>, c: TableCell) -> ColWant needs { Native } {
+    if !c.real {
+        let (min, max) = outer_intrinsic(mut t, ss, c.n)
+        return ColWant { min, max }
+    }
+    let (min, max) = intrinsic(mut t, ss, c.n)
+    let s: view Style = style_of(t, ss, c.n)
+    let e = own_edge(t, ss, c.n, 0.0)
+    let w = fixed_size(s, s.w, e.l + e.r, NAN)
+    ColWant { min, max: if none(w) { max } else { at_least(w, min) }, pct: percent(s.w), fixed: !none(w) }
+}
+
+/// 0 is an ordinary column, 1 one with a width, 2 one in percent.
+priv fn kind_of(c: ColWant) -> u8 { if !none(c.pct) { 2u8 } else if c.fixed { 1u8 } else { 0u8 } }
+
+/// Shares a width among columns. Between their smallest widths and their largest, columns in percent grow first, then those with a width,
+/// then the others. What is left after that goes to the others by their largest widths.
+priv fn share_width(cols: Vec<ColWant>, target: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum = 0.0f64
+    for c in cols { out.push(c.min); sum += c.min }
+    if target <= sum { return out }
+    for k in [2u8, 1u8, 0u8] {
+        let grow: Vec<f64> = []
+        let more = 0.0f64
+        for i in 0..cols.len() {
+            let want = if k == 2u8 { cols[i].pct * target / 100.0 } else { cols[i].max }
+            let by = if kind_of(cols[i]) == k { at_least(want - cols[i].min, 0.0) } else { 0.0 }
+            grow.push(by)
+            more += by
+        }
+        if more <= 0.0 { continue }
+        let part = std.f64.min((target - sum) / more, 1.0)
+        for i in 0..cols.len() { out[i] += grow[i] * part }
+        sum += more * part
+        if part < 1.0 { return out }
+    }
+    let rest = target - sum
+    if rest <= 0.0 { return out }
+    for k in [0u8, 1u8, 2u8] {
+        let (weight, count) = (0.0f64, 0.0f64)
+        for c in cols { if kind_of(c) == k { weight += if k == 2u8 { c.pct } else { c.max }; count += 1.0 } }
+        if count == 0.0 { continue }
+        for i in 0..cols.len() { if kind_of(cols[i]) == k { out[i] += rest * if weight > 0.0 { (if k == 2u8 { cols[i].pct } else { cols[i].max }) / weight } else { 1.0 / count } } }
+        return out
+    }
+    out
+}
+
+/// The same for `table-layout: fixed`: columns without a width share what the others leave.
+priv fn share_fixed(cols: Vec<ColWant>, target: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let (sum, free) = (0.0f64, 0.0f64)
+    for c in cols { let w = if !none(c.pct) { c.pct * target / 100.0 } else { c.min }; out.push(w); sum += w; if none(c.pct) && !c.fixed { free += 1.0 } }
+    let rest = target - sum
+    if rest <= 0.0 { return out }
+    for i in 0..cols.len() { if free > 0.0 { if none(cols[i].pct) && !cols[i].fixed { out[i] += rest / free } } else if sum > 0.0 { out[i] += rest * out[i] / sum } }
+    out
+}
+
+/// Smallest and largest width as a border box, from the content alone.
+fn table_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64) needs { Native } {
+    arrange_table(mut t, ss, n)
+    let .Some(g) = t.tables.remove(n) else { return (0.0, 0.0) }
+    let cols = col_asks(mut t, ss, n, g)
+    let (lo, hi, pct, loose) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let by_pct = 0.0f64
+    for c in cols {
+        lo += c.min
+        hi += c.max
+        if none(c.pct) { loose += c.max } else { pct += c.pct; if c.pct > 0.0 { by_pct = at_least(by_pct, c.max * 100.0 / c.pct) } }
+    }
+    // Wide enough for each percentage to hold its content.
+    if pct > 0.0 { hi = at_least(hi, by_pct); if pct < 100.0 { hi = at_least(hi, loose * 100.0 / (100.0 - pct)) } }
+    let e = own_edge(t, ss, n, 0.0)
+    let more = e.l + e.r + if cols.is_empty() { 0.0 } else { g.gap_x * (cols.len() + 1).to_f64() }
+    lo += more
+    hi += more
+    for k in g.captions { lo = at_least(lo, outer_intrinsic(mut t, ss, k).0) }
+    t.tables.insert(n, move g)
+    (lo, at_least(hi, lo))
+}
+
+/// Where row line q lies. The one after the last row is its end.
+fn row_line(g: TableBox, q: u64) -> f64 { if q < g.rows.len() { g.rows[q].y } else { g.rows[q - 1].y + g.rows[q - 1].h } }
+
+/// Makes a row's or column's node a box.
+priv fn set_box(mut t: Tree, ss: Vec<Style>, n: u64, holder: u64, q: Quad) {
+    place(mut t, ss, n, holder, q.a, q.b, q.c, NAN)
+    t.nodes[n].w = q.c
+    t.nodes[n].h = q.d
+    t.nodes[n].dirty = false
+    t.nodes[n].line = false
+}
+
+/// Lays out a table w wide, whose grid is at least `least` high, or `whole` with its captions. Returns its height with them.
+fn lay_table(mut t: Tree, ss: Vec<Style>, n: u64, w: f64, least: f64, whole: f64) -> f64 needs { Native } {
+    arrange_table(mut t, ss, n)
+    let .Some(g) = t.tables.remove(n) else { return least }
+    let e = own_edge(t, ss, n, 0.0)
+    let count = g.cols.len()
+    g.above = 0.0
+    g.below = 0.0
+    for k in g.captions {
+        let c: view Style = style_of(t, ss, k)
+        let cw = used_w(mut t, ss, k, w, NAN, at_least(w - c.mar(1, w) - c.mar(3, w), 0.0), false)
+        lay(mut t, ss, k, cw, NAN, w, NAN)
+        let h = c.mar(0, w) + t.nodes[k].h + c.mar(2, w)
+        if c.caption_below { g.below += h } else { g.above += h }
+    }
+    let inner = at_least(w - e.l - e.r, 0.0)
+    let asks = col_asks(mut t, ss, n, g)
+    let room = at_least(inner - g.gap_x * (count + 1).to_f64(), 0.0)
+    let widths = if is_fixed(style_of(t, ss, n)) { share_fixed(asks, room) } else { share_width(asks, room) }
+    g.xs.clear()
+    let x = e.l + if count > 0 { g.gap_x } else { 0.0 }
+    let left = x
+    for i in 0..count { g.xs.push(x); x += widths[i] + g.gap_x }
+    let right = if count > 0 { x - g.gap_x } else { x }
+    g.xs.push(right)
+
+    // Heights: what each row's own cells need, then what cells over several rows need on top.
+    for i in 0..g.rows.len() {
+        g.rows[i].h = 0.0
+        g.rows[i].base = NAN
+        if g.rows[i].n != NOBODY { let s: view Style = style_of(t, ss, g.rows[i].n); g.rows[i].h = or(fixed_size(s, s.h, 0.0, NAN), 0.0) }
+    }
+    let under: Vec<f64> = Vec.filled(g.rows.len(), 0.0)
+    let tall: Vec<u64> = []
+    for i in 0..g.cells.len() {
+        let c: view TableCell = g.cells[i]
+        measure_cell(mut t, ss, c, span_w(g, c), inner)
+        let own = t.nodes[c.n].cell
+        let base = own.c
+        if c.real && !none(base) && baseline(style_of(t, ss, c.n)) {
+            g.rows[c.r].base = if none(g.rows[c.r].base) { base } else { at_least(g.rows[c.r].base, base) }
+            if c.rs == 1 { under[c.r] = at_least(under[c.r], own.b - base) }
+        }
+        if c.rs > 1 { tall.push(i) } else { g.rows[c.r].h = at_least(g.rows[c.r].h, cell_need(t, ss, c)) }
+    }
+    for i in 0..g.rows.len() { if !none(g.rows[i].base) { g.rows[i].h = at_least(g.rows[i].h, g.rows[i].base + under[i]) } }
+    tall.sort_by_key { i => g.cells[i].rs }
+    for i in tall {
+        let c: view TableCell = g.cells[i]
+        stretch_rows(t, ss, mut g.rows, c.r, c.r + c.rs, cell_need(t, ss, c) - g.gap_y * (c.rs - 1).to_f64())
+    }
+    let grid = if none(whole) { least } else { whole - g.above - g.below }
+    if !g.rows.is_empty() {
+        let target = grid - e.t - e.b - g.gap_y * (g.rows.len() + 1).to_f64()
+        // The bodies take what a height adds, if there are any.
+        let (from, to, other) = (g.rows.len(), 0u64, 0.0f64)
+        for q in g.groups { if q.n == NOBODY || style_of(t, ss, q.n).disp == .RowGroup { from = std.num.min(from, q.from); to = std.num.max(to, q.to) } }
+        if from >= to { from = 0; to = g.rows.len() }
+        for i in 0..g.rows.len() { if i < from || i >= to { other += g.rows[i].h } }
+        stretch_rows(t, ss, mut g.rows, from, to, target - other)
+    }
+
+    let top = e.t + g.above
+    let y = top + if g.rows.is_empty() { 0.0 } else { g.gap_y }
+    let start = y
+    for i in 0..g.rows.len() { g.rows[i].y = y; y += g.rows[i].h + g.gap_y }
+    let bottom = if g.rows.is_empty() { y } else { y - g.gap_y }
+    for q in g.groups {
+        if q.n == NOBODY { continue }
+        let y0 = if q.from < g.rows.len() { g.rows[q.from].y } else { bottom }
+        let y1 = if q.to > q.from { g.rows[q.to - 1].y + g.rows[q.to - 1].h } else { y0 }
+        set_box(mut t, ss, q.n, n, Quad { a: left, b: y0, c: right - left, d: y1 - y0 })
+    }
+    for r in g.rows {
+        if r.n == NOBODY { continue }
+        let (holder, hx, hy) = if r.up == NOBODY { (n, 0.0f64, 0.0f64) } else { (r.up, left, group_y(g, r.up)) }
+        set_box(mut t, ss, r.n, holder, Quad { a: left - hx, b: r.y - hy, c: right - left, d: r.h })
+    }
+    for i in 0..count {
+        if g.cols[i].n != NOBODY && (i == 0 || g.cols[i - 1].n != g.cols[i].n) {
+            let last = i
+            while last + 1 < count && g.cols[last + 1].n == g.cols[i].n { last += 1 }
+            set_box(mut t, ss, g.cols[i].n, n, Quad { a: g.xs[i], b: start, c: g.xs[last] + widths[last] - g.xs[i], d: bottom - start })
+        }
+        if g.cols[i].up != NOBODY && (i == 0 || g.cols[i - 1].up != g.cols[i].up) {
+            let last = i
+            while last + 1 < count && g.cols[last + 1].up == g.cols[i].up { last += 1 }
+            set_box(mut t, ss, g.cols[i].up, n, Quad { a: g.xs[i], b: start, c: g.xs[last] + widths[last] - g.xs[i], d: bottom - start })
+        }
+    }
+    for i in 0..g.cells.len() {
+        let c: view TableCell = g.cells[i]
+        let last: view TableRow = g.rows[c.r + c.rs - 1]
+        let h = last.y + last.h - g.rows[c.r].y
+        let row: view TableRow = g.rows[c.r]
+        let (holder, hx, hy) = if row.n != NOBODY { (row.n, left, row.y) } else if row.up != NOBODY { (row.up, left, group_y(g, row.up)) } else { (n, 0.0f64, 0.0f64) }
+        put_cell(mut t, ss, c, h, row.base, span_w(g, c), inner, holder, g.xs[c.c] - hx, row.y - hy)
+    }
+    t.nodes[n].base = NAN
+    if !g.rows.is_empty() {
+        // Without text on the baseline, the row's content ends on it.
+        let b = g.rows[0].base
+        if none(b) {
+            let low = std.f64.INFINITY
+            for c in g.cells { if c.r == 0 { low = std.f64.min(low, own_edge(t, ss, c.n, 0.0).b) } }
+            b = g.rows[0].h - if low < 1.0e9 { low } else { 0.0 }
+        }
+        t.nodes[n].base = g.rows[0].y + b
+    }
+    t.nodes[n].base_last = t.nodes[n].base
+    let high = at_least(grid, bottom - g.above + (if g.rows.is_empty() { 0.0 } else { g.gap_y }) + e.b)
+    let (up, down) = (0.0f64, g.above + high)
+    for k in g.captions {
+        let c: view Style = style_of(t, ss, k)
+        let at = if c.caption_below { down } else { up }
+        let free = w - t.nodes[k].w - c.mar(1, w) - c.mar(3, w)
+        let dx = if free > 0.0 && c.margin[3].k == .Auto { if c.margin[1].k == .Auto { free / 2.0 } else { free } } else { 0.0 }
+        place(mut t, ss, k, n, c.mar(3, w) + dx, at + c.mar(0, w), w, NAN)
+        at += c.mar(0, w) + t.nodes[k].h + c.mar(2, w)
+        if c.caption_below { down = at } else { up = at }
+    }
+    let total = g.above + high + g.below
+    t.tables.insert(n, move g)
+    total
+}
+
+priv fn group_y(g: TableBox, up: u64) -> f64 {
+    for q in g.groups { if q.n == up { return if q.from < g.rows.len() { g.rows[q.from].y } else { 0.0 } } }
+    0.0
+}
+priv fn span_w(g: TableBox, c: TableCell) -> f64 { let end = c.c + c.cs; g.xs[end] - g.xs[c.c] - if end + 1 < g.xs.len() { g.gap_x } else { 0.0 } }
+priv fn baseline(s: Style) -> bool { s.va != "top" && s.va != "middle" && s.va != "bottom" }
+
+/// Finds the height of a cell's content at this width, and its baseline, unless they are known.
+priv fn measure_cell(mut t: Tree, ss: Vec<Style>, c: TableCell, w: f64, inner: f64) needs { Native } {
+    let k = c.n
+    if !t.nodes[k].dirty && t.nodes[k].cell.a == w && same(t.nodes[k].ask.c, inner) { return }
+    t.nodes[k].cell.d = 0.0
+    t.nodes[k].dirty = true
+    let s: view Style = style_of(t, ss, k)
+    lay(mut t, ss, k, if c.real { w } else { used_w(mut t, ss, k, w, NAN, at_least(w - s.mar(1, w) - s.mar(3, w), 0.0), false) }, NAN, inner, NAN)
+    t.nodes[k].cell = Quad { a: w, b: t.nodes[k].h, c: t.nodes[k].base }
+}
+/// The least height of a cell's row: its content's, or the one it asks for.
+priv fn cell_need(t: Tree, ss: Vec<Style>, c: TableCell) -> f64 {
+    let s: view Style = style_of(t, ss, c.n)
+    let h = t.nodes[c.n].cell.b
+    if !c.real { return h + s.mar(0, 0.0) + s.mar(2, 0.0) }
+    let e = own_edge(t, ss, c.n, 0.0)
+    at_least(at_least(h, or(fixed_size(s, s.h, e.t + e.b, NAN), 0.0)), or(fixed_size(s, s.min_h, e.t + e.b, NAN), 0.0))
+}
+
+/// Gives a cell its final height and moves its content to where vertical-align wants it.
+priv fn put_cell(mut t: Tree, ss: Vec<Style>, c: TableCell, h: f64, base: f64, w: f64, inner: f64, holder: u64, x: f64, y: f64) needs { Native } {
+    let s: view Style = style_of(t, ss, c.n)
+    if !c.real { place(mut t, ss, c.n, holder, x + s.mar(3, w), y + s.mar(0, w), w, NAN); return }
+    let own = t.nodes[c.n].cell
+    let free = at_least(h - own.b, 0.0)
+    let lift = match s.va { "top" => 0.0, "middle" => free / 2.0, "bottom" => free, _ => if none(own.c) || none(base) { 0.0 } else { std.f64.min(at_least(base - own.c, 0.0), free) } }
+    if lift != own.d { t.nodes[c.n].cell.d = lift; t.nodes[c.n].dirty = true }
+    lay(mut t, ss, c.n, w, h, inner, NAN)
+    place(mut t, ss, c.n, holder, x, y, w, h)
+}
+
+/// Makes rows a to b `target` high together, if they are lower. Rows without a height of their own grow first, by their size.
+priv fn stretch_rows(t: Tree, ss: Vec<Style>, mut rows: Vec<TableRow>, a: u64, b: u64, target: f64) {
+    let (sum, soft) = (0.0f64, 0.0f64)
+    for i in a..b { sum += rows[i].h; if is_soft(t, ss, rows[i].n) { soft += rows[i].h } }
+    let more = target - sum
+    if more <= 0.0 || a >= b { return }
+    if sum <= 0.0 { rows[b - 1].h += more; return }
+    for i in a..b { if soft <= 0.0 { rows[i].h += more * rows[i].h / sum } else if is_soft(t, ss, rows[i].n) { rows[i].h += more * rows[i].h / soft } }
+}
+priv fn is_soft(t: Tree, ss: Vec<Style>, n: u64) -> bool { n == NOBODY || style_of(t, ss, n).h.k == .Auto }

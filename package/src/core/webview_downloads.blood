@@ -1,0 +1,157 @@
+/// Downloads that the host approves one by one. Ported from Electrobun (MIT, see NOTICE.md): core/webview_downloads.zig.
+/// Reads are whole records here, so nothing has to stay pinned between a size probe and a read.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum DownloadPhase { Requested, Started, Progress, Completed, Cancelled, Failed, Paused }
+
+pub fn DownloadPhase.name(p: DownloadPhase) -> str {
+    match p {
+        .Requested => "requested", .Started => "started", .Progress => "progress", .Completed => "completed"
+        .Cancelled => "cancelled", .Failed => "failed", .Paused => "paused"
+    }
+}
+
+pub fn DownloadPhase.from_name(s: str) -> Option<DownloadPhase> {
+    match s {
+        "requested" => .Some(.Requested), "started" => .Some(.Started), "progress" => .Some(.Progress), "completed" => .Some(.Completed)
+        "cancelled" => .Some(.Cancelled), "failed" => .Some(.Failed), "paused" => .Some(.Paused), _ => .None
+    }
+}
+
+const MAX_DOWNLOADS: u64 = 16
+const APPROVE: u64 = 1
+const PAUSE: u64 = 3
+const RESUME: u64 = 4
+
+/// `place` keeps request, start, latest progress and end apart, so a slow reader never loses the end.
+pub struct DownloadEvent { seq: u64, place: u64, json: str }
+/// How far a download is: the system asked, the host said where it goes, it runs.
+@derive(Copy, Eq)
+pub enum DownloadLife { Requested, Accepted, Started }
+
+/// The host's command to a download: none, one that the system has not answered yet, a cancel that it has not answered
+/// yet, and a cancel that it took, after which only the end is to come.
+@derive(Copy, Eq)
+pub enum DownloadCommand { Idle, Busy, Stopping, Cancelling }
+
+/// A download is one of these. An ended one has no command, and its last record waits to be read.
+@derive(Copy, Eq)
+pub enum DownloadState { Live(DownloadLife, DownloadCommand), Ended }
+
+/// What happens to a download: the host's command begins (1 approve, 2 cancel, 3 pause, 4 resume), the system answers
+/// it, or the system has news. The flag of the news says whether it names a place for the file.
+@derive(Copy, Eq)
+pub enum DownloadTurn { Begin(u64), End(u64, bool), News(DownloadPhase, bool) }
+
+/// Every way from one state to the next, and why the others are refused.
+pub fn DownloadState.step(s: DownloadState, t: DownloadTurn) -> Result<DownloadState, Status> {
+    match (s, t) {
+        (.Ended, .End(_, _)) => .Ok(.Ended),
+        (.Ended, _) => .Err(.Closed),
+        // A command of the host.
+        (.Live(_, .Stopping), .Begin(_)) => .Err(.Closed),
+        (.Live(_, .Cancelling), .Begin(_)) => .Err(.Closed),
+        (.Live(_, .Busy), .Begin(_)) => .Err(.WouldBlock),
+        (.Live(.Requested, .Idle), .Begin(1)) => .Ok(.Live(.Accepted, .Busy)),
+        (.Live(_, .Idle), .Begin(1)) => .Err(.Denied),
+        (.Live(life, .Idle), .Begin(2)) => .Ok(.Live(life, .Stopping)),
+        (.Live(life, .Idle), .Begin(_)) => .Ok(.Live(life, .Busy)),
+        // The system's answer to it. A place that the system refused can be given again, and so can a cancel.
+        (.Live(.Accepted, .Busy), .End(1, false)) => .Ok(.Live(.Requested, .Idle)),
+        (.Live(life, .Busy), .End(_, _)) => .Ok(.Live(life, .Idle)),
+        (.Live(life, .Stopping), .End(_, true)) => .Ok(.Live(life, .Cancelling)),
+        (.Live(life, .Stopping), .End(_, false)) => .Ok(.Live(life, .Idle)),
+        (.Live(life, command), .End(_, _)) => .Ok(.Live(life, command)),
+        // News of the system. It starts only what the host accepted, and only once.
+        (.Live(life, command), .News(.Requested, _)) => .Ok(.Live(life, command)),
+        (.Live(.Accepted, command), .News(.Started, true)) => .Ok(.Live(.Started, command)),
+        (.Live(.Started, command), .News(.Progress, _)) => .Ok(.Live(.Started, command)),
+        (.Live(.Started, command), .News(.Paused, _)) => .Ok(.Live(.Started, command)),
+        (.Live(.Started, _), .News(.Completed, true)) => .Ok(.Ended),
+        (.Live(_, _), .News(.Cancelled, _)) => .Ok(.Ended),
+        (.Live(_, _), .News(.Failed, _)) => .Ok(.Ended),
+        (.Live(_, _), .News(_, _)) => .Err(.Denied),
+    }
+}
+
+pub struct Download { id: u32, state: DownloadState = .Live(.Requested, .Idle), caps: u32 = 0, events: Vec<DownloadEvent> = [] }
+pub struct Downloads { slots: Vec<Download> = [], last_id: u32 = 0, seq: u64 = 0 }
+pub struct DownloadNews { id: u32, phase: DownloadPhase, caps: u32 = 0, received: i64 = 0, total: i64 = -1, url: str = "", filename: str = "", destination: str = "", message: str = "" }
+
+/// An absolute path without a NUL byte, at most `max` long.
+pub fn absolute_path(p: str, max: u64) -> bool { p.starts_with("/") && p.len() <= max && !p.contains("\0") }
+
+priv fn slot(s: Downloads, id: u32) -> Option<u64> { s.slots.find_index { d => d.id == id } }
+
+/// Checks a command before the system hears of it. None when it may go ahead; `end` must follow.
+pub fn Downloads.begin(mut s: Downloads, id: u32, action: u64, destination: str) -> Option<Status> {
+    if id == 0 || action < 1 || action > 4 { return .Some(.InvalidArgument) }
+    if action == APPROVE && !absolute_path(destination, 16384) { return .Some(.InvalidArgument) }
+    if action != APPROVE && !destination.is_empty() { return .Some(.InvalidArgument) }
+    let .Some(i) = slot(s, id) else { return .Some(.InvalidHandle) }
+    let next = match s.slots[i].state.step(.Begin(action)) { .Ok(next) => next, .Err(why) => return .Some(why) }
+    if action == PAUSE && (s.slots[i].caps & 1) == 0 { return .Some(.Unavailable) }
+    if action == RESUME && (s.slots[i].caps & 2) == 0 { return .Some(.Unavailable) }
+    s.slots[i].state = next
+    .None
+}
+
+/// What the system said to the command. The download may be over and read by now.
+pub fn Downloads.end(mut s: Downloads, id: u32, action: u64, ok: bool) {
+    let .Some(i) = slot(s, id) else { return }
+    if s.slots[i].state.step(.End(action, ok)) is .Ok(next) { s.slots[i].state = next }
+}
+
+/// News from the system. None when it is taken; otherwise the system must stop the download.
+pub fn Downloads.push(mut s: Downloads, view_id: u32, n: DownloadNews) -> Option<Status> {
+    if n.id == 0 || n.received < 0 || n.total < -1 || n.caps > 3 { return .Some(.InvalidArgument) }
+    let first = n.phase == .Requested
+    if first {
+        if n.id <= s.last_id { return .Some(.Denied) }
+        if s.slots.len() >= MAX_DOWNLOADS { return .Some(.WouldBlock) }
+        if !n.destination.is_empty() || n.url.len() > 16384 || n.filename.len() > 2048 { return .Some(.InvalidArgument) }
+        s.last_id = n.id
+        s.slots.push(Download { id: n.id })
+    }
+    let .Some(i) = slot(s, n.id) else { return .Some(.InvalidHandle) }
+    let next = match s.slots[i].state.step(.News(n.phase, absolute_path(n.destination, 16384))) { .Ok(next) => next, .Err(why) => return .Some(why) }
+    let place: u64 = match n.phase { .Requested => 0, .Started => 1, .Progress | .Paused => 2, .Completed | .Cancelled | .Failed => 3 }
+    let caps: u32 = if place == 1 || place == 2 { n.caps } else { 0 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("webviewId", view_id.to_u64())
+    w.field_u64("downloadId", n.id.to_u64())
+    w.field_str("phase", n.phase.name())
+    w.field_bool("canPause", (caps & 1) != 0)
+    w.field_bool("canResume", (caps & 2) != 0)
+    w.field_i64("receivedBytes", n.received)
+    w.field_i64("totalBytes", n.total)
+    w.field_str("url", bounded(n.url, 16384))
+    w.field_str("filename", bounded(n.filename, 2048))
+    w.field_str("destinationPath", bounded(n.destination, 16384))
+    w.field_str("errorMessage", bounded(n.message, 4096))
+    w.end_object()
+    s.slots[i].state = next
+    s.slots[i].caps = caps
+    s.seq = s.seq + 1
+    let seq = s.seq
+    s.slots[i].events.retain { e => e.place != place }
+    s.slots[i].events.push(DownloadEvent { seq, place, json: std.json.Writer.finish(move w) })
+    .None
+}
+
+/// The oldest unread record. Reading the end of a download frees its place.
+pub fn Downloads.read(mut s: Downloads) -> Result<str, Status> {
+    let best: Option<(u64, u64)> = .None
+    let seq = std.u64.MAX
+    for i in 0..s.slots.len() {
+        for j in 0..s.slots[i].events.len() {
+            if s.slots[i].events[j].seq < seq { seq = s.slots[i].events[j].seq; best = .Some((i, j)) }
+        }
+    }
+    let .Some(at) = best else { return .Err(.WouldBlock) }
+    let e = try { s.slots[at.0].events.remove(at.1)? } catch { _ => return .Err(.WouldBlock) }
+    if e.place == 3 { let _ = try s.slots.remove(at.0) }
+    .Ok(e.json.clone())
+}

@@ -1,0 +1,76 @@
+namespace engine
+
+/// Values as bytes, for the way between the runtime's thread and JavaScript's.
+const W_UNDEFINED: u8 = 0
+const W_NULL: u8 = 1
+const W_FALSE: u8 = 2
+const W_TRUE: u8 = 3
+const W_NUMBER: u8 = 4
+const W_TEXT: u8 = 5
+const W_BYTES: u8 = 6
+const W_LIST: u8 = 7
+const W_OBJECT: u8 = 8
+const W_FUNCTION: u8 = 9
+const W_LATER: u8 = 10
+
+struct Reader { data: Vec<u8>, at: u64 = 0 }
+fn Reader.byte(mut r: Reader) -> u8 { let b = r.data[r.at]; r.at += 1; b }
+fn Reader.word(mut r: Reader) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n |= r.data[r.at + i].to_u64() << (i * 8) }
+    r.at += 8
+    n
+}
+/// The next bytes, with their number in front.
+fn Reader.span(mut r: Reader) -> Vec<u8> {
+    let n = r.word()
+    let from = r.at
+    r.at += n
+    r.data.slice(from, from + n)
+}
+
+fn put(mut out: std.bytes.Bytes, tag: u8, n: u64) { out.push_byte(tag); out.push_u64_le(n) }
+fn put_text(mut out: std.bytes.Bytes, s: str) { put(mut out, W_TEXT, s.len()); out.push_str(s) }
+fn put_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Undefined => { out.push_byte(W_UNDEFINED) }
+        .Null => { out.push_byte(W_NULL) }
+        .Bool(b) => { out.push_byte(if b { W_TRUE } else { W_FALSE }) }
+        .Number(n) => { put(mut out, W_NUMBER, n.to_bits()) }
+        .Text(s) => { put_text(mut out, s) }
+        .Bytes(b) => { put(mut out, W_BYTES, b.len()); out.push_bytes(b) }
+        .List(items) => { put(mut out, W_LIST, items.len()); for x in items { put_value(mut out, x) } }
+        .Object(fields) => { put(mut out, W_OBJECT, fields.len()); for f in fields { put_text(mut out, f.name); put_value(mut out, f.value) } }
+        .Function(c) => { put(mut out, W_FUNCTION, c.a.to_u64()) }
+        .Later(id) => { put(mut out, W_LATER, id.to_u64()) }
+    }
+}
+fn take_value(mut r: Reader) -> Value {
+    match r.byte() {
+        W_NULL => .Null
+        W_FALSE => .Bool(false)
+        W_TRUE => .Bool(true)
+        W_NUMBER => .Number(std.f64.from_bits(r.word()))
+        W_TEXT => .Text(take_text(mut r))
+        W_BYTES => .Bytes(r.span())
+        W_LIST => {
+            let n = r.word()
+            let out: Vec<Value> = []
+            for _ in 0..n { out.push(take_value(mut r)) }
+            .List(move out)
+        }
+        W_OBJECT => {
+            let n = r.word()
+            let out: Vec<Field> = []
+            for _ in 0..n {
+                let _ = r.byte()
+                let name = take_text(mut r)
+                out.push(Field { name: move name, value: take_value(mut r) })
+            }
+            .Object(move out)
+        }
+        W_FUNCTION => .Function(Callback { a: r.word().to_u32(), b: 0 })
+        _ => .Undefined
+    }
+}
+fn take_text(mut r: Reader) -> str { std.text.from_utf8(r.span()) ?? "" }

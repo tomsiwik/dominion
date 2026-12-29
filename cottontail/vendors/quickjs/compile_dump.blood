@@ -1,0 +1,295 @@
+namespace quickjs
+
+/// Reads a number at `at` and moves `at` past it; 0 past the end.
+fn get_leb128(b: Vec<u8>, mut at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0u32..5 {
+        if at >= b.len() { return 0 }
+        let a = b[at].to_u32()
+        at += 1
+        if i == 4 { return v | ((a & 15) << 28) }
+        v |= (a & 0x7f) << (i * 7)
+        if (a & 0x80) == 0 { return v }
+    }
+    v
+}
+@overflow(wrap)
+fn get_sleb128(b: Vec<u8>, mut at: u64) -> i32 {
+    let v = get_leb128(b, mut at)
+    ((v >> 1) ^ (0 - (v & 1))).to_i32()
+}
+
+/// The source line and column (1-based) of a bytecode offset relative to the function's start;
+/// `pc_value` -1: of the function definition. (0, 0) when the function has no debug information.
+pub fn find_line_num(cx: Rt, b: u32, pc_value: i32) -> (i32, i32) {
+    let n = cx.funcs[b].pc2line.len()
+    if n == 0 { return (0, 0) }
+    let p: u64 = 0
+    let line_num = get_leb128(cx.funcs[b].pc2line, mut p).to_i32() + 1
+    let col_num = get_leb128(cx.funcs[b].pc2line, mut p).to_i32() + 1
+    if pc_value == -1 { return (line_num, col_num) }
+    let pc: i32 = 0
+    while p < n {
+        let op = cx.funcs[b].pc2line[p].to_i32()
+        let new_line = line_num
+        p += 1
+        if op == 0 {
+            pc += get_leb128(cx.funcs[b].pc2line, mut p).to_i32()
+            new_line += get_sleb128(cx.funcs[b].pc2line, mut p)
+        } else {
+            op -= PC2LINE_OP_FIRST
+            pc += op / PC2LINE_RANGE
+            new_line += op % PC2LINE_RANGE + PC2LINE_BASE
+        }
+        let new_col = col_num + get_sleb128(cx.funcs[b].pc2line, mut p)
+        if pc_value < pc { break }
+        line_num = new_line
+        col_num = new_col
+    }
+    (line_num, col_num)
+}
+
+/// An atom, quoted when it is not an identifier.
+fn js_print_atom(mut cx: Rt, mut out: std.bytes.Bytes, a: u32) {
+    let s = PrintState { opts: PrintOptions {} }
+    print_atom(mut cx, mut s, a, false)
+    out.push_bytes(s.out.view_of())
+}
+
+/// The text of an atom (JS_AtomGetStr).
+fn put_atom_text(mut cx: Rt, mut out: std.bytes.Bytes, a: u32) {
+    if a == A_NULL {
+        out.push_str("<null>")
+        return
+    }
+    let v = cx.atom_str(a)
+    let _ = cx.flat(v)
+    let s = cx.sv(v)
+    let start = out.len()
+    let ascii = true
+    for i in 0..s.len() { if s.at(i) >= 128 { ascii = false } }
+    for i in 0..s.len() {
+        let c = s.at(i)
+        // C's buffer for text that is not ASCII has 64 bytes
+        if c == 0 || !ascii && out.len() - start >= 58 { break }
+        put_utf8(mut out, c)
+    }
+}
+
+fn put_constant(mut cx: Rt, mut out: std.bytes.Bytes, v: Val) {
+    if v.cell_kind() == CELL_FUNCB {
+        out.push_str("[bytecode ")
+        js_print_atom(mut cx, mut out, cx.funcs[v.payload()].name)
+        out.push_byte(']')
+    } else {
+        provide { Host.Null } { out.push_bytes(js_print_value(mut cx, v, PrintOptions {}).view_of()) }
+    }
+}
+
+/// Offset of the start of line `n` (0-based) after `at`, or the end.
+fn skip_lines(src: Vec<u8>, at: u64, end: u64, n: i32) -> u64 {
+    let p = at
+    let k = n
+    while k > 0 && p < end {
+        while p < end && src[p] != '\n' { p += 1 }
+        if p < end { p += 1 }
+        k -= 1
+    }
+    p
+}
+/// Lines `line` to `line1` of the function's source.
+fn print_lines(cx: Rt, mut out: std.bytes.Bytes, b: u32, line: i32, line1: i32) {
+    let src = cx.funcs[b].source
+    let end = cx.funcs[b].source_end.to_u64()
+    let p = skip_lines(cx.sources[src], cx.funcs[b].source_start.to_u64(), end, line)
+    let l = line
+    while p < end && l < line1 {
+        l += 1
+        let from = p
+        p = skip_lines(cx.sources[src], p, end, 1)
+        out.push_str(";; ")
+        out.push_bytes(cx.sources[src].view_range(from, p))
+        if p >= end && cx.sources[src][p - 1] != '\n' { out.push_byte('\n') }
+    }
+}
+
+fn put_padded(mut out: std.bytes.Bytes, v: u64) {
+    let t = "$v"
+    for _ in t.len()..5 { out.push_byte(' ') }
+    out.push_str(t)
+}
+
+/// " idx: name"
+fn put_var(mut cx: Rt, mut out: std.bytes.Bytes, idx: u32, name: Option<u32>) {
+    out.push_str(" $idx: ")
+    if name is .Some(a) { js_print_atom(mut cx, mut out, a) }
+}
+
+/// Text dump of final code (dump_byte_code, pass 3).
+fn dump_byte_code(mut cx: Rt, mut out: std.bytes.Bytes, b: u32) {
+    let start = cx.funcs[b].code.to_u64()
+    let len = cx.funcs[b].code_len.to_u64()
+    let tab: Vec<u8> = []
+    push_slice(mut tab, cx.code.view_range(start, start + len))
+    let argc = cx.funcs[b].arg_count
+    let varc = cx.funcs[b].var_count
+    // the source of a script that failed to compile is gone
+    let has_source = cx.funcs[b].source_end > cx.funcs[b].source_start && cx.sources[cx.funcs[b].source].len() >= cx.funcs[b].source_end.to_u64()
+    let line_num = find_line_num(cx, b, -1).0
+
+    // scan for jump targets
+    let bits = Vec.filled<bool>(len, false)
+    let pos: u64 = 0
+    while pos < len {
+        let op = tab[pos]
+        let addr: i64 = -1
+        match OPI_FMT[op] {
+            FMT_label8 => { addr = pos.to_i64() + 1 + tab[pos + 1].to_i8().to_i64() },
+            FMT_label16 => { addr = pos.to_i64() + 1 + bc_u16(tab, pos + 1).to_i16().to_i64() },
+            FMT_label => { addr = pos.to_i64() + 1 + bc_u32(tab, pos + 1).to_i32().to_i64() },
+            FMT_atom_label_u8 | FMT_atom_label_u16 => { addr = pos.to_i64() + 5 + bc_u32(tab, pos + 5).to_i32().to_i64() },
+            _ => {},
+        }
+        if addr >= 0 && addr < len.to_i64() { bits[addr.to_u64()] = true }
+        pos += OPI_SIZE[op].to_u64()
+    }
+    let in_source = false
+    if has_source {
+        print_lines(cx, mut out, b, 0, 1)
+        in_source = true
+    }
+    let line: i32 = 1
+    pos = 0
+    while pos < len {
+        let op = tab[pos]
+        if has_source {
+            let line1 = find_line_num(cx, b, pos.to_i32()).0 - line_num + 1
+            if line1 > line {
+                if !in_source { out.push_byte('\n') }
+                in_source = true
+                print_lines(cx, mut out, b, line, line1)
+                line = line1
+            }
+        }
+        if in_source { out.push_byte('\n') }
+        in_source = false
+        if bits[pos] {
+            put_padded(mut out, pos)
+            out.push_str(":  ")
+        } else {
+            out.push_str("        ")
+        }
+        out.push_str(OPI_NAME[op])
+        let at = pos + 1
+        match OPI_FMT[op] {
+            FMT_none_int => { out.push_str(" ${op.to_i32() - OP_push_0.to_i32()}") },
+            FMT_npopx => { out.push_str(" ${op - OP_call0}") },
+            FMT_u8 => { out.push_str(" ${tab[at]}") },
+            FMT_i8 => { out.push_str(" ${tab[at].to_i8().to_i32()}") },
+            FMT_u16 | FMT_npop => { out.push_str(" ${bc_u16(tab, at)}") },
+            FMT_npop_u16 => { out.push_str(" ${bc_u16(tab, at)},${bc_u16(tab, at + 2)}") },
+            FMT_i16 => { out.push_str(" ${bc_u16(tab, at).to_i16().to_i32()}") },
+            FMT_i32 => { out.push_str(" ${bc_u32(tab, at).to_i32()}") },
+            FMT_u32 => { out.push_str(" ${bc_u32(tab, at)}") },
+            FMT_label8 => { out.push_str(" ${at.to_i64() + tab[at].to_i8().to_i64()}") },
+            FMT_label16 => { out.push_str(" ${at.to_i64() + bc_u16(tab, at).to_i16().to_i64()}") },
+            FMT_label => { out.push_str(" ${at.to_i64() + bc_u32(tab, at).to_i32().to_i64()}") },
+            FMT_const8 | FMT_const => {
+                let i = if OPI_FMT[op] == FMT_const8 { tab[at].to_u32() } else { bc_u32(tab, at) }
+                out.push_str(" $i: ")
+                if i.to_u64() < cx.funcs[b].cpool.len() { put_constant(mut cx, mut out, cx.funcs[b].cpool[i]) }
+            },
+            FMT_atom | FMT_atom_u8 | FMT_atom_u16 => {
+                out.push_byte(' ')
+                js_print_atom(mut cx, mut out, bc_u32(tab, at))
+                if OPI_FMT[op] == FMT_atom_u8 { out.push_str(",${tab[at + 4]}") }
+                if OPI_FMT[op] == FMT_atom_u16 { out.push_str(",${bc_u16(tab, at + 4)}") }
+            },
+            FMT_atom_label_u8 | FMT_atom_label_u16 => {
+                out.push_byte(' ')
+                js_print_atom(mut cx, mut out, bc_u32(tab, at))
+                out.push_str(",${at.to_i64() + 4 + bc_u32(tab, at + 4).to_i32().to_i64()}")
+                out.push_str(",${tab[at + 8]}")
+            },
+            FMT_none_loc | FMT_loc8 | FMT_loc => {
+                let i = if OPI_FMT[op] == FMT_none_loc { ((op - OP_get_loc0) % 4).to_u32() } else if OPI_FMT[op] == FMT_loc8 { tab[at].to_u32() } else { bc_u16(tab, at) }
+                put_var(mut cx, mut out, i, if i < varc { .Some(cx.funcs[b].vardefs[argc + i].name) } else { .None })
+            },
+            FMT_none_arg | FMT_arg => {
+                let i = if OPI_FMT[op] == FMT_none_arg { ((op - OP_get_arg0) % 4).to_u32() } else { bc_u16(tab, at) }
+                put_var(mut cx, mut out, i, if i < argc { .Some(cx.funcs[b].vardefs[i].name) } else { .None })
+            },
+            FMT_none_var_ref | FMT_var_ref => {
+                let i = if OPI_FMT[op] == FMT_none_var_ref { ((op - OP_get_var_ref0) % 4).to_u32() } else { bc_u16(tab, at) }
+                put_var(mut cx, mut out, i, if i.to_u64() < cx.funcs[b].closure.len() { .Some(cx.funcs[b].closure[i].name) } else { .None })
+            },
+            _ => {},
+        }
+        out.push_byte('\n')
+        pos += OPI_SIZE[op].to_u64()
+    }
+    if has_source {
+        if !in_source { out.push_byte('\n') }
+        print_lines(cx, mut out, b, line, std.i32.MAX)
+    }
+}
+
+/// Text dump of compiled function `b` (index in `Rt.funcs`), as printed by QuickJS built with
+/// DUMP_BYTECODE 1.
+pub fn js_dump_function_bytecode(mut cx: Rt, b: u32, mut out: std.bytes.Bytes) {
+    if cx.funcs[b].filename != A_NULL && cx.funcs[b].pc2line.len() > 0 {
+        put_atom_text(mut cx, mut out, cx.funcs[b].filename)
+        let (line, col) = find_line_num(cx, b, -1)
+        out.push_str(":$line:$col: ")
+    }
+    out.push_str("function: ")
+    if cx.funcs[b].kind == FK_GENERATOR { out.push_byte('*') }
+    put_atom_text(mut cx, mut out, cx.funcs[b].name)
+    out.push_byte('\n')
+    if cx.funcs[b].strict { out.push_str("  mode: strict\n") }
+    let argc = cx.funcs[b].arg_count
+    if argc > 0 {
+        out.push_str("  args:")
+        for i in 0..argc {
+            out.push_byte(' ')
+            put_atom_text(mut cx, mut out, cx.funcs[b].vardefs[i].name)
+        }
+        out.push_byte('\n')
+    }
+    if cx.funcs[b].var_count > 0 {
+        out.push_str("  locals:\n")
+        for i in 0..cx.funcs[b].var_count {
+            let vd = cx.funcs[b].vardefs[argc + i]
+            put_padded(mut out, i.to_u64())
+            out.push_str(if vd.kind == VK_CATCH { ": catch " } else if vd.kind == VK_FUNCTION_DECL || vd.kind == VK_NEW_FUNCTION_DECL { ": function " } else if vd.is_const { ": const " } else if vd.is_lexical { ": let " } else { ": var " })
+            put_atom_text(mut cx, mut out, vd.name)
+            if vd.has_scope { out.push_str(" [next:${vd.scope_next}]") }
+            out.push_byte('\n')
+        }
+    }
+    if cx.funcs[b].closure.len() > 0 {
+        out.push_str("  closure vars:\n")
+        for i in 0..cx.funcs[b].closure.len() {
+            let cv = cx.funcs[b].closure[i]
+            put_padded(mut out, i)
+            out.push_str(if cv.is_const { ": const " } else if cv.is_lexical { ": let " } else { ": var " })
+            put_atom_text(mut cx, mut out, cv.name)
+            match cv.ctype {
+                CV_LOCAL => { out.push_str(" [loc${cv.idx}]\n") },
+                CV_ARG => { out.push_str(" [arg${cv.idx}]\n") },
+                CV_REF => { out.push_str(" [ref${cv.idx}]\n") },
+                CV_GLOBAL_REF => { out.push_str(" [global_ref${cv.idx}]\n") },
+                CV_GLOBAL_DECL => { out.push_str(" [global_decl]\n") },
+                CV_GLOBAL => { out.push_str(" [global]\n") },
+                CV_MODULE_DECL => { out.push_str(" [module_decl]\n") },
+                CV_MODULE_IMPORT => { out.push_str(" [module_import]\n") },
+                _ => { out.push_str(" [?]\n") },
+            }
+        }
+    }
+    out.push_str("  stack_size: ${cx.funcs[b].stack_size}\n")
+    out.push_str("  var_ref_count: ${cx.funcs[b].captured.len()}\n")
+    out.push_str("  opcodes:\n")
+    dump_byte_code(mut cx, mut out, b)
+    out.push_byte('\n')
+}

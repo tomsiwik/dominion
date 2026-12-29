@@ -1,0 +1,152 @@
+/// Ported from Electrobun (core/power.zig, native/macos/power.h). Copyright Blackboard Technologies Inc., MIT license;
+/// see NOTICE.md.
+namespace core
+
+const POWER_EXTERNAL: u32 = 1
+const POWER_BATTERY: u32 = 2
+const POWER_CHARGING: u32 = 4
+const POWER_CHARGE: u32 = 8
+const POWER_LOCKED: u32 = 16
+const POWER_SLEEP: u32 = 32
+const MAX_INHIBITORS: u64 = 64
+
+/// Bits of `available` say which of the others are known.
+@derive(Copy, Eq, Show)
+pub struct PowerState { pub available: u32 = 0, pub flags: u32 = 0, pub percent: u32 = 0 }
+
+@derive(Copy) pub struct Inhibitor { pub token: u64, pub handle: u64 }
+
+pub struct PowerWatch {
+    pub on: bool = false
+    pub previous: PowerState = PowerState {}
+    pub last_edge: u64 = 0
+    pub inhibitors: Vec<Inhibitor> = []
+    pub last_token: u64 = 0
+    pub closed: bool = false
+}
+
+pub fn power(mut st: PowerWatch, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Power } fails { std.json.Bad } {
+    match name {
+        "electrobunGetPowerState" => {
+            let s = normalized_power(sampled_power())
+            if s.available == 0 { return .Some(reply(1, name)) }
+            .Some(power_json(s))
+        }
+        // Whole seconds.
+        "systemIdleTime" => {
+            let s = platform.Power.idle()
+            .Some("${if std.f64.is_finite(s) && s > 0.0 { std.f64.floor(s).to_u64() } else { 0 }}")
+        }
+        "electrobunSetPowerEventHandler" => .Some(reply(watch_power(mut st, args.field("enabled")?.as_bool()?), name))
+        "electrobunAcquireSleepInhibitor" => {
+            let kind = args.field("kind")?.as_u64()?
+            let reason = args.field("reason")?.as_str()?
+            if kind != 1 && kind != 2 || reason.is_empty() || reason.len() > 255 || reason.contains("\0") {
+                return .Some(failure(.InvalidArgument, "Invalid sleep inhibitor"))
+            }
+            if st.closed { return .Some(reply(9, name)) }
+            if st.inhibitors.len() >= MAX_INHIBITORS { return .Some(reply(8, name)) }
+            let (code, handle) = platform.Power.acquire(kind.to_u32(), reason)
+            if code != 0 || handle == 0 { return .Some(reply(if code == 0 { 4 } else { code }, name)) }
+            st.last_token = st.last_token + 1
+            st.inhibitors.push(Inhibitor { token: st.last_token, handle })
+            .Some("{\"token\":\"${st.last_token}\"}")
+        }
+        "electrobunReleaseSleepInhibitor" => {
+            let token = token_arg(args)?
+            let .Some(i) = st.inhibitors.find_index({ e => e.token == token }) else { return .Some(reply(6, name)) }
+            let gone = st.inhibitors[i]
+            let _ = st.inhibitors.try_remove(i)
+            .Some(reply(platform.Power.release(gone.handle), name))
+        }
+        "electrobunReleaseAllSleepInhibitors" => .Some(reply(release_inhibitors(mut st), name))
+        _ => .None
+    }
+}
+
+/// Releases them all, and answers the first failure.
+priv fn release_inhibitors(mut st: PowerWatch) -> u32 needs { platform.Power } {
+    let first: u32 = 0
+    for e in st.inhibitors {
+        let code = platform.Power.release(e.handle)
+        if first == 0 { first = code }
+    }
+    st.inhibitors = []
+    first
+}
+
+pub fn stop_power(mut st: PowerWatch) needs { platform.Power } {
+    let _ = watch_power(mut st, false)
+    let _ = release_inhibitors(mut st)
+    st.closed = true
+}
+
+priv fn watch_power(mut st: PowerWatch, on: bool) -> u32 needs { platform.Power } {
+    if on == st.on { return 0 }
+    let code = platform.Power.watch(on)
+    if code != 0 { return code }
+    st.on = on
+    st.last_edge = 0
+    st.previous = if on { normalized_power(sampled_power()) } else { PowerState {} }
+    0
+}
+
+/// Sleep and waking always arrive, but never twice in a row. Any other event only when something changed.
+pub fn power_event(mut st: PowerWatch, e: std.json.Cursor) -> Seen needs { platform.Power } fails { std.json.Bad } {
+    let event = e.field("event")?.as_u64()?
+    if !st.on || event > 2 { return .Drop }
+    let s = normalized_power(sampled_power())
+    let changed = s != st.previous
+    st.previous = s
+    if event != 0 && event != st.last_edge { st.last_edge = event; return .Deliver(power_event_json(event, s)) }
+    if changed { .Deliver(power_event_json(0, s)) } else { .Drop }
+}
+
+priv fn power_event_json(event: u64, s: PowerState) -> str {
+    "{\"type\":\"power-changed\",\"event\":$event,\"available\":${s.available},\"flags\":${s.flags},\"percent\":${s.percent}}"
+}
+
+priv fn power_json(s: PowerState) -> str { "{\"available\":${s.available},\"flags\":${s.flags},\"percent\":${s.percent}}" }
+
+pub fn normalized_power(s: PowerState) -> PowerState {
+    let mask = s.available & 0x3f
+    if s.percent > 100 { mask = mask & 0x37 }
+    if mask & POWER_BATTERY != 0 && s.flags & POWER_BATTERY == 0 { mask = mask & 0x33 }
+    PowerState { available: mask, flags: s.flags & mask & (POWER_EXTERNAL | POWER_BATTERY | POWER_CHARGING | POWER_LOCKED), percent: if mask & POWER_CHARGE == 0 { 0 } else { s.percent } }
+}
+
+priv fn sampled_power() -> PowerState needs { platform.Power } {
+    let s = power_state(platform.Power.supply())
+    s.available = s.available | POWER_SLEEP
+    s
+}
+
+/// Only the internal battery counts, not a UPS or a mouse.
+pub fn power_state(p: platform.PowerSupply) -> PowerState {
+    let s = PowerState {}
+    if p.providing == "AC Power" { s.available = POWER_EXTERNAL; s.flags = POWER_EXTERNAL }
+    if p.providing == "Battery Power" { s.available = POWER_EXTERNAL }
+    let .Some(sources) = p.sources else { return s }
+    let complete = true
+    for source in sources {
+        if source.kind is .None { complete = false }
+        if source.kind != .Some("InternalBattery") { continue }
+        let .Some(present) = source.present else { complete = false; continue }
+        if !present { continue }
+        s.available = s.available | POWER_BATTERY
+        s.flags = s.flags | POWER_BATTERY
+        if source.charging is .Some(on) {
+            s.available = s.available | POWER_CHARGING
+            if on { s.flags = s.flags | POWER_CHARGING }
+        }
+        if source.now is .Some(now) { if source.max is .Some(max) {
+            if max > 0.0 && std.f64.is_finite(max) && now >= 0.0 && now <= max {
+                s.available = s.available | POWER_CHARGE
+                s.percent = std.f64.round(100.0 * (now / max)).to_u32()
+            }
+        } }
+        return s
+    }
+    if complete { s.available = s.available | POWER_BATTERY }
+    s
+}

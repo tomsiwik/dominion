@@ -1,0 +1,78 @@
+/// The system in memory, for tests: every character is half an em wide, windows never exist, and the clipboard is empty.
+namespace ui_view
+
+pub layer FakeText: Text {
+    fn font(spec: [u8], size: f64, weight: f64, italic: u32, stretch: f64, mut out: [f64]) -> u32 {
+        if out.len() >= 7 { out[0] = size * 0.8; out[1] = size * 0.2; out[2] = 0.0; out[3] = size * 0.5; out[4] = size * 0.7; out[5] = size * 0.5; out[6] = size * 0.5 }
+        std.num.max(size.to_u32(), 1u32) // the id is the size, so that widths need no table
+    }
+    fn width(font: u32, ls: f64, s: [u8]) -> f64 {
+        fake_width(font, ls, s)
+    }
+    fn stops(font: u32, ls: f64, s: [u8], mut out: [f64]) -> u32 {
+        if out.len() < s.len() + 1 { return 0u32 }
+        for i in 0..s.len() { out[i] = if s[i] & 192u8 == 128u8 { -1.0 } else { fake_width(font, ls, s[0..i]) } }
+        out[s.len()] = fake_width(font, ls, s)
+        1u32
+    }
+    fn text_height(font: u32, lh: f64, ls: f64, width: f64, text: [u8]) -> f64 {
+        let lines: u64 = 1
+        for b in text { if b == 10u8 { lines += 1 } }
+        lines.to_f64() * lh
+    }
+}
+pub layer FakeShapes: Shapes {
+    fn shape(_prog: [f64], _text: [u8], _id: u64, _x: f64, _y: f64, mut _out: [f64]) -> u64 { 0u64 }
+}
+pub layer FakeScreen: Screen {
+    fn open(_win: u64, _scale: f64, _held: u64) {}
+    fn zoom(_win: u64, _zoom: f64) {}
+    fn held(_win: u64) -> u64 { 0u64 }
+    fn close(_win: u64) {}
+    fn attach(_win: u64) -> i32 { 0i32 }
+    fn commit(_win: u64, _w: f64, _h: f64, _cmds: [f64], _text: [u8]) {}
+    fn png(_win: u64, _path: [u8]) -> i32 { 0i32 }
+    fn context() {}
+    fn raf(_win: u64) {}
+    fn tint(_win: u64, _dark: u32) -> u32 { 0u32 }
+    fn classic() -> u32 { 0u32 }
+    fn clock() -> f64 { 0.0 }
+    fn cursor(_name: [u8]) {}
+}
+pub layer FakeImages: Images {
+    fn root(_dir: [u8]) {}
+    fn load(_win: u64, _node: u64, _src: [u8]) {}
+    fn image_size(_src: [u8], mut _w: f64, mut _h: f64) -> i32 { 0i32 }
+}
+pub layer FakeInput: Input {
+    fn event(mut _win: u64, mut _n: [f64], mut _text: u64) -> i32 { 0i32 }
+    fn event_text(mut _out: [u8]) {}
+}
+pub layer FakeBoard: Board {
+    fn copy(_text: [u8]) {}
+    fn board_read(_win: u64, mut _size: u64) -> i32 { 0i32 }
+    fn board_text(mut _out: [u8]) {}
+    fn conceal_board() {}
+    fn own_board() {}
+}
+pub layer FakeField: Field {
+    fn field(_win: u64, _n: [f64], _text: [u8]) -> i32 { 0i32 }
+    fn field_picked(_win: u64) -> u64 { 0u64 }
+    fn insert(_win: u64, _node: u64, _text: [u8], _how: u32) {}
+    fn blur(_win: u64) {}
+    fn press(_win: u64) {}
+    fn select(_win: u64, _from: u64, _to: u64) {}
+}
+pub layer FakeProbe: Probe {
+    fn mouse(_win: u64, _kind: u32, _x: f64, _y: f64, _dx: f64, _dy: f64, _button: u32, _clicks: u32, _mods: u32) -> i32 { 0i32 }
+    fn access(_win: u64, _what: [u8], _press: u32) -> i32 { 0i32 }
+    fn key(_win: u64, _name: [u8], _mods: u32) -> i32 { 0i32 }
+}
+
+pub bundle Fake = { FakeText, FakeShapes, FakeScreen, FakeImages, FakeInput, FakeBoard, FakeField, FakeProbe }
+
+priv fn fake_width(font: u32, ls: f64, s: [u8]) -> f64 {
+    let n: u64 = 0
+    for b in s { if b & 192u8 != 128u8 { n += 1 } }
+    n.to_f64() * (font.to_f64() * 0.5 + ls)
+}

@@ -1,0 +1,432 @@
+/// The only place that talks to OpenGL. webgl.blood decides what is sent. `GlLive` has never been run.
+/// Ported from Dominion's earlier Objective-C version, webgl.m.
+namespace ui_gfx
+
+/// The functions of OpenGL that are used, without their "gl". The ones that make an object give its name, all others take what they take in C.
+@derive(Copy, Eq, Show) pub enum G {
+    ActiveTexture, AttachShader, DetachShader, BindBuffer, BindBufferBase, BindBufferRange, BindFramebuffer, BindRenderbuffer, BindTexture, BindVertexArray, BindSampler,
+    BlendColor, BlendEquationSeparate, BlendFuncSeparate, Clear, ClearColor, ClearDepthf, ClearStencil, ColorMask, CompileShader, CopyTexImage2D, CopyTexSubImage2D,
+    CopyTexSubImage3D, CopyBufferSubData, CullFace, DepthFunc, DepthMask, DepthRangef, Enable, Disable, DrawArrays, DrawArraysInstanced, DrawElements, DrawElementsInstanced,
+    EnableVertexAttribArray, DisableVertexAttribArray, FramebufferRenderbuffer, FramebufferTexture2D, FramebufferTextureLayer, FrontFace, GenerateMipmap, LinkProgram, PixelStorei,
+    PolygonOffset, RenderbufferStorageMultisample, RenderbufferStorage, SampleCoverage, Scissor, StencilFuncSeparate, StencilMaskSeparate, StencilOpSeparate, TexParameteri,
+    TexParameterf, TexParameteriv, SamplerParameteri, SamplerParameterf, Uniform1fv, Uniform2fv, Uniform3fv, Uniform4fv, Uniform1iv, Uniform2iv, Uniform3iv, Uniform4iv,
+    Uniform1uiv, Uniform2uiv, Uniform3uiv, Uniform4uiv, UniformMatrix2fv, UniformMatrix2x3fv, UniformMatrix2x4fv, UniformMatrix3x2fv, UniformMatrix3fv, UniformMatrix3x4fv,
+    UniformMatrix4x2fv, UniformMatrix4x3fv, UniformMatrix4fv, UseProgram, VertexAttrib4f, VertexAttribI4i, VertexAttribI4ui, VertexAttribPointer, VertexAttribIPointer,
+    VertexAttribDivisor, Viewport, BlitFramebuffer, ReadBuffer, DrawBuffers, ClearBufferfv, ClearBufferiv, ClearBufferuiv, ClearBufferfi, TexStorage2D, TexStorage3D,
+    UniformBlockBinding, BeginQuery, EndQuery, BeginTransformFeedback, EndTransformFeedback, PauseTransformFeedback, ResumeTransformFeedback, BindTransformFeedback, FenceSync,
+    DeleteSync, ClientWaitSync, Flush, Finish, ValidateProgram, GenBuffers, GenTextures, GenFramebuffers, GenRenderbuffers, CreateProgram, CreateShader, GenVertexArrays,
+    GenQueries, GenSamplers, GenTransformFeedbacks, DeleteBuffers, DeleteTextures, DeleteFramebuffers, DeleteRenderbuffers, DeleteProgram, DeleteShader, DeleteVertexArrays,
+    DeleteQueries, DeleteSamplers, DeleteTransformFeedbacks, BufferData, BufferSubData, GetBufferSubData, MapBufferRange, UnmapBuffer, GetBufferParameteri64v, TexImage2D,
+    TexSubImage2D, TexImage3D, TexSubImage3D, CompressedTexImage2D, CompressedTexSubImage2D, CompressedTexImage3D, CompressedTexSubImage3D, ReadPixels, ShaderSource, GetShaderiv,
+    GetShaderInfoLog, GetProgramiv, GetProgramInfoLog, GetActiveAttrib, GetActiveUniform, GetTransformFeedbackVarying, GetUniformLocation, GetAttribLocation, BindAttribLocation,
+    GetInteger64v, GetInteger64iv, GetDoublev, GetFloatv, GetBooleanv, GetString, GetError, CheckFramebufferStatus, IsEnabled, GetUniformfv, GetUniformiv, GetUniformuiv,
+    GetVertexAttribdv, GetVertexAttribPointerv, TransformFeedbackVaryings, GetUniformIndices, GetActiveUniformsiv, GetUniformBlockIndex, GetActiveUniformBlockiv,
+    GetActiveUniformBlockName, GetFragDataLocation, GetQueryObjectuiv, GetTexParameterfv, GetFramebufferAttachmentParameteriv, GetRenderbufferParameteriv, GetSamplerParameterfv,
+    GetInternalformativ, PrimitiveRestartIndex,
+    NewContext, FreeContext, UseContext, SurfaceTexture, // CGL: (), context, context, (context, w, h, surface)
+}
+
+pub service Gl {
+    /// A float is given as its bits, memory as its address.
+    fn run(f: G, a: [i64]) -> i64
+}
+
+pub extern service GlSys {
+    fn active_texture(a: u32) = "glActiveTexture"
+    fn attach_shader(a: u32, b: u32) = "glAttachShader"
+    fn detach_shader(a: u32, b: u32) = "glDetachShader"
+    fn bind_buffer(a: u32, b: u32) = "glBindBuffer"
+    fn bind_buffer_base(a: u32, b: u32, c: u32) = "glBindBufferBase"
+    fn bind_buffer_range(a: u32, b: u32, c: u32, d: i64, e: i64) = "glBindBufferRange"
+    fn bind_framebuffer(a: u32, b: u32) = "glBindFramebuffer"
+    fn bind_renderbuffer(a: u32, b: u32) = "glBindRenderbuffer"
+    fn bind_texture(a: u32, b: u32) = "glBindTexture"
+    fn bind_vertex_array(a: u32) = "glBindVertexArray"
+    fn bind_sampler(a: u32, b: u32) = "glBindSampler"
+    fn blend_color(a: f32, b: f32, c: f32, d: f32) = "glBlendColor"
+    fn blend_equation_separate(a: u32, b: u32) = "glBlendEquationSeparate"
+    fn blend_func_separate(a: u32, b: u32, c: u32, d: u32) = "glBlendFuncSeparate"
+    fn clear(a: u32) = "glClear"
+    fn clear_color(a: f32, b: f32, c: f32, d: f32) = "glClearColor"
+    fn clear_depthf(a: f32) = "glClearDepthf"
+    fn clear_stencil(a: i32) = "glClearStencil"
+    fn color_mask(a: u8, b: u8, c: u8, d: u8) = "glColorMask"
+    fn compile_shader(a: u32) = "glCompileShader"
+    fn copy_tex_image2_d(a: u32, b: i32, c: u32, d: i32, e: i32, f: i32, g: i32, h: i32) = "glCopyTexImage2D"
+    fn copy_tex_sub_image2_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) = "glCopyTexSubImage2D"
+    fn copy_tex_sub_image3_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32) = "glCopyTexSubImage3D"
+    fn copy_buffer_sub_data(a: u32, b: u32, c: i64, d: i64, e: i64) = "glCopyBufferSubData"
+    fn cull_face(a: u32) = "glCullFace"
+    fn depth_func(a: u32) = "glDepthFunc"
+    fn depth_mask(a: u8) = "glDepthMask"
+    fn depth_rangef(a: f32, b: f32) = "glDepthRangef"
+    fn enable(a: u32) = "glEnable"
+    fn disable(a: u32) = "glDisable"
+    fn draw_arrays(a: u32, b: i32, c: i32) = "glDrawArrays"
+    fn draw_arrays_instanced(a: u32, b: i32, c: i32, d: i32) = "glDrawArraysInstanced"
+    fn draw_elements(a: u32, b: i32, c: u32, d: u64) = "glDrawElements"
+    fn draw_elements_instanced(a: u32, b: i32, c: u32, d: u64, e: i32) = "glDrawElementsInstanced"
+    fn enable_vertex_attrib_array(a: u32) = "glEnableVertexAttribArray"
+    fn disable_vertex_attrib_array(a: u32) = "glDisableVertexAttribArray"
+    fn framebuffer_renderbuffer(a: u32, b: u32, c: u32, d: u32) = "glFramebufferRenderbuffer"
+    fn framebuffer_texture2_d(a: u32, b: u32, c: u32, d: u32, e: i32) = "glFramebufferTexture2D"
+    fn framebuffer_texture_layer(a: u32, b: u32, c: u32, d: i32, e: i32) = "glFramebufferTextureLayer"
+    fn front_face(a: u32) = "glFrontFace"
+    fn generate_mipmap(a: u32) = "glGenerateMipmap"
+    fn link_program(a: u32) = "glLinkProgram"
+    fn pixel_storei(a: u32, b: i32) = "glPixelStorei"
+    fn polygon_offset(a: f32, b: f32) = "glPolygonOffset"
+    fn renderbuffer_storage_multisample(a: u32, b: i32, c: u32, d: i32, e: i32) = "glRenderbufferStorageMultisample"
+    fn renderbuffer_storage(a: u32, b: u32, c: i32, d: i32) = "glRenderbufferStorage"
+    fn sample_coverage(a: f32, b: u8) = "glSampleCoverage"
+    fn scissor(a: i32, b: i32, c: i32, d: i32) = "glScissor"
+    fn stencil_func_separate(a: u32, b: u32, c: i32, d: u32) = "glStencilFuncSeparate"
+    fn stencil_mask_separate(a: u32, b: u32) = "glStencilMaskSeparate"
+    fn stencil_op_separate(a: u32, b: u32, c: u32, d: u32) = "glStencilOpSeparate"
+    fn tex_parameteri(a: u32, b: u32, c: i32) = "glTexParameteri"
+    fn tex_parameterf(a: u32, b: u32, c: f32) = "glTexParameterf"
+    fn tex_parameteriv(a: u32, b: u32, c: u64) = "glTexParameteriv"
+    fn sampler_parameteri(a: u32, b: u32, c: i32) = "glSamplerParameteri"
+    fn sampler_parameterf(a: u32, b: u32, c: f32) = "glSamplerParameterf"
+    fn uniform1fv(a: i32, b: i32, c: u64) = "glUniform1fv"
+    fn uniform2fv(a: i32, b: i32, c: u64) = "glUniform2fv"
+    fn uniform3fv(a: i32, b: i32, c: u64) = "glUniform3fv"
+    fn uniform4fv(a: i32, b: i32, c: u64) = "glUniform4fv"
+    fn uniform1iv(a: i32, b: i32, c: u64) = "glUniform1iv"
+    fn uniform2iv(a: i32, b: i32, c: u64) = "glUniform2iv"
+    fn uniform3iv(a: i32, b: i32, c: u64) = "glUniform3iv"
+    fn uniform4iv(a: i32, b: i32, c: u64) = "glUniform4iv"
+    fn uniform1uiv(a: i32, b: i32, c: u64) = "glUniform1uiv"
+    fn uniform2uiv(a: i32, b: i32, c: u64) = "glUniform2uiv"
+    fn uniform3uiv(a: i32, b: i32, c: u64) = "glUniform3uiv"
+    fn uniform4uiv(a: i32, b: i32, c: u64) = "glUniform4uiv"
+    fn uniform_matrix2fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix2fv"
+    fn uniform_matrix2x3fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix2x3fv"
+    fn uniform_matrix2x4fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix2x4fv"
+    fn uniform_matrix3x2fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix3x2fv"
+    fn uniform_matrix3fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix3fv"
+    fn uniform_matrix3x4fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix3x4fv"
+    fn uniform_matrix4x2fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix4x2fv"
+    fn uniform_matrix4x3fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix4x3fv"
+    fn uniform_matrix4fv(a: i32, b: i32, c: u8, d: u64) = "glUniformMatrix4fv"
+    fn gl_use_program(a: u32) = "glUseProgram"
+    fn vertex_attrib4f(a: u32, b: f32, c: f32, d: f32, e: f32) = "glVertexAttrib4f"
+    fn vertex_attrib_i4i(a: u32, b: i32, c: i32, d: i32, e: i32) = "glVertexAttribI4i"
+    fn vertex_attrib_i4ui(a: u32, b: u32, c: u32, d: u32, e: u32) = "glVertexAttribI4ui"
+    fn vertex_attrib_pointer(a: u32, b: i32, c: u32, d: u8, e: i32, f: u64) = "glVertexAttribPointer"
+    fn vertex_attrib_ipointer(a: u32, b: i32, c: u32, d: i32, e: u64) = "glVertexAttribIPointer"
+    fn vertex_attrib_divisor(a: u32, b: u32) = "glVertexAttribDivisor"
+    fn viewport(a: i32, b: i32, c: i32, d: i32) = "glViewport"
+    fn blit_framebuffer(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: u32, j: u32) = "glBlitFramebuffer"
+    fn read_buffer(a: u32) = "glReadBuffer"
+    fn draw_buffers(a: i32, b: u64) = "glDrawBuffers"
+    fn clear_bufferfv(a: u32, b: i32, c: u64) = "glClearBufferfv"
+    fn clear_bufferiv(a: u32, b: i32, c: u64) = "glClearBufferiv"
+    fn clear_bufferuiv(a: u32, b: i32, c: u64) = "glClearBufferuiv"
+    fn clear_bufferfi(a: u32, b: i32, c: f32, d: i32) = "glClearBufferfi"
+    fn tex_storage2_d(a: u32, b: i32, c: u32, d: i32, e: i32) = "glTexStorage2D"
+    fn tex_storage3_d(a: u32, b: i32, c: u32, d: i32, e: i32, f: i32) = "glTexStorage3D"
+    fn uniform_block_binding(a: u32, b: u32, c: u32) = "glUniformBlockBinding"
+    fn begin_query(a: u32, b: u32) = "glBeginQuery"
+    fn end_query(a: u32) = "glEndQuery"
+    fn begin_transform_feedback(a: u32) = "glBeginTransformFeedback"
+    fn end_transform_feedback() = "glEndTransformFeedback"
+    fn pause_transform_feedback() = "glPauseTransformFeedback"
+    fn resume_transform_feedback() = "glResumeTransformFeedback"
+    fn bind_transform_feedback(a: u32, b: u32) = "glBindTransformFeedback"
+    fn fence_sync(a: u32, b: u32) -> u64 = "glFenceSync"
+    fn delete_sync(a: u64) = "glDeleteSync"
+    fn client_wait_sync(a: u64, b: u32, c: u64) -> u32 = "glClientWaitSync"
+    fn flush() = "glFlush"
+    fn finish() = "glFinish"
+    fn validate_program(a: u32) = "glValidateProgram"
+    fn gen_buffers(a: i32, b: u64) = "glGenBuffers"
+    fn gen_textures(a: i32, b: u64) = "glGenTextures"
+    fn gen_framebuffers(a: i32, b: u64) = "glGenFramebuffers"
+    fn gen_renderbuffers(a: i32, b: u64) = "glGenRenderbuffers"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn create_shader(a: u32) -> u32 = "glCreateShader"
+    fn gen_vertex_arrays(a: i32, b: u64) = "glGenVertexArrays"
+    fn gen_queries(a: i32, b: u64) = "glGenQueries"
+    fn gen_samplers(a: i32, b: u64) = "glGenSamplers"
+    fn gen_transform_feedbacks(a: i32, b: u64) = "glGenTransformFeedbacks"
+    fn delete_buffers(a: i32, b: u64) = "glDeleteBuffers"
+    fn delete_textures(a: i32, b: u64) = "glDeleteTextures"
+    fn delete_framebuffers(a: i32, b: u64) = "glDeleteFramebuffers"
+    fn delete_renderbuffers(a: i32, b: u64) = "glDeleteRenderbuffers"
+    fn delete_program(a: u32) = "glDeleteProgram"
+    fn delete_shader(a: u32) = "glDeleteShader"
+    fn delete_vertex_arrays(a: i32, b: u64) = "glDeleteVertexArrays"
+    fn delete_queries(a: i32, b: u64) = "glDeleteQueries"
+    fn delete_samplers(a: i32, b: u64) = "glDeleteSamplers"
+    fn delete_transform_feedbacks(a: i32, b: u64) = "glDeleteTransformFeedbacks"
+    fn buffer_data(a: u32, b: i64, c: u64, d: u32) = "glBufferData"
+    fn buffer_sub_data(a: u32, b: i64, c: i64, d: u64) = "glBufferSubData"
+    fn get_buffer_sub_data(a: u32, b: i64, c: i64, d: u64) = "glGetBufferSubData"
+    fn map_buffer_range(a: u32, b: i64, c: i64, d: u32) -> u64 = "glMapBufferRange"
+    fn unmap_buffer(a: u32) -> u8 = "glUnmapBuffer"
+    fn get_buffer_parameteri64v(a: u32, b: u32, c: u64) = "glGetBufferParameteri64v"
+    fn tex_image2_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: u32, h: u32, i: u64) = "glTexImage2D"
+    fn tex_sub_image2_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: u32, h: u32, i: u64) = "glTexSubImage2D"
+    fn tex_image3_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: u32, i: u32, j: u64) = "glTexImage3D"
+    fn tex_sub_image3_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: u32, j: u32, k: u64) = "glTexSubImage3D"
+    fn compressed_tex_image2_d(a: u32, b: i32, c: u32, d: i32, e: i32, f: i32, g: i32, h: u64) = "glCompressedTexImage2D"
+    fn compressed_tex_sub_image2_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: u32, h: i32, i: u64) = "glCompressedTexSubImage2D"
+    fn compressed_tex_image3_d(a: u32, b: i32, c: u32, d: i32, e: i32, f: i32, g: i32, h: i32, i: u64) = "glCompressedTexImage3D"
+    fn compressed_tex_sub_image3_d(a: u32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: u32, j: i32, k: u64) = "glCompressedTexSubImage3D"
+    fn read_pixels(a: i32, b: i32, c: i32, d: i32, e: u32, f: u32, g: u64) = "glReadPixels"
+    fn shader_source(a: u32, b: i32, c: u64, d: u64) = "glShaderSource"
+    fn get_shaderiv(a: u32, b: u32, c: u64) = "glGetShaderiv"
+    fn get_shader_info_log(a: u32, b: i32, c: u64, d: u64) = "glGetShaderInfoLog"
+    fn get_programiv(a: u32, b: u32, c: u64) = "glGetProgramiv"
+    fn get_program_info_log(a: u32, b: i32, c: u64, d: u64) = "glGetProgramInfoLog"
+    fn get_active_attrib(a: u32, b: u32, c: i32, d: u64, e: u64, f: u64, g: u64) = "glGetActiveAttrib"
+    fn get_active_uniform(a: u32, b: u32, c: i32, d: u64, e: u64, f: u64, g: u64) = "glGetActiveUniform"
+    fn get_transform_feedback_varying(a: u32, b: u32, c: i32, d: u64, e: u64, f: u64, g: u64) = "glGetTransformFeedbackVarying"
+    fn get_uniform_location(a: u32, b: u64) -> i32 = "glGetUniformLocation"
+    fn get_attrib_location(a: u32, b: u64) -> i32 = "glGetAttribLocation"
+    fn bind_attrib_location(a: u32, b: u32, c: u64) = "glBindAttribLocation"
+    fn get_integer64v(a: u32, b: u64) = "glGetInteger64v"
+    fn get_integer64i_v(a: u32, b: u32, c: u64) = "glGetInteger64i_v"
+    fn get_doublev(a: u32, b: u64) = "glGetDoublev"
+    fn get_floatv(a: u32, b: u64) = "glGetFloatv"
+    fn get_booleanv(a: u32, b: u64) = "glGetBooleanv"
+    fn get_string(a: u32) -> u64 = "glGetString"
+    fn get_error() -> u32 = "glGetError"
+    fn check_framebuffer_status(a: u32) -> u32 = "glCheckFramebufferStatus"
+    fn is_enabled(a: u32) -> u8 = "glIsEnabled"
+    fn get_uniformfv(a: u32, b: i32, c: u64) = "glGetUniformfv"
+    fn get_uniformiv(a: u32, b: i32, c: u64) = "glGetUniformiv"
+    fn get_uniformuiv(a: u32, b: i32, c: u64) = "glGetUniformuiv"
+    fn get_vertex_attribdv(a: u32, b: u32, c: u64) = "glGetVertexAttribdv"
+    fn get_vertex_attrib_pointerv(a: u32, b: u32, c: u64) = "glGetVertexAttribPointerv"
+    fn transform_feedback_varyings(a: u32, b: i32, c: u64, d: u32) = "glTransformFeedbackVaryings"
+    fn get_uniform_indices(a: u32, b: i32, c: u64, d: u64) = "glGetUniformIndices"
+    fn get_active_uniformsiv(a: u32, b: i32, c: u64, d: u32, e: u64) = "glGetActiveUniformsiv"
+    fn get_uniform_block_index(a: u32, b: u64) -> u32 = "glGetUniformBlockIndex"
+    fn get_active_uniform_blockiv(a: u32, b: u32, c: u32, d: u64) = "glGetActiveUniformBlockiv"
+    fn get_active_uniform_block_name(a: u32, b: u32, c: i32, d: u64, e: u64) = "glGetActiveUniformBlockName"
+    fn get_frag_data_location(a: u32, b: u64) -> i32 = "glGetFragDataLocation"
+    fn get_query_objectuiv(a: u32, b: u32, c: u64) = "glGetQueryObjectuiv"
+    fn get_tex_parameterfv(a: u32, b: u32, c: u64) = "glGetTexParameterfv"
+    fn get_framebuffer_attachment_parameteriv(a: u32, b: u32, c: u32, d: u64) = "glGetFramebufferAttachmentParameteriv"
+    fn get_renderbuffer_parameteriv(a: u32, b: u32, c: u64) = "glGetRenderbufferParameteriv"
+    fn get_sampler_parameterfv(a: u32, b: u32, c: u64) = "glGetSamplerParameterfv"
+    fn get_internalformativ(a: u32, b: u32, c: u32, d: i32, e: u64) = "glGetInternalformativ"
+    fn primitive_restart_index(a: u32) = "glPrimitiveRestartIndex"
+    fn choose(want: u64, format: u64, n: u64) -> i32 = "CGLChoosePixelFormat"
+    fn create(format: u64, share: u64, to: u64) -> i32 = "CGLCreateContext"
+    fn drop_format(format: u64) -> i32 = "CGLDestroyPixelFormat"
+    fn drop_context(c: u64) -> i32 = "CGLDestroyContext"
+    fn current() -> u64 = "CGLGetCurrentContext"
+    fn use_(c: u64) -> i32 = "CGLSetCurrentContext"
+    fn surface(c: u64, target: u32, internal: u32, w: i32, h: i32, format: u32, kind: u32, s: u64, plane: u32) -> i32 = "CGLTexImageIOSurface2D"
+}
+priv fn float(v: i64) -> f32 { std.f32.from_bits(v.to_u32()) }
+
+pub layer GlLive: Gl needs { GlSys, Heap, std.Unsafe } {
+    fn run(f: G, a: [i64]) -> i64 { live_gl(f, a) }
+}
+priv fn live_gl(f: G, a: [i64]) -> i64 needs { GlSys, Heap, std.Unsafe } {
+    match f {
+        .NewContext => { // kCGLPFAOpenGLProfile: 4.1 core, accelerated, offline renderers, automatic graphics switching
+            let m = Heap.calloc(8, 8)
+            let want: [i32; 6] = [99, 0x4100, 73, 96, 101, 0]
+            for i in 0..6 { put(m + i * 4, want[i]) }
+            let _ = GlSys.choose(m, m + 32, m + 40)
+            let format = get<u64>(m + 32)
+            let c: u64 = 0
+            if format != 0 {
+                if GlSys.create(format, 0, m + 48) == 0 { c = get<u64>(m + 48) }
+                let _ = GlSys.drop_format(format)
+            }
+            Heap.free(m)
+            c.to_i64()
+        }
+        .FreeContext => GlSys.drop_context(a[0].to_u64()).to_i64()
+        .UseContext => if GlSys.current() == a[0].to_u64() { 0 } else { GlSys.use_(a[0].to_u64()).to_i64() }
+        .SurfaceTexture => GlSys.surface(a[0].to_u64(), 0x84F5, 0x1908, a[1].to_i32(), a[2].to_i32(), 0x80E1, 0x8367, a[3].to_u64(), 0).to_i64()
+        .ActiveTexture => { GlSys.active_texture(a[0].to_u32()); 0 }
+        .AttachShader => { GlSys.attach_shader(a[0].to_u32(), a[1].to_u32()); 0 }
+        .DetachShader => { GlSys.detach_shader(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BindBuffer => { GlSys.bind_buffer(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BindBufferBase => { GlSys.bind_buffer_base(a[0].to_u32(), a[1].to_u32(), a[2].to_u32()); 0 }
+        .BindBufferRange => { GlSys.bind_buffer_range(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3], a[4]); 0 }
+        .BindFramebuffer => { GlSys.bind_framebuffer(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BindRenderbuffer => { GlSys.bind_renderbuffer(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BindTexture => { GlSys.bind_texture(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BindVertexArray => { GlSys.bind_vertex_array(a[0].to_u32()); 0 }
+        .BindSampler => { GlSys.bind_sampler(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BlendColor => { GlSys.blend_color(float(a[0]), float(a[1]), float(a[2]), float(a[3])); 0 }
+        .BlendEquationSeparate => { GlSys.blend_equation_separate(a[0].to_u32(), a[1].to_u32()); 0 }
+        .BlendFuncSeparate => { GlSys.blend_func_separate(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32()); 0 }
+        .Clear => { GlSys.clear(a[0].to_u32()); 0 }
+        .ClearColor => { GlSys.clear_color(float(a[0]), float(a[1]), float(a[2]), float(a[3])); 0 }
+        .ClearDepthf => { GlSys.clear_depthf(float(a[0])); 0 }
+        .ClearStencil => { GlSys.clear_stencil(a[0].to_i32()); 0 }
+        .ColorMask => { GlSys.color_mask(a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8()); 0 }
+        .CompileShader => { GlSys.compile_shader(a[0].to_u32()); 0 }
+        .CopyTexImage2D => { GlSys.copy_tex_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()); 0 }
+        .CopyTexSubImage2D => { GlSys.copy_tex_sub_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()); 0 }
+        .CopyTexSubImage3D => { GlSys.copy_tex_sub_image3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(), a[8].to_i32()); 0 }
+        .CopyBufferSubData => { GlSys.copy_buffer_sub_data(a[0].to_u32(), a[1].to_u32(), a[2], a[3], a[4]); 0 }
+        .CullFace => { GlSys.cull_face(a[0].to_u32()); 0 }
+        .DepthFunc => { GlSys.depth_func(a[0].to_u32()); 0 }
+        .DepthMask => { GlSys.depth_mask(a[0].to_u8()); 0 }
+        .DepthRangef => { GlSys.depth_rangef(float(a[0]), float(a[1])); 0 }
+        .Enable => { GlSys.enable(a[0].to_u32()); 0 }
+        .Disable => { GlSys.disable(a[0].to_u32()); 0 }
+        .DrawArrays => { GlSys.draw_arrays(a[0].to_u32(), a[1].to_i32(), a[2].to_i32()); 0 }
+        .DrawArraysInstanced => { GlSys.draw_arrays_instanced(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32()); 0 }
+        .DrawElements => { GlSys.draw_elements(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_u64()); 0 }
+        .DrawElementsInstanced => { GlSys.draw_elements_instanced(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_u64(), a[4].to_i32()); 0 }
+        .EnableVertexAttribArray => { GlSys.enable_vertex_attrib_array(a[0].to_u32()); 0 }
+        .DisableVertexAttribArray => { GlSys.disable_vertex_attrib_array(a[0].to_u32()); 0 }
+        .FramebufferRenderbuffer => { GlSys.framebuffer_renderbuffer(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32()); 0 }
+        .FramebufferTexture2D => { GlSys.framebuffer_texture2_d(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32(), a[4].to_i32()); 0 }
+        .FramebufferTextureLayer => { GlSys.framebuffer_texture_layer(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32()); 0 }
+        .FrontFace => { GlSys.front_face(a[0].to_u32()); 0 }
+        .GenerateMipmap => { GlSys.generate_mipmap(a[0].to_u32()); 0 }
+        .LinkProgram => { GlSys.link_program(a[0].to_u32()); 0 }
+        .PixelStorei => { GlSys.pixel_storei(a[0].to_u32(), a[1].to_i32()); 0 }
+        .PolygonOffset => { GlSys.polygon_offset(float(a[0]), float(a[1])); 0 }
+        .RenderbufferStorageMultisample => { GlSys.renderbuffer_storage_multisample(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32()); 0 }
+        .RenderbufferStorage => { GlSys.renderbuffer_storage(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_i32()); 0 }
+        .SampleCoverage => { GlSys.sample_coverage(float(a[0]), a[1].to_u8()); 0 }
+        .Scissor => { GlSys.scissor(a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32()); 0 }
+        .StencilFuncSeparate => { GlSys.stencil_func_separate(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_u32()); 0 }
+        .StencilMaskSeparate => { GlSys.stencil_mask_separate(a[0].to_u32(), a[1].to_u32()); 0 }
+        .StencilOpSeparate => { GlSys.stencil_op_separate(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32()); 0 }
+        .TexParameteri => { GlSys.tex_parameteri(a[0].to_u32(), a[1].to_u32(), a[2].to_i32()); 0 }
+        .TexParameterf => { GlSys.tex_parameterf(a[0].to_u32(), a[1].to_u32(), float(a[2])); 0 }
+        .TexParameteriv => { GlSys.tex_parameteriv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .SamplerParameteri => { GlSys.sampler_parameteri(a[0].to_u32(), a[1].to_u32(), a[2].to_i32()); 0 }
+        .SamplerParameterf => { GlSys.sampler_parameterf(a[0].to_u32(), a[1].to_u32(), float(a[2])); 0 }
+        .Uniform1fv => { GlSys.uniform1fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform2fv => { GlSys.uniform2fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform3fv => { GlSys.uniform3fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform4fv => { GlSys.uniform4fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform1iv => { GlSys.uniform1iv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform2iv => { GlSys.uniform2iv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform3iv => { GlSys.uniform3iv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform4iv => { GlSys.uniform4iv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform1uiv => { GlSys.uniform1uiv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform2uiv => { GlSys.uniform2uiv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform3uiv => { GlSys.uniform3uiv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .Uniform4uiv => { GlSys.uniform4uiv(a[0].to_i32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .UniformMatrix2fv => { GlSys.uniform_matrix2fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix2x3fv => { GlSys.uniform_matrix2x3fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix2x4fv => { GlSys.uniform_matrix2x4fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix3x2fv => { GlSys.uniform_matrix3x2fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix3fv => { GlSys.uniform_matrix3fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix3x4fv => { GlSys.uniform_matrix3x4fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix4x2fv => { GlSys.uniform_matrix4x2fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix4x3fv => { GlSys.uniform_matrix4x3fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UniformMatrix4fv => { GlSys.uniform_matrix4fv(a[0].to_i32(), a[1].to_i32(), a[2].to_u8(), a[3].to_u64()); 0 }
+        .UseProgram => { GlSys.gl_use_program(a[0].to_u32()); 0 }
+        .VertexAttrib4f => { GlSys.vertex_attrib4f(a[0].to_u32(), float(a[1]), float(a[2]), float(a[3]), float(a[4])); 0 }
+        .VertexAttribI4i => { GlSys.vertex_attrib_i4i(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32()); 0 }
+        .VertexAttribI4ui => { GlSys.vertex_attrib_i4ui(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u32(), a[4].to_u32()); 0 }
+        .VertexAttribPointer => { GlSys.vertex_attrib_pointer(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_u8(), a[4].to_i32(), a[5].to_u64()); 0 }
+        .VertexAttribIPointer => { GlSys.vertex_attrib_ipointer(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_u64()); 0 }
+        .VertexAttribDivisor => { GlSys.vertex_attrib_divisor(a[0].to_u32(), a[1].to_u32()); 0 }
+        .Viewport => { GlSys.viewport(a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32()); 0 }
+        .BlitFramebuffer => { GlSys.blit_framebuffer(a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(), a[8].to_u32(), a[9].to_u32()); 0 }
+        .ReadBuffer => { GlSys.read_buffer(a[0].to_u32()); 0 }
+        .DrawBuffers => { GlSys.draw_buffers(a[0].to_i32(), a[1].to_u64()); 0 }
+        .ClearBufferfv => { GlSys.clear_bufferfv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .ClearBufferiv => { GlSys.clear_bufferiv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .ClearBufferuiv => { GlSys.clear_bufferuiv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .ClearBufferfi => { GlSys.clear_bufferfi(a[0].to_u32(), a[1].to_i32(), float(a[2]), a[3].to_i32()); 0 }
+        .TexStorage2D => { GlSys.tex_storage2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32()); 0 }
+        .TexStorage3D => { GlSys.tex_storage3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32()); 0 }
+        .UniformBlockBinding => { GlSys.uniform_block_binding(a[0].to_u32(), a[1].to_u32(), a[2].to_u32()); 0 }
+        .BeginQuery => { GlSys.begin_query(a[0].to_u32(), a[1].to_u32()); 0 }
+        .EndQuery => { GlSys.end_query(a[0].to_u32()); 0 }
+        .BeginTransformFeedback => { GlSys.begin_transform_feedback(a[0].to_u32()); 0 }
+        .EndTransformFeedback => { GlSys.end_transform_feedback(); 0 }
+        .PauseTransformFeedback => { GlSys.pause_transform_feedback(); 0 }
+        .ResumeTransformFeedback => { GlSys.resume_transform_feedback(); 0 }
+        .BindTransformFeedback => { GlSys.bind_transform_feedback(a[0].to_u32(), a[1].to_u32()); 0 }
+        .FenceSync => GlSys.fence_sync(a[0].to_u32(), a[1].to_u32()).to_i64()
+        .DeleteSync => { GlSys.delete_sync(a[0].to_u64()); 0 }
+        .ClientWaitSync => GlSys.client_wait_sync(a[0].to_u64(), a[1].to_u32(), a[2].to_u64()).to_i64()
+        .Flush => { GlSys.flush(); 0 }
+        .Finish => { GlSys.finish(); 0 }
+        .ValidateProgram => { GlSys.validate_program(a[0].to_u32()); 0 }
+        .GenBuffers => { let m = Heap.calloc(1, 8); GlSys.gen_buffers(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenTextures => { let m = Heap.calloc(1, 8); GlSys.gen_textures(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenFramebuffers => { let m = Heap.calloc(1, 8); GlSys.gen_framebuffers(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenRenderbuffers => { let m = Heap.calloc(1, 8); GlSys.gen_renderbuffers(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .CreateProgram => GlSys.create_program().to_i64()
+        .CreateShader => GlSys.create_shader(a[0].to_u32()).to_i64()
+        .GenVertexArrays => { let m = Heap.calloc(1, 8); GlSys.gen_vertex_arrays(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenQueries => { let m = Heap.calloc(1, 8); GlSys.gen_queries(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenSamplers => { let m = Heap.calloc(1, 8); GlSys.gen_samplers(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .GenTransformFeedbacks => { let m = Heap.calloc(1, 8); GlSys.gen_transform_feedbacks(1, m); let name = get<u32>(m); Heap.free(m); name.to_i64() }
+        .DeleteBuffers => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_buffers(1, m); Heap.free(m); 0 }
+        .DeleteTextures => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_textures(1, m); Heap.free(m); 0 }
+        .DeleteFramebuffers => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_framebuffers(1, m); Heap.free(m); 0 }
+        .DeleteRenderbuffers => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_renderbuffers(1, m); Heap.free(m); 0 }
+        .DeleteProgram => { GlSys.delete_program(a[0].to_u32()); 0 }
+        .DeleteShader => { GlSys.delete_shader(a[0].to_u32()); 0 }
+        .DeleteVertexArrays => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_vertex_arrays(1, m); Heap.free(m); 0 }
+        .DeleteQueries => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_queries(1, m); Heap.free(m); 0 }
+        .DeleteSamplers => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_samplers(1, m); Heap.free(m); 0 }
+        .DeleteTransformFeedbacks => { let m = Heap.calloc(1, 8); put(m, a[0].to_u32()); GlSys.delete_transform_feedbacks(1, m); Heap.free(m); 0 }
+        .BufferData => { GlSys.buffer_data(a[0].to_u32(), a[1], a[2].to_u64(), a[3].to_u32()); 0 }
+        .BufferSubData => { GlSys.buffer_sub_data(a[0].to_u32(), a[1], a[2], a[3].to_u64()); 0 }
+        .GetBufferSubData => { GlSys.get_buffer_sub_data(a[0].to_u32(), a[1], a[2], a[3].to_u64()); 0 }
+        .MapBufferRange => GlSys.map_buffer_range(a[0].to_u32(), a[1], a[2], a[3].to_u32()).to_i64()
+        .UnmapBuffer => GlSys.unmap_buffer(a[0].to_u32()).to_i64()
+        .GetBufferParameteri64v => { GlSys.get_buffer_parameteri64v(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .TexImage2D => { GlSys.tex_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_u32(), a[7].to_u32(), a[8].to_u64()); 0 }
+        .TexSubImage2D => { GlSys.tex_sub_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_u32(), a[7].to_u32(), a[8].to_u64()); 0 }
+        .TexImage3D => { GlSys.tex_image3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_u32(), a[8].to_u32(), a[9].to_u64()); 0 }
+        .TexSubImage3D => { GlSys.tex_sub_image3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(), a[8].to_u32(), a[9].to_u32(), a[10].to_u64()); 0 }
+        .CompressedTexImage2D => { GlSys.compressed_tex_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_u64()); 0 }
+        .CompressedTexSubImage2D => { GlSys.compressed_tex_sub_image2_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_u32(), a[7].to_i32(), a[8].to_u64()); 0 }
+        .CompressedTexImage3D => { GlSys.compressed_tex_image3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_u32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(), a[8].to_u64()); 0 }
+        .CompressedTexSubImage3D => { GlSys.compressed_tex_sub_image3_d(a[0].to_u32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32(), a[8].to_u32(), a[9].to_i32(), a[10].to_u64()); 0 }
+        .ReadPixels => { GlSys.read_pixels(a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_u32(), a[5].to_u32(), a[6].to_u64()); 0 }
+        .ShaderSource => { GlSys.shader_source(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u64()); 0 }
+        .GetShaderiv => { GlSys.get_shaderiv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetShaderInfoLog => { GlSys.get_shader_info_log(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u64()); 0 }
+        .GetProgramiv => { GlSys.get_programiv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetProgramInfoLog => { GlSys.get_program_info_log(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u64()); 0 }
+        .GetActiveAttrib => { GlSys.get_active_attrib(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_u64(), a[4].to_u64(), a[5].to_u64(), a[6].to_u64()); 0 }
+        .GetActiveUniform => { GlSys.get_active_uniform(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_u64(), a[4].to_u64(), a[5].to_u64(), a[6].to_u64()); 0 }
+        .GetTransformFeedbackVarying => { GlSys.get_transform_feedback_varying(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_u64(), a[4].to_u64(), a[5].to_u64(), a[6].to_u64()); 0 }
+        .GetUniformLocation => GlSys.get_uniform_location(a[0].to_u32(), a[1].to_u64()).to_i64()
+        .GetAttribLocation => GlSys.get_attrib_location(a[0].to_u32(), a[1].to_u64()).to_i64()
+        .BindAttribLocation => { GlSys.bind_attrib_location(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetInteger64v => { GlSys.get_integer64v(a[0].to_u32(), a[1].to_u64()); 0 }
+        .GetInteger64iv => { GlSys.get_integer64i_v(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetDoublev => { GlSys.get_doublev(a[0].to_u32(), a[1].to_u64()); 0 }
+        .GetFloatv => { GlSys.get_floatv(a[0].to_u32(), a[1].to_u64()); 0 }
+        .GetBooleanv => { GlSys.get_booleanv(a[0].to_u32(), a[1].to_u64()); 0 }
+        .GetString => GlSys.get_string(a[0].to_u32()).to_i64()
+        .GetError => GlSys.get_error().to_i64()
+        .CheckFramebufferStatus => GlSys.check_framebuffer_status(a[0].to_u32()).to_i64()
+        .IsEnabled => GlSys.is_enabled(a[0].to_u32()).to_i64()
+        .GetUniformfv => { GlSys.get_uniformfv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .GetUniformiv => { GlSys.get_uniformiv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .GetUniformuiv => { GlSys.get_uniformuiv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64()); 0 }
+        .GetVertexAttribdv => { GlSys.get_vertex_attribdv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetVertexAttribPointerv => { GlSys.get_vertex_attrib_pointerv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .TransformFeedbackVaryings => { GlSys.transform_feedback_varyings(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u32()); 0 }
+        .GetUniformIndices => { GlSys.get_uniform_indices(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u64()); 0 }
+        .GetActiveUniformsiv => { GlSys.get_active_uniformsiv(a[0].to_u32(), a[1].to_i32(), a[2].to_u64(), a[3].to_u32(), a[4].to_u64()); 0 }
+        .GetUniformBlockIndex => GlSys.get_uniform_block_index(a[0].to_u32(), a[1].to_u64()).to_i64()
+        .GetActiveUniformBlockiv => { GlSys.get_active_uniform_blockiv(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u64()); 0 }
+        .GetActiveUniformBlockName => { GlSys.get_active_uniform_block_name(a[0].to_u32(), a[1].to_u32(), a[2].to_i32(), a[3].to_u64(), a[4].to_u64()); 0 }
+        .GetFragDataLocation => GlSys.get_frag_data_location(a[0].to_u32(), a[1].to_u64()).to_i64()
+        .GetQueryObjectuiv => { GlSys.get_query_objectuiv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetTexParameterfv => { GlSys.get_tex_parameterfv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetFramebufferAttachmentParameteriv => { GlSys.get_framebuffer_attachment_parameteriv(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_u64()); 0 }
+        .GetRenderbufferParameteriv => { GlSys.get_renderbuffer_parameteriv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetSamplerParameterfv => { GlSys.get_sampler_parameterfv(a[0].to_u32(), a[1].to_u32(), a[2].to_u64()); 0 }
+        .GetInternalformativ => { GlSys.get_internalformativ(a[0].to_u32(), a[1].to_u32(), a[2].to_u32(), a[3].to_i32(), a[4].to_u64()); 0 }
+        .PrimitiveRestartIndex => { GlSys.primitive_restart_index(a[0].to_u32()); 0 }
+    }
+}

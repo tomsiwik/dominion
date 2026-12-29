@@ -1,0 +1,123 @@
+namespace quickjs
+
+const M_ERR: u32 = MOD_ERROR << 16
+
+const ERROR_FUNCS: [Def; 1] = [Def { name: "isError", len: 1, id: M_ERR | 4 }]
+const ERROR_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "toString", len: 0, id: M_ERR | 1 },
+    Def { name: "name", kind: DEF_STR, s: "Error" },
+    Def { name: "message", kind: DEF_STR, s: "" },
+    Def { name: "stack", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_ERR | 2, set: M_ERR | 3 },
+]
+const NATIVE_ERROR_NAMES: [str; 9] = ["EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "InternalError",
+    "AggregateError", "SuppressedError"]
+
+pub fn b_error_init(mut cx: Rt) {
+    let ctor = js_new_cconstructor(mut cx, CL_ERROR, "Error", M_ERR, 1, CF_CTOR_OR_FUNC, -1, UNDEFINED, ERROR_FUNCS, ERROR_PROTO_FUNCS, 0)
+    let r = cx.realm
+    for i in 0..NATIVE_ERROR_NAMES.len() {
+        let name = NATIVE_ERROR_NAMES[i]
+        let len: u8 = if i == ERR_AGGREGATE_ERROR.to_u64() { 2 } else if i == ERR_SUPPRESSED_ERROR.to_u64() { 3 } else { 1 }
+        let props = [Def { name: "name", kind: DEF_STR, s: name.clone() }, Def { name: "message", kind: DEF_STR, s: "" }]
+        let f = js_new_cconstructor(mut cx, NO_CLASS, name, M_ERR, len, CF_CTOR_OR_FUNC, i.to_i32(), ctor, [], props, 0)
+        let p = js_get_builtin(mut cx, f, A_prototype)
+        cx.realms[r].native_error_proto.push(p)
+    }
+}
+pub fn b_error_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_error_constructor(mut cx, this, args)?,
+        1 => js_error_to_string(mut cx, this, args)?,
+        2 => {
+            if !this.is_obj() { fail cx.not_an_object() }
+            if js_is_error(cx, this) { js_object_data(cx, this.payload()) } else { UNDEFINED }
+        },
+        3 => js_error_set_stack(mut cx, this, args)?,
+        4 => mk_bool(js_is_error(cx, cx.arg(args, 0))),
+        _ => UNDEFINED,
+    }
+}
+
+/// An array of the values that iterating `items` gives.
+pub fn iterator_to_array(mut cx: Rt, items: Val) -> Val needs { Host } fails { Throw } {
+    let iter = js_get_iterator(mut cx, items, false)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    let r = js_new_array(mut cx)
+    let k: i64 = 0
+    let m = cx.mark()
+    while true {
+        let n = js_iterator_next(mut cx, iter, next_method)?
+        if n.1 { break }
+        let d = try js_define_property_value_int64(mut cx, r, k, n.0, PF_C_W_E | PF_THROW)
+        if d is .Err(_) { js_iterator_close(mut cx, iter, true)? }
+        cx.release(m)
+        k += 1
+    }
+    r
+}
+
+fn js_error_constructor(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let nt = if args.nt.is_undef() { args.func } else { args.nt }
+    let magic = args.magic
+    let proto = js_get_property(mut cx, nt, A_prototype)?
+    if !proto.is_obj() {
+        let r = js_get_function_realm(mut cx, nt)?
+        proto = if magic < 0 { cx.realms[r].class_proto[CL_ERROR] } else { cx.realms[r].native_error_proto[magic.to_u64()] }
+    }
+    let obj = js_new_object_proto_class(mut cx, proto.obj(), CL_ERROR)
+    let at: u32 = if magic == ERR_AGGREGATE_ERROR.to_i32() { 1 } else if magic == ERR_SUPPRESSED_ERROR.to_i32() { 2 } else { 0 }
+    let flags = PF_WRITABLE | PF_CONFIGURABLE
+    let message = cx.arg(args, at)
+    if !message.is_undef() {
+        let msg = js_to_string(mut cx, message)?
+        js_init_property(mut cx, obj, A_message, msg, flags)
+    }
+    let options = cx.arg(args, at + 1)
+    if options.is_obj() {
+        if js_try_get_property(mut cx, options, A_cause)? is .Some(cause) { js_init_property(mut cx, obj, A_cause, cause, flags) }
+    }
+    if magic == ERR_AGGREGATE_ERROR.to_i32() {
+        let items = cx.arg(args, 0)
+        let list = iterator_to_array(mut cx, items)?
+        js_init_property(mut cx, obj, A_errors, list, flags)
+    }
+    if magic == ERR_SUPPRESSED_ERROR.to_i32() {
+        let e = cx.arg(args, 0)
+        let s = cx.arg(args, 1)
+        js_init_property(mut cx, obj, A_error, e, flags)
+        js_init_property(mut cx, obj, A_suppressed, s, flags)
+    }
+    build_backtrace(mut cx, obj, BACKTRACE_SKIP_FIRST_LEVEL)
+    obj
+}
+
+fn js_error_to_string(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let name = js_get_property(mut cx, this, A_name)?
+    name = if name.is_undef() { cx.atom_str(A_Error) } else { js_to_string(mut cx, name)? }
+    let msg = js_get_property(mut cx, this, A_message)?
+    msg = if msg.is_undef() { cx.empty() } else { js_to_string(mut cx, msg)? }
+    if cx.str_len(name) != 0 && cx.str_len(msg) != 0 { name = js_concat_string3(mut cx, "", name, ": ")? }
+    js_concat_str(mut cx, name, msg)?
+}
+
+fn js_error_set_stack(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let value = cx.arg(args, 0)
+    if !this.is_obj() { fail cx.not_an_object() }
+    if !value.is_str() { fail cx.type_error("Error.prototype.stack setter expects a string") }
+    if this == cx.class_proto(CL_ERROR) { fail cx.type_error("Error.prototype.stack setter called on the home object") }
+    if js_has_own_property(mut cx, this.payload(), A_stack)? {
+        let _ = js_set_property_internal(mut cx, this, A_stack, value, this, PF_THROW)?
+    } else {
+        let _ = js_define_property_value(mut cx, this, A_stack, value, PF_C_W_E | PF_THROW)?
+    }
+    UNDEFINED
+}
+
+/// An AggregateError made by native code.
+pub fn js_aggregate_error_constructor(mut cx: Rt, errors: Val) -> Val {
+    let p = cx.realms[cx.realm].native_error_proto[ERR_AGGREGATE_ERROR].obj()
+    let o = js_new_object_proto_class(mut cx, p, CL_ERROR)
+    js_init_property(mut cx, o, A_errors, errors, PF_WRITABLE | PF_CONFIGURABLE)
+    o
+}

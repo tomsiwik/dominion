@@ -1,0 +1,522 @@
+/// What can be tested without showing anything or touching the user's clipboard, keychain or settings.
+namespace platform_mac
+
+pub extern service DeskTestSys {
+    @objc("numberOfItems") fn count(m: Id) -> i64
+    @objc("itemAtIndex:") fn item(m: Id, i: i64) -> Id
+    @objc("performActionForItemAtIndex:") fn pick(m: Id, i: i64)
+    @objc("title") fn title(i: Id) -> Id
+    @objc("isSeparatorItem") fn separator(i: Id) -> bool
+    @objc("isEnabled") fn enabled(i: Id) -> bool
+    @objc("isHidden") fn hidden(i: Id) -> bool
+    @objc("state") fn state(i: Id) -> i64
+    @objc("keyEquivalent") fn key(i: Id) -> Id
+    @objc("keyEquivalentModifierMask") fn modifiers(i: Id) -> u64
+    @objc("action") fn action(i: Id) -> Option<Sel>
+    @objc("target") fn target(i: Id) -> Option<Id>
+    @objc("submenu") fn submenu(i: Id) -> Option<Id>
+    @objc("toolTip") fn tooltip(i: Id) -> Option<Id>
+    @objc("subviews") fn subviews(v: Id) -> Id
+    @objc("pasteboardWithUniqueName") fn private_board(c: Class) -> Id
+    @objc("releaseGlobally") fn drop_board(b: Id)
+    @objc("setData:forType:") fn put(b: Id, d: Id, kind: Id) -> bool
+    @objc("bitmapImageRepForCachingDisplayInRect:") fn canvas(v: Id, move r: objc.CgRect) -> Option<Id>
+    @objc("cacheDisplayInRect:toBitmapImageRep:") fn draw(v: Id, move r: objc.CgRect, b: Id)
+    @objc("colorAtX:y:") fn color(b: Id, x: i64, y: i64) -> Option<Id>
+    @objc("pixelsWide") fn wide(b: Id) -> i64
+    @objc("pixelsHigh") fn high(b: Id) -> i64
+    @objc("whiteComponent") fn white(c: Id) -> f64
+    @objc("alphaComponent") fn alpha(c: Id) -> f64
+    @objc("redComponent") fn red(c: Id) -> f64
+}
+
+test "a menu has every property, and picking an item posts its event" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, MenuSys, TraySys, ImageSys, DeskTestSys, Events } {
+        // AppKit sends a menu's actions through the application.
+        let _ = DeskSys.shared(DeskSys.app_class())
+        while platform.Events.next() is .Some(_) {}
+        let m = menu_of([
+            platform.MenuItem { label: "Öffnen", event: "{\"type\":\"application-menu-clicked\",\"action\":\"open\"}", key: "o", modifiers: 1048576, enabled: true, checked: true, tooltip: "hint" }
+            platform.MenuItem { divider: true }
+            platform.MenuItem { label: "Copy", selector: "copy:", key: "c", modifiers: 1048576, enabled: true }
+            platform.MenuItem { label: "More", enabled: true, submenu: .Some([platform.MenuItem { label: "Off", hidden: true }]) }
+        ])
+        assert DeskTestSys.count(m) == 4
+        let open = DeskTestSys.item(m, 0)
+        assert Rt.utf8(DeskTestSys.title(open)) == .Some("Öffnen") && Rt.utf8(DeskTestSys.key(open)) == .Some("o")
+        assert DeskTestSys.modifiers(open) == 1048576 && DeskTestSys.state(open) == 1 && DeskTestSys.enabled(open)
+        assert match DeskTestSys.tooltip(open) { .Some(t) => Rt.utf8(t) == .Some("hint"), .None => false }
+        assert DeskTestSys.separator(DeskTestSys.item(m, 1))
+        assert DeskTestSys.target(DeskTestSys.item(m, 2)) is .None && DeskTestSys.action(DeskTestSys.item(m, 2)) is .Some(_)
+        let more = DeskTestSys.submenu(DeskTestSys.item(m, 3))
+        assert match more { .Some(s) => DeskTestSys.count(s) == 1 && DeskTestSys.hidden(DeskTestSys.item(s, 0)) && !DeskTestSys.enabled(DeskTestSys.item(s, 0)), .None => false }
+        DeskTestSys.pick(m, 0)
+        assert platform.Events.next() == .Some("{\"type\":\"application-menu-clicked\",\"action\":\"open\"}")
+        assert platform.Events.next() is .None
+    } }
+}
+
+test "the Dock's menu is kept until it is empty" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, MenuSys, TraySys, ImageSys, DockSys, DeskTestSys, Dock } {
+        platform.Dock.set_menu([platform.MenuItem { label: "A", enabled: true }])
+        assert match dock_menu() { .Some(m) => DeskTestSys.count(m) == 1, .None => false }
+        platform.Dock.set_menu([])
+        assert dock_menu() is .None
+    } }
+}
+
+/// White and alpha at a point of the drawn view, from the top left, in points of a 100 by 100 view.
+priv fn shade(b: Id, x: f64, y: f64) -> (f64, f64) needs { DeskTestSys, AppearanceSys } {
+    let px = (x / 100.0 * DeskTestSys.wide(b).to_f64()).floor().to_i64()
+    let py = (y / 100.0 * DeskTestSys.high(b).to_f64()).floor().to_i64()
+    match DeskTestSys.color(b, px, py) {
+        .Some(c) => match AppearanceSys.in_space(c, AppearanceSys.srgb(AppearanceSys.space_class())) { .Some(s) => (AppearanceSys.red(s), AppearanceSys.alpha(s)), .None => (-1.0, -1.0) }
+        .None => (-1.0, -1.0)
+    }
+}
+
+test "the progress bar is filled up to its value" {
+    provide { Rt, DeskSys, DockSys, DeskTestSys, AppearanceSys } {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        let all = objc.CgRect.new(0.0, 0.0, 100.0, 100.0)
+        let v = progress_view(DeskSys.autorelease(DockSys.init_view(DeskSys.alloc(DeskSys.view_class()), all)), 100.0, 100.0, 0.5)
+        assert Rt.array_count(DeskTestSys.subviews(v)) == 3
+        let b = match DeskTestSys.canvas(v, all) { .Some(b) => b, .None => { assert false; return } }
+        DeskTestSys.draw(v, all, b)
+        // The bar is 8 to 18 points above the lower edge and 12 to 88 across.
+        let (white, solid) = shade(b, 30.0, 87.0)
+        assert white > 0.95 && solid > 0.95
+        let (dark, partly) = shade(b, 70.0, 87.0)
+        assert dark < 0.1 && partly > 0.6 && partly < 0.9
+        let (_, clear) = shade(b, 50.0, 40.0)
+        assert clear < 0.05
+        let none = progress_view(DeskSys.autorelease(DockSys.init_view(DeskSys.alloc(DeskSys.view_class()), all)), 100.0, 100.0, 0.0)
+        assert Rt.array_count(DeskTestSys.subviews(none)) == 2
+    }
+}
+
+test "a PNG keeps every pixel, even the color of clear ones" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, ImageSys, Images } {
+        let px: Vec<u8> = [255, 0, 0, 255, 10, 20, 30, 128, 1, 2, 3, 0, 255, 255, 255, 255]
+        let png = platform.Images.encode(px, 2, 2, 2, 0)
+        assert png.status == 0 && png.data[1] == 'P'
+        let back = platform.Images.decode(png.data, 0)
+        assert back.status == 0 && back.width == 2 && back.height == 2 && back.rgba == px
+    } }
+}
+
+test "a JPEG is close to its pixels, a thumbnail keeps its shape, and damaged files fail" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, ImageSys, Images } {
+        let px: Vec<u8> = []
+        for _ in 0..64 * 32 { px.push(200); px.push(40); px.push(40); px.push(255) }
+        let jpeg = platform.Images.encode(px, 64, 32, 3, 90)
+        assert jpeg.status == 0 && jpeg.data[0] == 255 && jpeg.data[1] == 216
+        let back = platform.Images.decode(jpeg.data, 0)
+        assert back.width == 64 && back.height == 32 && back.rgba[3] == 255
+        assert back.rgba[0] > 190 && back.rgba[0] < 210 && back.rgba[1] > 30 && back.rgba[1] < 50
+        let small = platform.Images.decode(jpeg.data, 16)
+        assert small.status == 0 && small.width == 16 && small.height == 8
+        assert platform.Images.encode(px, 64, 33, 2, 0).status == 4
+        assert platform.Images.decode(b"\x89PNG\r\n\x1a\n nothing", 0).status == 4
+    } }
+}
+
+test "a private pasteboard takes and gives back every format" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, PasteSys, DeskTestSys, ImageSys, Images } {
+        let b = DeskTestSys.private_board(PasteSys.board_class())
+        assert board_formats(b).is_empty()
+        let png = platform.Images.encode([1, 2, 3, 255], 1, 1, 2, 0).data
+        let files: Vec<str> = ["/tmp/a 🌿%.txt", "/tmp/b"]
+        assert write_board(b, platform.ClipboardContent { text: .Some("東京"), html: .Some("<em>東京</em>"), png: png.clone(), files: files.clone() }) == 0
+        assert board_formats(b) == ["text", "image", "files", "html"]
+        assert read_board(b, 1).items == [std.bytes.of_str("東京")]
+        assert read_board(b, 2).items == [std.bytes.of_str("<em>東京</em>")]
+        assert read_board(b, 4).items == [png.clone()]
+        assert read_board(b, 8).items == [std.bytes.of_str(files[0]), std.bytes.of_str(files[1])]
+        assert board_image(b) == .Some(png)
+        // A write replaces everything.
+        assert write_board(b, platform.ClipboardContent { text: .Some("") }) == 0
+        assert board_formats(b) == ["text"]
+        assert read_board(b, 8).status == 1 && read_board(b, 1).items == [std.bytes.of_str("")]
+        let _ = PasteSys.clear(b)
+        assert DeskTestSys.put(b, data_of(b"file://bad"), nsstring("public.file-url"))
+        assert read_board(b, 8).status == 4
+        DeskTestSys.drop_board(b)
+    } }
+}
+
+test "only a file URL of this Mac, spelled correctly, has a path" {
+    assert local_file_path("file:///a%20b/%C3%A9") == .Some("/a b/é")
+    assert local_file_path("FILE://LocalHost/a") == .Some("/a") && local_file_path("file:/a") == .Some("/a")
+    for bad in ["", "file:", "http:///a", "file://bad", "file://host/a", "file://u@localhost/a", "file:///a%2", "file:///a%zz", "file:///a%00", "file:///a?b", "file:///a#b", "file:///a b", "file:///é", "file:///%ff"] {
+        assert local_file_path(bad) is .None
+    }
+}
+
+test "clicks and their modifier keys have Electrobun's numbers" {
+    assert tray_modifiers(131072 | 1048576 | 256) == 9 && tray_modifiers(262144 | 524288) == 6 && tray_modifiers(0) == 0
+    assert tray_button(2, 0) == 1 && tray_button(4, 1) == 2 && tray_button(26, 2) == 3 && tray_button(26, 3) == 0 && tray_button(1, 0) == 0
+}
+
+test "the tray's target reports its menu by the tray's id" {
+    provide { Rt, DeskSys, MenuSys, TraySys, Events } {
+        while platform.Events.next() is .Some(_) {}
+        let t = new_tray_target(77)
+        on_tray_opened(t, Rt.sel(c"menuWillOpen:"), .None)
+        on_tray_popup(t, Rt.sel(c"dmPopup:"), .None)
+        assert platform.Events.next() == .Some("{\"type\":\"tray-menu\",\"id\":77,\"open\":true}")
+        assert platform.Events.next() == .Some("{\"type\":\"tray-menu\",\"id\":77,\"open\":false}")
+        assert platform.Events.next() is .None
+    }
+}
+
+test "the system's appearance and power can be read, and watching ends" {
+    provide { objc.BlockSys, objc.DarwinBlockRuntime, Rt, DeskSys, AppearanceSys, PowerSys, Events, SystemAppearance, Power, NoteTestSys } {
+        let a = platform.SystemAppearance.read()
+        assert a.readable
+        assert match a.accent { .Some(c) => c[3] > 0.0 && c[0] >= 0.0 && c[0] <= 1.0, .None => false }
+        let p = platform.Power.supply()
+        assert p.providing != "" && p.sources is .Some(_)
+        while platform.Events.next() is .Some(_) {}
+        assert platform.SystemAppearance.watch(true) == 0 && platform.Power.watch(true) == 0
+        // Only this program hears these. Nothing in the system changes.
+        NoteTestSys.send(DeskSys.default_center(DeskSys.center_class()), nsstring("NSSystemColorsDidChangeNotification"), .None)
+        assert platform.Events.next() == .Some("{\"type\":\"appearance\"}")
+        let work = DeskSys.workspace_center(DeskSys.workspace(DeskSys.workspace_class()))
+        NoteTestSys.send(work, nsstring("NSWorkspaceWillSleepNotification"), .None)
+        NoteTestSys.send(work, nsstring("NSWorkspaceDidWakeNotification"), .None)
+        assert platform.Events.next() == .Some("{\"type\":\"power\",\"event\":1}")
+        assert platform.Events.next() == .Some("{\"type\":\"power\",\"event\":2}")
+        assert platform.SystemAppearance.watch(false) == 0 && platform.Power.watch(false) == 0
+        NoteTestSys.send(work, nsstring("NSWorkspaceWillSleepNotification"), .None)
+        NoteTestSys.send(DeskSys.default_center(DeskSys.center_class()), nsstring("NSSystemColorsDidChangeNotification"), .None)
+        assert platform.Events.next() is .None
+        assert power_status(0xe00002c7) == 1 && power_status(0xe00002c1) == 2 && power_status(0xe00002e2) == 2 && power_status(5) == 4
+        assert platform.Power.release(0) == 6
+    }
+}
+
+test "without a keychain group of its own, the program never asks the keychain" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, ImageSys, SecretSys, Secrets } {
+        // This test program isn't signed for one.
+        assert platform.Secrets.perform(1, "Electrobun.v1.x", "y", b"").status == 2
+        assert secret_status(-25300) == 10 && secret_status(-25308) == 11 && secret_status(-34018) == 2 && secret_status(-128) == 3 && secret_status(-1) == 4
+    } }
+}
+
+pub extern service NoteTestSys {
+    @objc("postNotificationName:object:") fn send(c: Id, name: Id, object: Option<Id>)
+    @objc_block("repeatable") fn number_block(f: u64 -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+    @objc_block("repeatable") fn plain_block(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc("enumerateIndexesUsingBlock:") fn each(set: Id, b: objc.ObjcBlock<fn(u64) -> ()>)
+    @objc("identifier") fn id(r: Id) -> Id
+    @objc("title") fn title(c: Id) -> Id
+    @objc("addObject:") fn add_number(a: Id, b: objc.ObjcBlock<fn(u64) -> ()>)
+    @objc("addObject:") fn add_plain(a: Id, b: objc.ObjcBlock<fn() -> ()>)
+}
+
+test "a notification carries its data, and the system's blocks get their answer" {
+    provide { objc.BlockSys, objc.DarwinBlockRuntime, Rt, DeskSys, NoteSys, NoteTestSys, Events } {
+        while platform.Events.next() is .Some(_) {}
+        let r = note_request(platform.Notification { id: "n1", title: "T", sound: true, when_focused: true, metadata: "{\"id\":\"n1\"}" })
+        assert Rt.utf8(NoteTestSys.id(r)) == .Some("n1")
+        let c = NoteSys.content(r)
+        assert Rt.utf8(NoteTestSys.title(c)) == .Some("T") && NoteSys.sound(c) is .Some(_)
+        assert note_options(NoteSys.info(c), true) == 26 && note_options(NoteSys.info(c), false) == 24 && note_options(.None, true) == 0
+        assert note_click(NoteSys.info(c), "x") == .Some("{\"type\":\"notification-click\",\"metadata\":\"{\\\"id\\\":\\\"n1\\\"}\",\"action\":\"x\"}")
+        let hidden = note_request(platform.Notification { id: "n2", title: "T", when_focused: false })
+        assert note_options(NoteSys.info(NoteSys.content(hidden)), true) == 0
+        // The blocks go through an array, which is how a plain handle to them is had.
+        let all = DeskSys.array(Rt.array_class())
+        let a = NoteTestSys.number_block({ n => post("n$n") })
+        let b = NoteTestSys.plain_block({ => post("done") })
+        NoteTestSys.add_number(all, a)
+        NoteTestSys.add_plain(all, b)
+        call_number_block(Rt.array_at(all, 0), 26)
+        call_block(Rt.array_at(all, 1))
+        objc.block_release(move a)
+        objc.block_release(move b)
+        assert platform.Events.next() == .Some("n26") && platform.Events.next() == .Some("done")
+    }
+}
+
+test "a save panel answers with a path, or why there is none" {
+    assert save_event_json(7, 1, "/a\"b") == "{\"type\":\"save-panel\",\"token\":\"7\",\"status\":0,\"path\":\"/a\\\"b\"}"
+    assert save_event_json(7, 0, "") == "{\"type\":\"save-panel\",\"token\":\"7\",\"status\":3}" && save_event_json(7, 1, "x").contains("\"status\":4")
+}
+
+test "outside an app bundle there is no login item" {
+    provide { Rt, DeskSys, LoginSys, LoginItem } { assert !platform.LoginItem.supported() }
+}
+
+test "a panel is set up before it is shown" {
+    provide { Rt, DeskSys, PanelSys, PanelTestSys, DeskTestSys } {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        let a = message_alert(platform.MessageBox { level: 2, title: "T", message: "M", buttons: ["Yes", "No"] })
+        assert Rt.array_count(PanelTestSys.buttons(a)) == 2 && PanelTestSys.style(a) == 2 && Rt.utf8(PanelTestSys.text(a)) == .Some("T")
+        // Which key each button has: r is Enter, e is Escape.
+        for (enter, escape, keys) in [(0u64, Option<u64>.None, "r-e"), (1, Option<u64>.None, "-re"), (1, Option.Some(0u64), "er-"), (0, Option.Some(1u64), "re-"), (2, Option.Some(2u64), "--r")] {
+            let all = PanelTestSys.buttons(message_alert(platform.MessageBox { title: "T", buttons: ["One", "Two", "Cancel"], enter, escape }))
+            let got = ""
+            for i in 0..Rt.array_count(all) { got.push(match text_of(PanelSys.key(Rt.array_at(all, i))) { "\r" => "r", "\u{1b}" => "e", _ => "-" }) }
+            assert got == keys
+        }
+        let box = message_alert(platform.MessageBox { title: "T", buttons: ["OK"], checkbox: "Always", checked: true })
+        assert match PanelSys.checkbox(box) { .Some(c) => Rt.utf8(DeskTestSys.title(c)) == .Some("Always") && PanelSys.state(c) == 1, .None => false }
+    }
+}
+
+pub extern service PanelTestSys {
+    @objc("buttons") fn buttons(a: Id) -> Id
+    @objc("alertStyle") fn style(a: Id) -> u64
+    @objc("messageText") fn text(a: Id) -> Id
+}
+
+test "a view takes only the files that core has room for, and only while it is told to" {
+    provide { Rt, DeskSys, PasteSys, DeskTestSys, DragSys, Events, FileDrag } {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        while platform.Events.next() is .Some(_) {}
+        let c = Rt.allocate(DeskSys.view_class(), c"DominionTestDropView", std.ffi.CSize.from_u64(0)) ?? DeskSys.view_class()
+        add_file_drops(c)
+        Rt.register(c)
+        let v = DeskSys.autorelease(Rt.new_of(c))
+        for s in [c"draggingEntered:", c"draggingUpdated:", c"performDragOperation:"] { assert PasteSys.responds(v, Rt.sel(s)) }
+        assert !platform.FileDrag.has_view(41) && platform.FileDrag.accept(41, 5, 1, 64, 1000) == 6
+        set_file_view(41, .Some(v))
+        assert platform.FileDrag.has_view(41)
+
+        let b = DeskTestSys.private_board(PasteSys.board_class())
+        let at = objc.CgPoint.new(12.5, 4.0)
+        assert write_board(b, platform.ClipboardContent { files: ["/tmp/a 🌿.txt", "/tmp/b"] }) == 0
+        // Nobody listens yet.
+        assert drag_files_over(v, 3, b, at, true) == 0
+        assert platform.FileDrag.accept(41, 5, 2, 1, 1000) == 0
+        assert drag_files_over(v, 1, b, at, false) == 0 && drag_files_over(v, 3, b, at, false) == 2
+        assert platform.Events.next() is .None
+        assert drag_files_over(v, 3, b, at, true) == 2
+        assert platform.Events.next() == .Some("{\"type\":\"file-drop\",\"view\":41,\"generation\":\"5\",\"x\":12.5,\"y\":4.0,\"action\":3,\"path\":\"/tmp/a 🌿.txt\"}")
+        // There was room for one.
+        assert platform.Events.next() is .None
+        assert drag_files_over(v, 3, b, at, false) == 0
+        assert platform.FileDrag.accept(41, 5, 2, 64, 6) == 0
+        assert drag_files_over(v, 2, b, at, true) == 2
+        assert match platform.Events.next() { .Some(e) => e.ends_with("\"path\":\"/tmp/b\"}"), .None => false }
+        assert platform.Events.next() is .None
+
+        assert write_board(b, platform.ClipboardContent { text: .Some("/tmp/a") }) == 0
+        assert platform.FileDrag.accept(41, 6, 3, 64, 1000) == 0
+        assert drag_files_over(v, 3, b, at, true) == 0
+        assert platform.FileDrag.accept(41, 0, 0, 0, 0) == 0
+        assert drag_files_over(v, 3, b, at, false) == 0
+        DeskTestSys.drop_board(b)
+        // Without a window, and without a press.
+        assert platform.FileDrag.start(41, ["/tmp/a"], 1, 9) == 9
+        set_file_view(41, .None)
+        assert platform.FileDrag.start(41, ["/tmp/a"], 1, 9) == 6
+    }
+}
+
+test "a drag out offers its actions, has an item per file, and ends once" {
+    provide { Rt, DeskSys, DragSys, Events } {
+        while platform.Events.next() is .Some(_) {}
+        let ended = Rt.sel(c"draggingSession:endedAtPoint:operation:")
+        let s = new_drag_source(7, 2, 18446744073709551615)
+        assert on_drag_mask(s, ended, .None, 0) == 2
+        on_drag_ended(s, ended, .None, 1.0, 2.0, 3)
+        on_drag_ended(s, ended, .None, 1.0, 2.0, 3)
+        assert platform.Events.next() == .Some("{\"type\":\"file-drag\",\"token\":\"18446744073709551615\",\"status\":0,\"action\":2}")
+        assert platform.Events.next() is .None
+        on_drag_ended(new_drag_source(7, 1, 8), ended, .None, 0.0, 0.0, 0)
+        assert platform.Events.next() == .Some("{\"type\":\"file-drag\",\"token\":\"8\",\"status\":3,\"action\":0}")
+        assert Rt.array_count(drag_items(["/tmp/a", "/tmp/b"], objc.CgPoint.new(0.0, 0.0))) == 2
+    }
+}
+
+/// What a test calls on a view, and a drag and a superclass made of our own functions.
+pub extern service DropTestSys {
+    @objc("draggingEntered:") fn enter(v: Id, info: Id) -> u64
+    @objc("draggingUpdated:") fn over(v: Id, info: Id) -> u64
+    @objc("prepareForDragOperation:") fn prepare(v: Id, info: Id) -> bool
+    @objc("performDragOperation:") fn perform(v: Id, info: Id) -> bool
+    fn add_id(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel) -> Option<Id>>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_whole(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_point(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel) -> objc.CgPoint>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_test_drag_board") fn board_ptr() -> std.ffi.CFn<fn(Id, Sel) -> Option<Id>>
+    @c_symbol("dm_test_drag_offer") fn offer_ptr() -> std.ffi.CFn<fn(Id, Sel) -> u64>
+    @c_symbol("dm_test_drag_place") fn place_ptr() -> std.ffi.CFn<fn(Id, Sel) -> objc.CgPoint>
+    @c_symbol("dm_test_super_whole") fn super_whole_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>
+    @c_symbol("dm_test_super_truth") fn super_truth_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>
+    fn name_of(s: Sel) -> std.ffi.CStr = "sel_getName"
+    @objc("stringWithUTF8String:") fn string_of(c: Class, s: std.ffi.CStr) -> Id
+}
+@c_fn("dm_test_drag_board") pub fn test_drag_board(this: Id, _cmd: Sel) -> Option<Id> { provide { Rt, DeskSys } { DeskSys.attached(this, Rt.sel(c"dm_test_board")) } }
+@c_fn("dm_test_drag_offer") pub fn test_drag_offer(_this: Id, _cmd: Sel) -> u64 { 3 }
+@c_fn("dm_test_drag_place") pub fn test_drag_place(_this: Id, _cmd: Sel) -> objc.CgPoint { objc.CgPoint.new(1.0, 2.0) }
+/// The superclass writes down which of its methods ran.
+priv fn super_ran(cmd: Sel) needs { Rt, DropTestSys } { post("super ${text_of(DropTestSys.string_of(Rt.string_class(), DropTestSys.name_of(cmd)))}") }
+@c_fn("dm_test_super_whole") pub fn test_super_whole(_this: Id, cmd: Sel, _info: Option<Id>) -> u64 { provide { Rt, DropTestSys } { super_ran(cmd); 16 } }
+@c_fn("dm_test_super_truth") pub fn test_super_truth(_this: Id, cmd: Sel, _info: Option<Id>) -> bool { provide { Rt, DropTestSys } { super_ran(cmd); true } }
+
+test "drags that core doesn't take go to the superclass, and the view keeps its own types" {
+    provide { Rt, DeskSys, PasteSys, DeskTestSys, DragSys, DropTestSys, Events, FileDrag } {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        while platform.Events.next() is .Some(_) {}
+        let size = std.ffi.CSize.from_u64(0)
+        let parent = Rt.allocate(DeskSys.view_class(), c"DominionTestDropParent", size) ?? DeskSys.view_class()
+        for s in [c"draggingEntered:", c"draggingUpdated:"] { assert DragSys.add_u1(parent, Rt.sel(s), DropTestSys.super_whole_ptr(), c"Q@:@") }
+        for s in [c"prepareForDragOperation:", c"performDragOperation:"] { assert DragSys.add_b1(parent, Rt.sel(s), DropTestSys.super_truth_ptr(), c"B@:@") }
+        Rt.register(parent)
+        let c = Rt.allocate(parent, c"DominionTestDropChild", size) ?? parent
+        add_file_drops(c)
+        Rt.register(c)
+        // Super is the one of the class that took file drops, also for a view of a subclass, and also when that is added too.
+        let below = Rt.allocate(c, c"DominionTestDropBelow", size) ?? c
+        add_file_drops(below)
+        Rt.register(below)
+        let drag = Rt.allocate(Rt.object_class(), c"DominionTestDrag", size) ?? Rt.object_class()
+        assert DropTestSys.add_id(drag, Rt.sel(c"draggingPasteboard"), DropTestSys.board_ptr(), c"@@:")
+        assert DropTestSys.add_whole(drag, Rt.sel(c"draggingSourceOperationMask"), DropTestSys.offer_ptr(), c"Q@:")
+        assert DropTestSys.add_point(drag, Rt.sel(c"draggingLocation"), DropTestSys.place_ptr(), c"{CGPoint=dd}@:")
+        Rt.register(drag)
+        let info = DeskSys.autorelease(Rt.new_of(drag))
+        let b = DeskTestSys.private_board(PasteSys.board_class())
+        DeskSys.attach(info, Rt.sel(c"dm_test_board"), .Some(b), 1)
+
+        for class in [c, below] {
+            let v = DeskSys.autorelease(Rt.new_of(class))
+            let own = DeskSys.array(Rt.array_class())
+            Rt.array_add(own, nsstring("public.html"))
+            DragSys.register(v, own)
+            set_file_view(42, .Some(v))
+            // Files, but core has not asked for them. Then core has, but the drag holds text.
+            for (files, actions) in [(true, 0u32), (false, 1u32)] {
+                assert write_board(b, if files { platform.ClipboardContent { files: ["/tmp/a"] } } else { platform.ClipboardContent { text: .Some("a") } }) == 0
+                assert platform.FileDrag.accept(42, 7, actions, 64, 1000) == 0
+                assert DropTestSys.enter(v, info) == 16 && DropTestSys.over(v, info) == 16
+                assert DropTestSys.prepare(v, info) && DropTestSys.perform(v, info)
+                for m in ["draggingEntered:", "draggingUpdated:", "prepareForDragOperation:", "performDragOperation:"] { assert platform.Events.next() == .Some("super $m") }
+                assert platform.Events.next() is .None
+            }
+            // Files that core takes never reach the superclass.
+            assert write_board(b, platform.ClipboardContent { files: ["/tmp/a"] }) == 0
+            assert DropTestSys.enter(v, info) == 1 && DropTestSys.over(v, info) == 1 && DropTestSys.prepare(v, info)
+            assert platform.Events.next() is .None
+            assert DropTestSys.perform(v, info)
+            assert match platform.Events.next() { .Some(e) => e.starts_with("{\"type\":\"file-drop\",\"view\":42,"), .None => false }
+            assert platform.Events.next() is .None
+
+            assert DragSys.contains(DragSys.registered(v), nsstring("public.html")) && DragSys.contains(DragSys.registered(v), nsstring("public.file-url"))
+            assert platform.FileDrag.accept(42, 0, 0, 0, 0) == 0
+            assert DragSys.contains(DragSys.registered(v), nsstring("public.html")) && !DragSys.contains(DragSys.registered(v), nsstring("public.file-url"))
+            set_file_view(42, .None)
+        }
+        DeskTestSys.drop_board(b)
+    }
+}
+
+pub extern service LookTestSys {
+    @objc("appearance") fn appearance(app: Id) -> Option<Id>
+    @objc("name") fn name(a: Id) -> Id
+    @objc("categoryIdentifier") fn category_of(n: Id) -> Id
+    @objc("options") fn options(c: Id) -> u64
+    @objc("identifier") fn identifier(c: Id) -> Id
+}
+
+test "the app's look can be forced, and given back to the system" {
+    provide { Rt, DeskSys, AppearanceSys, LookTestSys, objc.BlockSys, objc.DarwinBlockRuntime, SystemAppearance } {
+        let app = DeskSys.shared(DeskSys.app_class())
+        for (look, name) in [(2u32, "NSAppearanceNameDarkAqua"), (1, "NSAppearanceNameAqua")] {
+            platform.SystemAppearance.force(look)
+            assert match LookTestSys.appearance(app) { .Some(a) => text_of(LookTestSys.name(a)) == name, .None => false }
+        }
+        platform.SystemAppearance.force(0)
+        assert LookTestSys.appearance(app) is .None
+    }
+}
+
+test "the time without input is a number of seconds" {
+    provide { Rt, DeskSys, PowerSys, Power } { let s = platform.Power.idle(); assert s >= 0.0 && std.f64.is_finite(s) }
+}
+
+test "only a notification that tells about its end has the category for it" {
+    provide { Rt, DeskSys, NoteSys, LookTestSys } {
+        let plain = NoteSys.content(note_request(platform.Notification { id: "a", title: "T" }))
+        let tells = NoteSys.content(note_request(platform.Notification { id: "a", title: "T", tells_close: true }))
+        assert text_of(LookTestSys.category_of(plain)) == "" && text_of(LookTestSys.category_of(tells)) == "dominion"
+        assert LookTestSys.options(close_category()) == 1 && text_of(LookTestSys.identifier(close_category())) == "dominion"
+    }
+}
+
+pub extern service MenuTestSys {
+    @objc("subtitle") fn subtitle(i: Id) -> Option<Id>
+    @objc("image") fn image(i: Id) -> Option<Id>
+    @objc("delegate") fn delegate(m: Id) -> Option<Id>
+    @objc("menuWillOpen:") fn will_open(d: Id, m: Id)
+    @objc("menuDidClose:") fn did_close(d: Id, m: Id)
+    @objc("initWithFrame:") fn init_view(v: Id, move r: objc.CgRect) -> Id
+}
+
+test "an item shows its second line and icon, and a submenu with a number tells when it opens" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, MenuSys, TraySys, ImageSys, DeskTestSys, MenuTestSys, Events } {
+        let _ = DeskSys.shared(DeskSys.app_class())
+        while platform.Events.next() is .Some(_) {}
+        let dot = platform.Pixels { rgba: [255, 0, 0, 255, 255, 0, 0, 255], width: 2, height: 1, scale: 2000, template: true }
+        let m = menu_of([
+            platform.MenuItem { label: "A", sublabel: "B", pixels: .Some(dot) }
+            platform.MenuItem { label: "More", submenu: .Some([]), menu: 7 }
+            platform.MenuItem { label: "Quiet", submenu: .Some([]) }
+        ])
+        let a = DeskTestSys.item(m, 0)
+        assert match MenuTestSys.subtitle(a) { .Some(s) => text_of(s) == "B", .None => false }
+        assert match MenuTestSys.image(a) { .Some(i) => TraySys.size(i).width == 1.0 && TraySys.size(i).height == 0.5 && TraySys.template(i), .None => false }
+        assert MenuTestSys.image(DeskTestSys.item(m, 1)) is .None
+        let .Some(more) = DeskTestSys.submenu(DeskTestSys.item(m, 1)) else { return }
+        let .Some(d) = MenuTestSys.delegate(more) else { return }
+        MenuTestSys.will_open(d, more)
+        MenuTestSys.did_close(d, more)
+        assert platform.Events.next() == .Some("{\"type\":\"menu-state\",\"menu\":7,\"open\":true}")
+        assert platform.Events.next() == .Some("{\"type\":\"menu-state\",\"menu\":7,\"open\":false}")
+        assert match DeskTestSys.submenu(DeskTestSys.item(m, 2)) { .Some(q) => MenuTestSys.delegate(q) is .None, .None => false }
+        assert platform.Events.next() is .None
+    } }
+}
+
+test "a context menu whose window is gone opens nothing, and still says that it is done" {
+    provide { std.Unsafe } { provide { Rt, DeskSys, MenuSys, TraySys, ImageSys, MenuTestSys, Events } {
+        while platform.Events.next() is .Some(_) {}
+        let m = watched_menu([platform.MenuItem { label: "A" }], 9)
+        place_menu(m, platform.MenuPlace { window: 4000000000, at: .Some(platform.Point { x: 1.0, y: 2.0 }) })
+        on_menu_open(menu_target(), Rt.sel(c"dmOpen:"), .Some(m))
+        assert platform.Events.next() == .Some("{\"type\":\"menu-done\",\"menu\":9}")
+        assert platform.Events.next() is .None
+        // An ordinary view counts from the bottom.
+        let v = DeskSys.autorelease(MenuTestSys.init_view(DeskSys.alloc(DeskSys.view_class()), objc.CgRect.new(0.0, 0.0, 100.0, 50.0)))
+        let at = from_top_left(v, 10.0, 20.0)
+        assert at.x == 10.0 && at.y == 30.0
+    } }
+}
+
+pub extern service ActiveTestSys { @objc("postNotificationName:object:") fn tell(c: Id, name: Id, from: Option<Id>) }
+
+test "the system tells its languages, its network and whether the app is active" {
+    provide { Rt, DeskSys, ShellSys, ActiveTestSys, Events, Shell } {
+        let l = platform.Shell.locale()
+        assert !l.languages.is_empty() && l.name != ""
+        // Which one it is depends on the machine.
+        assert platform.Shell.online() is .Some(_)
+        assert is_online(2) && !is_online(0) && !is_online(6)
+        let (active, hidden) = platform.Shell.app_state()
+        assert !active && !hidden
+        while platform.Events.next() is .Some(_) {}
+        let center = DeskSys.default_center(DeskSys.center_class())
+        platform.Shell.watch_app(true)
+        // Only this process hears it.
+        ActiveTestSys.tell(center, nsstring("NSApplicationDidBecomeActiveNotification"), .None)
+        ActiveTestSys.tell(center, nsstring("NSApplicationDidResignActiveNotification"), .None)
+        platform.Shell.watch_app(false)
+        ActiveTestSys.tell(center, nsstring("NSApplicationDidResignActiveNotification"), .None)
+        assert platform.Events.next() == .Some("{\"type\":\"app-active\",\"active\":true}")
+        assert platform.Events.next() == .Some("{\"type\":\"app-active\",\"active\":false}")
+        assert platform.Events.next() is .None
+    }
+}

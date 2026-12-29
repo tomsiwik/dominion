@@ -1,0 +1,541 @@
+/// Lines: text and inline boxes, broken, aligned and placed.
+namespace ui_view
+
+/// Sorts a block container's children into blocks and runs of inline content, and cuts that into words. Kept until something in it changes.
+fn prepare(mut t: Tree, ss: Vec<Style>, n: u64) needs { Native } {
+    if t.nodes[n].ready && !t.nodes[n].cut { return }
+    t.nodes[n].ready = true
+    t.nodes[n].cut = false
+    t.nodes[n].txt.clear()
+    t.nodes[n].items.clear()
+    t.nodes[n].flow.clear()
+    let kids: Vec<u32> = []
+    if t.nodes[n].kind == .Text { kids.push(n.to_u32()) } else { boxes(t, ss, n, mut kids) }
+    let c = Cutter { kids_from: 0u32 }
+    for k in kids {
+        let i = k.to_u64()
+        if t.nodes[i].kind != .Text {
+            t.nodes[i].blocky = holds_block(t, ss, i)
+            let s: view Style = style_of(t, ss, i)
+            let open = t.nodes[n].items.len().to_u32() > c.kids_from && c.solid
+            let away = s.is_abs() || s.float != 0u8
+            if away && !open || !away && (!s.inline_level() || t.nodes[i].blocky) {
+                if !away { flush(mut t.nodes[n], mut c) }
+                t.nodes[n].flow.push(Flow { block: k, from: 0u32, to: 0u32 })
+                continue
+            }
+        }
+        gather(mut t, ss, n, i, mut c)
+    }
+    flush(mut t.nodes[n], mut c)
+}
+
+struct Cutter {
+    /// First item of the current run.
+    kids_from: u32
+    /// The run holds something that makes a line.
+    solid: bool = false
+    /// White space here would double what came before it.
+    spaced: bool = true
+    /// A line can break before the next word.
+    may_break: bool = false
+}
+
+priv fn flush(mut n: Node, mut c: Cutter) {
+    let to = n.items.len().to_u32()
+    if c.solid && to > c.kids_from { n.flow.push(Flow { block: 0u32, from: c.kids_from, to }) } else {
+        // Without a line, what is out of the flow stands on its own.
+        for i in c.kids_from.to_u64()..n.items.len() { if n.items[i].k == .Float || n.items[i].k == .Out { n.flow.push(Flow { block: n.items[i].node, from: 0u32, to: 0u32 }) } }
+        n.items.truncate(c.kids_from.to_u64())
+    }
+    c = Cutter { kids_from: n.items.len().to_u32() }
+}
+
+priv fn holds_block(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    if t.nodes[n].kind != .View || style_of(t, ss, n).disp != .Inline { return false }
+    for k in t.nodes[n].kids {
+        let k = k.to_u64()
+        if t.nodes[k].kind == .Text || t.nodes[k].kind == .Missing { continue }
+        let s: view Style = style_of(t, ss, k)
+        if s.disp == .None || s.is_abs() || s.float != 0u8 { continue }
+        if !s.inline_level() || holds_block(t, ss, k) { return true }
+    }
+    false
+}
+
+priv fn push(mut n: Node, mut c: Cutter, i: Item) {
+    let at = n.items.len()
+    n.items.push(i)
+    if i.k == .Open || !i.breaks { return }
+    // A break before a word goes in front of the elements that open right there.
+    while at > c.kids_from.to_u64() && n.items[at - 1].k == .Open { n.items[at].breaks = false; at -= 1 }
+    n.items[at].breaks = at > c.kids_from.to_u64()
+}
+
+priv fn gather(mut t: Tree, ss: Vec<Style>, n: u64, k: u64, mut c: Cutter) needs { Native } {
+    let node = k.to_u32()
+    if t.nodes[k].kind == .Text { cut_text(mut t, ss, n, k, mut c); return }
+    let s: view Style = style_of(t, ss, k)
+    if s.is_abs() { push(mut t.nodes[n], mut c, Item { k: .Out, node }); return }
+    if s.float != 0u8 { push(mut t.nodes[n], mut c, Item { k: .Float, node }); return }
+    if t.nodes[k].kind != .View || s.disp != .Inline {
+        push(mut t.nodes[n], mut c, Item { k: .Atom, node, breaks: true })
+        c.solid = true
+        c.spaced = false
+        c.may_break = true
+        return
+    }
+    let (open, close) = (s.mar(3, 0.0f64) + s.edge(0.0f64).l, s.mar(1, 0.0f64) + s.edge(0.0f64).r)
+    if open + close != 0.0 { c.solid = true }
+    t.nodes[k].line = true
+    push(mut t.nodes[n], mut c, Item { k: .Open, node, w: open })
+    let kids: Vec<u32> = []
+    boxes(t, ss, k, mut kids)
+    for i in kids { gather(mut t, ss, n, i.to_u64(), mut c) }
+    push(mut t.nodes[n], mut c, Item { k: .Close, node, w: close })
+}
+
+/// Ideographs, kana and emoji: lines can break before and after each.
+priv fn alone(ch: u32) -> bool {
+    ch >= 0x2e80u32 && ch <= 0xa4cfu32 || ch >= 0xac00u32 && ch <= 0xd7a3u32 || ch >= 0xf900u32 && ch <= 0xfaffu32
+        || ch >= 0xff01u32 && ch <= 0xff60u32 || ch >= 0x1f300u32 && ch <= 0x1faffu32 || ch >= 0x20000u32 && ch <= 0x3fffdu32
+}
+/// Closing marks stay with what is before them.
+priv fn sticks(ch: u32) -> bool {
+    match ch { 0x3001u32 | 0x3002u32 | 0x300du32 | 0x300fu32 | 0x3011u32 | 0xff01u32 | 0xff09u32 | 0xff0cu32 | 0xff0eu32 | 0xff1au32 | 0xff1bu32 | 0xff1fu32 | 0x30fcu32 | 0xfe0fu32 | 0x200du32 => true
+        _ => ch >= 0x1f3fbu32 && ch <= 0x1f3ffu32 }
+}
+
+/// Decodes the character at i. The text is valid UTF-8, because it was a JSON string.
+priv fn char_at(b: Vec<u8>, i: u64) -> (u32, u64) {
+    let c = b[i].to_u32()
+    if c < 0x80u32 || i + 1 >= b.len() { return (c, 1) }
+    let c1 = b[i + 1].to_u32() & 0x3fu32
+    if c < 0xe0u32 || i + 2 >= b.len() { return ((c & 0x1fu32) << 6u32 | c1, 2) }
+    let c2 = b[i + 2].to_u32() & 0x3fu32
+    if c < 0xf0u32 || i + 3 >= b.len() { return ((c & 0xfu32) << 12u32 | c1 << 6u32 | c2, 3) }
+    ((c & 0x7u32) << 18u32 | c1 << 12u32 | c2 << 6u32 | b[i + 3].to_u32() & 0x3fu32, 4)
+}
+
+fn blank(c: u8) -> bool { c == 32u8 || c == 10u8 || c == 9u8 || c == 13u8 }
+priv fn letter(c: u8) -> bool { c >= 97u8 && c <= 122u8 || c >= 65u8 && c <= 90u8 || c >= 0x80u8 }
+
+/// A copy of a node's text goes into the container, with white space collapsed, as words and spaces.
+priv fn cut_text(mut t: Tree, ss: Vec<Style>, n: u64, k: u64, mut c: Cutter) needs { Native } {
+    let node = k.to_u32()
+    let s: view Style = style_of(t, ss, if t.nodes[k].parent == 0u32 { n } else { t.nodes[k].parent.to_u64() - 1 })
+    let len = t.nodes[k].text.len()
+    let i: u64 = 0
+    while i < len {
+        let b = t.nodes[k].text[i]
+        let from = t.nodes[n].txt.len()
+        if b == 10u8 && s.keep_nl {
+            push(mut t.nodes[n], mut c, Item { k: .Newline, node, a: from.to_u32(), b: from.to_u32() })
+            c.solid = true
+            c.spaced = true
+            c.may_break = false
+            i += 1
+            continue
+        }
+        if blank(b) {
+            if s.keep_ws {
+                while i < len && (t.nodes[k].text[i] == 32u8 || t.nodes[k].text[i] == 9u8) {
+                    // A tab reaches the next multiple of `tab` columns since the run began, which is right for monospaced code.
+                    let stop = if t.nodes[k].text[i] == 9u8 { s.tab.to_u64() - (t.nodes[n].txt.len() - line_start(t.nodes[n])) % at_least(s.tab, 1.0).to_u64() } else { 1 }
+                    for _ in 0..stop { t.nodes[n].txt.push(32u8) }
+                    i += 1
+                }
+                if t.nodes[n].txt.len() == from { i += 1; continue }
+            } else {
+                while i < len && (t.nodes[k].text[i] == 32u8 || t.nodes[k].text[i] == 9u8 || t.nodes[k].text[i] == 13u8 || t.nodes[k].text[i] == 10u8 && !s.keep_nl) { i += 1 }
+                if c.spaced { continue }
+                t.nodes[n].txt.push(32u8)
+            }
+            let to = t.nodes[n].txt.len()
+            let w = Text.width(s.font, s.ls, t.nodes[n].txt.view_range(from, to)) + s.word_space * (to - from).to_f64()
+            // Fonts kern across a space, so it is measured between its neighbors.
+            if to == from + 1 && i < len && from > 0 && t.nodes[n].txt[from - 1] < 128u8 && t.nodes[k].text[i] < 128u8 && !blank(t.nodes[k].text[i]) {
+                let (a, b) = (t.nodes[n].txt[from - 1], t.nodes[k].text[i])
+                let three: Vec<u8> = [a, 32u8, b]
+                w = Text.width(s.font, s.ls, three.view_of()) - Text.width(s.font, s.ls, three.view_range(0, 1)) - Text.width(s.font, s.ls, three.view_range(2, 3)) + s.word_space
+            }
+            // `breaks` on a space: a line can end here, and the space then takes no room.
+            push_space(mut t.nodes[n], Item { k: .Space, node, a: from.to_u32(), b: to.to_u32(), w, breaks: s.wraps })
+            if s.keep_ws { c.solid = true } else { c.spaced = true }
+            c.may_break = s.wraps
+            continue
+        }
+        // A word, up to a space or a place inside it where lines can break.
+        let start = i
+        let first = true
+        let prev = 0u32
+        while i < len {
+            let b = t.nodes[k].text[i]
+            if blank(b) { break }
+            let (ch, size) = if b < 0x80u8 { (b.to_u32(), 1u64) } else { char_at(t.nodes[k].text, i) }
+            if !first && s.wraps {
+                if (alone(ch) || alone(prev)) && !sticks(ch) && prev != 0x200du32 { break }
+                if (prev == 45u32 || prev == 47u32 || prev == 63u32) && letter(b) && i - start > 1 { break }
+                if prev == 0x2014u32 || prev == 0x200bu32 { break }
+            }
+            first = false
+            prev = ch
+            i += size
+        }
+        for q in start..i { let b = t.nodes[k].text[q]; t.nodes[n].txt.push(b) }
+        let to = t.nodes[n].txt.len()
+        let w = Text.width(s.font, s.ls, t.nodes[n].txt.view_range(from, to))
+        if start > 0 && from > 0 && b < 128u8 && t.nodes[n].txt[from - 1] < 128u8 && !blank(t.nodes[n].txt[from - 1]) && !blank(t.nodes[k].text[start - 1]) {
+            // The rest of a word that was cut where a line may break: it kerns with its beginning.
+            let two: Vec<u8> = [t.nodes[n].txt[from - 1], b]
+            w += Text.width(s.font, s.ls, two.view_of()) - Text.width(s.font, s.ls, two.view_range(0, 1)) - Text.width(s.font, s.ls, two.view_range(1, 2))
+        }
+        push(mut t.nodes[n], mut c, Item { k: .Word, node, a: from.to_u32(), b: to.to_u32(), w, breaks: c.may_break })
+        c.solid = true
+        c.spaced = false
+        // Still inside the same stretch of text, so the loop stopped at a place to break or at white space.
+        c.may_break = i < len && s.wraps
+    }
+}
+
+priv fn push_space(mut n: Node, i: Item) { n.items.push(i) }
+priv fn line_start(n: Node) -> u64 {
+    let i = n.items.len()
+    while i > 0 { i -= 1; if n.items[i].k == .Newline { return n.items[i].b.to_u64() } }
+    0
+}
+
+/// The end of the piece that starts at item i and can't be broken, and its width.
+priv fn chunk(t: Tree, n: u64, i: u64, to: u64) -> (u64, f64) {
+    let (j, w) = (i, 0.0f64)
+    while j < to {
+        let it = t.nodes[n].items[j]
+        if it.k == .Newline || it.k == .Space && it.breaks || it.k == .Float || j > i && it.breaks { break }
+        w += it.w
+        j += 1
+    }
+    (j, w)
+}
+
+fn line_intrinsic(mut t: Tree, ss: Vec<Style>, n: u64, from: u64, to: u64) -> (f64, f64) needs { Native } {
+    // Inline blocks know their own.
+    let atoms: Vec<(f64, f64)> = []
+    let (least, floats) = (0.0f64, 0.0f64)
+    for i in from..to {
+        let it = t.nodes[n].items[i]
+        if it.k == .Atom { atoms.push(outer_intrinsic(mut t, ss, it.node.to_u64())) }
+        if it.k == .Float { let (a, b) = outer_intrinsic(mut t, ss, it.node.to_u64()); least = at_least(least, a); floats += b }
+    }
+    let s: view Style = style_of(t, ss, n)
+    let (lo, hi, w, pend, piece) = (0.0f64, 0.0f64, s.len(s.indent, 0.0f64), 0.0f64, 0.0f64)
+    let atom: u64 = 0
+    for i in from..to {
+        let it = t.nodes[n].items[i]
+        if it.k == .Newline { hi = at_least(hi, w); w = 0.0; pend = 0.0; piece = 0.0; continue }
+        if it.k == .Space && it.breaks { if w > 0.0 { pend = it.w }; piece = 0.0; continue }
+        if it.breaks { piece = 0.0 }
+        let (a, b) = if it.k == .Atom { atom += 1; atoms[atom - 1] } else { (it.w, it.w) }
+        let cut = it.k == .Word && style_of(t, ss, t.nodes[it.node.to_u64()].parent.to_u64() - 1).anywhere
+        piece += if cut { std.f64.min(a, s.fs) } else { a }
+        lo = at_least(lo, piece)
+        w += pend + b
+        pend = 0.0
+    }
+    (at_least(lo, least), at_least(hi, w) + floats)
+}
+
+/// An inline element that is open at some point of a line.
+@derive(Copy)
+struct Opened { node: u64, style: u64, shift: f64, frag: u64 }
+
+/// How far `s` moves up from its parent's baseline.
+priv fn raise(s: Style, up: Style, asc: f64, desc: f64) -> f64 {
+    match s.va {
+        "sub" => -(up.fs / 5.0 + 1.0)
+        "super" => up.fs / 3.0 + 1.0
+        "len" => s.len(s.va_len, s.line_height())
+        "middle" => up.x_height / 2.0 - (asc - desc) / 2.0
+        "text-top" => up.asc - asc
+        "text-bottom" => desc - up.desc
+        _ => 0.0
+    }
+}
+
+/// Above and below the baseline, line height included.
+fn Style.strut(s: Style) -> (f64, f64) {
+    let lh = s.line_height()
+    let up = s.asc + std.f64.floor((lh - s.asc - s.desc) / 2.0)
+    (up, lh - up)
+}
+
+/// Lays out items [from, to) from height y0 on, and returns how high the lines are.
+fn lay_lines(mut t: Tree, ss: Vec<Style>, n: u64, from: u64, to: u64, e: Edge, y0: f64, iw: f64, ih: f64, mut lines_left: u64) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    for i in from..to {
+        let it = t.nodes[n].items[i]
+        if it.k != .Atom { continue }
+        let k = it.node.to_u64()
+        let c: view Style = style_of(t, ss, k)
+        let m = c.mar(1, iw) + c.mar(3, iw)
+        let w = used_w(mut t, ss, k, iw, ih, at_least(iw - m, 0.0), true)
+        lay(mut t, ss, k, w, NAN, iw, ih)
+        t.nodes[n].items[i].w = w + m
+    }
+    let end = to
+    let y = y0
+    let i = from
+    let indent = s.len(s.indent, iw)
+    let open: Vec<Opened> = []
+    // Floats before this item have their place. Those that didn't fit on their line wait for its end.
+    let placed = from
+    while i < end {
+        if lines_left == 0 { break }
+        lines_left -= 1
+        let later: Vec<u64> = []
+        let (l, r) = t.sides(y, s.line_height(), e.l, e.l + iw)
+        let avail = r - l - indent
+        let again = false
+        // Find the end of the line. Spaces only count once something follows them.
+        let (j, w, pend, had, forced) = (i, 0.0f64, 0.0f64, false, false)
+        while j < end {
+            let it = t.nodes[n].items[j]
+            if it.k == .Newline { j += 1; forced = true; break }
+            if it.k == .Space && it.breaks {
+                let keep = had || style_of(t, ss, t.nodes[it.node.to_u64()].parent.to_u64() - 1).keep_ws
+                if keep { pend += it.w }
+                j += 1
+                continue
+            }
+            if it.k == .Float {
+                if j >= placed {
+                    placed = j + 1
+                    if later.is_empty() && (!had || w + size_float(mut t, ss, it.node.to_u64(), iw, ih) <= avail + 0.01) {
+                        put_float(mut t, ss, n, it.node.to_u64(), y, e, iw, ih)
+                        let (a, b) = t.sides(y, s.line_height(), e.l, e.l + iw)
+                        l = a
+                        r = b
+                        avail = r - l - indent
+                    } else { later.push(it.node.to_u64()) }
+                }
+                j += 1
+                continue
+            }
+            let (k, cw) = chunk(t, n, j, end)
+            if w + pend + cw > avail + 0.01 {
+                if had { break }
+                let narrow = l > e.l || r < e.l + iw
+                if narrow && avail <= 0.0 { again = true; break }
+                if cut_word(mut t, ss, n, j, k, avail) is .Some(q) {
+                    end += 1
+                    for x in j..q + 1 { w += t.nodes[n].items[x].w }
+                    j = q + 1
+                    break
+                }
+                if narrow { again = true; break }
+            }
+            w += pend + cw
+            pend = 0.0
+            had = had || cw > 0.0 || t.nodes[n].items[k - 1].k == .Word
+            j = k
+        }
+        if again {
+            // Nothing fits beside the floats here.
+            y = t.next_end(t.at_y + y) - t.at_y
+            lines_left += 1
+            continue
+        }
+        if j == i { j = i + 1 }
+        let last = j >= end
+        let more = !last && lines_left == 0
+        if !t.floaty || forced || had || !only_floats(t.nodes[n], i, j) { y += lay_line(mut t, ss, n, i, j, mut open, l + indent, y, avail, w, last || forced, more) }
+        for k in later { put_float(mut t, ss, n, k, y, e, iw, ih) }
+        i = j
+        indent = 0.0
+    }
+    // Where white space after the last line opened or closed something, there is nothing to show.
+    y - y0
+}
+
+/// `room` for a line of the current container, in its own coordinates.
+priv fn Tree.sides(t: Tree, y: f64, h: f64, l: f64, r: f64) -> (f64, f64) {
+    if t.floats.is_empty() { return (l, r) }
+    let (a, b) = t.room(t.at_y + y, t.at_y + y + h, t.at_x + l, t.at_x + r)
+    (a - t.at_x, b - t.at_x)
+}
+priv fn only_floats(n: Node, i: u64, j: u64) -> bool { for q in i..j { if n.items[q].k != .Float && n.items[q].k != .Space { return false } }; true }
+
+/// Cuts the word that crosses the line's end, among items [from, k), so that its beginning fits. Only when its style allows that.
+/// The item is replaced by two, and the first one's index returned.
+priv fn cut_word(mut t: Tree, ss: Vec<Style>, n: u64, from: u64, k: u64, room: f64) -> Option<u64> needs { Native } {
+    let (j, avail) = (from, room)
+    while j < k && (t.nodes[n].items[j].k != .Word || t.nodes[n].items[j].w <= avail) { avail -= t.nodes[n].items[j].w; j += 1 }
+    if j == k { return .None }
+    let it = t.nodes[n].items[j]
+    let s: view Style = style_of(t, ss, t.nodes[it.node.to_u64()].parent.to_u64() - 1)
+    if !s.wraps || !s.break_all && !s.break_word && !s.anywhere { return .None }
+    let len = (it.b - it.a).to_u64()
+    let stops: Vec<f64> = Vec.filled(len + 1, 0.0)
+    if Text.stops(s.font, s.ls, t.nodes[n].txt.view_range(it.a.to_u64(), it.b.to_u64()), mut stops.view_of_mut()) == 0u32 { return .None }
+    let cut: u64 = 0
+    for i in 1..len {
+        if stops[i] < 0.0 { continue }
+        if stops[i] > avail && cut > 0 { break }
+        cut = i
+        if stops[i] > avail { break }
+    }
+    if cut == 0 { return .None }
+    let at = it.a + cut.to_u32()
+    t.nodes[n].cut = true
+    t.nodes[n].items[j].b = at
+    t.nodes[n].items[j].w = stops[cut]
+    let rest = Item { k: .Word, node: it.node, a: at, b: it.b, w: stops[len] - stops[cut], breaks: true }
+    let _ = try t.nodes[n].items.insert(j + 1, rest)
+    // Later runs of this container moved by one.
+    for f in 0..t.nodes[n].flow.len() {
+        if t.nodes[n].flow[f].from > j.to_u32() { t.nodes[n].flow[f].from += 1u32 }
+        if t.nodes[n].flow[f].to > j.to_u32() { t.nodes[n].flow[f].to += 1u32 }
+    }
+    .Some(j)
+}
+
+/// Places items [i, j) on one line of width `w` in `avail`. Returns the line's height.
+priv fn lay_line(mut t: Tree, ss: Vec<Style>, n: u64, i: u64, j: u64, mut open: Vec<Opened>, x0: f64, y: f64, avail: f64, w: f64, last: bool, more: bool) -> f64 needs { Native } {
+    let s: view Style = style_of(t, ss, n)
+    let root = t.nodes[n].style.to_u64()
+    // Trailing spaces hang.
+    let stop = j
+    while stop > i && (t.nodes[n].items[stop - 1].k == .Newline || t.nodes[n].items[stop - 1].k == .Space && t.nodes[n].items[stop - 1].breaks) { stop -= 1 }
+    // How high the line is, by everything on it.
+    let (above, below) = s.strut()
+    let edge_box = 0.0f64
+    let depth: Vec<(u64, f64)> = [(o.style, o.shift) for o in open]
+    for o in open { let (a, b) = ss[o.style].strut(); above = at_least(above, a + o.shift); below = at_least(below, b - o.shift) }
+    for q in i..j {
+        let it = t.nodes[n].items[q]
+        let k = it.node.to_u64()
+        let (us, ushift) = if depth.is_empty() { (root, 0.0f64) } else { depth[depth.len() - 1] }
+        if it.k == .Open {
+            let c: view Style = style_of(t, ss, k)
+            let (a, b) = c.strut()
+            let shift = ushift + raise(c, ss[us], a, b)
+            above = at_least(above, a + shift)
+            below = at_least(below, b - shift)
+            depth.push((t.nodes[k].style.to_u64(), shift))
+        } else if it.k == .Close { let _ = try depth.pop() } else if it.k == .Atom {
+            let c: view Style = style_of(t, ss, k)
+            let (a, b) = atom_strut(t, ss, k)
+            if c.va == "top" || c.va == "bottom" { edge_box = at_least(edge_box, a + b); continue }
+            let shift = ushift + raise(c, ss[us], a, b)
+            above = at_least(above, a + shift)
+            below = at_least(below, b - shift)
+        }
+    }
+    if edge_box > above + below { below = edge_box - above }
+    let base = y + above
+    let spaces = 0.0f64
+    if s.ta == 3u8 && !last { for q in i..stop { if t.nodes[n].items[q].k == .Space { spaces += 1.0 } } }
+    let extra = if spaces > 0.0 && w < avail { (avail - w) / spaces } else { 0.0 }
+    let x = x0 + if w >= avail { 0.0 } else if s.ta == 1u8 { (avail - w) / 2.0 } else if s.ta == 2u8 { avail - w } else { 0.0 }
+    let first_frag = t.nodes[n].frags.len()
+    for o in 0..open.len() {
+        let c: view Style = ss[open[o].style]
+        open[o].frag = t.nodes[n].frags.len()
+        let ce = c.edge(0.0)
+        t.nodes[n].frags.push(Frag { text: false, node: open[o].node.to_u32(), x, y: base - open[o].shift - c.asc - ce.t, w: 0.0, h: c.asc + c.desc + ce.t + ce.b, base: base - open[o].shift })
+    }
+    let started = false
+    for q in i..j {
+        let it = t.nodes[n].items[q]
+        let k = it.node.to_u64()
+        let (us, ushift) = if open.is_empty() { (root, 0.0f64) } else { (open[open.len() - 1].style, open[open.len() - 1].shift) }
+        match it.k {
+            .Open => {
+                let c: view Style = style_of(t, ss, k)
+                let (a, b) = c.strut()
+                let shift = ushift + raise(c, ss[us], a, b)
+                let ce = c.edge(0.0)
+                let frag = t.nodes[n].frags.len()
+                t.nodes[n].frags.push(Frag { text: false, node: it.node, x: x + c.mar(3, 0.0), y: base - shift - c.asc - ce.t, w: 0.0, h: c.asc + c.desc + ce.t + ce.b, base: base - shift, first: true })
+                open.push(Opened { node: k, style: t.nodes[k].style.to_u64(), shift, frag })
+                x += it.w
+            }
+            .Close => {
+                x += it.w
+                if (try open.pop()).ok() is .Some(o) {
+                    let left = t.nodes[n].frags[o.frag].x
+                    t.nodes[n].frags[o.frag].w = x - style_of(t, ss, k).mar(1, 0.0) - left
+                    t.nodes[n].frags[o.frag].last = true
+                }
+            }
+            .Atom => {
+                let c: view Style = style_of(t, ss, k)
+                let (a, b) = atom_strut(t, ss, k)
+                let top = match c.va {
+                    "top" => y
+                    "bottom" => y + above + below - a - b
+                    _ => base - ushift - raise(c, ss[us], a, b) - a
+                }
+                place(mut t, ss, k, n, x + c.mar(3, avail), top + c.mar(0, avail), avail, NAN)
+                x += it.w
+                started = true
+            }
+            .Out => { t.nodes[k].holder = n.to_u32(); t.nodes[k].still_x = x; t.nodes[k].still_y = y }
+            .Newline | .Float => {}
+            .Word | .Space => {
+                if it.k == .Space && it.breaks && (q >= stop || !started && !ss[us].keep_ws) { continue }
+                let width = it.w + if it.k == .Space { extra } else { 0.0 }
+                let c: view Style = ss[us]
+                let at = t.nodes[n].frags.len()
+                // What continues the piece before it is drawn with it.
+                if at > first_frag && extra == 0.0 && c.word_space == 0.0 && t.nodes[n].frags[at - 1].text && t.nodes[n].frags[at - 1].node == it.node && t.nodes[n].frags[at - 1].b == it.a {
+                    t.nodes[n].frags[at - 1].b = it.b
+                    t.nodes[n].frags[at - 1].w += width
+                } else {
+                    t.nodes[n].frags.push(Frag { text: true, node: it.node, x, y: base - ushift - c.asc, w: width, h: c.asc + c.desc, base: base - ushift, a: it.a, b: it.b })
+                }
+                x += width
+                started = true
+            }
+        }
+    }
+    for o in open { let left = t.nodes[n].frags[o.frag].x; t.nodes[n].frags[o.frag].w = x - left }
+    if more || s.ellipsis && x > x0 + avail + 0.01 { shorten(mut t, ss, n, first_frag, x0 + avail, more) }
+    if none(t.nodes[n].base) { t.nodes[n].base = base }
+    t.nodes[n].base_last = base
+    above + below
+}
+
+/// Cuts the line's text so that it ends in "…" before `right`, and drops what comes after it.
+priv fn shorten(mut t: Tree, ss: Vec<Style>, n: u64, from: u64, right: f64, more: bool) needs { Native } {
+    let end = t.nodes[n].frags.len()
+    for i in from..end {
+        let f = t.nodes[n].frags[i]
+        if !f.text { continue }
+        let s: view Style = style_of(t, ss, t.nodes[f.node.to_u64()].parent.to_u64() - 1)
+        let dots = Text.width(s.font, s.ls, b"\xe2\x80\xa6")
+        let tail = true
+        for q in i + 1..end { if t.nodes[n].frags[q].text { tail = false } }
+        if f.x + f.w + (if more { dots } else { 0.0 }) <= right + 0.01 && !(more && tail) { continue }
+        let len = (f.b - f.a).to_u64()
+        let stops: Vec<f64> = Vec.filled(len + 1, 0.0)
+        let _ = Text.stops(s.font, s.ls, t.nodes[n].txt.view_range(f.a.to_u64(), f.b.to_u64()), mut stops.view_of_mut())
+        let cut: u64 = 0
+        for q in 0..len + 1 { if stops[q] >= 0.0 && f.x + stops[q] + dots <= right { cut = q } }
+        t.nodes[n].frags[i].b = f.a + cut.to_u32()
+        t.nodes[n].frags[i].w = stops[cut] + dots
+        t.nodes[n].frags[i].dots = true
+        // Boxes were pushed before what they hold, so nothing visible is lost with the rest.
+        t.nodes[n].frags.truncate(i + 1)
+        return
+    }
+}
+
+/// Above and below the baseline for an inline block, margins included.
+priv fn atom_strut(t: Tree, ss: Vec<Style>, k: u64) -> (f64, f64) {
+    let s: view Style = style_of(t, ss, k)
+    let (mt, mb) = (s.mar(0, 0.0f64), s.mar(2, 0.0f64))
+    let h = t.nodes[k].h
+    // What scrolls or clips, and what has no line, sits on its bottom edge.
+    let base = if s.clips() && s.disp == .InlineBlock { NAN } else if s.disp == .InlineBlock { t.nodes[k].base_last } else { t.nodes[k].base }
+    if none(base) { (h + mt + mb, 0.0) } else { (base + mt, h - base + mb) }
+}

@@ -1,0 +1,42 @@
+namespace platform_fake
+
+/// The fakes behind everything an app does outside its windows. Part of Machine.
+pub struct DesktopMachine {
+    pub menus: std.sync.Mutex<MenusState>
+    pub tray: std.sync.Mutex<TrayState>
+    pub images: std.sync.Mutex<ImagesState>
+    pub clipboard: std.sync.Mutex<ClipboardState>
+    pub power: std.sync.Mutex<PowerState>
+    pub appearance: std.sync.Mutex<AppearanceState>
+    pub secrets: std.sync.Mutex<SecretsState>
+    pub login: std.sync.Mutex<LoginState>
+    pub shortcuts: std.sync.Mutex<ShortcutsState>
+    pub notifications: std.sync.Mutex<NotificationsState>
+    pub shell: std.sync.Mutex<ShellState>
+    pub dialogs: std.sync.Mutex<DialogsState>
+    pub drags: std.sync.Mutex<FileDragState>
+}
+
+pub fn DesktopMachine.new() -> DesktopMachine {
+    DesktopMachine {
+        menus: std.sync.Mutex.new(MenusState {})
+        tray: std.sync.Mutex.new(TrayState {})
+        images: std.sync.Mutex.new(ImagesState {})
+        clipboard: std.sync.Mutex.new(ClipboardState {})
+        power: std.sync.Mutex.new(PowerState {})
+        appearance: std.sync.Mutex.new(AppearanceState {})
+        secrets: std.sync.Mutex.new(SecretsState {})
+        login: std.sync.Mutex.new(LoginState {})
+        shortcuts: std.sync.Mutex.new(ShortcutsState {})
+        notifications: std.sync.Mutex.new(NotificationsState {})
+        shell: std.sync.Mutex.new(ShellState {})
+        dialogs: std.sync.Mutex.new(DialogsState {})
+        drags: std.sync.Mutex.new(FileDragState {})
+    }
+}
+
+pub fn drop_desktop(move m: DesktopMachine) {
+    let DesktopMachine { menus, tray, images, clipboard, power, appearance, secrets, login, shortcuts, notifications, shell, dialogs, drags } = m
+    let _ = (menus.into_inner(), tray.into_inner(), images.into_inner(), clipboard.into_inner(), power.into_inner(), appearance.into_inner())
+    let _ = (secrets.into_inner(), login.into_inner(), shortcuts.into_inner(), notifications.into_inner(), shell.into_inner(), dialogs.into_inner(), drags.into_inner())
+}

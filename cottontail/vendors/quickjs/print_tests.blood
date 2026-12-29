@@ -1,0 +1,43 @@
+namespace quickjs
+
+priv fn shown(mut cx: Rt, v: Val) -> str { provide { Host.Null } { std.text.from_utf8_lossy(js_print_value(mut cx, v, PrintOptions {})) } }
+
+test "print primitive values" {
+    let cx = Rt.bare()
+    assert shown(mut cx, mk_int(-5)) == "-5"
+    assert shown(mut cx, mk_f64(1.5)) == "1.5"
+    assert shown(mut cx, UNDEFINED) == "undefined"
+    assert shown(mut cx, NULL) == "null"
+    assert shown(mut cx, TRUE) == "true"
+    let s = cx.str("a\"b\n\t\\\u{1}é😀")
+    assert shown(mut cx, s) == "\"a\\\"b\\n\\t\\\\\\u0001é😀\""
+    let long = cx.str(std.text.repeat("x", 1002))
+    assert shown(mut cx, long).ends_with("x\"... 2 more characters")
+}
+
+test "print objects" {
+    let cx = Rt.bare()
+    cx.realms.push(Realm {})
+    cx.realm = 1
+    cx.realms[1].class_proto = Vec.filled<Val>(CL_INIT_COUNT.to_u64(), NULL)
+    let a = js_create_array(mut cx, [mk_int(1), mk_int(2)])
+    assert shown(mut cx, a) == "[ 1, 2 ]"
+    let o = js_new_object(mut cx)
+    assert shown(mut cx, o) == "{  }"
+    let x = cx.atom("x")
+    let y = cx.atom("a b")
+    let z = cx.atom("self")
+    add_property(mut cx, o.obj(), x, PF_C_W_E, a)
+    add_property(mut cx, o.obj(), y, PF_C_W_E, NULL)
+    add_property(mut cx, o.obj(), z, PF_C_W_E, o)
+    assert shown(mut cx, o) == "{ x: [ 1, 2 ], \"a b\": null, self: [circular 0] }"
+    let p = js_new_object(mut cx)
+    add_property(mut cx, p.obj(), x, PF_C_W_E, o)
+    assert shown(mut cx, p) == "{ x: { x: [Array], \"a b\": null, self: [circular 1] } }"
+    let e = js_new_object_class(mut cx, CL_ERROR)
+    let m = cx.str("bad")
+    add_property(mut cx, e.obj(), A_message, PF_C_W_E & ~PF_ENUMERABLE, m)
+    assert shown(mut cx, e) == "Error: bad"
+    let many = js_create_array(mut cx, Vec.filled<Val>(102, mk_int(0)))
+    assert shown(mut cx, many).ends_with(", 0, ... 2 more items ]")
+}

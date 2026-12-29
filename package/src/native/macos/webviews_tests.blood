@@ -1,0 +1,519 @@
+/// Real WebKit, but never seen: the views are in no window, load only what this file serves, keep their data in memory and
+/// end with the test. What needs a window (focus, clicks, sheets, print, developer tools) is not covered here.
+namespace platform_mac
+
+pub extern service WebTestSys {
+    fn symlink(to: std.ffi.CStr, at: std.ffi.CStr) -> i32 = "symlink"
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr address: [u8], n: u32) -> i32 = "connect"
+    @objc("valueForKey:") fn value(o: Id, key: Id) -> Id
+    @objc("boolValue") fn truth(n: Id) -> bool
+}
+
+priv fn hidden_view(id: u32, sandbox: bool) -> platform.Webview {
+    platform.Webview { id, window: 0, x: 0.0, y: 0.0, width: 200.0, height: 100.0, auto_resize: false, sandbox, partition: "dominion-test", transparent: false, passthrough: false }
+}
+
+/// Lets WebKit work until an event contains `wanted`, or for ten seconds. The answers that a host would give come from `site`.
+priv fn until(wanted: str, mut log: Vec<str>) -> bool needs { platform.Webviews, platform.Events, WebMoreSys, WindowSys, Rt } {
+    for _ in 0..500 {
+        while platform.Events.next() is .Some(e) {
+            log.push(e.clone())
+            site(e)
+            if e.contains(wanted) { return true }
+        }
+        let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02))
+    }
+    false
+}
+
+priv fn site(e: str) needs { platform.Webviews } {
+    let c = std.json.Cursor.new(e)
+    let (kind, token, url) = try { (c.field("type")?.as_str()?, c.u64_or("token", 0)?, c.str_or("url", "")?) } catch { std.json.Bad { .. } => return }
+    if url.starts_with("app:") && kind != "webview.response" { return }
+    match kind {
+        "webview.navigate" => { if !url.contains("leave-open") { platform.Webviews.allow(token, if url.starts_with("data:") && e.contains("\"download\":true") { 2 } else if url.starts_with("views://") || url.starts_with("about:") { 1 } else { 0 }) } }
+        "webview.response" => platform.Webviews.allow(token, 1)
+        "webview.scheme" => match url {
+            "views://main/index.html" => platform.Webviews.serve(token, "text/html", std.bytes.of_str("<title>t</title><p>hello<script src=\"views://main/a.js\"></script>"))
+            "views://main/a.js" => platform.Webviews.serve(token, "text/javascript", std.bytes.of_str("webkit.messageHandlers.eventBridge.postMessage('script ' + window.early)"))
+            _ => platform.Webviews.refuse(token)
+        }
+        _ => {}
+    }
+}
+
+priv fn say(id: u32, js: str) needs { platform.Webviews } { platform.Webviews.evaluate(id, "webkit.messageHandlers.eventBridge.postMessage(String($js))") }
+
+test "a page is served, runs JavaScript, and goes only where it may" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        // Without a window core gets no view.
+        assert !platform.Webviews.create(hidden_view(900, false), [])
+        let _ = new_webview(hidden_view(901, false), ["window.early = 41"])
+        platform.Webviews.load(901, "views://main/index.html")
+        assert until("\"text\":\"script 41\"", mut log)
+        assert until("\"finished\"", mut log)
+        // A status is known for http only.
+        for part in ["\"started\"", "\"committed\"", "\"webview.response\"", "\"code\":0"] { assert log.any { e => e.contains(part) } }
+
+        say(901, "6 * 7 + document.title + location.href")
+        assert until("42tviews://main/index.html", mut log)
+        // A file that isn't there fails for the page too.
+        platform.Webviews.evaluate(901, "fetch('views://main/none').catch(() => webkit.messageHandlers.hostBridge.postMessage('no file'))")
+        assert until("\"bridge\":\"host\",\"text\":\"no file\"", mut log)
+
+        // Refused before a connection is made. The page stays.
+        platform.Webviews.evaluate(901, "location.href = 'https://refused.invalid/'")
+        assert until("https://refused.invalid/", mut log)
+        say(901, "'still ' + location.href")
+        assert until("still views://main/index.html", mut log)
+        platform.Webviews.evaluate(901, "window.open('views://main/popup.html')")
+        assert until("\"webview.popup\"", mut log)
+
+        platform.Webviews.set_zoom(901, 1.5)
+        assert platform.Webviews.zoom(901) == 1.5
+        platform.Webviews.set_scripts(901, ["window.early = 7"])
+        platform.Webviews.reload(901)
+        assert until("\"text\":\"script 7\"", mut log)
+        assert until("\"finished\"", mut log)
+        assert !platform.Webviews.can_go(901, true)
+        platform.Webviews.load_html(901, "<p id=a>other")
+        assert until("\"finished\"", mut log)
+        say(901, "document.getElementById('a').textContent")
+        assert until("\"text\":\"other\"", mut log)
+
+        // WebKit throws when a decision is never made, so removing a view answers what is open.
+        platform.Webviews.evaluate(901, "location.href = 'views://main/leave-open'")
+        assert until("leave-open", mut log)
+        platform.Webviews.remove(901)
+        assert webview(901) is .None
+        platform.Webviews.allow(1, 1)
+        for _ in 0..20 { let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02)) }
+        assert platform.Events.next() is .None
+    } }
+}
+
+test "a sandboxed page has no bridge to its host, and its requests carry a proven origin" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let _ = new_webview(hidden_view(902, true), [])
+        assert platform.Webviews.restrict(902, "globalThis.ebCommit = c => webkit.messageHandlers.ebDocument.postMessage({kind: 'commit', challenge: c})", "window.hiddenIsHidden = typeof ebCommit")
+        platform.Webviews.load(902, "views://main/index.html")
+        assert until("\"finished\"", mut log)
+        say(902, "[typeof webkit.messageHandlers.hostBridge, typeof webkit.messageHandlers.bunBridge, typeof webkit.messageHandlers.internalBridge, window.hiddenIsHidden, typeof webkit.messageHandlers.ebDocument]")
+        assert until("\"undefined,undefined,undefined,undefined,undefined\"", mut log)
+        platform.Webviews.bootstrap(902, "secret")
+        assert until("webview.policy", mut log)
+        let e = log[log.len() - 1].clone()
+        for part in ["\"private\":true", "\"origin\":\"views://main\"", "\"main\":true", "\"challenge\":\"secret\""] { assert e.contains(part) }
+        platform.Webviews.reply(std.json.Cursor.new(e).u64_or("token", 0) ?? 0, "true")
+        // The page's own world, and its answer.
+        platform.Webviews.evaluate(902, "webkit.messageHandlers.ebRequest.postMessage({ticket: 't'}).then(v => webkit.messageHandlers.eventBridge.postMessage(v.json))")
+        assert until("\"private\":false", mut log)
+        platform.Webviews.reply(std.json.Cursor.new(log[log.len() - 1]).u64_or("token", 0) ?? 0, "{\"json\":\"answered\"}")
+        assert until("\"text\":\"answered\"", mut log)
+        platform.Webviews.remove(902)
+    } }
+}
+
+test "cookies stay in their own session" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        // WebKit keeps no cookie longer than 400 days.
+        let day = (WindowSys.unix_time(WindowSys.date_now(WindowSys.date_class())) + 86400.0).to_i64()
+        assert platform.Webviews.set_cookie("dominion-a", "{\"name\":\"n\",\"value\":\"a; b=c\",\"domain\":\"a.test\",\"path\":\"/x\",\"secure\":true,\"httpOnly\":true,\"sameSite\":\"strict\",\"expirationDate\":$day}")
+        let found = platform.Webviews.cookies("dominion-a") ?? ""
+        assert found == "[{\"name\":\"n\",\"value\":\"a; b=c\",\"domain\":\"a.test\",\"path\":\"/x\",\"secure\":true,\"httpOnly\":true,\"expirationDate\":$day.0,\"sameSite\":\"strict\"}]"
+        assert platform.Webviews.cookies("dominion-b") == .Some("[]")
+        assert !platform.Webviews.remove_cookie("dominion-a", "n", "a.test", "/")
+        assert platform.Webviews.remove_cookie("dominion-a", "n", "a.test", "/x")
+        assert platform.Webviews.cookies("dominion-a") == .Some("[]")
+        assert platform.Webviews.set_cookie("dominion-a", "{\"name\":\"n\",\"domain\":\"a.test\"}")
+        platform.Webviews.clear_storage("dominion-a", ["cookies"])
+        assert platform.Webviews.cookies("dominion-a") == .Some("[]")
+        // Only before the session is used.
+        assert !platform.Webviews.set_proxy("dominion-a", "127.0.0.1", 9)
+        assert platform.Webviews.set_proxy("dominion-c", "127.0.0.1", 9)
+    } }
+}
+
+test "a wait for WebKit takes its first answer, and one that comes after it was given up is kept nowhere" {
+    assert Wait.Open.after(.Answer) == .Answered && Wait.Open.after(.End) == .Over && Wait.Answered.after(.End) == .Over
+    assert Wait.Answered.after(.Answer) == .Answered && Wait.Over.after(.Answer) == .Over && Wait.Over.after(.End) == .Over
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys } {
+        let late = wait_start()
+        assert wait_state(late) == .Open
+        assert wait_end(late, 0.0) is .None
+        wait_answer(late, nsstring("late"))
+        assert wait_state(late) == .Over && web_kept("wait.$late") is .None
+        let n = wait_start()
+        assert n != late
+        wait_answer(n, nsstring("first"))
+        wait_answer(n, nsstring("second"))
+        assert wait_state(n) == .Answered
+        assert (match wait_end(n, 1.0) { .Some(v) => Rt.utf8(v) ?? "", .None => "none" }) == "first"
+        assert wait_state(n) == .Over && wait_end(n, 0.0) is .None
+    } }
+}
+
+test "a page becomes a PDF and a PNG, and a download lands under its name" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let folder = "${std.sys.Env.var("TMPDIR") ?? "/private/tmp"}/dominion-webview-${random_id()}"
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = new_webview(hidden_view(903, false), [])
+        platform.Webviews.load(903, "views://main/index.html")
+        assert until("\"finished\"", mut log)
+        assert platform.Webviews.output(903, 71, 2, [])
+        assert until("\"token\":71", mut log)
+        assert std.text.from_utf8_lossy(platform.Webviews.output_data(71)).starts_with("%PDF-")
+        assert platform.Webviews.output_data(71).is_empty()
+        assert platform.Webviews.output(903, 72, 4, [])
+        assert until("\"token\":72", mut log)
+        let png = platform.Webviews.output_data(72)
+        assert png.len() > 8 && png[1] == 80 && png[2] == 78 && png[3] == 71
+        // Printing needs a window.
+        assert !platform.Webviews.output(903, 73, 1, [])
+
+        platform.Webviews.evaluate(903, "const a = document.createElement('a'); a.href = 'data:text/plain,hello'; a.download = 'greeting.txt'; document.body.append(a); a.click()")
+        assert until("\"requested\"", mut log)
+        let e = std.json.Cursor.new(log[log.len() - 1])
+        let n = (e.u64_or("download", 0) ?? 0).to_u32()
+        assert (e.str_or("filename", "") ?? "") == "greeting.txt"
+        assert !platform.Webviews.download(1, n, 1, "$folder/stolen.txt")
+        assert platform.Webviews.download(903, n, 1, "$folder/greeting.txt")
+        assert until("\"completed\"", mut log)
+        assert std.sys.Fs.read_text("$folder/greeting.txt")? == "hello"
+        assert (std.sys.Fs.list(folder)?).len() == 1
+        platform.Webviews.remove(903)
+        std.sys.Fs.remove_tree(folder)?
+    } }
+}
+
+test "a real symbolic link is resolved, new files never replace old ones, and the socket is local" {
+    provide { std.sys.Host, Rt, WindowSys, WebSys, HttpSys, HostSys, WebTestSys, Events, WebMoreSys, WebviewHost } {
+        let folder = std.sys.Fs.resolve(std.sys.Env.var("TMPDIR") ?? "/private/tmp")?
+        let root = "$folder/dominion-host-${random_id()}"
+        std.sys.Fs.make_dir_all("$root/views")?
+        assert platform.WebviewHost.create_file("$root/secret", std.bytes.of_str("s")) is .Done
+        assert platform.WebviewHost.create_file("$root/secret", std.bytes.of_str("t")) is .Exists
+        assert platform.WebviewHost.create_file("$root/none/file", std.bytes.of_str("t")) is .Failed
+        assert platform.WebviewHost.read("$root/secret") == .Some(std.bytes.of_str("s"))
+        provide { std.mem.Arena } { assert WebTestSys.symlink(std.ffi.CStr.from_str("../secret") ?? c"", std.ffi.CStr.from_str("$root/views/leak") ?? c"") == 0 }
+        // Core compares this with the folder, and it lies outside.
+        assert platform.WebviewHost.resolve("$root/views/leak") == .Some("$root/secret")
+        assert platform.WebviewHost.resolve("$root/views/nothing") is .None
+        assert platform.WebviewHost.read("$root/views/leak") is .None
+        std.sys.Fs.remove_tree(root)?
+        assert platform.WebviewHost.random(16) != platform.WebviewHost.random(16)
+        assert platform.WebviewHost.downloads_folder().ends_with("/Downloads")
+        // The test program is in no app bundle.
+        assert platform.WebviewHost.app_data_folder() == ""
+        assert platform.WebviewHost.views_folder().ends_with("/app/views")
+
+        let port: u32 = 50817
+        while port < 50900 && !platform.WebviewHost.listen(port) { port = port + 1 }
+        let fd = WebTestSys.socket(2, 1, 6)
+        let address: Vec<u8> = [16, 2, (port / 256).to_u8(), (port % 256).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert WebTestSys.connect(fd, address, 16) == 0
+        assert HostSys.send(fd, std.bytes.of_str("ping"), 0) == 4
+        let seen: Vec<str> = []
+        for _ in 0..200 {
+            if seen.len() >= 2 { break }
+            let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02))
+            while platform.Events.next() is .Some(e) { seen.push(e) }
+        }
+        assert seen == ["{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"open\"}", "{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"data\"}"]
+        assert platform.WebviewHost.receive(1) == std.bytes.of_str("ping")
+        assert platform.WebviewHost.send(1, std.bytes.of_str("pong"))
+        let b: Vec<u8> = Vec.filled(4, 0)
+        assert HostSys.recv(fd, mut b, 0) == 4 && b == std.bytes.of_str("pong")
+        let _ = HostSys.close(fd)
+        for _ in 0..100 { let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02)); if platform.Events.next() is .Some(_) { break } }
+        assert platform.WebviewHost.receive(1).is_empty()
+        assert platform.Events.next() == .Some("{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"closed\"}")
+        platform.WebviewHost.hang_up(1)
+        assert !platform.WebviewHost.send(1, std.bytes.of_str("x"))
+        if web_kept("listener") is .Some(s) { HostSys.invalidate(s) }
+        web_keep("listener", .None)
+    }
+}
+
+priv fn compiled_script(file: str, name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("src/$file") catch { _ => std.sys.Fs.read_text("package/src/$file") catch { _ => "" } }
+    for line in text.split("\n") {
+        let start = "export const $name = "
+        if line.starts_with(start) { return try { std.json.Value.parse(line[start.len()..line.len() - 1])?.as_str() ?? "" } catch { _ => "" } }
+    }
+    ""
+}
+
+test "the compiled preload makes a tag, seals messages and steers the tag's view in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let key = "7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7"
+        let preload = compiled_script("preload/compiled.ts", "preloadScript")
+        assert preload.len() > 1000
+        let _ = new_webview(hidden_view(903, false), ["window.early = 1; window.__electrobunPlatform = 'macos'; window.__electrobunWebviewId = 903; window.__electrobunWindowId = 4; window.__electrobunSecretKeyBytes = [$key]; window.__electrobunEventBridge = webkit.messageHandlers.eventBridge; window.__electrobunInternalBridge = webkit.messageHandlers.internalBridge;\n$preload"])
+        platform.Webviews.load(903, "views://main/index.html")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate(903, "(async () => { try { const s = await __electrobun_decrypt('HiIg2/zQ', 'AQEBAQEBAQEBAQEB', 'B8xoWzDtzBsfcvOH+hP9Ew=='); webkit.messageHandlers.eventBridge.postMessage('opened ' + s.length); } catch (e) { webkit.messageHandlers.eventBridge.postMessage('opened not: ' + e + ' ' + isSecureContext + typeof crypto.subtle); } })()")
+        assert until("\"text\":\"opened", mut log)
+        assert log[log.len() - 1].contains("opened 5")
+        // No frame is drawn for a view without a window, so the tag is started by hand.
+        platform.Webviews.evaluate(903, "window.tag = document.createElement('dominion-webview'); tag.setAttribute('src', 'https://tag.invalid/'); document.body.append(tag); tag.initWebview()")
+        assert until("webviewTagInit", mut log)
+        let sent = log[log.len() - 1].clone()
+        for part in ["\"bridge\":\"internal\"", "https://tag.invalid/", "hostWebviewId"] { assert sent.contains(part) }
+        let at = sent.find("req_") ?? 0
+        let tail = sent[at..sent.len()].clone()
+        let id = tail.split("\\")[0].clone()
+        platform.Webviews.evaluate(903, "__electrobun.receiveInternalMessageFromHost({type: 'response', id: '$id', success: true, payload: 5}); setTimeout(() => { webkit.messageHandlers.eventBridge.postMessage(tag.id + ' ' + document.createElement('electrobun-webview').constructor.name.length); tag.goBack(); }, 20)")
+        assert until("electrobun-webview-5", mut log)
+        assert until("webviewTagGoBack", mut log)
+        platform.Webviews.remove(903)
+    } }
+}
+
+test "a page has the browser's white behind it, except in a transparent window" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, WebTestSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Windows, Webviews } {
+        for (id, clear) in [(581u32, false), (582u32, true)] {
+            assert platform.Windows.create(id, platform.WindowSpec { rect: platform.Rect { x: 50.0, y: 60.0, width: 200.0, height: 100.0 }, style: 15, transparent: clear })
+            let v = platform.Webview { id, window: id, x: 0.0, y: 0.0, width: 200.0, height: 100.0, auto_resize: true, sandbox: false, partition: "dominion-test", transparent: false, passthrough: false }
+            let w = new_webview(v, [])
+            assert WebTestSys.truth(WebTestSys.value(w, nsstring("drawsBackground"))) == !clear
+            platform.Webviews.remove(id)
+            platform.Windows.close(id)
+        }
+    } }
+}
+
+priv fn drag_types(v: Id) -> Vec<str> needs { Rt, DragSys, WindowSys } {
+    let list = DragSys.registered(v)
+    let out: Vec<str> = []
+    for i in 0..Rt.array_count(list) { out.push(text_of(Rt.array_at(list, i))) }
+    out
+}
+
+test "a page takes files when core says so, and keeps WebKit's own drags" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews, FileDrag } {
+        let v = new_webview(hidden_view(904, false), [])
+        assert platform.FileDrag.has_view(904)
+        let before = drag_types(v)
+        assert before.len() > 1
+        assert platform.FileDrag.accept(904, 1, 1, 4, 1000) == 0
+        let during = drag_types(v)
+        assert during.contains("public.file-url")
+        for t in before { assert during.contains(t) }
+        assert platform.FileDrag.accept(904, 2, 0, 0, 0) == 0
+        let after = drag_types(v)
+        assert after.len() == before.len()
+        for t in before { assert after.contains(t) }
+        platform.Webviews.remove(904)
+        assert !platform.FileDrag.has_view(904)
+    } }
+}
+
+test "an Electron preload script talks to the main process and paints the page in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
+        assert script.len() > 1000
+        let own = "const { contextBridge, ipcRenderer } = require('electron'); ipcRenderer.on('news', (e, text) => ipcRenderer.send('got', text)); contextBridge.exposeInMainWorld('api', { ask: () => ipcRenderer.invoke('question', new Date(5)) });"
+        let _ = new_webview(hidden_view(905, false), ["window.__electrobunWebviewId = 905; window.__electrobunEventBridge = webkit.messageHandlers.eventBridge; window.__electrobunHostBridge = webkit.messageHandlers.hostBridge;
+$script.start({ token: 'T', id: 905, background: 'red', platform: 'darwin', arch: 'arm64', version: '1', preload: function (require, module, exports, process) { $own } });"])
+        platform.Webviews.load(905, "views://main/index.html")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate(905, "__dominionElectron('T', 'eval', 'j1', 'getComputedStyle(document.documentElement).backgroundColor + typeof api.ask')")
+        assert until("j1", mut log)
+        assert log[log.len() - 1].contains("rgb(255, 0, 0)function")
+        // Without the token nothing happens.
+        platform.Webviews.evaluate(905, "__dominionElectron('guess', 'background', 'blue'); __dominionElectron('T', 'background', 'lime'); __dominionElectron('T', 'eval', 'j2', 'getComputedStyle(document.documentElement).backgroundColor')")
+        assert until("j2", mut log)
+        assert log[log.len() - 1].contains("rgb(0, 255, 0)")
+        platform.Webviews.evaluate(905, "__dominionElectron('T', 'ipc', 'news', {'a':['snow']})")
+        assert until("snow", mut log)
+        assert log[log.len() - 1].contains("got")
+        platform.Webviews.evaluate(905, "void api.ask()")
+        assert until("question", mut log)
+        platform.Webviews.evaluate(905, "document.title = 'Changed'")
+        assert until("Changed", mut log)
+        platform.Webviews.remove(905)
+    } }
+}
+
+priv fn source(file: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("src/$file") catch { _ => std.sys.Fs.read_text("package/src/$file") catch { _ => "" } }
+}
+
+test "a hostile page gets nothing of an isolated preload script in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
+        let own = source("electron/__tests__/hostile.preload.js")
+        let evil = source("electron/__tests__/hostile.page.js")
+        assert own.len() > 1000 && evil.len() > 1000
+        let _ = new_webview(hidden_view(906, true), ["window.__electrobunWebviewId = 906; window.__electrobunEventBridge = webkit.messageHandlers.eventBridge; document.addEventListener('meet', (e) => window.leaked = e.relatedTarget.shadowRoot.firstChild);\n$script.page('meet', 'P');"])
+        assert platform.Webviews.isolate(906, "$script.start({ isolated: 'meet', token: 'T', id: 906, background: 'red', platform: 'darwin', arch: 'arm64', version: '1', preload: function (require, module, exports, process) { $own } });")
+        // A second world would leave the first one without a way to it.
+        assert !platform.Webviews.isolate(906, "1")
+        // A policy's hidden script would take that world over.
+        assert !platform.Webviews.restrict(906, "1", "1")
+        platform.Webviews.load(906, "views://main/index.html")
+        assert until("ready", mut log)
+        assert log[log.len() - 1].contains("\"bridge\":\"world\"") && log[log.len() - 1].contains("Cannot bind an API on top")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate_isolated(906, "__dominionElectron('T', 'ipc', 'news', {'a':['snow']})")
+        assert until("got snow", mut log)
+        // The app's code runs in the page's world, and the answer comes back through the other.
+        platform.Webviews.evaluate(906, "__dominionPage('P', 'j1', () => [typeof api.echo, typeof preloadSecret, getComputedStyle(document.documentElement).backgroundColor])")
+        assert until("j1", mut log)
+        for part in ["function", "undefined", "rgb(255, 0, 0)", "\"bridge\":\"world\""] { assert log[log.len() - 1].contains(part) }
+        platform.Webviews.evaluate(906, "__dominionPage('guess', 'j2', '1'); __dominionPage('P', 'j3', '(() => { throw new Error(\"later\") })()')")
+        assert until("j3", mut log)
+        platform.Webviews.evaluate(906, evil)
+        assert until("hostile", mut log)
+        let last = log[log.len() - 1].clone()
+        assert last == "{\"type\":\"webview.message\",\"id\":906,\"bridge\":\"event\",\"text\":\"hostile []\"}"
+        // Of all that the page tried, only the exposed function sent something.
+        let world = 0u32
+        for line in log { if line.contains("\"bridge\":\"world\"") && line.contains("\\\"ok\\\"") { world = world + 1 } }
+        assert world == 2
+        for line in log { assert !line.contains("j2") }
+        platform.Webviews.remove(906)
+    } }
+}
+
+test "a page loads from a scheme of the app, posts to it, and gets an answer in parts" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let v = hidden_view(907, true)
+        v.schemes = ["app", "app", "https"]
+        let _ = new_webview(v, [])
+        platform.Webviews.load(907, "app://host/page.html?a=1")
+        assert until("webview.navigate", mut log)
+        platform.Webviews.allow(token_of(log), 1)
+        assert until("webview.scheme", mut log)
+        assert log[log.len() - 1].contains("app://host/page.html?a=1") && log[log.len() - 1].contains("\"method\":\"GET\"")
+        let page = token_of(log)
+        assert platform.Webviews.begin_scheme(page, 200, [("Content-Type", "text/html")])
+        assert platform.Webviews.write_scheme(page, std.bytes.of_str("<title>t</title><script>(async () => { try { const r = await fetch('app://host/api', { method: 'POST', body: 'hi', headers: { 'X-One': 'two' } }); "))
+        assert platform.Webviews.write_scheme(page, std.bytes.of_str("webkit.messageHandlers.eventBridge.postMessage('answer ' + [r.status, r.headers.get('X-Two'), await r.text(), location.origin, isSecureContext].join()); } catch (e) { webkit.messageHandlers.eventBridge.postMessage('answer ' + e); } })()</script>"))
+        assert platform.Webviews.end_scheme(page, true)
+        assert !platform.Webviews.write_scheme(page, std.bytes.of_str("late"))
+        assert until("app://host/api", mut log)
+        let asked = log[log.len() - 1].clone()
+        for part in ["\"method\":\"POST\"", "\"X-One\":\"two\"", "\"body\":\"aGk=\""] { assert asked.contains(part) }
+        let api = token_of(log)
+        assert platform.Webviews.begin_scheme(api, 201, [("X-Two", "2"), ("Content-Type", "text/plain")])
+        assert platform.Webviews.write_scheme(api, std.bytes.of_str("one ")) && platform.Webviews.write_scheme(api, std.bytes.of_str("two")) && platform.Webviews.end_scheme(api, true)
+        assert until("answer ", mut log)
+        assert log[log.len() - 1].contains("answer 201,2,one two,app://host,true")
+        platform.Webviews.remove(907)
+    } }
+}
+
+test "WebKit gets no answer of another kind, and no part of an answer out of its order" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let v = hidden_view(909, true)
+        v.schemes = ["app"]
+        let _ = new_webview(v, [])
+        platform.Webviews.load(909, "app://host/page.html")
+        assert until("webview.navigate", mut log)
+        let go = token_of(log)
+        // A navigation is no request: these change nothing, and it still waits for its own answer.
+        platform.Webviews.serve(go, "text/html", std.bytes.of_str("no"))
+        platform.Webviews.refuse(go)
+        platform.Webviews.reply(go, "1")
+        platform.Webviews.reject(go, "no")
+        assert !platform.Webviews.begin_scheme(go, 200, []) && !platform.Webviews.write_scheme(go, std.bytes.of_str("no")) && !platform.Webviews.end_scheme(go, true) && !platform.Webviews.end_scheme(go, false)
+        platform.Webviews.allow(go, 1)
+        assert until("webview.scheme", mut log)
+        let page = token_of(log)
+        // A request is no navigation and no promise.
+        platform.Webviews.allow(page, 1)
+        platform.Webviews.reply(page, "1")
+        platform.Webviews.reject(page, "no")
+        // Its answer starts with the beginning, once.
+        assert !platform.Webviews.write_scheme(page, std.bytes.of_str("early")) && !platform.Webviews.end_scheme(page, true)
+        assert platform.Webviews.begin_scheme(page, 200, [("Content-Type", "text/html")])
+        assert !platform.Webviews.begin_scheme(page, 200, [("Content-Type", "text/html")])
+        platform.Webviews.serve(page, "text/html", std.bytes.of_str("twice"))
+        platform.Webviews.refuse(page)
+        assert platform.Webviews.write_scheme(page, std.bytes.of_str("<title>t</title><script>webkit.messageHandlers.eventBridge.postMessage('shown ' + document.title)</script>"))
+        assert platform.Webviews.end_scheme(page, true)
+        assert !platform.Webviews.end_scheme(page, true) && !platform.Webviews.end_scheme(page, false)
+        assert until("shown t", mut log)
+        platform.Webviews.remove(909)
+    } }
+}
+
+test "a question of WebKit takes its own kind of answer, a request its parts in order, and nothing else" {
+    let asked: Waits = .Asked
+    for kind in [Ask.Action, Ask.Response, Ask.Grant, Ask.Choose] {
+        assert asked.after(kind, .Allow) == .Some(.Over)
+        for told in [Told.Serve, Told.Refuse, Told.Begin, Told.Write, Told.End(true), Told.End(false), Told.Reply, Told.Reject, Told.Stopped] { assert asked.after(kind, told) is .None }
+    }
+    assert asked.after(.Reply, .Reply) == .Some(.Over) && asked.after(.Reply, .Reject) == .Some(.Over)
+    for told in [Told.Allow, Told.Serve, Told.Refuse, Told.Begin, Told.Write, Told.End(true), Told.End(false), Told.Stopped] { assert asked.after(.Reply, told) is .None }
+    assert asked.after(.Task, .Serve) == .Some(.Over) && asked.after(.Task, .Refuse) == .Some(.Over) && asked.after(.Task, .End(false)) == .Some(.Over)
+    assert asked.after(.Task, .Begin) == .Some(.Begun)
+    for told in [Told.Allow, Told.Write, Told.End(true), Told.Reply, Told.Reject] { assert asked.after(.Task, told) is .None }
+    let begun: Waits = .Begun
+    assert begun.after(.Task, .Write) == .Some(.Begun) && begun.after(.Task, .End(true)) == .Some(.Over) && begun.after(.Task, .End(false)) == .Some(.Over)
+    for told in [Told.Allow, Told.Serve, Told.Refuse, Told.Begin, Told.Reply, Told.Reject] { assert begun.after(.Task, told) is .None }
+    // WebKit may stop a request at any time.
+    assert asked.after(.Task, .Stopped) == .Some(.Over) && begun.after(.Task, .Stopped) == .Some(.Over)
+    // Only a request has a beginning, and nothing follows the end.
+    for kind in [Ask.Action, Ask.Response, Ask.Grant, Ask.Reply, Ask.Choose] { assert begun.after(kind, .Allow) is .None && begun.after(kind, .Write) is .None }
+    for kind in [Ask.Action, Ask.Reply, Ask.Task] { for told in [Told.Allow, Told.Reply, Told.Refuse, Told.Write, Told.End(true), Told.Stopped] { assert Waits.Over.after(kind, told) is .None } }
+}
+
+test "an isolated view reports the page's console and context menu in WebKit" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
+        // What a page dispatches itself is not the user's, so nothing of it is told.
+        let _ = new_webview(hidden_view(909, true), ["$script.page('meet', 'P');"])
+        assert platform.Webviews.isolate(909, "$script.start({ isolated: 'meet', token: 'T', id: 909, platform: 'darwin', arch: 'arm64', version: '1' });")
+        platform.Webviews.load(909, "views://main/index.html")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate(909, "document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); window.dispatchEvent(new Event('focus')); document.body.innerHTML = '<img name=title>'; setTimeout(() => console.log('nothing told'), 20)")
+        assert until("nothing told", mut log)
+        for line in log { assert !line.contains("context-menu") && !line.contains("\\\"focus\\\"") }
+        platform.Webviews.evaluate_isolated(909, "__dominionElectron('T', 'where')")
+        assert until("\\\"where\\\",\\\"views://main/index.html", mut log)
+        platform.Webviews.remove(909)
+        log = []
+        // Nobody can click here, so the rest is tried with the page's own events let through.
+        script = script.replace("e.isTrusted", "true")
+        let _ = new_webview(hidden_view(908, true), ["$script.page('meet', 'P');"])
+        assert platform.Webviews.isolate(908, "$script.start({ isolated: 'meet', token: 'T', id: 908, platform: 'darwin', arch: 'arm64', version: '1' });")
+        platform.Webviews.load(908, "views://main/index.html")
+        assert until("dom-ready", mut log)
+        platform.Webviews.evaluate(908, "console.warn('careful', 7)")
+        assert until("careful 7", mut log)
+        assert log[log.len() - 1].contains("\\\"console\\\",[2,") && log[log.len() - 1].contains("\"bridge\":\"world\"")
+        platform.Webviews.evaluate(908, "setTimeout(() => { throw new Error('not caught') }, 0)")
+        assert until("not caught", mut log)
+        platform.Webviews.evaluate(908, "Promise.reject(new Error('nobody waits'))")
+        assert until("nobody waits", mut log)
+        platform.Webviews.evaluate(908, "document.body.innerHTML = '<a href=\"https://a.test/x\" title=\"T\"><b id=\"b\">go</b></a><input id=\"i\" value=\"secret\" type=\"password\">'; window.menu = (id, stop) => { const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, clientX: 5, clientY: 6, button: 2 }); if (stop) document.getElementById(id).addEventListener('contextmenu', (x) => x.preventDefault(), { once: true }); return document.getElementById(id).dispatchEvent(e); }; menu('b')")
+        assert until("context-menu", mut log)
+        for part in ["https://a.test/x", "\\\"linkText\\\":\\\"go", "\\\"x\\\":5,\\\"y\\\":6", "\\\"titleText\\\":\\\"T", "\\\"isEditable\\\":false"] { assert log[log.len() - 1].contains(part) }
+        let before = log.len()
+        platform.Webviews.evaluate(908, "document.getElementById('i').select(); menu('b', true); menu('i')")
+        assert until("input-password", mut log)
+        let asked = log[log.len() - 1].clone()
+        let menus = 0u32
+        for i in before..log.len() { if log[i].contains("context-menu") { menus = menus + 1 } }
+        // A page that stops the event changes nothing about what is told.
+        platform.Webviews.evaluate(908, "document.getElementById('b').title = 'stopped'; document.getElementById('b').addEventListener('contextmenu', (e) => e.stopImmediatePropagation()); menu('b')")
+        assert until("stopped", mut log)
+        assert menus == 1 && !asked.contains("secret") && asked.contains("\\\"canCopy\\\":false")
+        platform.Webviews.remove(908)
+    } }
+}
+
+priv fn token_of(log: Vec<str>) -> u64 { try { std.json.Cursor.new(log[log.len() - 1]).u64_or("token", 0)? } catch { std.json.Bad { .. } => 0 } }

@@ -1,0 +1,28 @@
+namespace engine
+
+fn shown(s: str) -> str {
+    let out = ""
+    for f in find_syntax(s) {
+        let form = match f.form { .Import => "import", .Reexport => "reexport", .ExportList => "list", .ExportDefault => "default", .ExportName => "name", .Dynamic => "dynamic", .Meta => "meta", .Method => "method" }
+        out.push("$form:${s[f.inner..f.inner_end].trim()}:${s[f.name..f.name_end]};")
+    }
+    out
+}
+test "imports and exports are found" {
+    assert shown("import a, { b as c } from \"x\"; import 'y'\nimport * as n from './z' with { type: 'json' }") == "import:a, { b as c }:\"x\";import::'y';import:* as n:'./z';"
+    assert shown("import from from 'x'; import {from} from 'y'") == "import:from:'x';import:{from}:'y';"
+    assert shown("export * from 'a'; export * as b from 'b'; export { c } from 'c'; export { d, e as f }; export default 1; export const g = 1; export async function h() {}; export class I {}; export function* j() {}") == "reexport:*:'a';reexport:* as b:'b';reexport:c:'c';list:d, e as f:;default::;name:g:;name:h:;name:I:;name:j:;"
+    assert shown("const a = () => { return import('x') }; import.meta.url; a.import('y'); b?.import('z'); [...import('w')]") == "dynamic::;meta::;dynamic::;"
+    assert shown("x = { import(a) { return import(b(1)) } }; if (await import(c)) {}") == "method::;dynamic::;dynamic::;"
+}
+test "strings, comments, templates and patterns hide them" {
+    assert shown("'import(1)'; /* import 'a' */ // import 'b'\n`import('c') $${import('d')} import('e') $${`$${{a: 1}.a}`} import.meta`") == "dynamic::;"
+    assert shown("a = b / c; import('x') / 2; /import(1)[/]'/.test(s); if (x) /import('y')\"/.exec(z)") == "dynamic::;"
+    assert shown("x = {} / 2 / import('a'); function f() {} /import('b')'/g; i++ / 2 / import('c'); return /'/; import('d')") == "dynamic::;dynamic::;dynamic::;"
+    assert shown("#!/usr/bin/env import 'x'\nimport 'y'") == "import::'y';"
+}
+test "a built-in module becomes a function" {
+    let f = as_function("import { a as b } from \"m\";\nexport const c = b;\nfunction d() {}\nexport { d as e };\n")
+    assert f == "(function($$require,$$define){\"use strict\";$$define({c:()=>c,e:()=>d,});const { a: b } = $$require(\"m\");\n const c = b;\nfunction d() {}\n;\n\n})"
+    assert unquote("'a\\x41\\u{1f600}\\n'") == "aA\u{1f600}\n"
+}

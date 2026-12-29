@@ -1,0 +1,203 @@
+namespace launcher.host
+
+test "options end at the script, and in an app every argument belongs to the app" {
+    let c = parse(["--background", "--compiled", "/r", "/o", "a.ts", "--background", "x"])
+    assert c.background && c.compiled.root == "/r" && c.compiled.out == "/o"
+    assert c.rest == ["a.ts", "--background", "x"]
+    let d = parse(["a.js"])
+    assert !d.background && d.compiled.root == "" && d.rest == ["a.js"]
+    let e = bundled("/app/main/index.js", ["--background", "--compiled"])
+    assert !e.background && e.rest == ["/app/main/index.js", "--background", "--compiled"]
+}
+
+test "compiled finds the JavaScript of a file below its root only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/o/a")?
+        std.sys.write_text("/o/a/b.ts.js", "1")?
+        let c = Compiled { root: "/r", out: "/o" }
+        assert compiled(c, "/r/a/b.ts") == .Some("1")
+        assert compiled(c, "/r/a/c.ts") is .None
+        assert compiled(c, "/rest/a/b.ts") is .None
+        assert compiled(Compiled {}, "/r/a/b.ts") is .None
+    }
+}
+
+test "a child runs scripts of its own app and nothing else" {
+    provide { std.sys.MemFs } {
+        for d in ["/app/main", "/app-other", "/out"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["/app/main/boot.js", "/app/main/a.js", "/app-other/b.js", "/out/c.js"] { std.sys.write_text(f, "")? }
+        std.sys.Fs.symlink("/out/c.js", "/app/main/link.js")?
+        std.sys.Fs.symlink("/app", "/alias")?
+        let boot = "/app/main/boot.js"
+        let app: Option<str> = .Some("/app")
+        assert child_args(app.clone(), [CHILD.clone(), boot.clone(), "/app/main/a.js", "x", "--y"]) == .Some([boot.clone(), "/app/main/a.js", "x", "--y"])
+        // Another name of the same folder.
+        assert child_args(.Some("/alias"), [CHILD.clone(), boot.clone(), "/alias/main/a.js"]) == .Some([boot.clone(), "/app/main/a.js"])
+        for bad in ["/out/c.js", "/app-other/b.js", "/app/main/../../out/c.js", "/app/main/link.js", "/app/main/none.js", "/app", ""] {
+            assert child_args(app.clone(), [CHILD.clone(), boot.clone(), bad.clone()]) is .None
+            assert child_args(app.clone(), [CHILD.clone(), bad.clone(), "/app/main/a.js"]) is .None
+        }
+        assert child_args(app.clone(), [CHILD.clone()]) is .None
+        assert child_args(app.clone(), [CHILD.clone(), boot.clone()]) is .None
+        assert child_args(.Some("/gone"), [CHILD.clone(), boot.clone(), "/app/main/a.js"]) is .None
+        assert child_args(.None, [CHILD.clone(), boot.clone(), "/out/c.js"]) == .Some([boot.clone(), "/out/c.js"])
+    }
+}
+
+priv fn kind(l: Launch) -> str {
+    match l.start {
+        .Empty => "empty", .Usage => "usage", .Child => "child",
+        .Script(c, ui) => "script ${c.rest[0]} ui=${ui ?? "-"} rest=${c.rest.len()}",
+        .Renderer(c, f) => "renderer $f first=[${c.rest[0]}] rest=${c.rest.len()}",
+    }
+}
+
+test "what the program was started for is one of five things" {
+    provide { std.sys.MemFs } {
+        for d in ["/a/main", "/b", "/c/main", "/none"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["/a/main/index.js", "/b/dominion.json", "/c/main/index.js", "/c/dominion.json", "/s.ts"] { std.sys.write_text(f, "")? }
+        // An app's own program: every argument is the app's.
+        assert kind(start(true, "/a", ["x"])) == "script /a/main/index.js ui=- rest=2" && start(true, "/a", []).own
+        assert kind(start(true, "/b", ["x"])) == "renderer /b first=[] rest=2"
+        assert kind(start(true, "/c", [])) == "script /c/main/index.js ui=/c rest=1"
+        assert kind(start(false, "/c", ["--background"])) == "script /c/main/index.js ui=/c rest=2"
+        // A release with nothing in it runs nothing, whatever it is given.
+        assert kind(start(true, "/none", ["/s.ts"])) == "empty"
+        // Nobody's program runs what it is given: a script, or a folder with an app.
+        let s = start(false, "/none", ["--background", "/s.ts", "x"])
+        assert kind(s) == "script /s.ts ui=- rest=2" && !s.own && s.given == "/s.ts"
+        assert kind(start(false, "/none", ["/a"])) == "script /a/main/index.js ui=- rest=1"
+        assert kind(start(false, "/none", ["/b", "x"])) == "renderer /b first=[] rest=2" && start(false, "/none", ["/b"]).given == "/b"
+        assert kind(start(false, "/none", ["/c"])) == "script /c/main/index.js ui=/c rest=1"
+        // Nothing, or an empty name: there is nothing to run, and that is said.
+        assert kind(start(false, "/none", [])) == "usage" && kind(start(false, "/none", ["--background"])) == "usage"
+        assert kind(start(false, "/none", [""])) == "usage"
+        // A child, of an app or of nobody.
+        assert kind(start(true, "/a", [CHILD.clone(), "/a/main/boot.js"])) == "child" && kind(start(false, "/none", [CHILD.clone()])) == "child"
+    }
+}
+
+test "an app's folder says what runs it" {
+    provide { std.sys.MemFs } {
+        for d in ["/a/main", "/b", "/c/main"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["/a/main/index.js", "/b/dominion.json", "/c/main/index.js", "/c/dominion.json"] { std.sys.write_text(f, "")? }
+        let a = app_in("/a")
+        assert a.script == .Some("/a/main/index.js") && !a.ui
+        let b = app_in("/b")
+        assert b.script is .None && b.ui
+        let c = app_in("/c")
+        assert c.script == .Some("/c/main/index.js") && c.ui
+        assert app_in("/d").script is .None && !app_in("/d").ui
+    }
+}
+
+test "the renderer and core share events, and core hears of a request to quit when the renderer has ended" {
+    let quit = "{\"type\":\"quitRequested\"}"
+    let ours = "{\"type\":\"windowMove\",\"id\":1}"
+    let theirs = "{\"type\":\"windowMove\",\"id\":1000001}"
+    let events: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let q = std.sync.Mutex.new(Passed { shared: true })
+    provide { platform_fake.Events(events) } {
+        for e in [ours.clone(), theirs.clone(), quit.clone()] { platform.Events.push(e.clone()) }
+        let told: Vec<str> = []
+        // The request to quit is the answer, and is in no queue: `Run` has it.
+        assert sort_events(q, { e => told.push(e.clone()); e.contains("1000001") })
+        assert told == [ours.clone(), theirs, quit]
+        assert !sort_events(q, { e => false })
+        provide { ForCore(q) } {
+            assert platform.Events.next() == .Some(ours)
+            assert platform.Events.next() is .None
+            // What core tells itself stays with core.
+            platform.Events.push("mine")
+            assert q.with { p => p.fresh }
+        }
+        assert platform.Events.next() is .None
+        unshare(q)
+        provide { ForCore(q) } {
+            platform.Events.push("later")
+            assert platform.Events.next() == .Some("mine")
+            assert platform.Events.next() == .Some("later")
+        }
+    }
+    let _ = events.into_inner()
+    let _ = q.into_inner()
+}
+
+priv fn shape(s: Run) -> str {
+    let quit = match s { .Both(q) => q.clone(), .Renderer(q) => q.clone(), _ => Quit.Nobody }
+    let who = match quit { .Nobody => "", .Renderer => " asked", .Core => " sent", .Each => " asked sent" }
+    match s {
+        .Both(_) => "both$who", .Renderer(_) => "renderer$who",
+        .Script(on) => if on { "script sent" } else { "script" },
+        .Empty(c, on) => if on { "empty $c sent" } else { "empty $c" },
+        .Over(c) => "over $c",
+    }
+}
+
+priv fn both() -> Run { Run.begin(.Some(true)) }
+priv fn alone() -> Run { Run.begin(.None) }
+
+priv fn came(n: u64) -> Came { match n { 0 => .Asked, 1 => .Rests, 2 => .RendererEnded(7), 3 => .Signal, 4 => .Turned, 5 => .ScriptDone(0, false), 6 => .ScriptDone(3, false), 7 => .CoreEnded(9), _ => .Stopped(.Some(5)) } }
+
+test "the program with a script goes from one named state to the next, and nowhere else" {
+    assert shape(both()) == "both" && shape(alone()) == "script"
+    // A renderer that can't start ends the program before the first turn.
+    assert shape(Run.begin(.Some(false))) == "over 1" && Run.begin(.Some(false)).code() == .Some(1)
+    assert both().script() && both().renderer() && alone().script() && !alone().renderer() && both().code() is .None
+
+    // A request to quit goes to the renderer first, and to core when the renderer ends with it.
+    let asked = both().after(.Asked)
+    assert shape(asked) == "both asked" && asked.passes() && !asked.sent()
+    assert shape(both().after(.Asked).after(.RendererEnded(0))) == "script sent"
+    assert shape(both().after(.Asked).after(.RendererEnded(0)).after(.Turned)) == "script"
+    // The renderer's end alone only takes its windows away, and its code with them.
+    assert shape(both().after(.RendererEnded(7))) == "script" && !both().passes()
+    // A signal: the request is sent on, and core reads its events once after the script's turn.
+    assert shape(alone().after(.Signal)) == "script sent" && alone().after(.Signal).sent()
+    assert shape(alone().after(.Signal).after(.Turned)) == "script"
+    assert shape(both().after(.Signal)) == "both sent" && shape(both().after(.Signal).after(.Asked)) == "both asked sent"
+    assert shape(both().after(.Signal).after(.Asked).after(.Turned)) == "both asked"
+    assert shape(both().after(.Asked).after(.Signal)) == "both asked sent"
+    assert shape(both().after(.Signal).after(.RendererEnded(0))) == "script sent" && !both().after(.Signal).passes()
+
+    // Only a script that ran out of work leaves the rest to the renderer, and then the renderer's code is the program's.
+    assert shape(both().after(.ScriptDone(0, false))) == "renderer" && !both().after(.ScriptDone(0, false)).script() && both().after(.ScriptDone(0, false)).renderer()
+    assert shape(both().after(.ScriptDone(0, true))) == "over 0" && shape(both().after(.ScriptDone(3, false))) == "over 3"
+    assert shape(both().after(.Asked).after(.ScriptDone(0, false))) == "renderer asked"
+    assert shape(both().after(.ScriptDone(0, false)).after(.RendererEnded(7))) == "empty 7"
+    assert shape(both().after(.ScriptDone(0, false)).after(.Asked).after(.RendererEnded(7))) == "empty 7 sent"
+    assert shape(both().after(.ScriptDone(0, false)).after(.Asked).after(.RendererEnded(7)).after(.Turned)) == "empty 7"
+    assert shape(both().after(.ScriptDone(0, false)).after(.Signal).after(.Turned)) == "renderer"
+    assert shape(alone().after(.ScriptDone(0, false))) == "empty 0" && alone().after(.ScriptDone(0, false)).code() == .Some(0)
+    assert shape(alone().after(.Signal).after(.ScriptDone(0, false))) == "empty 0 sent"
+    assert shape(alone().after(.ScriptDone(2, false))) == "over 2" && shape(alone().after(.ScriptDone(0, true))) == "over 0"
+
+    // Core's code ends everything that still runs. A script that ended well leaves the code to core, also after the end.
+    for s in [both(), alone(), both().after(.Asked), both().after(.ScriptDone(0, false)), alone().after(.ScriptDone(0, false))] { assert shape(s.after(.CoreEnded(9))) == "over 9" }
+    assert shape(alone().after(.ScriptDone(0, false)).after(.Stopped(.Some(5)))) == "over 5"
+    assert shape(alone().after(.ScriptDone(0, false)).after(.Stopped(.None))) == "over 0"
+    assert shape(alone().after(.ScriptDone(0, true)).after(.Stopped(.Some(5)))) == "over 5"
+    assert shape(both().after(.ScriptDone(0, false)).after(.RendererEnded(7)).after(.Stopped(.Some(5)))) == "over 7"
+    assert shape(alone().after(.ScriptDone(2, false)).after(.Stopped(.Some(5)))) == "over 2"
+    assert shape(Run.begin(.Some(false)).after(.Stopped(.Some(5)))) == "over 1"
+
+    // What doesn't belong to a state changes nothing.
+    for n in 0u64..8 { assert shape(Run.Over(4).after(came(n))) == "over 4" }
+    for n in [0u64, 1, 2] { assert shape(alone().after(came(n))) == "script" && shape(Run.Empty(4, false).after(came(n))) == "empty 4" }
+    for n in [3u64, 5, 6] { assert shape(Run.Empty(4, true).after(came(n))) == "empty 4 sent" }
+    for n in [5u64, 6] { assert shape(Run.Renderer(.Renderer).after(came(n))) == "renderer asked" }
+    assert shape(both().after(.Turned)) == "both" && shape(both().after(.Stopped(.Some(5)))) == "both" && shape(alone().after(.Stopped(.Some(5)))) == "script"
+}
+
+test "a request to quit that the renderer refused is forgotten, so its later end is only its own" {
+    let refused = both().after(.Asked).after(.Rests)
+    assert shape(refused) == "both" && !refused.passes()
+    assert shape(both().after(.Asked).after(.Rests).after(.RendererEnded(0))) == "script"
+    // The same when only the renderer is left, and a request that was sent on meanwhile stays.
+    assert shape(both().after(.ScriptDone(0, false)).after(.Asked).after(.Rests).after(.RendererEnded(7))) == "empty 7"
+    assert shape(both().after(.Asked).after(.Signal).after(.Rests)) == "both sent"
+    // Rest without a question, and without a renderer, is nothing.
+    assert shape(both().after(.Rests)) == "both" && shape(alone().after(.Rests)) == "script"
+    // A renderer that is asked again has the new request.
+    assert both().after(.Asked).after(.Rests).after(.Asked).passes()
+}

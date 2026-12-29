@@ -1,0 +1,214 @@
+/// Test automation. Events go to the page's view directly and never reach another app.
+namespace ui_mac
+
+pub extern service Png {
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:") fn mouse(c: platform_mac.Class, kind: u64, move at: objc.CgPoint, mods: u64, time: f64, win: i64, context: Option<platform_mac.Id>, number: i64, clicks: i64, pressure: f32) -> Option<platform_mac.Id>
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:") fn key(c: platform_mac.Class, kind: u64, move at: objc.CgPoint, mods: u64, time: f64, win: i64, context: Option<platform_mac.Id>, text: platform_mac.Id, plain: platform_mac.Id, again: bool, code: u16) -> Option<platform_mac.Id>
+    @objc("keyDown:") fn key_down(o: platform_mac.Id, e: platform_mac.Id)
+    @objc("keyUp:") fn key_up(o: platform_mac.Id, e: platform_mac.Id)
+    @objc("writeToFile:atomically:") fn write(d: platform_mac.Id, path: platform_mac.Id, whole: bool) -> bool
+    @objc("writeToFile:atomically:encoding:error:") fn write_text(s: platform_mac.Id, path: platform_mac.Id, whole: bool, encoding: u64, error: u64) -> bool
+    @objc_class("NSBitmapImageRep") fn rep_class() -> platform_mac.Class
+    @objc("initWithCGImage:") fn rep(o: platform_mac.Id, img: platform_mac.Id) -> platform_mac.Id
+    @objc("representationUsingType:properties:") fn encode(o: platform_mac.Id, kind: u64, properties: platform_mac.Id) -> Option<platform_mac.Id>
+}
+
+/// What the PNG of a page needs from Metal and Core Animation.
+pub extern service Metal {
+    fn gpu() -> Option<platform_mac.Id> = "MTLCreateSystemDefaultDevice"
+    @objc_class("MTLTextureDescriptor") fn texture_class() -> platform_mac.Class
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn describe(c: platform_mac.Class, format: u64, w: u64, h: u64, mips: bool) -> platform_mac.Id
+    @objc("setUsage:") fn usage(d: platform_mac.Id, u: u64)
+    @objc("setStorageMode:") fn storage(d: platform_mac.Id, m: u64)
+    @objc("newTextureWithDescriptor:") fn texture(gpu: platform_mac.Id, d: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("newCommandQueue") fn queue(gpu: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("commandBuffer") fn commands(q: platform_mac.Id) -> platform_mac.Id
+    @objc("commit") fn commit(b: platform_mac.Id)
+    @objc("waitUntilCompleted") fn wait(b: platform_mac.Id)
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read(t: platform_mac.Id, @ptr mut out: [u8], row: u64, move from: Region, level: u64)
+    @objc_class("CARenderer") fn class() -> platform_mac.Class
+    @objc("rendererWithMTLTexture:options:") fn renderer(c: platform_mac.Class, t: platform_mac.Id, options: platform_mac.Id) -> platform_mac.Id
+    @objc("setLayer:") fn show(r: platform_mac.Id, l: Option<platform_mac.Id>)
+    @objc("setBounds:") fn bounds(r: platform_mac.Id, move b: objc.CgRect)
+    @objc("beginFrameAtTime:timeStamp:") fn begin(r: platform_mac.Id, t: f64, stamp: u64)
+    @objc("addUpdateRect:") fn update(r: platform_mac.Id, move b: objc.CgRect)
+    @objc("render") fn render(r: platform_mac.Id)
+    @objc("endFrame") fn end(r: platform_mac.Id)
+    @objc("superlayer") fn up(l: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("isGeometryFlipped") fn is_flipped(l: platform_mac.Id) -> bool
+    @objc("insertSublayer:atIndex:") fn insert(l: platform_mac.Id, kid: platform_mac.Id, at: u32)
+    fn space(name: platform_mac.Id) -> platform_mac.Id = "CGColorSpaceCreateWithName"
+    @objc("bitmapImageRepForCachingDisplayInRect:") fn rep_for(v: platform_mac.Id, move r: objc.CgRect) -> Option<platform_mac.Id>
+    @objc("cacheDisplayInRect:toBitmapImageRep:") fn cache(v: platform_mac.Id, move r: objc.CgRect, rep: platform_mac.Id)
+    @objc("CGImage") fn image(rep: platform_mac.Id) -> Option<platform_mac.Id>
+    fn bitmap(data: u64, w: u64, h: u64, bits: u64, row: u64, space: platform_mac.Id, info: u32) -> Option<platform_mac.Id> = "CGBitmapContextCreate"
+    fn pixels(c: platform_mac.Id) -> Option<std.ffi.MutPtr<u8>> = "CGBitmapContextGetData"
+    fn row(c: platform_mac.Id) -> u64 = "CGBitmapContextGetBytesPerRow"
+    fn draw(c: platform_mac.Id, move r: objc.CgRect, img: platform_mac.Id) = "CGContextDrawImage"
+}
+/// MTLRegion
+@derive(Copy) @repr(C) pub struct Region { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+
+/// Draws the page into a PNG as the compositor shows it: filters, 3D and animations included. Core Animation's own renderer does it,
+/// because reading the screen needs the user's permission. For tests. Returns 0 when it fails.
+fn page_png(r: Rig, win: u64, path: [u8]) -> i32 needs { Mac, std.Unsafe } {
+    let h = sheet_of(r, win)
+    if h == 0 { return 0 }
+    let pool = Ns.pool_push()
+    let done = shot(r, win, h, path)
+    Ns.pool_pop(pool)
+    done
+}
+priv fn shot(r: Rig, win: u64, sheet: u64, path: [u8]) -> i32 needs { Mac, std.Unsafe } {
+    let (root, screen, zoom, field) = std.hot.with_box<Sheet, (platform_mac.Id, f64, f64, Option<platform_mac.Id>)>(sheet) { s => (s.root, s.scale, s.zoom, s.field) }
+    let z = Ca.bounds(root).size
+    let scale = screen * zoom
+    let w = std.f64.round(z.width * scale)
+    let h = std.f64.round(z.height * scale)
+    if w < 1.0 || h < 1.0 { return 0 }
+    let .Some(gpu) = Metal.gpu() else { return 0 }
+    let d = Metal.describe(Metal.texture_class(), 80, w.to_u64(), h.to_u64(), false) // BGRA8
+    Metal.usage(d, 5) // drawn to and read from
+    Metal.storage(d, 0)
+    let .Some(to) = Metal.texture(gpu, d) else { return 0 }
+    let .Some(queue) = Metal.queue(gpu) else { return 0 }
+    let space = Metal.space(constant(c"kCGColorSpaceSRGB"))
+    let home = Metal.up(root)
+    let paper = Ca.layer(Ca.layer_class())
+    Ca.begin(Ca.transaction())
+    Ca.still(Ca.transaction(), true)
+    Ca.set_frame(paper, box(0.0, 0.0, w, h))
+    Ca.flipped(paper, true) // as the view
+    let white = cg_color(0xffffffffu32)
+    Ca.background(paper, .Some(white))
+    Ct.release(white)
+    let was = Ca.position(root)
+    let by = Ca.anchor(root)
+    let flip = Metal.is_flipped(root)
+    Ca.flipped(root, false)
+    Ca.transform(root, scaled(scale))
+    Ca.set_position(root, objc.CgPoint.new(by.x * w, by.y * h))
+    Ca.add(paper, root)
+    Ca.commit(Ca.transaction())
+    let options = ns_dict()
+    Ns.put(options, space, constant(c"kCARendererColorSpace"))
+    Ns.put(options, queue, constant(c"kCARendererMetalCommandQueue"))
+    let renderer = Metal.renderer(Metal.class(), to, options)
+    Metal.show(renderer, .Some(paper))
+    Metal.bounds(renderer, Ca.bounds(paper))
+    Ca.flush(Ca.transaction())
+    Metal.begin(renderer, Ca.now(), 0)
+    Metal.update(renderer, Ca.bounds(paper))
+    Metal.render(renderer)
+    Metal.end(renderer)
+    let last = Metal.commands(queue)
+    Metal.commit(last)
+    Metal.wait(last)
+    Ca.begin(Ca.transaction())
+    Ca.still(Ca.transaction(), true)
+    Ca.set_position(root, was)
+    Ca.flipped(root, flip)
+    Ca.transform(root, scaled(zoom))
+    Metal.show(renderer, .None)
+    if home is .Some(l) { Metal.insert(l, root, 0u32) } else { Ca.remove(root) }
+    Ca.commit(Ca.transaction())
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    Metal.read(to, mut pixels.view_of_mut(), w.to_u64() * 4, Region { x: 0, y: 0, z: 0, w: w.to_u64(), h: h.to_u64(), d: 1 }, 0)
+    platform_mac.Rt.release(queue)
+    platform_mac.Rt.release(to)
+    platform_mac.Rt.release(gpu)
+    let made = Metal.bitmap(0, w.to_u64(), h.to_u64(), 8, 0, space, 8194u32) // premultiplied, alpha first, little endian
+    Ct.release(space)
+    let .Some(c) = made else { return 0 }
+    // The texture's first row is the bottom one.
+    if Metal.pixels(c) is .Some(p) {
+        let row = Metal.row(c)
+        let line = w.to_u64() * 4
+        for y in 0..h.to_u64() { for x in 0..line { p.write_at(y * row + x, pixels[(h.to_u64() - 1 - y) * line + x]) } }
+    }
+    // The text being edited is a view of its own.
+    if field is .Some(f) { if state_of(f) is .Some(s) { if Metal.rep_for(s.clip, Ev.bounds(s.clip)) is .Some(rep) {
+        Metal.cache(s.clip, Ev.bounds(s.clip), rep)
+        let at = Ev.frame(s.clip)
+        Cg.translate(c, 0.0, h)
+        Cg.scale(c, scale / zoom, -scale / zoom) // the view isn't in CSS pixels
+        Cg.translate(c, at.origin.x, at.origin.y + at.size.height)
+        Cg.scale(c, 1.0, -1.0)
+        if Metal.image(rep) is .Some(img) { Metal.draw(c, box(0.0, 0.0, at.size.width, at.size.height), img) }
+    } } }
+    let done = 0
+    if Cg.image_of(c) is .Some(img) {
+        let rep = Ns.autorelease(Png.rep(Ns.alloc(Png.rep_class()), img))
+        Ct.release(img)
+        if Png.encode(rep, 4, ns_dict()) is .Some(d) { if Png.write(d, ns_text(path), true) { done = 1 } }
+    }
+    Ct.release(c)
+    done
+}
+
+pub layer MacProbe(r: view Rig): ui_view.Probe needs { Mac, std.Unsafe } {
+    /// kind 1 down, 2 move, 3 up, 4 wheel by dx, dy
+    fn mouse(win: u64, kind: u32, x: f64, y: f64, dx: f64, dy: f64, button: u32, clicks: u32, mods: u32) -> i32 {
+        let .Some(v) = view_of(r, win) else { return 0 }
+        let .Some(w) = Window.of(v) else { return 0 }
+        // CoreGraphics makes whole pixels of a wheel's steps.
+        if kind == 4u32 { push(r, 4, win, [x, y, std.f64.trunc(dx), std.f64.trunc(dy), mods.to_f64()], [], .None); return 1 }
+        if kind < 1u32 || kind > 3u32 || button > 2u32 { return 0 }
+        let z = zoom_of(r, win)
+        let p = Ev.to_view(v, objc.CgPoint.new(x * z, y * z), .None)
+        // Straight to the view: a window in the background would take a posted press as the one that activates it.
+        if kind == 1u32 && button == 0u32 {
+            attach(v, c"dm_pressed", Png.mouse(App.event_class(), 1, p, flags_of(mods), Ca.now(), Ev.number(w), .None, 0, clicks.to_i64(), 1.0f32))
+            if field_of(r, win) is .Some(f) {
+                let at = Ev.from_view(f, p, .None)
+                let b = Ev.bounds(f)
+                if at.x >= b.origin.x && at.x < b.origin.x + b.size.width && at.y >= b.origin.y && at.y < b.origin.y + b.size.height { Fields.select(f, Range { at: Fields.index_at(f, at), len: 0 }) }
+            }
+        }
+        if kind == 3u32 { attach(v, c"dm_pressed", .None) }
+        let held = if kind != 1u32 { 0.0 } else if button == 1u32 { 4.0 } else if button == 2u32 { 2.0 } else { 1.0 }
+        push(r, kind.to_i32(), win, [x, y, if kind == 2u32 { 0.0 } else { button.to_f64() }, held, mods.to_f64(), if kind == 2u32 { 0.0 } else { clicks.to_f64() }], [], .None)
+        1
+    }
+    /// The elements a screen reader gets, one a line, or with press 1, a press on the first one called that.
+    fn access(win: u64, what: [u8], press: u32) -> i32 {
+        let .Some(v) = view_of(r, win) else { return 0 }
+        let .Some(w) = Window.of(v) else { return 0 }
+        let .Some(kids) = Things.kids(v) else { return 0 }
+        let name = std.text.from_utf8_lossy(what)
+        let out = ""
+        for i in 0..Ns.count(kids) {
+            let t = Ns.nth(kids, i)
+            if press != 0u32 {
+                if shown(Things.label(t)) == name && Things.label(t) is .Some(_) { return if Things.press(t) { 1 } else { 0 } }
+                continue
+            }
+            let b = Ev.rect_from(v, Ev.from_screen(w, Things.frame(t)), .None)
+            out.push("${shown(Things.role(t))} name=${shown(Things.label(t))} value=${shown(Things.value(t))} focus=${flag(Things.focused(t))} enabled=${flag(Things.enabled(t))} [${short(b.origin.x)},${short(b.origin.y)},${short(b.size.width)},${short(b.size.height)}]\n")
+        }
+        if press == 0u32 && Png.write_text(ns_str(out), ns_text(what), true, 4, 0) { 1 } else { 0 }
+    }
+    /// Presses and releases a key, named as in KeyboardEvent.key.
+    fn key(win: u64, name: [u8], mods: u32) -> i32 {
+        let .Some(v) = view_of(r, win) else { return 0 }
+        let .Some(w) = Window.of(v) else { return 0 }
+        take_keys(v) // a test's window may never become the key window
+        let .Some((code, text)) = key_press(std.text.from_utf8_lossy(name)) else { return 0 }
+        let s = ns_str(text)
+        for kind in [10u64, 11] {
+            let .Some(e) = Png.key(App.event_class(), kind, objc.CgPoint.zero(), flags_of(mods), Ca.now(), Ev.number(w), .None, s, s, false, code) else { return 0 }
+            let .Some(to) = Window.first(w) else { return 0 }
+            if kind == 11 { Png.key_up(to, e) } else if mods & 8u32 != 0u32 { let _ = Ev.shortcut(w, e) } else { Png.key_down(to, e) }
+        }
+        1
+    }
+}
+priv fn shown(o: Option<platform_mac.Id>) -> str needs { Things, Img } { match o { .Some(x) => Img.utf8(Things.show(x)) ?? "", .None => "(null)" } }
+priv fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+/// As printf's %g has it: six digits, without zeros at the end.
+priv fn short(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let k = std.f64.pow(10.0, 5.0 - std.f64.floor(std.f64.log10(std.f64.abs(x))))
+    let v = std.f64.round(x * k) / k
+    if v == std.f64.trunc(v) { "${v.to_i64()}" } else { "$v" }
+}

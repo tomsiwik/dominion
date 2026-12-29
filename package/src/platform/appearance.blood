@@ -1,0 +1,23 @@
+namespace platform
+
+pub struct Appearance {
+    /// False when the system's preferences could not be read.
+    pub readable: bool = false
+    /// AppleInterfaceStyle. Light mode has none.
+    pub style: Option<str> = .None
+    pub contrast: bool = false
+    pub reduce_motion: bool = false
+    pub reduce_transparency: bool = false
+    pub without_color: bool = false
+    pub inverted: bool = false
+    /// Red, green, blue and alpha, 0 to 1.
+    pub accent: Option<[f64; 4]> = .None
+}
+
+pub service SystemAppearance {
+    fn read() -> Appearance
+    /// What the app's own windows and menus look like: 0 as the system, 1 light, 2 dark. `read` doesn't change with it.
+    fn force(look: u32)
+    /// Posts `appearance` when any of it may have changed.
+    fn watch(on: bool) -> u32
+}

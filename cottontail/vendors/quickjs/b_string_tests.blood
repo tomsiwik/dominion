@@ -1,0 +1,14 @@
+namespace quickjs
+
+test "conversions and callbacks survive collections" {
+    assert run_slice("var n = 0; return \"a-b-c\".replaceAll(\"-\", function(m, p, s) { n = n + p; return \"<\" + m + p + s.length + \">\" }) + n;") == "a<-15>b<-35>c4"
+    assert run_slice("var o = {valueOf: function() { return \"x\" + \"y\" }}; return o + 1 + \"z\".concat(o, \"\" + o, 2);") == "xy1z[object Object]xy2"
+    assert run_slice("var o = {}; o.toString = function() { return \"q\" + \"r\" }; return \"aqrbqrc\".split(o).length + \"abc\".indexOf(o) + \"pqrs\".replace(o, o);") == "2pqrs"
+    assert run_slice("var i = 0; var o = {valueOf: function() { i = i + 1; return \"1\" + i }}; return Math.max(o, 3, o) + Math.hypot(o, 0) + o * 2 - o;") == "38"
+    assert run_slice("var o = {valueOf: function() { return \"9\" + \"9\" }}; return BigInt(o) + BigInt.asIntN(o, BigInt(o)) + \"|\" + (BigInt(o) < o) + (98 < o);") == "198|falsetrue"
+    assert run_slice("var r = {}; r.raw = {length: 3}; r.raw[0] = \"a\" + 1; r.raw[1] = \"b\" + 2; r.raw[2] = \"c\" + 3; return String.raw(r, \"x\" + 1, r.raw[0]);") == "a1x1b2a1c3"
+    assert run_slice("var s = \"abcdefgh\"; var i = 0; while (i < 60) { s = s + \"0123456789\" + i; i = i + 1 } var t = s + s; i = 0; while (i < 20) { t = \"\" + i + t + s; i = i + 1 } return t.length + t.charAt(777) + t.lastIndexOf(\"abc\");") == "15826115108"
+    assert run_slice("var P = function(x) { this.x = x }; var a = new String(\"a\" + \"b\"); var b = new Number(5); return a.length + a[1] + b.toFixed(1) + new Boolean(0).toString() + a.concat(b);") == "2b5.0falseab5"
+    assert run_slice("var o = {}; o.toString = function() { throw \"no\" + 1 }; try { return \"abc\".padEnd(10, o) } catch (e) { return e }") == "no1"
+    assert run_slice("var i = 0; var b = BigInt(1); while (i < 70) { b = b * BigInt(1000003); i = i + 1 } return b.toString(36) + String(b - BigInt(\"0x1\" + \"0\".repeat(300)));") == "mmqrsrgxpphrma1rsqqs4tzw4samkdgpzw7i1t0hbq3yqhacs3ezht7hm6pryee45305ja692gcqrbe1o5pmlt4xz23pxigxyazskkrskvjyvxxj8hrdwdg33f6g99pdpntc1xq3vx93ufqy1xvgchwvp729l4drh1zi99qaw1mk70x1juk46ngwv4g8r4ovsy9adseb0kpsgdc6kkqd2ej4ufaqfphpio1vmbo1zz45wc7rn7xgt338t9j6nucjpqpmehprvz6t7d1000210021736478054271436127988174847252062464488035254355594001591311060118909199701131920623374634932025010860652889673665653653368679563602860953273741933776461187919575800357732885686589824370515913457006528136462469844188130320546033167109985182855935709470124517284002560286923301311723283571581935099514192682784216225966580260644277990242774545878193987415578147872081305736000776456331599124815403628100759824473"
+}

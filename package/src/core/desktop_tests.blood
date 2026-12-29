@@ -1,0 +1,54 @@
+/// Helpers for the tests of everything outside windows.
+namespace core
+
+/// The first byte is the status.
+pub fn desktop_ask(m: view platform_fake.Machine, mut c: State, name: str, args: str, data: [u8]) -> Vec<u8> {
+    provide {
+        platform_fake.Dock(m.dock), platform_fake.Events(m.events), platform_fake.Displays(m.displays)
+        platform_fake.Menus(m.desktop.menus), platform_fake.Tray(m.desktop.tray), platform_fake.Images(m.desktop.images)
+        platform_fake.Clipboard(m.desktop.clipboard), platform_fake.Power(m.desktop.power), platform_fake.SystemAppearance(m.desktop.appearance)
+        platform_fake.Secrets(m.desktop.secrets), platform_fake.AppIdentity(m.desktop.secrets), platform_fake.LoginItem(m.desktop.login)
+        platform_fake.Shortcuts(m.desktop.shortcuts), platform_fake.Notifications(m.desktop.notifications), platform_fake.Shell(m.desktop.shell)
+        platform_fake.Dialogs(m.desktop.dialogs), platform_fake.FileDrag(m.desktop.drags)
+    } { desktop_bytes(mut c.desktop, name, std.json.Cursor.new(args), data) ?? [] }
+}
+
+/// The name of the failure, or the whole answer.
+pub fn why(answer: str) -> str {
+    if !answer.starts_with("{\"error\":") { return answer.clone() }
+    try { std.json.Cursor.new(answer).str_or("error", answer)? } catch { std.json.Bad { .. } => answer.clone() }
+}
+
+/// `"token":"..."` out of an answer or an event.
+pub fn token_in(answer: str) -> str {
+    try { std.json.Cursor.new(answer).str_or("token", "0")? } catch { std.json.Bad { .. } => "0" }
+}
+
+/// One red pixel at half alpha, as Electrobun's tests use it.
+pub fn tiny_png() -> Vec<u8> {
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0bIDAT\x78\x9c\x63\x60\x00\x02\x00\x00\x05\x00\x01\x7a\x5e\xab\x3f\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+}
+
+/// The markers of a JPEG with one pixel.
+pub fn tiny_jpeg() -> Vec<u8> {
+    b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9"
+}
+
+test "stopping ends every feature once" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "createTray", "{}")
+    let _ = fake_call(m, mut c, "setGlobalShortcutCallback", "{\"enabled\":true}")
+    let _ = fake_call(m, mut c, "registerGlobalShortcut", "{\"accelerator\":\"Cmd+K\"}")
+    let _ = fake_call(m, mut c, "electrobunAcquireSleepInhibitor", "{\"kind\":1,\"reason\":\"x\"}")
+    let _ = fake_call(m, mut c, "electrobunSetPowerEventHandler", "{\"enabled\":true}")
+    let _ = fake_call(m, mut c, "electrobunSetSystemAppearanceChangeHandler", "{\"enabled\":true}")
+    let _ = fake_call(m, mut c, "forceExit", "{\"code\":0}")
+    assert m.desktop.tray.with { s => s.items.len() } == 0
+    assert m.desktop.shortcuts.with { s => s.ids.len() } == 0
+    assert m.desktop.power.with { s => s.held.len() } == 0
+    assert !m.desktop.power.with { s => s.watching }
+    assert !m.desktop.appearance.with { s => s.watching }
+    assert why(fake_call(m, mut c, "electrobunAcquireSleepInhibitor", "{\"kind\":1,\"reason\":\"x\"}")) == "closed"
+    m.drop()
+}

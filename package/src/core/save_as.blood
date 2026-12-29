@@ -1,0 +1,124 @@
+/// Save panels, one per window. The app is told when one is done, and then reads the path.
+/// Ported from Electrobun (core/save_as.zig, core/main.zig). Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md.
+namespace core
+
+const MAX_SAVES: u64 = 32
+
+/// How far one panel is. It is one value, and only `after` says what follows what.
+@derive(Eq)
+pub enum Save {
+    /// The panel is open.
+    Open,
+    /// The user chose this path.
+    Chosen(str),
+    /// It ended without a path. The status says why.
+    Ended(u32),
+}
+
+/// What happens to a panel: the app cancels it, or the system says how it ended, with a status and a path.
+@derive(Eq)
+pub enum SaveTurn { Cancel, Outcome(u64, str) }
+
+/// Every way from one state to the next. The first outcome counts, so a pair that is not here changes nothing.
+pub fn Save.after(s: Save, t: SaveTurn) -> Save {
+    match (s, t) {
+        (.Open, .Cancel) => .Ended(3),
+        (.Open, .Outcome(code, path)) => match code {
+            0 => if valid_path(path) { .Chosen(path.clone()) } else { .Ended(4) }
+            1 | 2 | 3 | 6 | 9 => .Ended(code.to_u32())
+            _ => .Ended(4)
+        },
+        (same, _) => same.clone(),
+    }
+}
+
+/// The status the app reads: 8 while the panel is open, 0 with a path.
+pub fn Save.code(s: Save) -> u32 { match s { .Open => 8, .Chosen(_) => 0, .Ended(code) => code } }
+
+pub struct SaveDialog { pub token: u64, pub window: u32, pub state: Save = .Open }
+pub struct SaveDialogs { pub list: Vec<SaveDialog> = [], pub next: u64 = 0x5341000000000001, pub closed: bool = false }
+
+pub fn save_as(mut st: SaveDialogs, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Dialogs } fails { std.json.Bad } {
+    match name {
+        "electrobunSaveAs" | "electrobunSaveAsWithWake" => .Some(start_save(mut st, name, args)?)
+        "electrobunReadSaveAs" | "electrobunCancelSaveAs" | "electrobunReleaseSaveAs" => {
+            let token = token_arg(args)?
+            let window = args.field("window")?.as_u64()?
+            let .Some(i) = st.list.find_index({ d => d.token == token && d.window.to_u64() == window }) else { return .Some(reply(6, name)) }
+            let state = st.list[i].state.clone()
+            .Some(match name {
+                "electrobunReadSaveAs" => match state { .Chosen(path) => "{\"path\":${quoted(path)}}", other => reply(other.code(), name) }
+                "electrobunCancelSaveAs" => {
+                    if state == .Open {
+                        st.list[i].state = state.after(.Cancel)
+                        platform.Dialogs.dismiss(token)
+                    }
+                    "null"
+                }
+                _ => if state == .Open { reply(8, name) } else { let _ = st.list.try_remove(i); "null" }
+            })
+        }
+        _ => .None
+    }
+}
+
+/// `{token}`, or a failure. Then `save-as-ready` {token} follows, except after a cancel by the app.
+priv fn start_save(mut st: SaveDialogs, name: str, args: std.json.Cursor) -> str needs { platform.Dialogs } fails { std.json.Bad } {
+    let folder = args.str_or("folder", "")?
+    let filename = args.str_or("filename", "")?
+    let extensions = args.str_or("extensions", "")?
+    if !valid_save(folder, filename, extensions) { return failure(.InvalidArgument, "Invalid folder, name or extensions") }
+    let .Some(window) = narrow_id(args, "window")? else { return reply(6, name) }
+    if window == 0 { return reply(6, name) }
+    if st.closed { return reply(9, name) }
+    if st.list.len() >= MAX_SAVES || st.list.any({ d => d.window == window }) { return reply(8, name) }
+    let token = st.next
+    st.next = token + 1
+    let code = platform.Dialogs.save(window, platform.SavePanel { folder, name: filename, extensions: if extensions.is_empty() { [] } else { extensions.split(",") }, look: panel_look(args)? }, token)
+    if code != 0 { return reply(code, name) }
+    st.list.push(SaveDialog { token, window })
+    "{\"token\":\"$token\"}"
+}
+
+/// The first outcome counts.
+pub fn save_event(mut st: SaveDialogs, e: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let token = token_arg(e)?
+    let code = e.field("status")?.as_u64()?
+    let path = e.str_or("path", "")?
+    let .Some(i) = st.list.find_index({ d => d.token == token }) else { return .Drop }
+    if st.list[i].state != .Open { return .Drop }
+    st.list[i].state = st.list[i].state.after(.Outcome(code, path))
+    .Deliver("{\"type\":\"save-as-ready\",\"token\":\"$token\"}")
+}
+
+pub fn drop_saves(mut st: SaveDialogs, window: u32) needs { platform.Dialogs } {
+    for d in st.list { if d.window == window && d.state == .Open { platform.Dialogs.dismiss(d.token) } }
+    st.list.retain({ d => d.window != window })
+}
+
+pub fn stop_saves(mut st: SaveDialogs) needs { platform.Dialogs } {
+    for d in st.list { if d.state == .Open { platform.Dialogs.dismiss(d.token) } }
+    st.list = []
+    st.closed = true
+}
+
+/// A file name without folders, and extensions without a dot in front, such as `txt,tar.gz`.
+pub fn valid_save(folder: str, name: str, extensions: str) -> bool {
+    if !folder.is_empty() && !valid_path(folder) { return false }
+    if name.len() > 255 || name == "." || name == ".." { return false }
+    for b in std.bytes.of_str(name) { if b == '/' || b == '\\' || b == ':' || b < 32 || b == 127 { return false } }
+    if extensions.is_empty() { return true }
+    let parts = extensions.split(",")
+    if parts.len() > 32 { return false }
+    for p in parts {
+        if p.len() > 63 { return false }
+        for piece in p.split(".") {
+            if piece.is_empty() { return false }
+            for b in std.bytes.of_str(piece) {
+                if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '+' || b == '-' || b == '_') { return false }
+            }
+        }
+    }
+    true
+}

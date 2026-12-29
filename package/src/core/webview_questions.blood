@@ -1,0 +1,86 @@
+/// What WebKit asks and waits for. WebKit throws when a question gets a second answer, one of another kind, or the
+/// parts of an answer out of their order. So every answer goes through this file, which knows each open question by
+/// its token, what it asks, and how far its answer is.
+namespace core
+
+@derive(Copy, Eq)
+pub enum Asks {
+    /// A navigation, a response, a permission or a file dialog: `allow` answers it.
+    Decision,
+    /// A request of `views://`, `appdata://` or a scheme of the app: `serve` or `refuse`, or an answer in parts.
+    Scheme,
+    /// A promise of a sandboxed page: `reply` or `reject`.
+    Request,
+}
+
+@derive(Copy, Eq)
+pub enum Step { Asked, Begun, Ended }
+
+@derive(Copy, Eq)
+pub enum Said { Allow, Serve, Refuse, Begin, Write, End(bool), Reply, Reject }
+
+pub struct Question { token: u64, view: u32, asks: Asks, step: Step = .Asked }
+
+/// Every answer that a question takes, and how far it is then. None for an answer of the wrong kind or out of its
+/// order: it is not passed on, and the question waits as before.
+pub fn Step.after(s: Step, asks: Asks, said: Said) -> Option<Step> {
+    match (asks, s, said) {
+        (.Decision, .Asked, .Allow) => .Some(.Ended),
+        (.Request, .Asked, .Reply) => .Some(.Ended),
+        (.Request, .Asked, .Reject) => .Some(.Ended),
+        (.Scheme, .Asked, .Serve) => .Some(.Ended),
+        (.Scheme, .Asked, .Refuse) => .Some(.Ended),
+        (.Scheme, .Asked, .Begin) => .Some(.Begun),
+        (.Scheme, .Begun, .Write) => .Some(.Begun),
+        (.Scheme, .Begun, .End(_)) => .Some(.Ended),
+        // Giving up needs no beginning.
+        (.Scheme, .Asked, .End(false)) => .Some(.Ended),
+        _ => .None,
+    }
+}
+
+/// A question arrived. A token that is known already keeps its question.
+fn asked(mut w: Webviews, token: u64, view: u32, asks: Asks) {
+    if token == 0 || (w.questions.any { q => q.token == token }) { return }
+    w.questions.push(Question { token, view, asks })
+}
+
+/// Whether the question `token` takes this answer now. Then it is one step further, and forgotten at its end.
+fn takes(mut w: Webviews, token: u64, said: Said) -> bool {
+    let .Some(i) = (w.questions.find_index { q => q.token == token }) else { return false }
+    let .Some(next) = w.questions[i].step.after(w.questions[i].asks, said) else { return false }
+    if next == .Ended { let _ = try w.questions.remove(i) } else { w.questions[i].step = next }
+    true
+}
+
+/// WebKit has stopped asking, which it tells by refusing a part.
+priv fn stopped_asking(mut w: Webviews, token: u64) { w.questions.retain { q => q.token != token } }
+
+fn answer_allow(mut w: Webviews, token: u64, answer: u32) needs { platform.Webviews } { if takes(mut w, token, .Allow) { platform.Webviews.allow(token, answer) } }
+fn answer_serve(mut w: Webviews, token: u64, mime: str, body: [u8]) needs { platform.Webviews } { if takes(mut w, token, .Serve) { platform.Webviews.serve(token, mime, body) } }
+fn answer_refuse(mut w: Webviews, token: u64) needs { platform.Webviews } { if takes(mut w, token, .Refuse) { platform.Webviews.refuse(token) } }
+fn answer_reply(mut w: Webviews, token: u64, json: str) needs { platform.Webviews } { if takes(mut w, token, .Reply) { platform.Webviews.reply(token, json) } }
+fn answer_reject(mut w: Webviews, token: u64, why: str) needs { platform.Webviews } { if takes(mut w, token, .Reject) { platform.Webviews.reject(token, why) } }
+
+fn answer_begin(mut w: Webviews, token: u64, status: u32, headers: Vec<(str, str)>) -> bool needs { platform.Webviews } {
+    if !takes(mut w, token, .Begin) { return false }
+    let ok = platform.Webviews.begin_scheme(token, status, headers)
+    if !ok { stopped_asking(mut w, token) }
+    ok
+}
+
+fn answer_write(mut w: Webviews, token: u64, body: [u8]) -> bool needs { platform.Webviews } {
+    if !takes(mut w, token, .Write) { return false }
+    let ok = platform.Webviews.write_scheme(token, body)
+    if !ok { stopped_asking(mut w, token) }
+    ok
+}
+
+fn answer_end(mut w: Webviews, token: u64, ok: bool) -> bool needs { platform.Webviews } { takes(mut w, token, .End(ok)) && platform.Webviews.end_scheme(token, ok) }
+
+/// The promises that the page of a view still waits for.
+fn open_requests(w: Webviews, view: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for q in w.questions { if q.view == view && q.asks == .Request { out.push(q.token) } }
+    out
+}

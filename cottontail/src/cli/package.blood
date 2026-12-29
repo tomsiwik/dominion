@@ -1,0 +1,6 @@
+/// The `cottontail` command.
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [Dep { name: "cottontail", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+}

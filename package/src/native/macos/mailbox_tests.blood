@@ -1,0 +1,23 @@
+namespace platform_mac
+
+@c_fn("dm_cb_test_fire")
+pub fn fire(this: Id, cmd: Sel, sender: Option<Id>) { provide { Rt } { post("{\"type\":\"fired\"}") } }
+
+pub extern service TestSys {
+    @c_symbol("dm_cb_test_fire") fn fire_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> ()>
+    @objc("fire:") fn call_fire(o: Id, sender: Option<Id>)
+}
+
+test "a class defined in Blood is called by Objective-C and its event arrives" {
+    provide { Rt, TestSys, Events } {
+        let c = match Rt.allocate(Rt.object_class(), c"DmTestTarget", std.ffi.CSize.from_u64(0)) { .Some(c) => c, .None => { assert false; return } }
+        assert Rt.add_method(c, Rt.sel(c"fire:"), TestSys.fire_ptr(), c"v@:@")
+        Rt.register(c)
+        let o = Rt.new_of(c)
+        assert platform.Events.next() is .None
+        TestSys.call_fire(o, .None)
+        assert platform.Events.next() == .Some("{\"type\":\"fired\"}")
+        assert platform.Events.next() is .None
+        Rt.release(o)
+    }
+}

@@ -1,0 +1,50 @@
+/// Runs an app directory: `dominion-ui path/to/app`, or the `app` directory in the bundle's Resources. A release only runs the latter.
+namespace ui_program
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide {
+        Sys, platform_mac.AppSys, platform_mac.LoopSys, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys
+        platform_mac.DockSys, platform_mac.ShellSys, platform_mac.NoteSys, platform_mac.PanelSys, platform_mac.AppearanceSys
+        ui_mac.Mac, ui_mac.Own, objc.BlockSys, objc.DarwinBlockRuntime
+    } { provide { ui_js.Js } { provide { ui_gfx.Live, ui_gfx.Kept } { provide { ui_bridge.Live } {
+        let (release, path) = release()
+        if release == .Changed {
+            std.sys.Stdio.eprintln("dominion: this app was changed after it was signed")
+            return 1
+        }
+        let args = std.os.args()
+        // A release runs the app it was signed with and nothing else, whatever the arguments or a link to it say.
+        let exe = if release == .No { std.sys.Process.self_path() ?? path } else { path }
+        let from = if release == .No && args.len() > 0 { args[0].clone() } else { std.path.join(std.path.parent(exe) ?? "", "../Resources/app") }
+        let dir = try { std.path.resolve(from)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("dominion: there is no app at $from")
+            return 1
+        } }
+        let app = platform_mac.app_start()
+        ui_js.set_sync(ui_mac.sync_address())
+        let r = ui_mac.rig_open(ui_gfx.attach_hook())
+        provide {
+            ui_mac.MacText(r.fonts), ui_mac.MacShapes(r.fonts), ui_mac.MacScreen(r), ui_mac.MacImages(r), ui_mac.MacInput(r), ui_mac.MacBoard(r), ui_mac.MacField(r), ui_mac.MacProbe(r)
+            platform_mac.Windows, platform_mac.Events, platform_mac.SystemAppearance, platform_mac.Dock, platform_mac.Shell, platform_mac.Notifications
+            Desk(r)
+        } { run(app, ui_host.Options { dir, exe, args }) }
+    } } } } } }
+}
+
+priv fn run(app: platform_mac.Id, o: ui_host.Options) -> u8 needs { ui_host.Os, platform_mac.Rt, platform_mac.AppSys, platform_mac.LoopSys } {
+    let .Some(host) = ui_host.start(o) else { return 1 }
+    platform_mac.app_ready(app, false)
+    loop {
+        // Objective-C frees at the end of each turn.
+        let pool = platform_mac.LoopSys.pool_push()
+        while platform.Events.next() is .Some(e) { let _ = host.event(e) }
+        let next = host.turn()
+        let code = host.exit_code()
+        if code is .None {
+            let now = std.sys.Clock.now()
+            platform_mac.app_turn(app, match next { .Some(t) => if t > now { (t - now).to_f64() / 1000000000.0 } else { 0.0 }, .None => 60.0 })
+        }
+        platform_mac.LoopSys.pool_pop(pool)
+        if code is .Some(c) { return c }
+    }
+}

@@ -1,0 +1,18 @@
+namespace cottontail
+
+fn signal_at(n: u64) -> Signal { match n { 0 => .Ready, 1 => .Ask(.Some(5)), 2 => .Got, _ => .Last } }
+fn link_at(n: u64) -> Link { match n { 0 => .Connecting(.Some(4)), 1 => .Open, 2 => .Receiving(.None), _ => .Ended } }
+
+test "a connection goes from one named state to the next, and nowhere else" {
+    assert Link.Connecting(.Some(4)).after(.Ready) == Link.Open && Link.Connecting(.None).after(.Ready) == Link.Open
+    assert Link.Open.after(.Ask(.Some(5))) == Link.Receiving(.Some(5)) && Link.Open.after(.Ask(.None)) == Link.Receiving(.None)
+    assert Link.Receiving(.Some(5)).after(.Got) == Link.Open && Link.Receiving(.None).after(.Last) == Link.Ended
+    // Every other pair changes nothing: of these 16 pairs, 4 are legal.
+    let legal: u64 = 0
+    for l in 0u64..4 { for e in 0u64..4 { if link_at(l).after(signal_at(e)) != link_at(l) { legal += 1 } } }
+    assert legal == 4
+    // Nothing is asked before it is ready, twice at a time, or after the end; and the read that waits keeps its place.
+    assert Link.Connecting(.Some(4)).after(.Ask(.Some(5))) == Link.Connecting(.Some(4))
+    assert Link.Receiving(.Some(5)).after(.Ask(.Some(6))) == Link.Receiving(.Some(5))
+    assert Link.Ended.after(.Ask(.Some(5))) == Link.Ended && Link.Ended.after(.Ready) == Link.Ended
+}

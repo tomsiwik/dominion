@@ -1,0 +1,1172 @@
+namespace quickjs
+
+// Tokens. Reads past the end of the source give 0, so no lookahead needs a check.
+
+const CP_LS: i32 = 0x2028
+const CP_PS: i32 = 0x2029
+
+
+/// The byte at `p`, 0 past the end.
+@inline(always)
+priv fn b_at(src: [u8], p: u32) -> u32 {
+    let i = p.to_u64()
+    if i < src.len() { src[i].to_u32() } else { 0 }
+}
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn hex_digit(c: u32) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    -1
+}
+priv fn is_ident_start_byte(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+priv fn is_ident_first(c: i32) -> bool { c >= 0 && lre_js_is_ident_first(c.to_u32()) }
+priv fn is_ident_next(c: i32) -> bool {
+    if c < 0 { return false }
+    let u = c.to_u32()
+    if u < 128 { is_ident_start_byte(u) || is_digit(u) } else { lre_js_is_ident_next(u) }
+}
+
+/// The code point at `p` and the offset after it. Invalid UTF-8 gives -1 and `p`. Encoded
+/// surrogates are accepted.
+pub fn src_char(src: [u8], p: u32) -> (i32, u32) {
+    let c = b_at(src, p)
+    if c < 0x80 { return (c.to_i32(), p + 1) }
+    let n: u32 = 0
+    let min: u32 = 0
+    if c >= 0xc0 && c < 0xe0 {
+        n = 1
+        min = 0x80
+        c = c & 0x1f
+    } else if c >= 0xe0 && c < 0xf0 {
+        n = 2
+        min = 0x800
+        c = c & 0xf
+    } else if c >= 0xf0 && c < 0xf8 {
+        n = 3
+        min = 0x10000
+        c = c & 7
+    } else if c >= 0xf8 && c < 0xfc {
+        n = 4
+        min = 0x20_0000
+        c = c & 3
+    } else if c >= 0xfc && c < 0xfe {
+        n = 5
+        min = 0x400_0000
+        c = c & 1
+    } else {
+        return (-1, p)
+    }
+    for i in 1..=n {
+        let b = b_at(src, p + i)
+        if b < 0x80 || b >= 0xc0 { return (-1, p) }
+        c = (c << 6) | (b & 0x3f)
+    }
+    if c < min { return (-1, p) }
+    (c.to_i32(), p + n + 1)
+}
+
+/// Parses an escape sequence; `p` is after the backslash. Gives the character and the offset after
+/// it, or -1 for a malformed escape and -2 for a character that is not an escape.
+priv fn src_escape(src: [u8], p: u32) -> (i32, u32) {
+    let c = b_at(src, p)
+    let q = p + 1
+    match c {
+        'b' => return (8, q)
+        'f' => return (12, q)
+        'n' => return (10, q)
+        'r' => return (13, q)
+        't' => return (9, q)
+        'v' => return (11, q)
+        'x' => {
+            let h0 = hex_digit(b_at(src, q))
+            if h0 < 0 { return (-1, p) }
+            let h1 = hex_digit(b_at(src, q + 1))
+            if h1 < 0 { return (-1, p) }
+            return (h0 * 16 + h1, q + 2)
+        }
+        'u' => {
+            let r: i32 = 0
+            if b_at(src, q) == '{' {
+                q += 1
+                while true {
+                    let h = hex_digit(b_at(src, q))
+                    q += 1
+                    if h < 0 { return (-1, p) }
+                    r = r * 16 + h
+                    if r > 0x10ffff { return (-1, p) }
+                    if b_at(src, q) == '}' { break }
+                }
+                return (r, q + 1)
+            }
+            for i in 0u32..4 {
+                let h = hex_digit(b_at(src, q + i))
+                if h < 0 { return (-1, p) }
+                r = r * 16 + h
+            }
+            return (r, q + 4)
+        }
+        _ => {}
+    }
+    if c < '0' || c > '7' { return (-2, p) }
+    // Legacy octal: up to three digits, at most 0o377.
+    let r = c - '0'
+    let d = b_at(src, q)
+    if d < '0' || d > '7' { return (r.to_i32(), q) }
+    r = r * 8 + (d - '0')
+    q += 1
+    if r >= 32 { return (r.to_i32(), q) }
+    d = b_at(src, q)
+    if d < '0' || d > '7' { return (r.to_i32(), q) }
+    ((r * 8 + (d - '0')).to_i32(), q + 1)
+}
+
+/// The zero-based line and column at `ptr`. Only line feeds end lines.
+pub fn get_line_col(src: [u8], ptr: u32) -> (u32, u32) {
+    let line: u32 = 0
+    let col: u32 = 0
+    for i in 0..ptr {
+        let c = b_at(src, i)
+        if c == '\n' {
+            line += 1
+            col = 0
+        } else if c < 0x80 || c >= 0xc0 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+const LC_STEP: u32 = 512
+
+/// The line and column at `to`, counted from those at `from`.
+fn count_line_col(src: [u8], from: u32, to: u32, line0: u32, col0: u32) -> (u32, u32) {
+    let line = line0
+    let col = col0
+    for i in from..to {
+        let c = b_at(src, i)
+        if c == '\n' {
+            line += 1
+            col = 0
+        } else if c < 0x80 || c >= 0xc0 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+/// `get_line_col`, counting from the position of the previous call or from the nearest mark before `ptr`.
+/// A function's positions come after those of the functions inside it, so that `ptr` often lies far back.
+pub fn get_line_col_cached(mut s: Parser, ptr: u32) -> (u32, u32) {
+    if ptr < s.lc_at || ptr - s.lc_at > LC_STEP {
+        let k = (ptr / LC_STEP).to_u64()
+        if s.lc_marks.is_empty() { s.lc_marks.push((0, 0)) }
+        while s.lc_marks.len() <= k {
+            let n = s.lc_marks.len().to_u32()
+            let (l, c) = s.lc_marks[s.lc_marks.len() - 1]
+            s.lc_marks.push(count_line_col(s.src, (n - 1) * LC_STEP, n * LC_STEP, l, c))
+        }
+        let (l, c) = s.lc_marks[k]
+        s.lc_at = k.to_u32() * LC_STEP
+        s.lc_line = l
+        s.lc_col = c
+    }
+    let (line, col) = count_line_col(s.src, s.lc_at, ptr, s.lc_line, s.lc_col)
+    s.lc_at = ptr
+    s.lc_line = line
+    s.lc_col = col
+    (line, col)
+}
+
+/// Sets the position properties of the pending exception from a source offset.
+pub fn parse_error_position(mut cx: Rt, s: Parser, ptr: u32) {
+    let (line, col) = get_line_col(s.src, ptr)
+    let name = cx.atom_text(s.filename)
+    build_backtrace_at(mut cx, cx.exc, name, line.to_i32() + 1, col.to_i32() + 1, 0)
+}
+/// A syntax error at a source offset: `fail js_parse_error_pos(..)`.
+pub fn js_parse_error_pos(mut cx: Rt, mut s: Parser, ptr: u32, msg: str) -> Throw {
+    let t = cx.throw_error2(ERR_SYNTAX_ERROR, msg, false)
+    parse_error_position(mut cx, s, ptr)
+    t
+}
+/// A syntax error at the current token.
+pub fn js_parse_error(mut cx: Rt, mut s: Parser, msg: str) -> Throw {
+    let ptr = s.token.ptr
+    js_parse_error_pos(mut cx, mut s, ptr, msg)
+}
+
+/// `pre`, the character `c` as C's `%c` prints it, and a quote. Token numbers are not characters.
+priv fn quoted_char(pre: str, c: i32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(pre)
+    if c != 0 {
+        put_utf8(mut out, if c < 0 || c >= 128 { 0xfffd } else { c.to_u32() })
+        out.push_byte('\'')
+    }
+    out.to_str() ?? ""
+}
+/// `s` up to the first NUL, where C's `printf` stops.
+fn until_nul(s: str) -> str { s[0..(try s.find("\0")).ok() ?? s.len()].clone() }
+/// Source text as valid UTF-8, for messages.
+pub fn src_text(s: Parser, from: u32, to: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let p = from
+    while p < to && p < s.end {
+        let (c, q) = src_char(s.src, p)
+        if c < 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) {
+            put_utf8(mut out, 0xfffd)
+            p += 1
+        } else {
+            put_utf8(mut out, c.to_u32())
+            p = q
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn js_parse_expect(mut cx: Rt, mut s: Parser, tok: i32) needs { Host } fails { Throw } {
+    if s.token.val != tok { fail js_parse_error(mut cx, mut s, quoted_char("expecting '", tok)) }
+    next_token(mut cx, mut s)?
+}
+/// Accepts `;` or a place where one is inserted.
+pub fn js_parse_expect_semi(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if s.token.val != ';' {
+        if s.token.val == TOK_EOF || s.token.val == '}' || s.got_lf { return }
+        fail js_parse_error(mut cx, mut s, "expecting ';'")
+    }
+    next_token(mut cx, mut s)?
+}
+pub fn js_parse_error_reserved_identifier(mut cx: Rt, mut s: Parser) -> Throw {
+    let n = js_atom_get_str(mut cx, s.token.atom)
+    js_parse_error(mut cx, mut s, "'$n' is a reserved identifier")
+}
+
+/// Reads template text from `p` up to a backquote or `${`, without decoding escapes.
+pub fn js_parse_template_part(mut cx: Rt, mut s: Parser, p: u32) needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    let at = p
+    let sep: u32 = 0
+    while true {
+        if at >= s.end { fail js_parse_error(mut cx, mut s, "unexpected end of string") }
+        let c = b_at(s.src, at)
+        at += 1
+        if c == '`' {
+            sep = c
+            break
+        }
+        if c == '$' && b_at(s.src, at) == '{' {
+            at += 1
+            sep = c
+            break
+        }
+        if c == '\\' {
+            b.put16(c)
+            if at >= s.end { fail js_parse_error(mut cx, mut s, "unexpected end of string") }
+            c = b_at(s.src, at)
+            at += 1
+        }
+        if c == '\r' {
+            if b_at(s.src, at) == '\n' { at += 1 }
+            c = '\n'
+        }
+        if c >= 0x80 {
+            let (u, q) = src_char(s.src, at - 1)
+            if u < 0 || u > 0x10ffff { fail js_parse_error_pos(mut cx, mut s, at - 1, "invalid UTF-8 sequence") }
+            c = u.to_u32()
+            at = q
+        }
+        b.putc(c)
+    }
+    s.token.val = TOK_TEMPLATE
+    s.token.sep = sep
+    s.token.v = b.end(mut cx)
+    s.at = at
+}
+
+/// Reads string or template text from `p` up to `sep`, decoding escapes. Returns the text and the
+/// offset after it. When `do_throw` is false a failure sets no exception.
+pub fn js_parse_string(mut cx: Rt, mut s: Parser, sep: u32, do_throw: bool, p: u32) -> (Val, u32) needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    let at = p
+    let strict = s.fds[s.fd].strict
+    while true {
+        if at >= s.end { fail string_error(mut cx, mut s, do_throw, s.token.ptr, "unexpected end of string") }
+        let c = b_at(s.src, at)
+        if c < 0x20 {
+            if sep == '`' {
+                if c == '\r' {
+                    if b_at(s.src, at + 1) == '\n' { at += 1 }
+                    c = '\n'
+                }
+            } else if c == '\n' || c == '\r' {
+                fail string_error(mut cx, mut s, do_throw, s.token.ptr, "unexpected end of string")
+            }
+        }
+        at += 1
+        if c == sep { break }
+        if c == '$' && sep == '`' && b_at(s.src, at) == '{' {
+            at += 1
+            break
+        }
+        if c == '\\' {
+            let esc = at - 1
+            c = b_at(s.src, at)
+            if c == 0 {
+                if at >= s.end { fail string_error(mut cx, mut s, do_throw, s.token.ptr, "unexpected end of string") }
+                at += 1
+            } else if c == '\'' || c == '"' || c == '\\' {
+                at += 1
+            } else if c == '\r' || c == '\n' {
+                if c == '\r' && b_at(s.src, at + 1) == '\n' { at += 1 }
+                at += 1
+                continue
+            } else if c >= 0x80 {
+                let (u, q) = src_char(s.src, at)
+                if u < 0 || u > 0x10ffff { fail string_error(mut cx, mut s, do_throw, s.token.ptr, "invalid UTF-8 sequence") }
+                at = q
+                if u == CP_LS || u == CP_PS { continue }
+                c = u.to_u32()
+            } else if is_digit(c) && (strict || sep == '`') {
+                if c == '0' && !is_digit(b_at(s.src, at + 1)) {
+                    at += 1
+                    c = 0
+                } else if c >= '8' || sep == '`' {
+                    fail string_error(mut cx, mut s, do_throw, esc, "malformed escape sequence in string literal")
+                } else {
+                    fail string_error(mut cx, mut s, do_throw, esc, "octal escape sequences are not allowed in strict mode")
+                }
+            } else {
+                let (r, q) = src_escape(s.src, at)
+                if r == -1 { fail string_error(mut cx, mut s, do_throw, esc, "malformed escape sequence in string literal") }
+                if r < 0 {
+                    at += 1
+                } else {
+                    c = r.to_u32()
+                    at = q
+                }
+            }
+        } else if c >= 0x80 {
+            let (u, q) = src_char(s.src, at - 1)
+            if u < 0 || u > 0x10ffff { fail string_error(mut cx, mut s, do_throw, s.token.ptr, "invalid UTF-8 sequence") }
+            c = u.to_u32()
+            at = q
+        }
+        b.putc(c)
+    }
+    (b.end(mut cx), at)
+}
+priv fn string_error(mut cx: Rt, mut s: Parser, do_throw: bool, ptr: u32, msg: str) -> Throw {
+    if do_throw { js_parse_error_pos(mut cx, mut s, ptr, msg) } else { Throw {} }
+}
+
+/// True when the token is the contextual keyword `atom`, written without escapes.
+pub fn token_is_pseudo_keyword(s: Parser, atom: u32) -> bool {
+    s.token.val == TOK_IDENT && s.token.atom == atom && !s.token.has_escape
+}
+
+/// Reads a regular expression; `s.at` is at its opening slash.
+pub fn js_parse_regexp(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    let b2 = StrBuf {}
+    let p = s.at + 1
+    let in_class = false
+    while true {
+        if p >= s.end { fail js_parse_error(mut cx, mut s, "unexpected end of regexp") }
+        let c = b_at(s.src, p)
+        p += 1
+        if c == '\n' || c == '\r' { fail js_parse_error_pos(mut cx, mut s, p - 1, "unexpected line terminator in regexp") }
+        if c == '/' {
+            if !in_class { break }
+        } else if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '\\' {
+            b.put16(c)
+            c = b_at(s.src, p)
+            p += 1
+            if c == '\n' || c == '\r' { fail js_parse_error_pos(mut cx, mut s, p - 1, "unexpected line terminator in regexp") }
+            if c == 0 && p >= s.end { fail js_parse_error(mut cx, mut s, "unexpected end of regexp") }
+        }
+        if c >= 0x80 {
+            let (u, q) = src_char(s.src, p - 1)
+            if u < 0 || u > 0x10ffff { fail js_parse_error_pos(mut cx, mut s, p - 1, "invalid UTF-8 sequence") }
+            if u == CP_LS || u == CP_PS { fail js_parse_error_pos(mut cx, mut s, p - 1, "unexpected line terminator in regexp") }
+            c = u.to_u32()
+            p = q
+        }
+        b.putc(c)
+    }
+    while true {
+        let (c, q) = src_char(s.src, p)
+        if c < 0 || c > 0x10ffff { fail js_parse_error_pos(mut cx, mut s, p, "invalid UTF-8 sequence") }
+        if !is_ident_next(c) { break }
+        b2.putc(c.to_u32())
+        p = q
+    }
+    s.token.val = TOK_REGEXP
+    s.token.v = b.end(mut cx)
+    s.token.flags = b2.end(mut cx)
+    s.at = p
+}
+
+/// Looks for a function of a kind (FK_ASYNC or FK_GENERATOR) through the parameters of enclosing
+/// arrow functions. `forced_func_kind` (when not -1) is used instead.
+pub fn func_has_ancestor_kind(s: Parser, fd: u64, forced_func_kind: i32, kind_flags: u8) -> bool {
+    if forced_func_kind >= 0 { return (forced_func_kind.to_u32() & kind_flags.to_u32()) != 0 }
+    let i = fd
+    while true {
+        if (s.fds[i].func_kind & kind_flags) != 0 { return true }
+        if s.fds[i].func_type == PFT_CLASS_STATIC_INIT && kind_flags == FK_ASYNC { return true }
+        if s.fds[i].func_type != PFT_ARROW || s.fds[i].in_function_body || s.fds[i].parent < 0 { break }
+        i = s.fds[i].parent.to_u64()
+    }
+    false
+}
+/// Turns a TOK_IDENT into a keyword when it is one here.
+pub fn update_token_ident(mut s: Parser, forced_func_kind: i32) {
+    let a = s.token.atom
+    if a > A_await { return }
+    let fd = s.fd
+    if a <= A_super || (a <= A_yield && s.fds[fd].strict) || (a == A_yield && func_has_ancestor_kind(s, fd, forced_func_kind, FK_GENERATOR)) || (a == A_await && (s.is_module || func_has_ancestor_kind(s, fd, forced_func_kind, FK_ASYNC))) {
+        if s.token.has_escape {
+            s.token.is_reserved = true
+            s.token.val = TOK_IDENT
+        } else {
+            s.token.val = a.to_i32() - 1 + TOK_FIRST_KEYWORD
+        }
+    }
+}
+/// Classifies an identifier or keyword token again, for the current function's kind.
+pub fn reparse_ident_token(mut s: Parser, forced_func_kind: i32) {
+    if token_is_ident(s.token.val) {
+        s.token.val = TOK_IDENT
+        s.token.is_reserved = false
+        update_token_ident(mut s, forced_func_kind)
+    }
+}
+/// True for identifiers and all keywords, which are accepted as property names.
+pub fn token_is_ident(tok: i32) -> bool {
+    tok == TOK_IDENT || (tok >= TOK_FIRST_KEYWORD && tok <= TOK_LAST_KEYWORD)
+}
+
+/// The atom of an ASCII name in the source. Makes no string when the atom exists.
+priv fn ascii_atom(mut cx: Rt, name: [u8]) -> u32 {
+    let sv = SV { b: name, wide: false }
+    let h = sv_hash(sv, 1)
+    let hash: u32 = if h == 0 { 1 } else { h }
+    let i = cx.atom_hash[hash.to_u64() & (cx.atom_hash.len() - 1)]
+    while i != 0 {
+        let a = cx.atoms[i]
+        if a.hash == hash && a.kind == ATOM_STRING && sv_eq(cx.sv(mk_str(a.str)), sv) { return i }
+        i = a.next
+    }
+    let str = cx.str_of(name, false)
+    cx.atom_of(str)
+}
+
+/// Reads an identifier that starts at `p` (at its first character or escape; `q` is after that
+/// character, which is `c`). Returns its atom, the offset after it and whether a later character
+/// was an escape.
+priv fn parse_ident(mut cx: Rt, s: Parser, p: u32, q: u32, c: i32, is_private: bool) -> (u32, u32, bool) {
+    let at = q
+    if c < 128 && at == p + 1 && !is_private {
+        while true {
+            let d = b_at(s.src, at)
+            if !(is_ident_start_byte(d) || is_digit(d)) { break }
+            at += 1
+        }
+        let d = b_at(s.src, at)
+        if d < 128 && d != '\\' { return (ascii_atom(mut cx, s.src[p.to_u64()..at.to_u64()]), at, false) }
+        at = q
+    }
+    let has_escape = false
+    let b = StrBuf {}
+    if is_private { b.put16('#') }
+    let u = c
+    while true {
+        b.putc(u.to_u32())
+        let next = at + 1
+        if b_at(s.src, at) == '\\' && b_at(s.src, at + 1) == 'u' {
+            let (e, r) = src_escape(s.src, at + 1)
+            u = e
+            next = r
+            has_escape = true
+        } else {
+            let (e, r) = src_char(s.src, at)
+            u = e
+            next = r
+        }
+        if !is_ident_next(u) { break }
+        at = next
+    }
+    let v = b.end(mut cx)
+    (cx.atom_of(v), at, has_escape)
+}
+
+/// The end of a line comment.
+priv fn skip_line_comment(s: Parser, p: u32) -> u32 {
+    let at = p
+    while at < s.end {
+        let c = b_at(s.src, at)
+        if c == '\r' || c == '\n' { break }
+        if c >= 0x80 {
+            let (u, q) = src_char(s.src, at)
+            if u == CP_LS || u == CP_PS { break }
+            at = if u == -1 { at + 1 } else { q }
+        } else {
+            at += 1
+        }
+    }
+    at
+}
+/// The end of a block comment whose text starts at `p`; notes line breaks in `s.got_lf`.
+priv fn skip_block_comment(mut cx: Rt, mut s: Parser, p: u32) -> u32 needs { Host } fails { Throw } {
+    let at = p
+    while true {
+        if at >= s.end { fail js_parse_error(mut cx, mut s, "unexpected end of comment") }
+        let c = b_at(s.src, at)
+        if c == '*' && b_at(s.src, at + 1) == '/' { return at + 2 }
+        if c == '\n' || c == '\r' {
+            s.got_lf = true
+            at += 1
+        } else if c >= 0x80 {
+            let (u, q) = src_char(s.src, at)
+            if u == CP_LS || u == CP_PS { s.got_lf = true }
+            at = if u == -1 { at + 1 } else { q }
+        } else {
+            at += 1
+        }
+    }
+    at
+}
+
+/// Reads the next token into `s.token`.
+pub fn next_token(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    try { next_token_in(mut cx, mut s)? } catch {
+        Throw {} => {
+            s.token.val = TOK_ERROR
+            fail Throw {}
+        }
+    }
+}
+priv fn next_token_in(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if cx.depth > cx.max_depth { fail js_parse_error(mut cx, mut s, "stack overflow") }
+    // A declaration compares its name with all the others of its function.
+    js_poll_work(mut cx, 64)?
+    let p = s.at
+    s.last = p
+    s.got_lf = false
+    while true {
+        s.token.ptr = p
+        let c = b_at(s.src, p)
+        let c1 = b_at(s.src, p + 1)
+        // Length and kind of a punctuator; a kind of 0 is the character itself.
+        let len: u32 = 1
+        let val: i32 = 0
+        match c {
+            0 => {
+                if p >= s.end {
+                    s.token.val = TOK_EOF
+                    s.at = p
+                    return
+                }
+            }
+            '`' => {
+                js_parse_template_part(mut cx, mut s, p + 1)?
+                return
+            }
+            '\'' | '"' => {
+                let (v, q) = js_parse_string(mut cx, mut s, c, true, p + 1)?
+                s.token.val = TOK_STRING
+                s.token.sep = c
+                s.token.v = v
+                s.at = q
+                return
+            }
+            '\r' | '\n' => {
+                p += 1
+                s.got_lf = true
+                continue
+            }
+            12 | 11 | ' ' | '\t' => {
+                p += 1
+                continue
+            }
+            '/' => {
+                if c1 == '*' {
+                    p = skip_block_comment(mut cx, mut s, p + 2)?
+                    continue
+                }
+                if c1 == '/' {
+                    p = skip_line_comment(s, p + 2)
+                    continue
+                }
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_DIV_ASSIGN
+                }
+            }
+            '\\' => {
+                if c1 == 'u' {
+                    let (e, q) = src_escape(s.src, p + 1)
+                    if is_ident_first(e) {
+                        let (atom, r, _) = parse_ident(mut cx, s, p, q, e, false)
+                        set_ident_token(mut s, atom, r, true)
+                        return
+                    }
+                }
+            }
+            '#' => {
+                let q = p + 2
+                let e = c1.to_i32()
+                if c1 == '\\' && b_at(s.src, p + 2) == 'u' {
+                    let (x, r) = src_escape(s.src, p + 2)
+                    e = x
+                    q = r
+                } else if c1 >= 128 {
+                    let (x, r) = src_char(s.src, p + 1)
+                    e = x
+                    q = r
+                }
+                if !is_ident_first(e) { fail js_parse_error(mut cx, mut s, "invalid first character of private name") }
+                let (atom, r, _) = parse_ident(mut cx, s, p + 1, q, e, true)
+                s.token.atom = atom
+                s.token.val = TOK_PRIVATE_NAME
+                s.at = r
+                return
+            }
+            '.' => {
+                if c1 == '.' && b_at(s.src, p + 2) == '.' {
+                    len = 3
+                    val = TOK_ELLIPSIS
+                } else if is_digit(c1) {
+                    number_token(mut cx, mut s, p)?
+                    return
+                }
+            }
+            '0' => {
+                if is_digit(c1) && s.fds[s.fd].strict {
+                    fail js_parse_error(mut cx, mut s, "octal literals are deprecated in strict mode")
+                }
+                number_token(mut cx, mut s, p)?
+                return
+            }
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                number_token(mut cx, mut s, p)?
+                return
+            }
+            '*' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_MUL_ASSIGN
+                } else if c1 == '*' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_POW_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_POW
+                    }
+                }
+            }
+            '%' => if c1 == '=' {
+                len = 2
+                val = TOK_MOD_ASSIGN
+            }
+            '+' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_PLUS_ASSIGN
+                } else if c1 == '+' {
+                    len = 2
+                    val = TOK_INC
+                }
+            }
+            '-' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_MINUS_ASSIGN
+                } else if c1 == '-' {
+                    if s.allow_html_comments && b_at(s.src, p + 2) == '>' && (s.got_lf || s.last == 0) {
+                        // Annex B: `-->` at the start of a line begins a comment.
+                        p = skip_line_comment(s, p)
+                        continue
+                    }
+                    len = 2
+                    val = TOK_DEC
+                }
+            }
+            '<' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_LTE
+                } else if c1 == '<' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_SHL_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_SHL
+                    }
+                } else if s.allow_html_comments && c1 == '!' && b_at(s.src, p + 2) == '-' && b_at(s.src, p + 3) == '-' {
+                    p = skip_line_comment(s, p)
+                    continue
+                }
+            }
+            '>' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_GTE
+                } else if c1 == '>' {
+                    let c2 = b_at(s.src, p + 2)
+                    if c2 == '>' {
+                        if b_at(s.src, p + 3) == '=' {
+                            len = 4
+                            val = TOK_SHR_ASSIGN
+                        } else {
+                            len = 3
+                            val = TOK_SHR
+                        }
+                    } else if c2 == '=' {
+                        len = 3
+                        val = TOK_SAR_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_SAR
+                    }
+                }
+            }
+            '=' => {
+                if c1 == '=' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_STRICT_EQ
+                    } else {
+                        len = 2
+                        val = TOK_EQ
+                    }
+                } else if c1 == '>' {
+                    len = 2
+                    val = TOK_ARROW
+                }
+            }
+            '!' => {
+                if c1 == '=' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_STRICT_NEQ
+                    } else {
+                        len = 2
+                        val = TOK_NEQ
+                    }
+                }
+            }
+            '&' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_AND_ASSIGN
+                } else if c1 == '&' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_LAND_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_LAND
+                    }
+                }
+            }
+            '^' => if c1 == '=' {
+                len = 2
+                val = TOK_XOR_ASSIGN
+            }
+            '|' => {
+                if c1 == '=' {
+                    len = 2
+                    val = TOK_OR_ASSIGN
+                } else if c1 == '|' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_LOR_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_LOR
+                    }
+                }
+            }
+            '?' => {
+                if c1 == '?' {
+                    if b_at(s.src, p + 2) == '=' {
+                        len = 3
+                        val = TOK_DOUBLE_QUESTION_MARK_ASSIGN
+                    } else {
+                        len = 2
+                        val = TOK_DOUBLE_QUESTION_MARK
+                    }
+                } else if c1 == '.' && !is_digit(b_at(s.src, p + 2)) {
+                    len = 2
+                    val = TOK_QUESTION_MARK_DOT
+                }
+            }
+            _ => {
+                if is_ident_start_byte(c) {
+                    let (atom, r, esc) = parse_ident(mut cx, s, p, p + 1, c.to_i32(), false)
+                    set_ident_token(mut s, atom, r, esc)
+                    return
+                }
+                if c >= 128 {
+                    let (u, q) = src_char(s.src, p)
+                    if u == CP_PS || u == CP_LS {
+                        p = q
+                        s.got_lf = true
+                        continue
+                    }
+                    if u >= 0 && lre_is_space(u.to_u32()) {
+                        p = q
+                        continue
+                    }
+                    if !is_ident_first(u) { fail js_parse_error(mut cx, mut s, "unexpected character") }
+                    let (atom, r, esc) = parse_ident(mut cx, s, p, q, u, false)
+                    set_ident_token(mut s, atom, r, esc)
+                    return
+                }
+            }
+        }
+        s.token.val = if val == 0 { c.to_i32() } else { val }
+        s.at = p + len
+        return
+    }
+}
+priv fn set_ident_token(mut s: Parser, atom: u32, at: u32, has_escape: bool) {
+    s.token.atom = atom
+    s.token.has_escape = has_escape
+    s.token.is_reserved = false
+    s.token.val = TOK_IDENT
+    s.at = at
+    update_token_ident(mut s, -1)
+}
+priv fn number_token(mut cx: Rt, mut s: Parser, p: u32) needs { Host } fails { Throw } {
+    let flags = ATOD_ACCEPT_BIN_OCT | ATOD_ACCEPT_LEGACY_OCTAL | ATOD_ACCEPT_UNDERSCORES | ATOD_ACCEPT_SUFFIX
+    let (v, q) = js_atof(mut cx, s.src, p, 0, flags)?
+    // `10instanceof Number` is an error.
+    if v.bits == NAN_BITS || is_ident_next(src_char(s.src, q).0) { fail js_parse_error(mut cx, mut s, "invalid number literal") }
+    s.token.val = TOK_NUMBER
+    s.token.v = v
+    s.at = q
+}
+
+// JSON tokens.
+
+priv fn json_parse_string(mut cx: Rt, mut s: Parser, p: u32, sep: u32) -> u32 needs { Host } fails { Throw } {
+    let q = p
+    while q < s.end {
+        let c = b_at(s.src, q)
+        if c == sep || c < 0x20 || c >= 0x80 || c == '\\' { break }
+        q += 1
+    }
+    if q < s.end && b_at(s.src, q) == sep {
+        // Plain text. A key that is already an atom needs no new string.
+        let text = s.src[p..q]
+        s.token.val = TOK_STRING
+        s.token.sep = sep
+        s.token.v = if q == p {
+            cx.empty()
+        } else if q - p == 1 {
+            cx.str_char(b_at(s.src, p))
+        } else if b_at(s.src, q + 1) == ':' && !is_digit(b_at(s.src, p)) {
+            let atom = ascii_atom(mut cx, text)
+            cx.keep(mk_str(cx.atoms[atom].str))
+        } else {
+            cx.str_of(text, false)
+        }
+        return q + 1
+    }
+    let b = StrBuf {}
+    let at = p
+    while true {
+        if at >= s.end { fail js_parse_error(mut cx, mut s, "Unexpected end of JSON input") }
+        let c = b_at(s.src, at)
+        at += 1
+        if c == sep { break }
+        if c < 0x20 { fail js_parse_error_pos(mut cx, mut s, at - 1, "Bad control character in string literal") }
+        if c == '\\' {
+            c = b_at(s.src, at)
+            at += 1
+            match c {
+                'b' => { c = 8 }
+                'f' => { c = 12 }
+                'n' => { c = 10 }
+                'r' => { c = 13 }
+                't' => { c = 9 }
+                '\\' | '/' => {}
+                'u' => {
+                    c = 0
+                    for _ in 0u32..4 {
+                        let h = hex_digit(b_at(s.src, at))
+                        at += 1
+                        if h < 0 { fail js_parse_error_pos(mut cx, mut s, at - 1, "Bad Unicode escape") }
+                        c = (c << 4) | h.to_u32()
+                    }
+                }
+                _ => {
+                    if c == '\n' && s.ext_json { continue }
+                    if c == 'v' && s.ext_json {
+                        c = 11
+                    } else if c != sep {
+                        if at > s.end { fail js_parse_error(mut cx, mut s, "Unexpected end of JSON input") }
+                        fail js_parse_error_pos(mut cx, mut s, at - 1, "Bad escaped character")
+                    }
+                }
+            }
+        } else if c >= 0x80 {
+            let (u, q) = src_char(s.src, at - 1)
+            if u < 0 || u > 0x10ffff { fail js_parse_error_pos(mut cx, mut s, at - 1, "Bad UTF-8 sequence") }
+            c = u.to_u32()
+            at = q
+        }
+        b.putc(c)
+    }
+    s.token.val = TOK_STRING
+    s.token.sep = sep
+    s.token.v = b.end(mut cx)
+    at
+}
+priv fn src_starts(src: [u8], p: u32, word: str) -> bool {
+    for i in 0..word.len() {
+        if b_at(src, p + i.to_u32()) != word.byte(i).to_u32() { return false }
+    }
+    true
+}
+priv fn json_unexpected(mut cx: Rt, mut s: Parser, p: u32) -> Throw {
+    js_parse_error_pos(mut cx, mut s, p, quoted_char("Unexpected token '", b_at(s.src, p).to_i32()))
+}
+priv fn json_parse_number(mut cx: Rt, mut s: Parser, start: u32) -> u32 needs { Host } fails { Throw } {
+    let p = start
+    s.token.val = TOK_NUMBER
+    let c = b_at(s.src, p)
+    if c == '+' || c == '-' { p += 1 }
+    if !is_digit(b_at(s.src, p)) {
+        if !s.ext_json { fail json_unexpected(mut cx, mut s, p) }
+        if src_starts(s.src, p, "Infinity") {
+            s.token.v = mk_f64(if c == '-' { -1.0 / 0.0 } else { 1.0 / 0.0 })
+            return p + 8
+        }
+        if src_starts(s.src, p, "NaN") {
+            s.token.v = mk_f64(0.0 / 0.0)
+            return p + 3
+        }
+        if b_at(s.src, p) != '.' { fail json_unexpected(mut cx, mut s, p) }
+    }
+    if b_at(s.src, p) == '0' {
+        if s.ext_json {
+            let radix: i32 = match b_at(s.src, p + 1) {
+                'x' | 'X' => 16
+                'o' | 'O' => 8
+                'b' | 'B' => 2
+                _ => 10
+            }
+            if radix != 10 {
+                p += 2
+                let d = hex_digit(b_at(s.src, p))
+                if d < 0 || d >= radix { fail json_unexpected(mut cx, mut s, p) }
+                let (v, q) = js_atof(mut cx, s.src, start, 0, ATOD_INT_ONLY | ATOD_ACCEPT_BIN_OCT | ATOD_ACCEPT_PREFIX_AFTER_SIGN)?
+                s.token.v = v
+                return q
+            }
+        }
+        if is_digit(b_at(s.src, p + 1)) { fail js_parse_error_pos(mut cx, mut s, p, "Unexpected number") }
+    }
+    while is_digit(b_at(s.src, p)) { p += 1 }
+    if b_at(s.src, p) == '.' {
+        p += 1
+        if !is_digit(b_at(s.src, p)) { fail js_parse_error_pos(mut cx, mut s, p, "Unterminated fractional number") }
+        while is_digit(b_at(s.src, p)) { p += 1 }
+    }
+    if b_at(s.src, p) == 'e' || b_at(s.src, p) == 'E' {
+        p += 1
+        if b_at(s.src, p) == '+' || b_at(s.src, p) == '-' { p += 1 }
+        if !is_digit(b_at(s.src, p)) { fail js_parse_error_pos(mut cx, mut s, p, "Exponent part is missing a number") }
+        while is_digit(b_at(s.src, p)) { p += 1 }
+    }
+    let (v, _) = js_atof(mut cx, s.src, start, 10, 0)?
+    s.token.v = v
+    p
+}
+
+/// Reads the next JSON token into `s.token`.
+pub fn json_next_token(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    try { json_next_token_in(mut cx, mut s)? } catch {
+        Throw {} => {
+            s.token.val = TOK_ERROR
+            fail Throw {}
+        }
+    }
+}
+priv fn json_next_token_in(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if cx.depth > cx.max_depth { fail js_parse_error(mut cx, mut s, "stack overflow") }
+    let p = s.at
+    s.last = p
+    while true {
+        s.token.ptr = p
+        let c = b_at(s.src, p)
+        match c {
+            0 => if p >= s.end {
+                s.token.val = TOK_EOF
+                s.at = p
+                return
+            }
+            '\'' | '"' => if c == '"' || s.ext_json {
+                s.at = json_parse_string(mut cx, mut s, p + 1, c)?
+                return
+            }
+            '\r' | '\n' | ' ' | '\t' => {
+                p += 1
+                continue
+            }
+            12 | 11 => if s.ext_json {
+                p += 1
+                continue
+            }
+            '/' => if s.ext_json {
+                let c1 = b_at(s.src, p + 1)
+                if c1 == '*' {
+                    p = skip_block_comment(mut cx, mut s, p + 2)?
+                    continue
+                }
+                if c1 == '/' {
+                    p = skip_line_comment(s, p + 2)
+                    continue
+                }
+            }
+            '+' | '.' => if s.ext_json && (c == '+' || is_digit(b_at(s.src, p + 1))) {
+                s.at = json_parse_number(mut cx, mut s, p)?
+                return
+            }
+            '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+                s.at = json_parse_number(mut cx, mut s, p)?
+                return
+            }
+            _ => {
+                if is_ident_start_byte(c) {
+                    let q = p + 1
+                    while is_ident_start_byte(b_at(s.src, q)) || is_digit(b_at(s.src, q)) { q += 1 }
+                    s.token.atom = ascii_atom(mut cx, s.src[p.to_u64()..q.to_u64()])
+                    s.token.has_escape = false
+                    s.token.is_reserved = false
+                    s.token.val = TOK_IDENT
+                    s.at = q
+                    return
+                }
+                if c >= 128 { fail js_parse_error(mut cx, mut s, "unexpected character") }
+            }
+        }
+        s.token.val = c.to_i32()
+        s.at = p + 1
+        return
+    }
+}
+
+// Lookahead without tokens.
+
+/// True when `word` is at `p` and the identifier ends after it.
+priv fn match_identifier(src: [u8], p: u32, word: str) -> bool {
+    src_starts(src, p, word) && !is_ident_next(src_char(src, p + word.len().to_u32()).0)
+}
+
+/// Looks at the next token after `at`, skipping blanks and comments: '\n' for a line break when
+/// `no_line_terminator`; TOK_ARROW, TOK_IN, TOK_IMPORT, TOK_OF, TOK_EXPORT or TOK_FUNCTION; TOK_IDENT
+/// for other names; else the next character. The second result is the offset after `import`,
+/// or `at`.
+pub fn simple_next_token(src: [u8], at: u32, no_line_terminator: bool) -> (i32, u32) {
+    let p = at
+    while true {
+        let c = b_at(src, p)
+        p += 1
+        let d = b_at(src, p)
+        match c {
+            '\r' | '\n' => {
+                if no_line_terminator { return ('\n', at) }
+                continue
+            }
+            ' ' | '\t' | 11 | 12 => continue
+            '/' => {
+                if d == '/' {
+                    if no_line_terminator { return ('\n', at) }
+                    while b_at(src, p) != 0 && b_at(src, p) != '\r' && b_at(src, p) != '\n' { p += 1 }
+                    continue
+                }
+                if d == '*' {
+                    p += 1
+                    while b_at(src, p) != 0 {
+                        let e = b_at(src, p)
+                        if (e == '\r' || e == '\n') && no_line_terminator { return ('\n', at) }
+                        if e == '*' && b_at(src, p + 1) == '/' {
+                            p += 2
+                            break
+                        }
+                        p += 1
+                    }
+                    continue
+                }
+            }
+            '=' => if d == '>' { return (TOK_ARROW, at) }
+            'i' => {
+                if match_identifier(src, p, "n") { return (TOK_IN, at) }
+                if match_identifier(src, p, "mport") { return (TOK_IMPORT, p + 5) }
+                return (TOK_IDENT, at)
+            }
+            'o' => return (if match_identifier(src, p, "f") { TOK_OF } else { TOK_IDENT }, at)
+            'e' => return (if match_identifier(src, p, "xport") { TOK_EXPORT } else { TOK_IDENT }, at)
+            'f' => return (if match_identifier(src, p, "unction") { TOK_FUNCTION } else { TOK_IDENT }, at)
+            '\\' => if d == 'u' && is_ident_first(src_escape(src, p).0) { return (TOK_IDENT, at) }
+            _ => {
+                let u = c.to_i32()
+                if c >= 128 {
+                    let (x, q) = src_char(src, p - 1)
+                    u = x
+                    if x >= 0 { p = q }
+                    if no_line_terminator && (u == CP_PS || u == CP_LS) { return ('\n', at) }
+                }
+                if u >= 0 && lre_is_space(u.to_u32()) { continue }
+                if is_ident_first(u) { return (TOK_IDENT, at) }
+                return (u, at)
+            }
+        }
+        return (c.to_i32(), at)
+    }
+    (TOK_EOF, at)
+}
+/// `simple_next_token` after the current token.
+pub fn peek_token(s: Parser, no_line_terminator: bool) -> i32 {
+    simple_next_token(s.src, s.at, no_line_terminator).0
+}
+
+/// The offset after a `#!` line at the start of `src`, or 0.
+pub fn skip_shebang(src: [u8], end: u32) -> u32 {
+    if b_at(src, 0) != '#' || b_at(src, 1) != '!' { return 0 }
+    let p: u32 = 2
+    while p < end {
+        let c = b_at(src, p)
+        if c == '\n' || c == '\r' { break }
+        if c >= 0x80 {
+            let (u, q) = src_char(src, p)
+            if u == CP_LS || u == CP_PS { break }
+            p = if u == -1 { p + 1 } else { q }
+        } else {
+            p += 1
+        }
+    }
+    p
+}
+/// Guesses whether a source text is a module: its first token is `export`, or an `import` that is
+/// not `import(` or `import.`.
+pub fn js_detect_module(src: [u8]) -> bool {
+    let p = skip_shebang(src, src.len().to_u32())
+    let (tok, q) = simple_next_token(src, p, false)
+    if tok == TOK_IMPORT {
+        let next = simple_next_token(src, q, false).0
+        return next != '.' && next != '('
+    }
+    tok == TOK_EXPORT
+}

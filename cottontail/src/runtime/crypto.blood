@@ -1,0 +1,135 @@
+namespace cottontail
+
+// The primitives behind `crypto.subtle`. Key formats and RSA paddings are in crypto.js.
+
+fn digest(alg: str, data: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    match alg {
+        "SHA-1" => to_vec(std.crypto.sha1(data))
+        "SHA-256" => to_vec(std.crypto.sha256(data))
+        "SHA-384" => to_vec(std.crypto.sha384(data))
+        "SHA-512" => to_vec(std.crypto.sha512(data))
+        _ => { fail engine.coded("NotSupportedError", "unsupported digest algorithm") }
+    }
+}
+fn hmac(alg: str, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    match alg {
+        "SHA-1" => to_vec(std.crypto.hmac_sha1(key, data))
+        "SHA-256" => to_vec(std.crypto.hmac_sha256(key, data))
+        "SHA-384" => to_vec(std.crypto.hmac_sha384(key, data))
+        "SHA-512" => to_vec(std.crypto.hmac_sha512(key, data))
+        _ => { fail engine.coded("NotSupportedError", "unsupported HMAC hash") }
+    }
+}
+fn hkdf(alg: str, ikm: Vec<u8>, salt: Vec<u8>, info: Vec<u8>, len: u64) -> Vec<u8> fails { engine.JsError } {
+    let prk = hmac(alg, salt, ikm)?
+    if len > 255 * prk.len() { fail engine.coded("OperationError", "HKDF length too large") }
+    let out: Vec<u8> = []
+    let last: Vec<u8> = []
+    let i: u8 = 1
+    while out.len() < len {
+        let block = last.clone()
+        block.append_copy(info)
+        block.push(i)
+        last = hmac(alg, prk, block)?
+        out.append_copy(last)
+        if out.len() < len { i += 1 }
+    }
+    out.truncate(len)
+    out
+}
+/// CommonCrypto's numbers of the hashes.
+fn pbkdf2_hash(alg: str) -> u32 fails { engine.JsError } {
+    match alg { "SHA-1" => 1, "SHA-256" => 3, "SHA-384" => 4, "SHA-512" => 5, _ => { fail engine.coded("NotSupportedError", "unsupported PBKDF2 hash") } }
+}
+struct Pbkdf2 { hash: u32, password: Vec<u8>, salt: Vec<u8>, rounds: u32, len: u64 }
+fn Pbkdf2.run(p: Pbkdf2) -> Vec<u8> needs { Sys } fails { engine.JsError } {
+    let out = Vec.filled<u8>(p.len, 0)
+    if Sys.pbkdf2(2, p.password, p.salt, p.hash, p.rounds, mut out) != 0 { fail engine.coded("OperationError", "PBKDF2 failed") }
+    out
+}
+fn whole(v: engine.Value, what: str) -> u64 fails { engine.JsError } {
+    let n = v.to_number(0.0)
+    if n != n || n <= 0.0 || n > 4294967295.0 || n.floor() != n { fail engine.coded("OperationError", "invalid PBKDF2 $what") }
+    n.to_u64()
+}
+fn aes_gcm(encrypt: bool, key: Vec<u8>, iv: Vec<u8>, data: Vec<u8>, aad: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    if iv.len() != 12 { fail engine.coded("OperationError", "AES-GCM requires a 12-byte iv") }
+    if key.len() != 16 && key.len() != 32 { fail engine.coded("OperationError", "AES-GCM key must be 128 or 256 bits") }
+    if !encrypt && data.len() < 16 { fail engine.coded("OperationError", "ciphertext too short") }
+    let out = std.bytes.Bytes.new()
+    let r = if encrypt { try std.crypto.aes_gcm_seal(key, iv, aad, data, mut out) } else { try std.crypto.aes_gcm_open(key, iv, aad, data, mut out) }
+    if r.is_err() { fail engine.coded("OperationError", "AES-GCM authentication failed") }
+    to_vec(out.view_of())
+}
+
+fn fixed32(b: Vec<u8>, message: str) -> [u8; 32] fails { engine.JsError } {
+    if b.len() != 32 { fail plain_error(message) }
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = b[i] }
+    out
+}
+const BAD_ED: str = "invalid Ed25519 private key"
+const BAD_X: str = "invalid X25519 private key"
+
+fn bytes_arg(mut args: Vec<engine.Value>, i: u64) -> Vec<u8> fails { engine.JsError } { engine.take_arg(mut args, i).into_bytes()? }
+
+/// The natives of crypto.zig and pk.zig, by name.
+fn crypto_call(mut s: State, name: str, mut args: Vec<engine.Value>) -> engine.Reply needs { Sys } fails { engine.JsError } {
+    let first = engine.arg(args, 0)
+    let word = first.to_text()
+    let level = first.to_int(0)
+    let out: Vec<u8> = match name {
+        "digest" => digest(upper(word), bytes_arg(mut args, 1)?)?
+        "hmac" => hmac(upper(word), bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?)?
+        "hkdf" => hkdf(upper(word), bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?, std.num.max(engine.arg(args, 4).to_int(32), 0).to_u64())?
+        "pbkdf2" => {
+            let hash = pbkdf2_hash(upper(word))?
+            let rounds = whole(engine.arg(args, 3), "iterations")?.to_u32()
+            let len = whole(engine.arg(args, 4), "length")?
+            return s.submit(.Derive(Pbkdf2 { hash, password: bytes_arg(mut args, 1)?, salt: bytes_arg(mut args, 2)?, rounds, len }))
+        }
+        "modPowAsync" => {
+            let secret = engine.arg(args, 3).truthy()
+            return s.submit(.Pow { n: bytes_arg(mut args, 0)?, e: bytes_arg(mut args, 1)?, x: bytes_arg(mut args, 2)?, secret })
+        }
+        "rsaPrivateAsync" => { return s.submit(.Rsa { n: bytes_arg(mut args, 0)?, key: bytes_arg(mut args, 1)?, d: bytes_arg(mut args, 2)?, x: bytes_arg(mut args, 3)? }) }
+        "aesGcm" => aes_gcm(first.truthy(), bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?, bytes_arg(mut args, 4)?)?
+        "timingSafeEqual" => { return answer(.Bool(std.crypto.ct_eq(bytes_arg(mut args, 0)?, bytes_arg(mut args, 1)?))) }
+        "ecPublic" => ec_public(word, bytes_arg(mut args, 1)?)?
+        "ecCheckPublic" => ec_check(word, bytes_arg(mut args, 1)?)?
+        "ecdsaSign" => ecdsa_sign(word, engine.arg(args, 1).to_text(), bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?)?
+        "ecdsaVerify" => { return answer(.Bool(ecdsa_verify(word, engine.arg(args, 1).to_text(), bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?, bytes_arg(mut args, 4)?)?)) }
+        "ecdh" => ecdh(word, bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?)?
+        "ed25519Public" => to_vec(std.crypto.ed25519_public(fixed32(bytes_arg(mut args, 0)?, BAD_ED)?))
+        "ed25519Sign" => { let seed = fixed32(bytes_arg(mut args, 0)?, BAD_ED)?; to_vec(std.crypto.ed25519_sign_bytes(seed, bytes_arg(mut args, 1)?)) }
+        "ed25519Verify" => {
+            let key = bytes_arg(mut args, 0)?
+            let sig = bytes_arg(mut args, 1)?
+            if key.len() != 32 || sig.len() != 64 { return answer(.Bool(false)) }
+            return answer(.Bool(std.crypto.ed25519_verify_bytes(fixed32(key, "")?, bytes_arg(mut args, 2)?, sig) is .Valid))
+        }
+        "x25519Public" => to_vec(std.crypto.x25519_public(fixed32(bytes_arg(mut args, 0)?, BAD_X)?))
+        "x25519" => {
+            let k = fixed32(bytes_arg(mut args, 0)?, BAD_X)?
+            let u = fixed32(bytes_arg(mut args, 1)?, "invalid X25519 public key")?
+            let r = try std.crypto.x25519_shared(k, u)
+            match r { .Ok(b) => to_vec(b), .Err(_) => { fail plain_error("X25519 failed") } }
+        }
+        "mldsaPublic" => mldsa_public(level, bytes_arg(mut args, 1)?)?
+        "mldsaSign" => mldsa_sign(level, bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?)?
+        "mldsaVerify" => { return answer(.Bool(mldsa_verify(level, bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?, bytes_arg(mut args, 3)?, bytes_arg(mut args, 4)?)?)) }
+        "mlkemPublic" => mlkem_public(level, bytes_arg(mut args, 1)?)?
+        "mlkemEncapsulate" => { return answer(mlkem_encapsulate(level, bytes_arg(mut args, 1)?)?) }
+        _ => mlkem_decapsulate(level, bytes_arg(mut args, 1)?, bytes_arg(mut args, 2)?)?
+    }
+    answer(.Bytes(move out))
+}
+fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let c = s.byte(i); out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? ""
+}
+const CRYPTO_NAMES: [str; 24] = ["digest", "hmac", "hkdf", "pbkdf2", "aesGcm", "timingSafeEqual", "ecPublic", "ecCheckPublic", "ecdsaSign", "ecdsaVerify", "ecdh",
+    "ed25519Public", "ed25519Sign", "ed25519Verify", "x25519Public", "x25519", "modPowAsync", "rsaPrivateAsync", "mldsaPublic", "mldsaSign", "mldsaVerify", "mlkemPublic", "mlkemEncapsulate", "mlkemDecapsulate"]
+/// Their numbers start here.
+const N_CRYPTO: u32 = 100

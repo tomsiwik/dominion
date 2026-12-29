@@ -1,0 +1,52 @@
+namespace quickjs
+
+/// The result of a script that runs with a collection at every safepoint, or without.
+priv fn text_run(src: str, stress: bool) -> str {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    cx.gc_stress = stress
+    provide { Host.Null } {
+        match try js_eval(mut cx, src, "<test>", EVAL_TYPE_GLOBAL) {
+            .Ok(v) => cx.text(v)
+            .Err(_) => {
+                let e = cx.take_exc()
+                js_error_text(mut cx, e)
+            }
+        }
+    }
+}
+test "strings that share text stay apart" {
+    let src = "var s = '', all = []; for (var i = 0; i < 300; i++) { s += String.fromCharCode(97 + i % 26) + i; all.push(s, s.slice(i, i + 9), s + '!') } var bad = 0; var t = ''; for (var i = 0; i < 300; i++) { t += String.fromCharCode(97 + i % 26) + i; if (all[3 * i] !== t || all[3 * i + 1] !== t.substring(i, i + 9) || all[3 * i + 2] !== t + '!') bad++ } bad + ' ' + (s + s).length + ' ' + (s + '\\u0416' + s).charCodeAt(s.length)"
+    assert text_run(src, false) == "0 2180 1046"
+    assert text_run(src, true) == "0 2180 1046"
+}
+test "a long string that grows leaves its prefixes as they were" {
+    let src = "var s = 'x'.repeat(9000), keep = []; for (var i = 0; i < 400; i++) { s += i; if (i % 50 == 0) keep.push(s) } var n = s.length; s = null; keep.map(k => k.length + k.slice(-3)).join() + n"
+    assert text_run(src, false) == "9001xx0,9092950,9193100,9343150,9493200,9643250,9793300,994335010090"
+    assert text_run(src, true) == "9001xx0,9092950,9193100,9343150,9493200,9643250,9793300,994335010090"
+}
+test "live strings move out of blocks that are mostly dead" {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    provide { Host.Null } {
+        let src = "var keep = []; for (var i = 0; i < 200000; i++) { var s = 'number ' + i + ' of many'; if (i % 100 == 0) keep.push(s) }"
+        assert (try js_eval(mut cx, src, "<test>", EVAL_TYPE_GLOBAL)).is_ok()
+        cx.release(0)
+        js_run_gc(mut cx)
+        let n: u64 = 0
+        for c in 0..cx.texts.len() { n += cx.texts[c].b.len() }
+        assert n < 400000
+        let v = try js_eval(mut cx, "keep.every((s, i) => s === 'number ' + i * 100 + ' of many')", "<test>", EVAL_TYPE_GLOBAL)
+        assert v is .Ok(b) && b == TRUE
+    }
+}
+test "a map finds a key of 16-bit units that is equal to one of bytes" {
+    let src = "var m = new Map(), ok = 0; for (var n = 0; n < 40; n++) { var s = ''; for (var i = 0; i < n; i++) s += String.fromCharCode(65 + (i * 7 + n) % 190); var w = ('\\u1234' + s).slice(1); m.set(s, n); if (m.get(w) === n) ok++ } ok + ' ' + m.size"
+    assert text_run(src, false) == "40 40"
+    assert text_run(src, true) == "40 40"
+}
+test "strings with text put in front of them stay apart" {
+    let src = "var r = '', all = [], bad = 0; for (var i = 0; i < 3000; i++) { var c = i % 7 == 0 ? 'ab' + i : 'x'; var other = i % 5 == 0 ? '<' + r : ''; r = c + r; if (i % 11 == 0) all.push(r, i); if (other && other.slice(1) !== r.slice(c.length)) bad++; if (i % 400 == 399) { r = r + '!' } } var t = '', k = 0; for (var i = 0; i < 3000; i++) { t = [i % 7 == 0 ? 'ab' + i : 'x', t].join(''); if (i % 11 == 0) { if (all[k] !== t || all[k + 1] !== i) bad++; k += 2 } if (i % 400 == 399) t = [t, '!'].join('') } var w = ''; for (var i = 0; i < 500; i++) w = '\\u0416' + w; for (var i = 0; i < 500; i++) w = 'y' + w; bad + ' ' + r.length + ' ' + (r === t) + ' ' + w.length + w[0] + w.charCodeAt(999)"
+    assert text_run(src, false) == "0 4992 true 1000y1046"
+    assert text_run(src, true) == "0 4992 true 1000y1046"
+}

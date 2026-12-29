@@ -1,0 +1,226 @@
+namespace cottontail
+
+// ML-KEM (FIPS 203). Coefficients are 0 to q - 1. Secrets meet no division, branch or index.
+
+const KQ: u64 = 3329
+struct Kem { k: u64, eta: u64, du: u64, dv: u64 }
+fn kem_level(level: i64) -> Kem fails { engine.JsError } {
+    match level {
+        512 => Kem { k: 2, eta: 3, du: 10, dv: 4 }
+        768 => Kem { k: 3, eta: 2, du: 10, dv: 4 }
+        1024 => Kem { k: 4, eta: 2, du: 11, dv: 5 }
+        _ => { fail engine.type_error("unsupported ML-KEM level") }
+    }
+}
+/// `x` modulo q and divided by q, for x below 2^32.
+fn kem_split(x: u64) -> (u64, u64) {
+    let t = (x * 1290167) >> 32
+    let r = x - t * KQ
+    // 1 if r is not below q.
+    let more = (r + (1u64 << 32) - KQ) >> 32
+    (r - more * KQ, t + more)
+}
+fn kem_mod(x: u64) -> u64 { kem_split(x).0 }
+fn bit_reverse(v: u64, bits: u64) -> u64 { let r: u64 = 0; for i in 0..bits { r |= ((v >> i) & 1) << (bits - 1 - i) }; r }
+fn kem_power(e: u64) -> u64 { let r: u64 = 1; for _ in 0..e { r = kem_mod(r * 17) }; r }
+fn kem_zetas() -> Vec<u64> { let z: Vec<u64> = []; for i in 0u64..128 { z.push(kem_power(bit_reverse(i, 7))) }; z }
+
+fn kem_ntt(mut f: Vec<u64>, z: Vec<u64>) {
+    let k: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let at: u64 = 0
+        while at < 256 {
+            for j in at..at + len {
+                let t = kem_mod(z[k] * f[j + len])
+                f[j + len] = kem_mod(f[j] + KQ - t)
+                f[j] = kem_mod(f[j] + t)
+            }
+            k += 1
+            at += 2 * len
+        }
+        len /= 2
+    }
+}
+fn kem_back(mut f: Vec<u64>, z: Vec<u64>) {
+    let k: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let at: u64 = 0
+        while at < 256 {
+            for j in at..at + len {
+                let t = f[j]
+                f[j] = kem_mod(t + f[j + len])
+                f[j + len] = kem_mod(z[k] * kem_mod(f[j + len] + KQ - t))
+            }
+            k -= 1
+            at += 2 * len
+        }
+        len *= 2
+    }
+    for i in 0u64..256 { f[i] = kem_mod(f[i] * 3303) }
+}
+/// Adds the product of `a` and `b` to `out`.
+fn kem_mul_add(mut out: Vec<u64>, a: Vec<u64>, b: Vec<u64>, z: Vec<u64>) {
+    for i in 0u64..128 {
+        // 17^(2 rev(i) + 1)
+        let g = kem_mod(kem_mod(z[i] * z[i]) * 17)
+        let a0 = a[2 * i]
+        let a1 = a[2 * i + 1]
+        let b0 = b[2 * i]
+        let b1 = b[2 * i + 1]
+        out[2 * i] = kem_mod(out[2 * i] + a0 * b0 + kem_mod(a1 * b1) * g)
+        out[2 * i + 1] = kem_mod(out[2 * i + 1] + a0 * b1 + a1 * b0)
+    }
+}
+/// The matrix entry for `rho` and two indexes.
+fn kem_sample(rho: [u8], j: u64, i: u64) -> Vec<u64> {
+    let seed = to_vec(rho)
+    seed.push(j.to_u8())
+    seed.push(i.to_u8())
+    let size: u64 = 840
+    loop {
+        let b = std.crypto.shake128(seed, size)
+        let out: Vec<u64> = []
+        let at: u64 = 0
+        while at + 3 <= size && out.len() < 256 {
+            let x = b[at].to_u64() | ((b[at + 1].to_u64() & 15) << 8)
+            let y = (b[at + 1].to_u64() >> 4) | (b[at + 2].to_u64() << 4)
+            if x < KQ { out.push(x) }
+            if y < KQ && out.len() < 256 { out.push(y) }
+            at += 3
+        }
+        if out.len() == 256 { return out }
+        size *= 2
+    }
+}
+fn kem_noise(seed: [u8], n: u64, eta: u64) -> Vec<u64> {
+    let s = to_vec(seed)
+    s.push(n.to_u8())
+    let b = std.crypto.shake256(s, 64 * eta)
+    let bit = 0u64
+    let out: Vec<u64> = []
+    for _ in 0u64..256 {
+        let x = KQ
+        for _ in 0..eta { x += (b[bit / 8].to_u64() >> (bit % 8)) & 1; bit += 1 }
+        for _ in 0..eta { x -= (b[bit / 8].to_u64() >> (bit % 8)) & 1; bit += 1 }
+        out.push(kem_mod(x))
+    }
+    out
+}
+fn to_vec(b: [u8]) -> Vec<u8> { let v: Vec<u8> = Vec.with_capacity<u8>(b.len + 8); for x in b { v.push(x) }; v }
+
+/// Writes numbers of `bits` bits, least significant bit first.
+fn pack_bits(mut out: Vec<u8>, f: Vec<u64>, bits: u64) {
+    let acc: u64 = 0
+    let n: u64 = 0
+    for x in f {
+        acc |= x << n
+        n += bits
+        while n >= 8 { out.push((acc & 255).to_u8()); acc >>= 8; n -= 8 }
+    }
+}
+fn unpack_bits(b: [u8], bits: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let acc: u64 = 0
+    let n: u64 = 0
+    for x in b {
+        acc |= x.to_u64() << n
+        n += 8
+        while n >= bits && out.len() < 256 { out.push(acc & ((1u64 << bits) - 1)); acc >>= bits; n -= bits }
+    }
+    out
+}
+fn kem_shrink(f: Vec<u64>, d: u64) -> Vec<u64> { let o: Vec<u64> = []; for x in f { o.push(kem_split((x << d) + 1664).1 & ((1u64 << d) - 1)) }; o }
+fn kem_grow(f: Vec<u64>, d: u64) -> Vec<u64> { let o: Vec<u64> = []; for x in f { o.push((x * KQ + (1u64 << (d - 1))) >> d) }; o }
+
+/// Both keys from the seed `d`: the encapsulation key, and the secret vector.
+fn kem_keys(p: Kem, d: [u8]) -> (Vec<u8>, Vec<Vec<u64>>) {
+    let z = kem_zetas()
+    let seed = to_vec(d)
+    seed.push(p.k.to_u8())
+    let g = std.crypto.sha3_512(seed)
+    let s: Vec<Vec<u64>> = []
+    for i in 0..p.k { let f = kem_noise(g[32..64], i, p.eta); kem_ntt(mut f, z); s.push(f) }
+    let ek: Vec<u8> = []
+    for i in 0..p.k {
+        let t = kem_noise(g[32..64], p.k + i, p.eta)
+        kem_ntt(mut t, z)
+        for j in 0..p.k { kem_mul_add(mut t, kem_sample(g[0..32], j, i), s[j], z) }
+        pack_bits(mut ek, t, 12)
+    }
+    for i in 0u64..32 { ek.push(g[i]) }
+    (ek, s)
+}
+fn kem_encrypt(p: Kem, ek: Vec<u8>, m: [u8], r: [u8]) -> Vec<u8> {
+    let z = kem_zetas()
+    let rho = ek[384 * p.k..384 * p.k + 32]
+    let y: Vec<Vec<u64>> = []
+    for i in 0..p.k { let f = kem_noise(r, i, p.eta); kem_ntt(mut f, z); y.push(f) }
+    let out: Vec<u8> = []
+    for i in 0..p.k {
+        let u = Vec.filled<u64>(256, 0)
+        for j in 0..p.k { kem_mul_add(mut u, kem_sample(rho, i, j), y[j], z) }
+        kem_back(mut u, z)
+        let e = kem_noise(r, p.k + i, 2)
+        for x in 0u64..256 { u[x] = kem_mod(u[x] + e[x]) }
+        pack_bits(mut out, kem_shrink(u, p.du), p.du)
+    }
+    let v = Vec.filled<u64>(256, 0)
+    for i in 0..p.k { kem_mul_add(mut v, unpack_bits(ek[384 * i..384 * (i + 1)], 12), y[i], z) }
+    kem_back(mut v, z)
+    let e = kem_noise(r, 2 * p.k, 2)
+    let bits = unpack_bits(m, 1)
+    for x in 0u64..256 { v[x] = kem_mod(v[x] + e[x] + bits[x] * 1665) }
+    pack_bits(mut out, kem_shrink(v, p.dv), p.dv)
+    out
+}
+
+fn mlkem_public(level: i64, seed: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    let p = kem_level(level)?
+    if seed.len() != 64 { fail plain_error("ML-KEM seed must be 64 bytes") }
+    kem_keys(p, seed[0..32]).0
+}
+fn mlkem_encapsulate(level: i64, ek: Vec<u8>) -> engine.Value needs { Sys } fails { engine.JsError } {
+    let p = kem_level(level)?
+    if ek.len() != 384 * p.k + 32 { fail plain_error("invalid ML-KEM public key") }
+    for i in 0..p.k { for x in unpack_bits(ek[384 * i..384 * (i + 1)], 12) { if x >= KQ { fail plain_error("invalid ML-KEM public key") } } }
+    let m = random_bytes(32)?
+    let seed = m.clone()
+    seed.append_copy(to_vec(std.crypto.sha3_256(ek)))
+    let g = std.crypto.sha3_512(seed)
+    let ct = kem_encrypt(p, ek, m, g[32..64])
+    .List([.Bytes(ct), .Bytes(to_vec(g[0..32]))])
+}
+fn mlkem_decapsulate(level: i64, seed: Vec<u8>, ct: Vec<u8>) -> Vec<u8> fails { engine.JsError } {
+    let p = kem_level(level)?
+    if seed.len() != 64 { fail plain_error("ML-KEM seed must be 64 bytes") }
+    if ct.len() != 32 * (p.du * p.k + p.dv) { fail plain_error("invalid ML-KEM ciphertext length") }
+    let z = kem_zetas()
+    let (ek, s) = kem_keys(p, seed[0..32])
+    let w = Vec.filled<u64>(256, 0)
+    for i in 0..p.k {
+        let u = kem_grow(unpack_bits(ct[32 * p.du * i..32 * p.du * (i + 1)], p.du), p.du)
+        kem_ntt(mut u, z)
+        kem_mul_add(mut w, s[i], u, z)
+    }
+    kem_back(mut w, z)
+    let v = kem_grow(unpack_bits(ct[32 * p.du * p.k..ct.len()], p.dv), p.dv)
+    for x in 0u64..256 { w[x] = kem_mod(v[x] + KQ - w[x]) }
+    let m: Vec<u8> = []
+    pack_bits(mut m, kem_shrink(w, 1), 1)
+    let g_in = m.clone()
+    g_in.append_copy(to_vec(std.crypto.sha3_256(ek)))
+    let g = std.crypto.sha3_512(g_in)
+    // A wrong ciphertext gives a key that only looks right.
+    let j_in = to_vec(seed[32..64])
+    j_in.append_copy(ct)
+    let other = std.crypto.shake256(j_in, 32)
+    let again = kem_encrypt(p, ek, m, g[32..64])
+    let diff: u64 = 0
+    for i in 0..ct.len() { diff |= (ct[i] ^ again[i]).to_u64() }
+    let mask = ((diff + 255) >> 8) * 255
+    let out: Vec<u8> = []
+    for i in 0u64..32 { out.push(((g[i].to_u64() & (255 ^ mask)) | (other[i].to_u64() & mask)).to_u8()) }
+    out
+}

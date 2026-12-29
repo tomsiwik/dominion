@@ -1,0 +1,148 @@
+/// Proxy and request rules of a named session, fixed before the session is first used.
+/// Ported from Electrobun (MIT, see NOTICE.md): core/session_network.zig.
+namespace core
+
+const MAX_PROFILES: u64 = 32
+const MAX_RULES: u64 = 64
+const MAX_PRIOR: u64 = 256
+
+pub struct NetworkRule { origin: str, method: str, action: str, name: str, value: str }
+pub struct NetworkProfile { key: str, proxy: str, rules: Vec<NetworkRule>, matches: Vec<u64> = [], observable: bool = true }
+pub struct NetworkSessions { profiles: Vec<NetworkProfile> = [], prior: Vec<str> = [], overflow: bool = false }
+
+/// The partition when it may be configured: 1 to 48 lowercase letters, digits, `-` or `_`, perhaps after `persist:`.
+pub fn partition_key(p: str) -> Option<str> {
+    let name = if p.starts_with("persist:") { p[8..p.len()].clone() } else { p.clone() }
+    if name.is_empty() || name.len() > 48 || !(name.byte(0) >= 97 && name.byte(0) <= 122) { return .None }
+    if name == "default" || name == "system" || name == "private" { return .None }
+    for c in std.bytes.of_str(name) { if !(c >= 97 && c <= 122) && !digit(c) && c != 45 && c != 95 { return .None } }
+    .Some(p.clone())
+}
+
+/// A lowercase name or four plain decimal numbers. Other spellings of a number address mean different hosts to different programs.
+priv fn valid_host(host: str) -> bool {
+    if !valid_labels(host) { return false }
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1].clone()
+    if all_digits(last) {
+        if labels.len() != 4 { return false }
+        for l in labels { if !all_digits(l) || l.len() > 3 || (l.len() > 1 && l.starts_with("0")) || (std.num.parse_u64(l) ?? 999) > 255 { return false } }
+        return true
+    }
+    if !last.starts_with("0x") { return true }
+    for c in std.bytes.of_str(last[2..last.len()].clone()) { if hex(c) is .None { return true } }
+    false
+}
+
+/// An http(s) origin, or with `proxy` an http address with a port.
+pub fn valid_endpoint(url: str, proxy: bool) -> bool {
+    let https = url.starts_with("https://")
+    if https && proxy { return false }
+    if !https && !url.starts_with("http://") { return false }
+    let parts = url[(if https { 8 } else { 7 })..url.len()].clone().split(":")
+    if parts.len() > 2 || !valid_host(parts[0]) { return false }
+    if parts.len() == 1 { return !proxy }
+    let .Some(n) = port_number(parts[1]) else { return false }
+    proxy || n != (if https { 443 } else { 80 })
+}
+
+priv fn text_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    let .Some(s) = f.as_str() else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn network_rule(v: std.json.Value) -> Option<NetworkRule> {
+    if !v.is_object() { return .None }
+    let .Some(origin) = text_field(v, "origin") else { return .None }
+    let .Some(action) = text_field(v, "action") else { return .None }
+    if !valid_endpoint(origin, false) { return .None }
+    let fields: u64 = 2
+    let method = ""
+    if v.get_view("method") is .Some(_) {
+        method = text_field(v, "method") ?? ""
+        if !(match method { "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => true, _ => false }) { return .None }
+        fields = 3
+    }
+    let name = ""
+    let value = ""
+    match action {
+        "observe" | "block" => {}
+        "setHeader" => {
+            name = text_field(v, "name") ?? ""
+            value = text_field(v, "value") ?? ""
+            if !origin.starts_with("https://") || (name != "X-Electrobun-Client" && name != "X-Electrobun-Channel") { return .None }
+            if value.is_empty() || value.len() > 64 { return .None }
+            for c in std.bytes.of_str(value) { if !letter_or_digit(c) && c != 46 && c != 95 && c != 45 { return .None } }
+            fields = fields + 2
+        }
+        _ => return .None
+    }
+    // Any other field is refused, so a password can't hide in one.
+    if v.len() != fields { return .None }
+    .Some(NetworkRule { origin, method, action, name, value })
+}
+
+pub fn NetworkProfile.parse(key: str, json: str) -> Option<NetworkProfile> {
+    if !valid_json(json) { return .None }
+    let v = try { std.json.Value.parse(json)? } catch { _ => return .None }
+    let .Object { keys, .. } = v else { return .None }
+    let p = NetworkProfile { key: key.clone(), proxy: "", rules: [] }
+    let seen: Vec<str> = []
+    for k in 0..keys.len() {
+        let field = keys[k].clone()
+        if seen.contains(field) { return .None }
+        seen.push(field.clone())
+        match field {
+            "proxy" => {
+                p.proxy = text_field(v, "proxy") ?? ""
+                if !valid_endpoint(p.proxy, true) { return .None }
+            }
+            "rules" => {
+                let .Some(list) = v.get_view("rules") else { return .None }
+                if !list.is_array() || list.len() > MAX_RULES { return .None }
+                for i in 0..list.len() {
+                    let .Some(item) = list.at_view(i) else { return .None }
+                    let .Some(rule) = network_rule(item) else { return .None }
+                    p.rules.push(rule)
+                    p.matches.push(0)
+                }
+            }
+            _ => return .None
+        }
+    }
+    if p.rules.is_empty() && p.proxy.is_empty() { .None } else { .Some(p) }
+}
+
+/// Call when a view, a cookie or storage uses a partition. Its network can't be set afterwards.
+pub fn NetworkSessions.touch(mut s: NetworkSessions, partition: str) {
+    let .Some(key) = partition_key(partition) else { return }
+    if s.overflow || s.prior.contains(key) || (s.profiles.any { p => p.key == key }) { return }
+    if s.prior.len() >= MAX_PRIOR { s.overflow = true } else { s.prior.push(key) }
+}
+
+/// Whether this partition can still be configured.
+pub fn NetworkSessions.free(s: NetworkSessions, key: str) -> bool {
+    !s.overflow && !s.prior.contains(key) && !(s.profiles.any { p => p.key == key }) && s.profiles.len() < MAX_PROFILES
+}
+
+pub fn NetworkSessions.add(mut s: NetworkSessions, move p: NetworkProfile) { s.profiles.push(move p) }
+
+/// A request matched rule `index`. An index past the rules means the system can't count them.
+pub fn NetworkSessions.hit(mut s: NetworkSessions, key: str, index: u64) {
+    let .Some(i) = (s.profiles.find_index { p => p.key == key }) else { return }
+    if index >= s.profiles[i].matches.len() { s.profiles[i].observable = false; return }
+    if s.profiles[i].matches[index] < MAX_ID { s.profiles[i].matches[index] = s.profiles[i].matches[index] + 1 }
+}
+
+pub fn NetworkSessions.read(s: NetworkSessions, partition: str) -> Result<str, Status> {
+    let .Some(key) = partition_key(partition) else { return .Err(.InvalidArgument) }
+    let .Some(i) = (s.profiles.find_index { p => p.key == key }) else { return .Err(.InvalidHandle) }
+    let out = "{\"matches\":["
+    for j in 0..s.profiles[i].matches.len() {
+        if j > 0 { out.push(",") }
+        out.push(if s.profiles[i].observable { "${s.profiles[i].matches[j]}" } else { "null" })
+    }
+    out.push("]}")
+    .Ok(out)
+}

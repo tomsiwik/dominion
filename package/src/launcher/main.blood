@@ -1,0 +1,247 @@
+/// The program: core on macOS, with Cottontail's turn and the native renderer's inside NSApplication's loop. In an app bundle it runs
+/// the folder Contents/Resources/app: `main/index.js` on core, `dominion.json` with the native renderer, or both. Otherwise:
+///
+///     dominion [--background] [--compiled ROOT OUT] script args..
+///     dominion [--background] folder args..
+///
+///     dominion --dominion-child BOOT MODULE args..      see launcher.host.CHILD
+///
+/// `--background` keeps it out of the Dock. A release, which is signed with the hardened runtime, only runs its own bundle's folder.
+namespace launcher.main
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    provide { std.Unsafe } { provide {
+        cottontail.Sys, std.os.Libc
+        platform_mac.Rt, platform_mac.AppSys, platform_mac.LoopSys, platform_mac.InstanceSys, platform_mac.InstanceUser, platform_mac.WindowSys, platform_mac.DisplaySys
+        platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.DockSys, platform_mac.TraySys, platform_mac.ImageSys, platform_mac.PasteSys, platform_mac.PowerSys
+        platform_mac.AppearanceSys, platform_mac.SecretSys, platform_mac.LoginSys, platform_mac.HotKeySys, platform_mac.NoteSys, platform_mac.ShellSys, platform_mac.PanelSys
+        platform_mac.HttpSys, platform_mac.TaskSys, platform_mac.WebSys, platform_mac.WebMoreSys, platform_mac.WebCall, platform_mac.HostSys
+        platform_mac.GpuViewSys, platform_mac.DragSys, ui_gfx.Live, ui_gfx.Kept, ui_gfx.DoorSys, ui_wgpu.HookSys
+    } { provide { ui_program.Sys, ui_mac.Mac, ui_mac.Dot, ui_mac.Own } { provide { ui_js.Js } { provide { ui_bridge.Live } {
+        let (release, path) = ui_program.release()
+        if release == .Changed {
+            std.sys.Stdio.eprintln("dominion: this app was changed after it was signed")
+            return 1
+        }
+        let program = if release == .No { platform_mac.program_path() } else { path }
+        // The kernel's path, since a link to a release must not choose what it runs.
+        let folder = if release == .No { "${platform_mac.resource_path()}/app" } else { std.path.join(std.path.parent(path) ?? "", "../Resources/app") }
+        let launch = launcher.host.start(release != .No, folder, std.os.args())
+        let bundled = launch.own
+        let given = launch.given.clone()
+        // The command, the folder for the native renderer, and whether the renderer runs alone.
+        let (command, ui, alone): (launcher.host.Command, Option<str>, bool) = match launch.start {
+            .Empty => {
+                std.sys.Stdio.eprintln("dominion: there is no app at $folder")
+                return 1
+            },
+            .Usage => {
+                let _ = try std.sys.Stdio.write_out("dominion [--background] script args..\ndominion [--background] folder args..\n")
+                return 1
+            },
+            .Child => (launcher.host.Command { rest: [""] }, .None, false),
+            .Script(c, f) => (c.clone(), f.clone(), false),
+            .Renderer(c, f) => (c.clone(), .Some(f.clone()), true),
+        }
+        let child = launch.start is .Child
+        if bundled && !child { platform_mac.record_launch() }
+        let given_args = std.os.args()
+        let options: Option<ui_host.Options> = .None
+        if ui is .Some(from) {
+            let dir = try { std.path.resolve(from)? } catch { std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("dominion: there is no app at $from")
+                return 1
+            } }
+            // Core counts its windows from 1.
+            options = .Some(ui_host.Options { dir, exe: program.clone(), args: command.rest.slice(1, command.rest.len()), first: 1000000 })
+        }
+        let app: Option<platform_mac.Id> = if child { .None } else { .Some(platform_mac.app_start()) }
+        ui_js.set_sync(ui_mac.sync_address())
+        let r = ui_mac.rig_open(ui_gfx.attach_hook())
+        let again: Vec<str> = [program.clone()]
+        if !bundled {
+            if command.background { again.push("--background") }
+            if !command.compiled.root.is_empty() { again.push("--compiled"); again.push(command.compiled.root.clone()); again.push(command.compiled.out.clone()) }
+            again.push(given.clone())
+        }
+        let telemetry = std.sync.Mutex.new(platform_mac.no_telemetry())
+        let children = std.sync.Mutex.new(platform_mac.no_children())
+        let updates = std.sync.Mutex.new(platform_mac.no_update())
+        let canvases = std.sync.Mutex.new(ui_gfx.no_door())
+        let code = provide {
+            platform_mac.App(again), platform_mac.Events, platform_mac.Windows, platform_mac.Displays, platform_mac.Instance
+            platform_mac.Records, platform_mac.Telemetry(telemetry), platform_mac.Sidecars(children), platform_mac.Updates(updates)
+            platform_mac.Webviews, platform_mac.WebviewHost
+            platform_mac.Menus, platform_mac.Dock, platform_mac.Tray, platform_mac.Images, platform_mac.Clipboard, platform_mac.Power, platform_mac.SystemAppearance
+            platform_mac.Secrets, platform_mac.AppIdentity, platform_mac.LoginItem, platform_mac.Shortcuts, platform_mac.Notifications, platform_mac.Shell
+            platform_mac.Dialogs, platform_mac.FileDrag, platform_mac.GpuViews, ui_wgpu.Canvases(canvases)
+            ui_mac.MacText(r.fonts), ui_mac.MacShapes(r.fonts), ui_mac.MacScreen(r), ui_mac.MacImages(r), ui_mac.MacInput(r), ui_mac.MacBoard(r), ui_mac.MacField(r), ui_mac.MacProbe(r), MacPlace(r)
+            ui_program.Desk(r)
+        } {
+            if app is .Some(app) {
+                if alone { run_ui(app, options, !bundled && !command.background) } else { run(app, program, command, options, !bundled && !command.background) }
+            } else {
+                let st = std.sync.Mutex.new(core.State.new())
+                let q = std.sync.Mutex.new(launcher.host.Passed {})
+                let pages = std.sync.Mutex.new(launcher.pages.Pages {})
+                let code = provide { launcher.host.Core(true, st, launcher.host.Compiled {}, q, pages) } {
+                    launcher.host.run_child(program, if bundled { .Some(folder) } else { .None }, given_args)
+                }
+                let _ = st.into_inner()
+                let _ = q.into_inner()
+                let _ = pages.into_inner()
+                code
+            }
+        }
+        let _ = telemetry.into_inner()
+        let _ = children.into_inner()
+        let _ = updates.into_inner()
+        let _ = canvases.into_inner()
+        // Threads may still block, and the system frees the rest.
+        cottontail.quit(code)
+        code
+    } } } } }
+}
+
+/// A page lies over its GPU view and follows its size.
+layer MacPlace(r: view ui_mac.Rig): launcher.pages.Place needs { ui_mac.Mac, ui_mac.Dot, platform_mac.WindowSys, platform_mac.WebSys, ui_program.Sys, std.Unsafe } {
+    fn mount(view: u32, page: u64) -> bool {
+        let .Some(under) = platform_mac.gpu_view(view) else { return false }
+        let size = platform_mac.WindowSys.bounds(under).size
+        let .Some(v) = ui_mac.make_view(r, page, size.width, size.height) else { return false }
+        platform_mac.WindowSys.add_subview(under, v)
+        true
+    }
+    fn size(view: u32) -> Option<(f64, f64, f64)> {
+        let .Some(v) = platform_mac.gpu_view(view) else { return .None }
+        let z = platform_mac.WindowSys.bounds(v).size
+        .Some((z.width, z.height, match platform_mac.WebSys.window(v) { .Some(w) => ui_program.Sys.scale(w), .None => 2.0 }))
+    }
+    fn front() -> u64 { ui_mac.front(r) }
+    fn ask(on: bool) { ui_mac.ask(r, on) }
+    fn pixel(page: u64, x: f64, y: f64) -> Option<u32> { ui_mac.pixel(r, page, x, y) }
+}
+
+/// Everything both loops need.
+bundle Loop = { ui_host.Os, launcher.pages.Place, platform_mac.Rt, platform_mac.AppSys, platform_mac.LoopSys }
+
+/// Runs the native renderer alone.
+priv fn run_ui(app: platform_mac.Id, options: Option<ui_host.Options>, dock: bool) -> u8 needs { Loop } {
+    let .Some(o) = options else { return 1 }
+    let .Some(host) = ui_host.start(o) else { return 1 }
+    platform_mac.app_ready(app, dock)
+    loop {
+        // Objective-C frees at the end of each turn.
+        let pool = platform_mac.LoopSys.pool_push()
+        while platform.Events.next() is .Some(e) { let _ = host.event(e) }
+        let next = host.turn()
+        let code = host.exit_code()
+        if code is .None { platform_mac.app_turn(app, seconds(next)) }
+        platform_mac.LoopSys.pool_pop(pool)
+        if code is .Some(c) { host.stop(); return c }
+    }
+}
+
+/// Runs the script, and the native renderer beside it when there are options for one. The program ends when the script or core ends it,
+/// and when both have nothing left to do. The renderer's end alone only takes its windows away.
+priv fn run(app: platform_mac.Id, program: str, command: launcher.host.Command, options: Option<ui_host.Options>, dock: bool) -> u8
+    needs { Loop, cottontail.Sys, platform.System, std.sys.Threads, std.sys.Signals } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => { return 1 } }
+    let st = std.sync.Mutex.new(core.State.new())
+    let q = std.sync.Mutex.new(launcher.host.Passed {})
+    let pages = std.sync.Mutex.new(launcher.pages.Pages {})
+    let code: u8 = 0
+    provide { launcher.host.Core(false, st, command.compiled.clone(), q, pages) } {
+        let args: Vec<str> = [program.clone()]
+        for a in command.rest { args.push(a.clone()) }
+        let rt = cottontail.Runtime.new(cottontail.Options { args, extended: true })
+        rt.start_file(command.rest[0])
+        // The renderer while it runs, and else nothing.
+        let host: Vec<ui_host.Host> = []
+        let started: Option<bool> = .None
+        if options is .Some(o) {
+            if ui_host.start(o) is .Some(h) { host.push(h) }
+            started = .Some(!host.is_empty())
+            q.with { mut p => p.shared = !host.is_empty() }
+        }
+        // What still runs, who has a request to quit, and the code to end with.
+        let at = launcher.host.Run.begin(started)
+        let work = platform_mac.watch_fd(rt.wait_fd())
+        let asked = platform_mac.watch_fd(match std.sys.Signals.poll_fd(signals) { .Some(fd) => fd.raw_fd(), .None => -1 })
+        platform_mac.app_ready(app, dock)
+        let interrupted = false
+        if at.code() is .None { loop {
+            // Objective-C frees at the end of each turn.
+            let pool = platform_mac.LoopSys.pool_push()
+            let next: Option<u64> = .None
+            if at.renderer() {
+                if launcher.host.sort_events(q, { e => host[0].event(e) }) { at = launcher.host.Run.after(move at, .Asked) }
+                next = host[0].turn()
+                let end = host[0].exit_code()
+                if end is .Some(_) { host[0].stop() }
+                let n = if end is .Some(_) { 0 } else { host[0].window_count() }
+                st.with { mut s => s.windows.elsewhere = n }
+                match end {
+                    .Some(c) => {
+                        let passes = at.passes()
+                        at = launcher.host.Run.after(move at, .RendererEnded(c))
+                        host.clear()
+                        launcher.host.unshare(q)
+                        if passes { platform.Events.push("{\"type\":\"quitRequested\"}") } else { st.with { mut s => core.renderer_ended(mut s) } }
+                        next = .Some(0)
+                    }
+                    // It answers a request to quit in the turn that brings it, or in those right after.
+                    .None => { if next != .Some(0) { at = launcher.host.Run.after(move at, .Rests) } }
+                }
+            }
+            q.with { mut p => p.fresh = false }
+            if at.script() {
+                match rt.turn() {
+                    .Done => {
+                        let ends = rt.exiting() || st.with({ s => core.exit_code(s) }) is .Some(_)
+                        at = launcher.host.Run.after(move at, .ScriptDone(rt.exit_code(), ends))
+                    }
+                    .Wait(until) => { if until is .Some(t) { next = .Some(std.num.min(t, next ?? t)) } }
+                }
+            }
+            // Nobody listens for a request to quit, so core decides.
+            if at.sent() { while cottontail.Extension.next_event() is .Some(_) {}; at = launcher.host.Run.after(move at, .Turned) }
+            if st.with({ s => core.exit_code(s) }) is .Some(c) { at = launcher.host.Run.after(move at, .CoreEnded(c)) }
+            let done = at.code() is .Some(_)
+            if !done {
+                // One of the two has to take the oldest input before the other can go on.
+                if q.with({ p => p.fresh }) || at.renderer() && launcher.pages.Place.front() != 0 { next = .Some(0) }
+                platform_mac.arm(work)
+                platform_mac.arm(asked)
+                platform_mac.app_turn(app, seconds(next))
+            }
+            platform_mac.LoopSys.pool_pop(pool)
+            if done { break }
+            while (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => Option<std.sys.Signal>.None }) is .Some(s) {
+                // The second Ctrl-C doesn't wait for the app.
+                if s == .Int && interrupted { cottontail.quit(130) }
+                if s == .Int { interrupted = true }
+                platform.Events.push("{\"type\":\"quitRequested\"}")
+                at = launcher.host.Run.after(move at, .Signal)
+            }
+        } }
+        if !host.is_empty() { host[0].stop() }
+        st.with { mut s => core.stop(mut s) }
+        at = launcher.host.Run.after(move at, .Stopped(st.with({ s => core.exit_code(s) })))
+        code = at.code() ?? 0
+        rt.close()
+        pages.with { mut p => launcher.pages.stop(mut p) }
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    let _ = st.into_inner()
+    let _ = q.into_inner()
+    let _ = pages.into_inner()
+    code
+}
+
+/// How long to wait. Without a deadline, until something happens.
+priv fn seconds(until: Option<u64>) -> f64 needs { std.sys.Clock } {
+    let .Some(t) = until else { return 1000000000.0 }
+    let now = std.sys.Clock.now()
+    if t > now { (t - now).to_f64() / 1000000000.0 } else { 0.0 }
+}

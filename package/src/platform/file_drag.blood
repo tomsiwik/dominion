@@ -1,0 +1,11 @@
+namespace platform
+
+/// Files dragged onto and out of a view. Actions: 1 copy, 2 link.
+///
+/// Posts `file-drop` {view, generation, x, y, action, path} for every file, and `file-drag` {token, status, action}.
+pub service FileDrag {
+    fn has_view(view: u32) -> bool
+    /// The view answers the system at once, so it is told in advance what core will take. No actions turns it off.
+    fn accept(view: u32, generation: u64, actions: u32, files: u64, bytes: u64) -> u32
+    fn start(view: u32, paths: Vec<str>, actions: u32, token: u64) -> u32
+}

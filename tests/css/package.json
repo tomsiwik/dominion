@@ -1,0 +1,43 @@
+{
+  "name": "@dominion/css-tests",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test" },
+  "dependencies": {
+    "@dominion/css": "workspace:*",
+    "@dominion/protocol": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@emotion/css": "11.13.5",
+    "@emotion/react": "11.14.0",
+    "@emotion/styled": "11.14.1",
+    "@linaria/core": "8.5.2",
+    "@linaria/react": "8.5.2",
+    "@pandacss/dev": "2.8.0",
+    "@stylexjs/stylex": "0.19.2",
+    "@stylexjs/unplugin": "0.19.2",
+    "@tailwindcss/forms": "0.5.11",
+    "@tailwindcss/node": "4.3.5",
+    "@tailwindcss/typography": "0.5.20",
+    "@tailwindcss/vite": "4.3.5",
+    "@vanilla-extract/css": "1.21.3",
+    "@vanilla-extract/recipes": "0.5.7",
+    "@vanilla-extract/vite-plugin": "5.2.6",
+    "@vitejs/plugin-react": "6.4.0",
+    "@wyw-in-js/vite": "2.8.0",
+    "electron": "45.8.2",
+    "goober": "2.2.0",
+    "less": "4.9.1",
+    "postcss": "8.5.35",
+    "sass": "1.109.0",
+    "styled-components": "6.7.0",
+    "tailwindcss": "4.3.5",
+    "tw-animate-css": "1.5.0",
+    "unocss": "66.15.0",
+    "unplugin": "2.3.11",
+    "vite": "8.4.6"
+  }
+}

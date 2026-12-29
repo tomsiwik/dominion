@@ -1,0 +1,178 @@
+/// Pages on the macOS services, drawn on the CPU and in windows that are never shown.
+namespace ui_mac
+
+pub extern service ViewTest {
+    @objc_class("NSWindow") fn window_class() -> platform_mac.Class
+    @objc("initWithContentRect:styleMask:backing:defer:") fn window(o: platform_mac.Id, move r: objc.CgRect, style: u64, backing: u64, later: bool) -> platform_mac.Id
+    @objc("setReleasedWhenClosed:") fn keeps(w: platform_mac.Id, on: bool)
+    @objc("contentView") fn content(w: platform_mac.Id) -> platform_mac.Id
+    @objc("setContentSize:") fn resize(w: platform_mac.Id, move z: objc.CgSize)
+    @objc("accessibilityHitTest:") fn hit(v: platform_mac.Id, move p: objc.CgPoint) -> platform_mac.Id
+    @objc("accessibilitySubrole") fn subrole(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("accessibilitySelectedText") fn picked(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("accessibilityStringForRange:") fn part(o: platform_mac.Id, move r: Range) -> Option<platform_mac.Id>
+    @objc("displayIfNeeded") fn show(l: platform_mac.Id)
+    @objc("renderInContext:") fn render(l: platform_mac.Id, c: platform_mac.Id)
+    fn data(c: platform_mac.Id) -> Option<std.ffi.Ptr<u8>> = "CGBitmapContextGetData"
+    fn row(c: platform_mac.Id) -> u64 = "CGBitmapContextGetBytesPerRow"
+}
+priv fn show_all(l: platform_mac.Id) needs { ViewTest, Ca, Ns } {
+    ViewTest.show(l)
+    if Ca.kids(l) is .Some(k) { for i in 0..Ns.count(k) { show_all(Ns.nth(k, i)) } }
+}
+/// A page's pixels as 0xRRGGBBAA, at places in CSS pixels. Without what only the compositor does.
+priv fn colors(r: Rig, win: u64, at: Vec<(u64, u64)>) -> Vec<u32> needs { Mac, ViewTest, std.Unsafe } {
+    let root = std.hot.with_box<Sheet, platform_mac.Id>(sheet_of(r, win)) { s => s.root }
+    show_all(root)
+    let .Some(c) = cg_bitmap(400, 300) else { return [] }
+    Cg.scale(c, 1.0, -1.0) // cg_bitmap starts at the top
+    ViewTest.render(root, c)
+    let out: Vec<u32> = []
+    if ViewTest.data(c) is .Some(d) { for (x, y) in at {
+        let p = y * ViewTest.row(c) + x * 4
+        out.push(d.read_at(p + 2).to_u32() << 24 | d.read_at(p + 1).to_u32() << 16 | d.read_at(p).to_u32() << 8 | d.read_at(p + 3).to_u32())
+    } }
+    Ct.release(c)
+    out
+}
+/// Hands on what waits, as the core does, and returns the types of the messages.
+priv fn heard() -> str needs { ui_view.Native } {
+    let out = ""
+    for _ in 0..50 {
+        let .Some((win, sends)) = ui_view.next_input() else { break }
+        pass_on(win, sends, mut out)
+        let _ = ui_view.frame(win)
+    }
+    out
+}
+priv fn pass_on(win: u64, sends: Vec<ui_view.Send>, mut out: str) needs { ui_view.Native } {
+    for s in sends {
+        let i: u64 = 0
+        for x in s.json.split("\"") { if i == 9 { out.push("$x ") }; i += 1 }
+        let more = ui_view.follow(win, s.act)
+        pass_on(win, more, mut out)
+        pass_on(win, ui_view.resume(win), mut out)
+    }
+}
+priv const PAGE: str = "[[\"c\",1,\"view\",{\"yi\":1,\"y\":{\"disp\":\"block\",\"bg\":4294967295}}],[\"c\",2,\"view\",{\"yi\":2,\"y\":{\"disp\":\"block\",\"h\":50,\"bg\":4278190335}}],[\"c\",3,\"input\",{\"yi\":3,\"y\":{\"disp\":\"block\",\"h\":30},\"value\":\"hello\",\"label\":\"Name\"}],[\"c\",4,\"view\",{\"yi\":4,\"y\":{\"disp\":\"block\",\"h\":40},\"role\":\"button\",\"label\":\"Go\"}],[\"c\",5,\"input\",{\"yi\":3,\"value\":\"pass\",\"password\":true}],[\"k\",1,[2,3,4,5]],[\"r\",1]]"
+
+test "a page becomes layers, and an update changes only its own" {
+    provide { std.Unsafe } { provide { Mac, ViewTest, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = rig_open(0)
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } {
+            ui_view.open(901, 400.0, 300.0, 1.0, 1.0)
+            ui_view.apply(901, PAGE)?
+            let _ = ui_view.frame(901)
+            assert colors(r, 901, [(300, 10), (300, 60)]) == [0xff0000ffu32, 0xffffffffu32]
+            ui_view.apply(901, "[[\"p\",2,{\"yi\":5,\"y\":{\"disp\":\"block\",\"h\":100,\"bg\":16711935}}]]")?
+            let _ = ui_view.frame(901)
+            assert colors(r, 901, [(300, 10), (300, 90), (300, 110)]) == [0x00ff00ffu32, 0x00ff00ffu32, 0xffffffffu32]
+            ui_view.close(901)
+            assert sheet_of(r, 901) == 0
+        }
+    } }
+}
+
+test "a hidden window's page takes keys, edits text, resizes and describes itself" {
+    provide { std.Unsafe } { provide { Mac, ViewTest, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = rig_open(0)
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } {
+            let _ = App.shared(App.class())
+            ui_view.own_board()
+            let w = ViewTest.window(Ns.alloc(ViewTest.window_class()), box(0.0, 0.0, 400.0, 300.0), 15, 2, true)
+            ViewTest.keeps(w, false)
+            ui_view.open(902, 400.0, 300.0, 1.0, 1.0)
+            ui_view.apply(902, PAGE)?
+            let _ = ui_view.frame(902)
+            assert !ui_view.attach(902)
+            let v = make_view(r, 902, 400.0, 300.0) ?? w
+            assert !ui_view.attach(902) // the view is in no window yet
+            Ev.add(ViewTest.content(w), v)
+            assert ui_view.attach(902)
+            assert match Window.first(w) { .Some(f) => Img.same(f, v), .None => false }
+            assert ui_view.Probe.mouse(902, 1u32, 1.0, 60.0, 0.0, 0.0, 0u32, 1u32, 0u32) == 1
+            assert heard().starts_with("pointerdown ")
+            ui_view.apply(902, "[[\"focus\",3]]")?
+            let _ = ui_view.frame(902)
+            let f = field_of(r, 902) ?? w
+            // The press also placed the caret.
+            for (key, mods) in [("!", 0u32), ("a", 8u32), ("c", 8u32), ("ArrowRight", 0u32), ("v", 8u32)] {
+                let b = std.bytes.of_str(key)
+                assert ui_view.Probe.key(902, b.view_of(), mods) == 1
+                let _ = heard()
+            }
+            assert Img.utf8(Fields.text(f)) == .Some("!hello!hello")
+            assert ui_view.read_board() == "!hello"
+            let b = std.bytes.of_str("z")
+            let _ = ui_view.Probe.key(902, b.view_of(), 8u32)
+            let _ = heard()
+            // One group, because no event loop ran in between.
+            assert Img.utf8(Fields.text(f)) == .Some("hello")
+            // The clipboard of this app only is another one than the user's.
+            assert !Img.same(std.hot.with_box<Copied, Option<platform_mac.Id>>(r.copied) { c => c.own } ?? w, Boards.general(Boards.class()))
+
+            let kids = Things.kids(v) ?? w
+            assert Ns.count(kids) == 3
+            let go = ViewTest.hit(v, objc.CgPoint.new(Things.frame(Ns.nth(kids, 1)).origin.x + 5.0, Things.frame(Ns.nth(kids, 1)).origin.y + 5.0))
+            assert Img.utf8(Things.label(go) ?? w) == .Some("Go")
+            assert Things.press(go)
+            assert heard().contains("click")
+
+            ViewTest.resize(w, objc.CgSize.new(300.0, 200.0))
+            assert ui_view.dump(902).starts_with("1 [0.0,0.0,300.0,200.0]")
+            ui_view.close(902)
+            assert Window.of(f) is .None
+        }
+    } }
+}
+
+test "a password field shows and tells only bullets" {
+    // Without a window, because a password field with the keyboard turns on secure input for the whole system.
+    provide { std.Unsafe } { provide { Mac, ViewTest, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = rig_open(0)
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } {
+            ui_view.open(903, 400.0, 300.0, 1.0, 1.0)
+            ui_view.apply(903, PAGE)?
+            assert make_view(r, 903, 400.0, 300.0) is .Some(_)
+            ui_view.apply(903, "[[\"focus\",5]]")?
+            let _ = ui_view.frame(903)
+            let .Some(f) = field_of(r, 903) else { assert false; return }
+            assert Img.utf8(Fields.text(f)) == .Some("pass")
+            assert Img.utf8(Things.value(f) ?? f) == .Some("••••")
+            assert Img.utf8(ViewTest.subrole(f) ?? f) == .Some("AXSecureTextField")
+            Fields.select_all(f, .None)
+            assert ViewTest.picked(f) is .None
+            assert ViewTest.part(f, Range { at: 0, len: 2 }) is .None
+            assert ui_view.Field.field_picked(903) == 0
+            ui_view.close(903)
+        }
+    } }
+}
+
+test "images load in the background, from the app's directory only" {
+    provide { std.Unsafe } { provide { Mac, ViewTest, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let r = rig_open(0)
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } {
+            ui_view.allow_images("/System/Library/CoreServices")
+            for (src, kind) in [("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", 10i32), ("/System/Library/CoreServices/../../../etc/hosts", 11)] {
+                let b = std.bytes.of_str(src)
+                ui_view.Images.load(904, 7, b.view_of())
+                let win: u64 = 0
+                let n: Vec<f64> = Vec.filled(8, 0.0)
+                let size: u64 = 0
+                let got = 0i32
+                for _ in 0..200 {
+                    Look.wait(constant(c"kCFRunLoopDefaultMode"), 0.01, true)
+                    got = ui_view.Input.event(mut win, mut n.view_of_mut(), mut size)
+                    if got != 0 { break }
+                }
+                assert got == kind && win == 904 && n[0] == 7.0
+                // The event names its source.
+                let text: Vec<u8> = Vec.filled(size, 0u8)
+                ui_view.Input.event_text(mut text.view_of_mut())
+                assert std.text.from_utf8_lossy(text) == src
+                assert n[1] == if kind == 10 { 1.0 } else { 0.0 }
+            }
+        }
+    } }
+}

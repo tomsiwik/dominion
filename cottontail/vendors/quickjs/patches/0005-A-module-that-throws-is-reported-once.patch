@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 02:30:06 +0100
+Subject: [PATCH] A module that throws is reported once
+
+js_execute_sync_module hands the rejection of the module's inner promise to the
+promise of its evaluation, but left the inner one on the list of rejections
+without a handler. Cottontail has the same change for C QuickJS
+(quickjs-0.14.0-module-rejections.patch).
+---
+ module.blood            |  7 ++++++-
+ module_host_tests.blood | 20 ++++++++++++++++++++
+ rejection.blood         |  7 +++++++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/module.blood b/module.blood
+index b14b923..151efcd 100644
+--- a/module.blood
++++ b/module.blood
+@@ -793,7 +793,12 @@ priv fn js_execute_sync_module(mut cx: Rt, m: u32) needs { Host } fails { Throw
+     }
+     let promise = js_async_function_call(mut cx, cx.modules[m].func_obj, UNDEFINED, [])?
+     let state = js_promise_state(cx, promise)
+-    if state == PROMISE_REJECTED { fail cx.throw(js_promise_result(cx, promise)) }
++    if state == PROMISE_REJECTED {
++        // The promise of the module's evaluation, which the caller has, is rejected with the same.
++        let reason = js_promise_result(cx, promise)
++        js_promise_mark_handled(mut cx, promise, reason)
++        fail cx.throw(reason)
++    }
+     if state != PROMISE_FULFILLED { fail cx.type_error("promise is pending") }
+ }
+ 
+diff --git a/module_host_tests.blood b/module_host_tests.blood
+index a4e164f..637a29b 100644
+--- a/module_host_tests.blood
++++ b/module_host_tests.blood
+@@ -47,3 +47,23 @@ test "a host's scripts find and load modules" {
+         assert said == "begin,end,8,dir of /m/a,true,begin,end,late,Cannot find none from x.js"
+     }
+ }
++
++test "a module that throws is not reported once somebody caught it" {
++    provide { Finder } {
++        let cx = js_new_engine(Limits {})
++        js_track_rejections(mut cx)
++        let done = try {
++            let _ = js_eval(mut cx, "globalThis.said = []; globalThis.find = (base, name) => '/m/' + name; globalThis.load = p => p == '/m/lost' ? 'throw new Error(\"lost\")' : 'throw new Error(\"thrown\")'; globalThis.begin = globalThis.end = () => {};", "first.js", 0)?
++            let _ = js_eval(mut cx, "(async () => { try { await import('caught') } catch (e) { said.push(e.message) } })()", "x.js", 0)?
++            loop { if !js_run_job(mut cx)? { break } }
++            assert js_take_rejections(mut cx).len() == 0
++            let _ = js_eval(mut cx, "void import('lost')", "y.js", 0)?
++            loop { if !js_run_job(mut cx)? { break } }
++            assert js_take_rejections(mut cx).len() == 1
++            let v = js_eval(mut cx, "said.join()", "z.js", 0)?
++            js_to_text(mut cx, v)?
++        }
++        let said = match done { .Ok(s) => s.clone(), .Err(_) => "it threw" }
++        assert said == "thrown"
++    }
++}
+diff --git a/rejection.blood b/rejection.blood
+index fd8aca3..3353d3c 100644
+--- a/rejection.blood
++++ b/rejection.blood
+@@ -33,3 +33,10 @@ pub fn js_host_promise_rejection_tracker(mut cx: Rt, promise: Val, reason: Val,
+     let r = cx.root(reason)
+     cx.ext.rejection.list.push(Rejected { promise: p, reason: r })
+ }
++
++/// For a rejected promise of the engine's own, whose reason goes on another way.
++fn js_promise_mark_handled(mut cx: Rt, promise: Val, reason: Val) {
++    let o = promise.payload()
++    if cx.objs[o].b == 0 { js_host_promise_rejection_tracker(mut cx, promise, reason, true) }
++    cx.objs[o].b = 1
++}

@@ -1,0 +1,8 @@
+namespace platform
+
+/// Shortcuts that work in every app. Posts `hot-key` {id}.
+pub service Shortcuts {
+    /// Carbon's key code and modifiers. False when another app has the combination.
+    fn register(id: u32, key: u32, modifiers: u32) -> bool
+    fn unregister(id: u32) -> bool
+}

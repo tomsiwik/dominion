@@ -1,0 +1,37 @@
+namespace platform
+
+/// The program itself.
+///
+/// Posts: `quitRequested` when the system or a signal wants to quit, which core decides; `launchURL {url}` for an opened URL or file;
+/// `reopen` when the user clicks the Dock icon; `instance` when `Instance.next` has something.
+pub service App {
+    /// Core has ended: the event loop must look at `core.exit_code` now.
+    fn stop()
+    /// Ends the process now, without any cleanup.
+    fn exit(code: u8)
+    /// Lets the system handle its events for at most `ms`.
+    fn tick(ms: u64)
+    /// Starts this program again with `args`, once this process has ended. False when it can't.
+    fn relaunch(args: Vec<str>) -> bool
+    fn working_directory() -> str
+    fn now_ms() -> u64
+    fn random16() -> Vec<u8>
+}
+
+@derive(Eq)
+pub enum Election {
+    /// This process now owns the name, and hears from the others.
+    Primary
+    /// Another process does. It answered with a status, or None when it didn't answer in time.
+    Secondary { answer: Option<u32> }
+    Failed
+}
+
+/// One process per name. Frames are opaque bytes.
+pub service Instance {
+    fn elect(name: str, frame: Vec<u8>) -> Election
+    /// A frame from another process, and the number to answer it with.
+    fn next() -> Option<(u64, Vec<u8>)>
+    fn answer(to: u64, status: u32)
+    fn stop()
+}

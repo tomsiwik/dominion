@@ -1,0 +1,144 @@
+namespace core
+
+priv fn poke(mut s: Insights, name: str, args: str) -> str needs { platform.Records, platform.Telemetry } {
+    try { insights(mut s, name, std.json.Cursor.new(args))? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+priv fn settings(url: str, channel: str, enabled: bool) -> str {
+    "{\"appId\":\"app-1\",\"apiUrl\":\"$url\",\"storagePath\":\"/data\",\"version\":\"1.0.0\",\"buildHash\":\"h\",\"channel\":\"$channel\",\"enabled\":$enabled}"
+}
+
+test "getInstallationId keeps one id, and installationConfigure sends nothing" {
+    let files = std.sync.Mutex.new(platform_fake.RecordsState {})
+    let net = std.sync.Mutex.new(platform_fake.TelemetryState {})
+    provide { platform_fake.Records(files), platform_fake.Telemetry(net) } {
+        let a = Insights {}
+        assert poke(mut a, "getInstallationId", "{}") == "null"
+        assert poke(mut a, "installationConfigure", "{\"storagePath\":\"relative\"}") == "false"
+        assert poke(mut a, "installationConfigure", "{\"storagePath\":\"/data\",\"appId\":\"../x\"}") == "false"
+        assert poke(mut a, "installationConfigure", "{\"storagePath\":\"/data\"}") == "true"
+        let id = poke(mut a, "getInstallationId", "{}")
+        assert id.len() == 34
+        assert poke(mut a, "installationConfigure", "{\"storagePath\":\"/other\"}") == "false"
+        let b = Insights {}
+        let _ = poke(mut b, "installationConfigure", "{\"storagePath\":\"/data\"}")
+        assert poke(mut b, "getInstallationId", "{}") == id
+        assert poke(mut b, "insightsGetInstallationId", "{}") == "null"
+        // A damaged id is not replaced silently.
+        let _ = platform.Records.write("/data/installation.json", "{\"installationId\":\"zz\"}")
+        let c = Insights {}
+        assert poke(mut c, "installationConfigure", "{\"storagePath\":\"/data\"}") == "false"
+    }
+    assert net.into_inner().sent.len() == 0
+    let _ = files.into_inner()
+}
+
+test "insightsConfigure has no default server and is off unless turned on" {
+    let files = std.sync.Mutex.new(platform_fake.RecordsState {})
+    let net = std.sync.Mutex.new(platform_fake.TelemetryState {})
+    provide { platform_fake.Records(files), platform_fake.Telemetry(net) } {
+        let s = Insights {}
+        assert poke(mut s, "insightsConfigure", settings("", "stable", true)).contains("your own server")
+        assert poke(mut s, "insightsConfigure", settings("http://example.com/x", "stable", true)).contains("https")
+        assert poke(mut s, "insightsConfigure", settings("https://user@example.com/x", "stable", true)).contains("https")
+        assert poke(mut s, "insightsConfigure", settings("https://example.com/x", "stable", false)) == "true"
+        assert poke(mut s, "insightsTrack", "{\"name\":\"a\"}") == "false"
+        let _ = poke(mut s, "insightsFlush", "{}")
+        // A dev build doesn't send to a real server even when told to.
+        let d = Insights {}
+        assert poke(mut d, "insightsConfigure", settings("https://example.com/x", "dev", true)) == "true"
+        let _ = poke(mut d, "insightsSetEnabled", "{\"enabled\":true}")
+        assert poke(mut d, "insightsTrack", "{\"name\":\"a\"}") == "false"
+        let _ = poke(mut d, "insightsFlush", "{}")
+    }
+    assert net.into_inner().sent.len() == 0
+    let _ = files.into_inner()
+}
+
+test "events are checked, sent, kept on failure and dropped on opting out" {
+    let files = std.sync.Mutex.new(platform_fake.RecordsState {})
+    let net = std.sync.Mutex.new(platform_fake.TelemetryState { answers: [false, true] })
+    provide { platform_fake.Records(files), platform_fake.Telemetry(net) } {
+        let s = Insights {}
+        assert poke(mut s, "insightsConfigure", settings("https://example.com/in", "stable", true)) == "true"
+        assert poke(mut s, "insightsIdentify", "{\"userId\":\"user_1\"}") == "null"
+        assert poke(mut s, "insightsTrack", "{\"name\":\"saved file\",\"properties\":{\"kind\":\"pdf\",\"n\":2,\"ok\":true,\"x\":null}}") == "true"
+        assert poke(mut s, "insightsReset", "{}") == "null"
+        assert poke(mut s, "insightsTrack", "{\"name\":\"second\"}") == "true"
+        for bad in ["{\"name\":\"\"}", "{\"name\":\"bad/name\"}", "{\"name\":\"dominion.app.open\"}", "{\"name\":\"n\",\"properties\":{\"a\":{}}}", "{\"name\":\"n\",\"properties\":{\"a b\":1}}", "{\"name\":\"n\",\"properties\":[1]}"] {
+            assert poke(mut s, "insightsTrack", bad) == "false"
+        }
+        let _ = poke(mut s, "insightsFlush", "{}")
+        // Refused: kept, and not tried again before a minute has passed.
+        let _ = poke(mut s, "insightsFlush", "{}")
+        let _ = poke(mut s, "insightsFlush", "{}")
+        assert net.with { n => n.sent.len() } == 1
+        net.with { mut n => n.wall = 100000 }
+        let _ = poke(mut s, "insightsFlush", "{}")
+        let _ = poke(mut s, "insightsFlush", "{}")
+        assert net.with { n => n.sent.len() } == 2
+        assert !(platform.Records.read("/data/app-1/state.json") ?? "").contains("second")
+        let _ = poke(mut s, "insightsTrack", "{\"name\":\"third\"}")
+        let _ = poke(mut s, "insightsSetEnabled", "{\"enabled\":false}")
+        assert !(platform.Records.read("/data/app-1/state.json") ?? "").contains("third")
+        // The user's choice outlives the app, and wins over its setting.
+        let again = Insights {}
+        let _ = poke(mut again, "insightsConfigure", settings("https://example.com/in", "stable", true))
+        assert poke(mut again, "insightsTrack", "{\"name\":\"a\"}") == "false"
+    }
+    let sent = net.into_inner().sent
+    assert sent[0].0 == "https://example.com/in"
+    assert sent[0].1 == sent[1].1
+    assert sent[0].1.contains("\"name\":\"saved file\"") && sent[0].1.contains("\"userId\":\"user_1\",\"properties\":{\"kind\":\"pdf\"")
+    assert sent[0].1.contains("dominion.app.open")
+    let _ = files.into_inner()
+}
+
+test "insightsShutdown records the close, and a crash shows at the next start" {
+    let files = std.sync.Mutex.new(platform_fake.RecordsState {})
+    let net = std.sync.Mutex.new(platform_fake.TelemetryState {})
+    provide { platform_fake.Records(files), platform_fake.Telemetry(net) } {
+        let a = Insights {}
+        let _ = poke(mut a, "insightsConfigure", settings("https://example.com/in", "stable", true))
+        net.with { mut n => n.awake = 5000 }
+        let _ = poke(mut a, "insightsShutdown", "{}")
+        let saved = platform.Records.read("/data/app-1/state.json") ?? ""
+        assert saved.contains("dominion.app.close") && saved.contains("\"durationMs\":5000") && saved.contains("\"session\":\"\"")
+        assert poke(mut a, "insightsConfigure", settings("https://example.com/in", "stable", true)).contains("closed")
+        let b = Insights {}
+        let _ = poke(mut b, "insightsConfigure", settings("https://example.com/in", "stable", true))
+        // No shutdown: the app crashed.
+        let c = Insights {}
+        let _ = poke(mut c, "insightsConfigure", settings("https://example.com/in", "stable", true))
+        assert (platform.Records.read("/data/app-1/state.json") ?? "").contains("dominion.app.interrupted")
+    }
+    let _ = files.into_inner()
+    let _ = net.into_inner()
+}
+
+test "Insights goes from one named state to the next, and nowhere else" {
+    let unset: Gathering = .Unset
+    assert unset.after(.Configured(true)) == .On && unset.after(.Configured(false)) == .Off
+    // Before the setup there is no choice to take and nothing to shut down.
+    assert unset.after(.Chose(true)) == .Unset && unset.after(.Stop) == .Unset
+    assert Gathering.Off.after(.Chose(true)) == .On && Gathering.On.after(.Chose(false)) == .Off
+    assert Gathering.Off.after(.Chose(false)) == .Off && Gathering.On.after(.Chose(true)) == .On
+    // Setting up twice changes nothing.
+    for on in [true, false] { assert Gathering.Off.after(.Configured(on)) == .Off && Gathering.On.after(.Configured(on)) == .On }
+    assert Gathering.Off.after(.Stop) == .Stopped && Gathering.On.after(.Stop) == .Stopped
+    for t in [GatherTurn.Configured(true), GatherTurn.Chose(true), GatherTurn.Chose(false), GatherTurn.Stop] { assert Gathering.Stopped.after(t) == .Stopped }
+}
+
+test "one request to the server is open at a time, and a failure waits a minute" {
+    let free: Delivery = .Free
+    assert free.after(.Post(3)) == .Posted(3) && free.after(.Post(3)).sent() == 3
+    assert free.after(.Post(0)) == .Free
+    assert Delivery.Posted(3).after(.Post(5)) == .Posted(3)
+    assert Delivery.Posted(3).after(.Answer(true, 1000)) == .Free
+    assert Delivery.Posted(3).after(.Answer(false, 1000)) == .Waiting(61000)
+    assert Delivery.Waiting(61000).after(.Post(2)) == .Posted(2)
+    assert Delivery.Waiting(61000).after(.Answer(true, 5)) == .Waiting(61000) && Delivery.Waiting(61000).after(.Dropped) == .Waiting(61000)
+    // After the queue was thrown away, the answer of the open request counts no events.
+    assert Delivery.Posted(3).after(.Dropped) == .Free && Delivery.Posted(3).after(.Dropped).sent() == 0
+    assert free.after(.Answer(true, 1000)) == .Free && free.after(.Answer(false, 1000)) == .Waiting(61000) && free.after(.Dropped) == .Free
+}

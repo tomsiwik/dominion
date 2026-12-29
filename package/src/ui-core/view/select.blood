@@ -1,0 +1,309 @@
+/// Selecting text with the mouse, and what of it gets copied.
+namespace ui_view
+
+/// Inline content of container `c`, items [from, to), with no block or inline block in between. joined: it goes on on the line of the run before it.
+@derive(Copy)
+struct Run { c: u64, from: u64, to: u64, joined: bool }
+
+/// All text in node n in reading order.
+fn runs_of(t: Tree, ss: Vec<Style>, n: u64, joined: bool, mut out: Vec<Run>) {
+    let s: view Style = style_of(t, ss, n)
+    if t.nodes[n].kind == .Missing || t.nodes[n].line || replaced(t.nodes[n].kind) || t.nodes[n].kind != .Text && s.disp == .None { return }
+    if t.nodes[n].kind != .Text && (s.disp == .Flex || s.disp == .InlineFlex || s.disp == .Grid || s.disp == .InlineGrid || s.disp == .Contents) {
+        for k in t.nodes[n].kids { runs_of(t, ss, k.to_u64(), false, mut out) }
+        return
+    }
+    let first = joined
+    for f in t.nodes[n].flow {
+        if f.to == f.from { runs_of(t, ss, f.block.to_u64(), first, mut out); first = false; continue }
+        let from = f.from.to_u64()
+        for i in from..f.to.to_u64() {
+            let it = t.nodes[n].items[i]
+            if it.k != .Atom && it.k != .Out && it.k != .Float { continue }
+            if i > from { out.push(Run { c: n, from, to: i, joined: first }); first = true }
+            runs_of(t, ss, it.node.to_u64(), it.k == .Atom, mut out)
+            from = i + 1
+        }
+        if f.to.to_u64() > from { out.push(Run { c: n, from, to: f.to.to_u64(), joined: first }) }
+        first = false
+    }
+}
+
+fn shown(k: ItemKind) -> bool { k == .Word || k == .Space || k == .Newline }
+
+/// The bytes of the container's text that a run covers.
+priv fn Run.range(r: Run, t: Tree) -> (u32, u32) {
+    let (a, b, any) = (0u32, 0u32, false)
+    for i in r.from..r.to {
+        let it = t.nodes[r.c].items[i]
+        if !shown(it.k) { continue }
+        if !any { a = it.a; any = true }
+        b = it.b
+    }
+    (a, b)
+}
+
+/// Where a spot is now: a run, and a byte of its container's text.
+fn place_of(t: Tree, runs: Vec<Run>, s: Spot) -> Option<(u64, u32)> {
+    let .Some(n) = t.slot(s.node) else { return .None }
+    for r in 0..runs.len() {
+        let (base, end, any) = (0u32, 0u32, false)
+        for i in runs[r].from..runs[r].to {
+            let it = t.nodes[runs[r].c].items[i]
+            if it.node != n || !shown(it.k) { continue }
+            if !any { base = it.a; any = true }
+            end = it.b
+        }
+        if !any { continue }
+        let at = if base + s.at > end { end } else { base + s.at }
+        // The text may have changed since.
+        while at > base && at < end && t.nodes[runs[r].c].txt[at.to_u64()] & 0xc0u8 == 0x80u8 { at -= 1u32 }
+        return .Some((r, at))
+    }
+    .None
+}
+
+/// The spot at a byte of a run. Between two texts it is the end of the first, or the start of the second.
+priv fn spot_at(t: Tree, r: Run, at: u32, end: bool) -> Spot {
+    let best = Spot {}
+    let base = 0u32
+    let last = 0xffffffffu32
+    for i in r.from..r.to {
+        let it = t.nodes[r.c].items[i]
+        if !shown(it.k) { continue }
+        if it.node != last { last = it.node; base = it.a }
+        if it.a <= at && at <= it.b { best = Spot { node: t.nodes[it.node.to_u64()].id, at: at - base }; if end || at < it.b { return best } }
+    }
+    best
+}
+
+fn before(a: (u64, u32), b: (u64, u32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+
+/// Tells every container which part of its text is selected.
+fn Page.mark(mut p: Page) {
+    for c in p.marked { p.t.nodes[c.to_u64()].sel = Span {} }
+    p.marked.clear()
+    let .Some(pick) = p.pick else { return }
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let (a, b) = (place_of(p.t, runs, pick.a), place_of(p.t, runs, pick.b))
+    let (.Some(x), .Some(y)) = (a, b) else { p.pick = .None; p.press = p.press.after(.Lost); return }
+    let (from, to) = if before(y, x) { (y, x) } else { (x, y) }
+    for i in from.0..to.0 + 1 {
+        let c = runs[i].c
+        let (lo, hi) = runs[i].range(p.t)
+        if i == from.0 { lo = from.1 }
+        if i == to.0 { hi = to.1 }
+        if hi <= lo { continue }
+        let was = p.t.nodes[c].sel
+        if was.b == 0u32 { p.marked.push(c.to_u32()) } else { lo = was.a }
+        p.t.nodes[c].sel = Span { a: lo, b: hi }
+    }
+}
+
+/// The selected text as a browser copies it: a line for each block, and only what can be selected.
+fn Page.picked(p: Page) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if p.marked.is_empty() { return out }
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let split = false
+    for r in runs {
+        if !r.joined { split = true }
+        let (lo, hi) = (p.t.nodes[r.c].sel.a, p.t.nodes[r.c].sel.b)
+        for i in r.from..r.to {
+            let it = p.t.nodes[r.c].items[i]
+            if !shown(it.k) || it.a >= hi || it.b < lo || it.k != .Newline && it.b == lo { continue }
+            let s: view Style = style_of(p.t, p.styles, p.t.nodes[it.node.to_u64()].parent.to_u64() - 1)
+            if s.hidden || no_pick_text(p.t, p.styles, it.node.to_u64()) { continue }
+            if split {
+                split = false
+                if !out.is_empty() { if out[out.len() - 1] == 32u8 { let _ = try out.pop() }; out.push(10u8) }
+            }
+            if it.k == .Newline { out.push(10u8); continue }
+            let (a, b) = (if it.a > lo { it.a } else { lo }, if it.b < hi { it.b } else { hi })
+            for q in a.to_u64()..b.to_u64() { out.push(p.t.nodes[r.c].txt[q]) }
+        }
+    }
+    out
+}
+
+/// Whether a press on node n may start a selection. A link is dragged, and a button's label isn't text to select.
+priv fn takes_pick(t: Tree, ss: Vec<Style>, n: u64) -> bool {
+    if no_pick(t, ss, n) { return false }
+    let k = n
+    loop {
+        if t.nodes[k].role == "button" || t.nodes[k].role == "link" { return false }
+        if t.nodes[k].parent == 0u32 { return true }
+        k = t.nodes[k].parent.to_u64() - 1
+    }
+}
+
+/// The place in the text nearest to a point of the window, among `runs`: between two characters, or with
+/// `under` before the one that is there. Lines count before columns, inside the element that was hit.
+priv fn Page.nearest(mut p: Page, runs: Vec<Run>, x: f64, y: f64, under: bool) -> Option<(u64, u32)> needs { Native } {
+    let scope = p.hit(x, y) ?? p.t.root.to_u64()
+    loop {
+        let best: Option<(f64, u64, Frag, f64, bool, bool)> = .None
+        for i in 0..runs.len() {
+            let c = runs[i].c
+            if p.t.nodes[c].frags.is_empty() || !inside_of(p.t, c, scope) { continue }
+            let .Some(back) = p.locate(c, true).back() else { continue }
+            let (u, v) = back.at(x, y)
+            u -= p.t.nodes[c].px
+            v -= p.t.nodes[c].py
+            if c != p.t.root.to_u64() && style_of(p.t, p.styles, c).clips() { u += p.t.nodes[c].scroll_x; v += p.t.nodes[c].scroll_y }
+            let (lo, hi) = runs[i].range(p.t)
+            for f in p.t.nodes[c].frags {
+                if !f.text || f.a < lo || f.b > hi { continue }
+                let s: view Style = frag_style(p.t, p.styles, f)
+                if s.hidden || no_pick_text(p.t, p.styles, f.node.to_u64()) { continue }
+                let (up, down) = s.strut()
+                let dy = at_least(at_least(f.base - up - v, v - f.base - down), 0.0)
+                let dx = at_least(at_least(f.x - u, u - f.x - f.w), 0.0)
+                let far = dy * 10000.0 + dx
+                if best is .Some(b) && b.0 <= far { continue }
+                best = .Some((far, i, f, u, dy > 0.0 && v < f.base, dy > 0.0 && v > f.base))
+            }
+        }
+        if best is .Some((_, i, f, u, above, below)) {
+            // Over the first line is its start, and under the last one its end, as elsewhere on a Mac.
+            let (lo, hi) = runs[i].range(p.t)
+            if above && f.base <= p.t.nodes[runs[i].c].base { return .Some((i, lo)) }
+            if below && f.base >= p.t.nodes[runs[i].c].base_last { return .Some((i, hi)) }
+            return .Some((i, f.a + p.byte_at(runs[i].c, f, u - f.x, under)))
+        }
+        if p.t.nodes[scope].parent == 0u32 { return .None }
+        scope = p.t.nodes[scope].parent.to_u64() - 1
+    }
+}
+
+/// The boundary between characters nearest to x in a piece of text, or the last one before it.
+priv fn Page.byte_at(p: Page, c: u64, f: Frag, x: f64, under: bool) -> u32 needs { Native } {
+    let len = (f.b - f.a).to_u64()
+    let s: view Style = frag_style(p.t, p.styles, f)
+    let stops: Vec<f64> = Vec.filled(len + 1, 0.0)
+    let _ = Text.stops(s.font, s.ls, p.t.nodes[c].txt.view_range(f.a.to_u64(), f.b.to_u64()), mut stops.view_of_mut())
+    let best: u64 = 0
+    if under { for i in 0..len { if stops[i] >= 0.0 && stops[i] <= x { best = i } }; return best.to_u32() }
+    for i in 0..len + 1 { if stops[i] >= 0.0 && std.f64.abs(stops[i] - x) < std.f64.abs(stops[best] - x) { best = i } }
+    best.to_u32()
+}
+
+priv fn wordy(b: u8) -> bool { b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b >= 48u8 && b <= 57u8 || b == 95u8 || b >= 128u8 }
+/// 0 white space, 1 part of a word, 2 a sign.
+priv fn class(b: Vec<u8>, i: u64) -> u8 {
+    if blank(b[i]) { return 0u8 }
+    if wordy(b[i]) { return 1u8 }
+    // An apostrophe or a point inside a word or number belongs to it.
+    if (b[i] == 39u8 || b[i] == 46u8) && i > 0 && i + 1 < b.len() && wordy(b[i - 1]) && wordy(b[i + 1]) { 1u8 } else { 2u8 }
+}
+
+/// The word around a place, or everything between two line breaks.
+priv fn unit(t: Tree, r: Run, at: u32, whole: bool) -> Pick {
+    let (lo, hi) = r.range(t)
+    for i in r.from..r.to {
+        let it = t.nodes[r.c].items[i]
+        if it.k != .Newline { continue }
+        if it.a <= at { if it.a > lo { lo = it.a } } else if it.a < hi { hi = it.a }
+    }
+    if whole || hi <= lo { return Pick { a: spot_at(t, r, lo, false), b: spot_at(t, r, hi, true) } }
+    let txt: view Vec<u8> = t.nodes[r.c].txt
+    let mid = (if at >= hi { hi - 1u32 } else { at }).to_u64()
+    let kind = class(txt, mid)
+    let (a, b) = (mid, mid + 1)
+    // Signs stand alone, but not half a character.
+    while a > lo.to_u64() && kind != 2u8 && class(txt, a - 1) == kind { a -= 1 }
+    while b < hi.to_u64() && kind != 2u8 && class(txt, b) == kind { b += 1 }
+    Pick { a: spot_at(t, r, a.to_u32(), false), b: spot_at(t, r, b.to_u32(), true) }
+}
+
+fn Page.set_pick(mut p: Page, to: Option<Pick>) {
+    p.pick = to
+    p.mark()
+    p.owed = p.owed.after(.Look)
+}
+
+fn Page.press(mut p: Page, x: f64, y: f64, more: bool, clicks: u64) needs { Native } {
+    let n = p.hit(x, y) ?? p.t.root.to_u64()
+    if p.t.nodes[n].kind == .Input || p.t.nodes[n].kind == .Area { if p.pick is .Some(_) { p.set_pick(.None) }; return }
+    if !takes_pick(p.t, p.styles, n) { return }
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let .Some((r, at)) = p.nearest(runs, x, y, clicks > 1) else { if p.pick is .Some(_) { p.set_pick(.None) }; return }
+    let here = spot_at(p.t, runs[r], at, false)
+    let to = if clicks >= 2 { unit(p.t, runs[r], at, clicks > 2) } else { Pick { a: here, b: here } }
+    if more && clicks < 2 && p.pick is .Some(was) { to = Pick { a: was.a, b: here } }
+    p.press = p.press.after(.Took(if clicks > 3 { 3 } else { clicks }, to))
+    p.set_pick(.Some(to))
+}
+
+/// Selects up to a point, and scrolls when it is outside the window.
+fn Page.drag(mut p: Page, x: f64, y: f64) needs { Native } {
+    let .Selecting(_, hold, held) = p.press else { return }
+    let dy = if y < 0.0 { y } else if y > p.h { y - p.h } else { 0.0 }
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    if dy != 0.0 && p.t.slot(held.a.node) is .Some(n) { p.wheel(n.to_u64(), 0.0, dy) }
+    let .Some((r, at)) = p.nearest(runs, x, y, hold > 1) else { return }
+    let here = spot_at(p.t, runs[r], at, false)
+    if hold < 2 { p.set_pick(.Some(Pick { a: held.a, b: here })); return }
+    let piece = unit(p.t, runs[r], at, hold == 3)
+    let (.Some(from), .Some(to), .Some(end)) = (place_of(p.t, runs, held.a), place_of(p.t, runs, piece.a), place_of(p.t, runs, held.b)) else { return }
+    p.set_pick(.Some(if before(to, from) { Pick { a: held.b, b: piece.a } } else if before(to, end) { held } else { Pick { a: held.a, b: piece.b } }))
+}
+
+fn Page.pick_all(mut p: Page) {
+    let runs: Vec<Run> = []
+    runs_of(p.t, p.styles, p.t.root.to_u64(), false, mut runs)
+    let (first, last): (Option<Spot>, Option<Spot>) = (.None, .None)
+    for r in runs {
+        let (lo, hi) = r.range(p.t)
+        if hi <= lo { continue }
+        if first is .None { first = .Some(spot_at(p.t, r, lo, false)) }
+        last = .Some(spot_at(p.t, r, hi, true))
+    }
+    if first is .Some(a) && last is .Some(b) { p.set_pick(.Some(Pick { a, b })) }
+}
+
+/// Whether a point on node n is on text that can be selected.
+fn Page.on_text(mut p: Page, n: u64, x: f64, y: f64) -> bool {
+    if !takes_pick(p.t, p.styles, n) { return false }
+    let c = n
+    while p.t.nodes[c].line && p.t.nodes[c].parent != 0u32 { c = p.t.nodes[c].parent.to_u64() - 1 }
+    if p.t.nodes[c].frags.is_empty() { return false }
+    let .Some(back) = p.locate(c, true).back() else { return false }
+    let (u, v) = back.at(x, y)
+    let clips = c != p.t.root.to_u64() && style_of(p.t, p.styles, c).clips()
+    u += (if clips { p.t.nodes[c].scroll_x } else { 0.0 }) - p.t.nodes[c].px
+    v += (if clips { p.t.nodes[c].scroll_y } else { 0.0 }) - p.t.nodes[c].py
+    for f in p.t.nodes[c].frags { if f.text && u >= f.x && u < f.x + f.w && v >= f.y && v < f.y + f.h { return true } }
+    false
+}
+
+/// Where the selected part of piece q of container n is.
+fn highlight(t: Tree, ss: Vec<Style>, n: u64, q: u64, dx: f64, dy: f64, k: f64) -> Option<Quad> needs { Native } {
+    let f = t.nodes[n].frags[q]
+    let (lo, hi) = (t.nodes[n].sel.a, t.nodes[n].sel.b)
+    if !f.text || f.a >= hi || f.b <= lo { return .None }
+    let s: view Style = frag_style(t, ss, f)
+    if s.hidden || no_pick_text(t, ss, f.node.to_u64()) { return .None }
+    let (left, right) = (f.x, f.x + f.w)
+    if lo > f.a || hi < f.b {
+        let len = (f.b - f.a).to_u64()
+        let stops: Vec<f64> = Vec.filled(len + 1, 0.0)
+        let _ = Text.stops(s.font, s.ls, t.nodes[n].txt.view_range(f.a.to_u64(), f.b.to_u64()), mut stops.view_of_mut())
+        if lo > f.a { left = f.x + stops[(lo - f.a).to_u64()] }
+        if hi < f.b { right = f.x + stops[(hi - f.a).to_u64()] }
+    }
+    // A selected line break shows as a space.
+    for i in q + 1..t.nodes[n].frags.len() {
+        let g = t.nodes[n].frags[i]
+        if !g.text { continue }
+        if g.base > f.base + 0.5 && g.x < f.x + f.w && hi > g.a { right += Text.width(s.font, s.ls, b" ") }
+        break
+    }
+    let (up, down) = s.strut()
+    let (x0, y0) = (std.f64.round((left + dx) * k) / k, std.f64.round((f.base - up + dy) * k) / k)
+    .Some(Quad { a: x0, b: y0, c: std.f64.round((right + dx) * k) / k - x0, d: std.f64.round((f.base + down + dy) * k) / k - y0 })
+}

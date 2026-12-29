@@ -1,0 +1,750 @@
+namespace quickjs
+
+const M_DATE: u32 = MOD_DATE << 16
+
+const DATE_FUNCS: [Def; 3] = [
+    Def { name: "now", len: 0, id: M_DATE | 1 },
+    Def { name: "parse", len: 1, id: M_DATE | 2 },
+    Def { name: "UTC", len: 7, id: M_DATE | 3 },
+]
+const D_STRING: u32 = M_DATE | 4
+const D_GET: u32 = M_DATE | 5
+const D_SET: u32 = M_DATE | 6
+const DATE_PROTO_FUNCS: [Def; 47] = [
+    Def { name: "valueOf", len: 0, id: M_DATE | 7 },
+    Def { name: "toString", len: 0, id: D_STRING, magic: 0x13 },
+    Def { name: "[Symbol.toPrimitive]", len: 1, id: M_DATE | 8 },
+    Def { name: "toUTCString", len: 0, id: D_STRING, magic: 0x03 },
+    Def { name: "toGMTString", kind: DEF_ALIAS, s: "toUTCString" },
+    Def { name: "toISOString", len: 0, id: D_STRING, magic: 0x23 },
+    Def { name: "toDateString", len: 0, id: D_STRING, magic: 0x11 },
+    Def { name: "toTimeString", len: 0, id: D_STRING, magic: 0x12 },
+    Def { name: "toLocaleString", len: 0, id: D_STRING, magic: 0x33 },
+    Def { name: "toLocaleDateString", len: 0, id: D_STRING, magic: 0x31 },
+    Def { name: "toLocaleTimeString", len: 0, id: D_STRING, magic: 0x32 },
+    Def { name: "getTimezoneOffset", len: 0, id: M_DATE | 9 },
+    Def { name: "getTime", len: 0, id: M_DATE | 7 },
+    Def { name: "getYear", len: 0, id: D_GET, magic: 0x101 },
+    Def { name: "getFullYear", len: 0, id: D_GET, magic: 0x01 },
+    Def { name: "getUTCFullYear", len: 0, id: D_GET, magic: 0x00 },
+    Def { name: "getMonth", len: 0, id: D_GET, magic: 0x11 },
+    Def { name: "getUTCMonth", len: 0, id: D_GET, magic: 0x10 },
+    Def { name: "getDate", len: 0, id: D_GET, magic: 0x21 },
+    Def { name: "getUTCDate", len: 0, id: D_GET, magic: 0x20 },
+    Def { name: "getHours", len: 0, id: D_GET, magic: 0x31 },
+    Def { name: "getUTCHours", len: 0, id: D_GET, magic: 0x30 },
+    Def { name: "getMinutes", len: 0, id: D_GET, magic: 0x41 },
+    Def { name: "getUTCMinutes", len: 0, id: D_GET, magic: 0x40 },
+    Def { name: "getSeconds", len: 0, id: D_GET, magic: 0x51 },
+    Def { name: "getUTCSeconds", len: 0, id: D_GET, magic: 0x50 },
+    Def { name: "getMilliseconds", len: 0, id: D_GET, magic: 0x61 },
+    Def { name: "getUTCMilliseconds", len: 0, id: D_GET, magic: 0x60 },
+    Def { name: "getDay", len: 0, id: D_GET, magic: 0x71 },
+    Def { name: "getUTCDay", len: 0, id: D_GET, magic: 0x70 },
+    Def { name: "setTime", len: 1, id: M_DATE | 10 },
+    Def { name: "setMilliseconds", len: 1, id: D_SET, magic: 0x671 },
+    Def { name: "setUTCMilliseconds", len: 1, id: D_SET, magic: 0x670 },
+    Def { name: "setSeconds", len: 2, id: D_SET, magic: 0x571 },
+    Def { name: "setUTCSeconds", len: 2, id: D_SET, magic: 0x570 },
+    Def { name: "setMinutes", len: 3, id: D_SET, magic: 0x471 },
+    Def { name: "setUTCMinutes", len: 3, id: D_SET, magic: 0x470 },
+    Def { name: "setHours", len: 4, id: D_SET, magic: 0x371 },
+    Def { name: "setUTCHours", len: 4, id: D_SET, magic: 0x370 },
+    Def { name: "setDate", len: 1, id: D_SET, magic: 0x231 },
+    Def { name: "setUTCDate", len: 1, id: D_SET, magic: 0x230 },
+    Def { name: "setMonth", len: 2, id: D_SET, magic: 0x131 },
+    Def { name: "setUTCMonth", len: 2, id: D_SET, magic: 0x130 },
+    Def { name: "setYear", len: 1, id: D_SET, magic: 0x1011 },
+    Def { name: "setFullYear", len: 3, id: D_SET, magic: 0x031 },
+    Def { name: "setUTCFullYear", len: 3, id: D_SET, magic: 0x030 },
+    Def { name: "toJSON", len: 1, id: M_DATE | 11 },
+]
+
+pub fn b_date_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_DATE, "Date", M_DATE, 7, CF_CTOR_OR_FUNC, 0, UNDEFINED, DATE_FUNCS, DATE_PROTO_FUNCS, 0)
+}
+pub fn b_date_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let arg = cx.arg(args, 0)
+    match i {
+        0 => js_date_constructor(mut cx, this, args)?,
+        1 => mk_num(date_now()),
+        2 => {
+            let s = js_to_string(mut cx, arg)?
+            mk_num(js_date_parse(cx, s))
+        },
+        3 => js_date_utc(mut cx, args)?,
+        4 => get_date_string(mut cx, this, args.magic)?,
+        5 => get_date_field(mut cx, this, args.magic)?,
+        6 => set_date_field(mut cx, this, args)?,
+        7 => mk_num(js_this_date_value(mut cx, this)?),
+        8 => js_date_to_primitive(mut cx, this, arg)?,
+        9 => {
+            let v = js_this_date_value(mut cx, this)?
+            if v != v { mk_f64(v) } else { mk_int(get_timezone_offset(v)) }
+        },
+        10 => {
+            let _ = js_this_date_value(mut cx, this)?
+            let v = js_to_float64(mut cx, arg)?
+            js_set_this_date_value(mut cx, this, time_clip(v))
+        },
+        11 => js_date_to_json(mut cx, this)?,
+        _ => { fail cx.internal_error("unknown native function $i") },
+    }
+}
+
+/// Positive modulo.
+fn math_mod(a: i64, b: i64) -> i64 {
+    let m = a % b
+    if m < 0 { m + b } else { m }
+}
+/// Division rounding toward -Infinity.
+fn floor_div(a: i64, b: i64) -> i64 { (a - math_mod(a, b)) / b }
+
+/// The time value of a Date object.
+pub fn js_this_date_value(mut cx: Rt, this: Val) -> f64 fails { Throw } {
+    if cx.class_of(this) == CL_DATE {
+        let v = js_object_data(cx, this.payload())
+        if v.is_number() { return v.num() }
+    }
+    fail cx.type_error("not a Date object")
+}
+/// `this` is a Date object.
+priv fn js_set_this_date_value(mut cx: Rt, this: Val, d: f64) -> Val {
+    let v = mk_num(d)
+    cx.objs[this.payload()].vals = [v]
+    v
+}
+
+/// UTC minus local time in minutes, at time value `ms`.
+fn get_timezone_offset(ms: f64) -> i32 needs { Host } { -Host.tz_offset(ms) }
+
+fn days_from_year(y: i64) -> i64 {
+    365 * (y - 1970) + floor_div(y - 1969, 4) - floor_div(y - 1901, 100) + floor_div(y - 1601, 400)
+}
+fn days_in_year(y: i64) -> i64 {
+    if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 366 } else { 365 }
+}
+/// The year of a day counted from 1970, and the day in that year.
+fn year_from_days(d: i64) -> (i64, i64) {
+    // The approximation is very good, so only a few iterations are necessary.
+    let y = floor_div(d * 10000, 3652425) + 1970
+    while true {
+        let d1 = d - days_from_year(y)
+        if d1 < 0 {
+            y -= 1
+        } else if d1 < days_in_year(y) {
+            return (y, d1)
+        } else {
+            y += 1
+        }
+    }
+    (y, 0)
+}
+const MONTH_DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+const MONTH_NAMES: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+const DAY_NAMES: str = "SunMonTueWedThuFriSat"
+fn days_in_month(y: i64, m: u64) -> i64 { MONTH_DAYS[m] + if m == 1 { days_in_year(y) - 365 } else { 0 } }
+
+/// Year, month, day, hours, minutes, seconds, milliseconds, day of the week, time zone in minutes.
+/// False: the date is invalid; the fields are those of time 0.
+fn get_date_fields(mut cx: Rt, obj: Val, is_local: bool) -> (bool, [i64; 9]) needs { Host } fails { Throw } {
+    let dval = js_this_date_value(mut cx, obj)?
+    let valid = dval == dval
+    let d: i64 = 0
+    let tz: i64 = 0
+    if valid {
+        d = dval.to_i64()
+        if is_local {
+            tz = -get_timezone_offset(dval).to_i64()
+            d += tz * 60000
+        }
+    }
+    let h = math_mod(d, 86400000)
+    let days = (d - h) / 86400000
+    let wd = math_mod(days + 4, 7)
+    let (y, day) = year_from_days(days)
+    let i: u64 = 0
+    while i < 11 && day >= days_in_month(y, i) {
+        day -= days_in_month(y, i)
+        i += 1
+    }
+    (valid, [y, i.to_i64(), day + 1, h / 3600000, h / 60000 % 60, h / 1000 % 60, h % 1000, wd, tz])
+}
+
+const D_NAN: f64 = std.f64.NAN
+
+fn time_clip(t: f64) -> f64 {
+    // Adding 0 converts -0 to +0.
+    if t >= -8.64e15 && t <= 8.64e15 { t.trunc() + 0.0 } else { D_NAN }
+}
+
+/// The time value for year, month, day, hours, minutes, seconds and milliseconds. The
+/// specification gives the order of the operations.
+fn set_date_fields(fields: [f64], is_local: bool) -> f64 needs { Host } {
+    // MakeDay
+    let ym = fields[0] + (fields[1] / 12.0).floor()
+    let mn = fields[1] % 12.0
+    if mn < 0.0 { mn += 12.0 }
+    if !(ym >= -271821.0 && ym <= 275760.0) { return D_NAN }
+    let yi = ym.to_i64()
+    let days = days_from_year(yi)
+    for i in 0..mn.to_u64() { days += days_in_month(yi, i) }
+    let day = days.to_f64() + fields[2] - 1.0
+    // MakeTime
+    let time = fields[3] * 3600000.0
+    let t = fields[4] * 60000.0
+    time += t
+    t = fields[5] * 1000.0
+    time += t
+    time += fields[6]
+    // MakeDate
+    let tv = day * 86400000.0
+    tv += time
+    if !std.f64.is_finite(tv) { return D_NAN }
+    if is_local { tv += get_timezone_offset(tv.trunc()).to_f64() * 60000.0 }
+    time_clip(tv)
+}
+/// The same for arguments: truncated, and years 0 to 99 are in the 20th century.
+fn set_date_fields_checked(mut fields: Vec<f64>, is_local: bool) -> f64 needs { Host } {
+    for i in 0u64..7 {
+        if !std.f64.is_finite(fields[i]) { return D_NAN }
+        fields[i] = fields[i].trunc()
+    }
+    if fields[0] >= 0.0 && fields[0] < 100.0 { fields[0] += 1900.0 }
+    set_date_fields(fields, is_local)
+}
+
+/// Magic: bit 0 local time, bits 4 to 7 the field, 0x100 getYear.
+fn get_date_field(mut cx: Rt, this: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    let (valid, fields) = get_date_fields(mut cx, this, (magic & 15) != 0)?
+    if !valid { return mk_f64(D_NAN) }
+    let v = fields[((magic >> 4) & 15).to_u64()]
+    if (magic & 0x100) != 0 { v -= 1900 }
+    mk_i64(v)
+}
+/// Magic: bit 0 local time, bits 4 to 7 the last field + 1, bits 8 to 11 the first field, 0x1000
+/// setYear.
+fn set_date_field(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let magic = args.magic
+    let is_local = (magic & 15) != 0
+    let first_field = ((magic >> 8) & 15).to_u32()
+    let end_field = ((magic >> 4) & 15).to_u32()
+    let (valid, old) = get_date_fields(mut cx, this, is_local)?
+    let fields: Vec<f64> = []
+    for i in 0u64..7 { fields.push(old[i].to_f64()) }
+    let finite = true
+    // The arguments are always converted, which JavaScript can observe.
+    for i in 0..std.num.min(args.n, end_field - first_field) {
+        let a = js_to_float64(mut cx, cx.arg(args, i))?
+        if !std.f64.is_finite(a) { finite = false }
+        a = a.trunc()
+        if (magic & 0x1000) != 0 && a >= 0.0 && a < 100.0 { a += 1900.0 }
+        fields[first_field + i] = a
+    }
+    // Only a year makes an invalid date valid.
+    if !valid && first_field != 0 { return mk_f64(D_NAN) }
+    let d = if finite && args.n > 0 { set_date_fields(fields, is_local) } else { D_NAN }
+    js_set_this_date_value(mut cx, this, d)
+}
+
+/// Appends `n` with zeros up to `width` characters, the sign included.
+priv fn put_zero_padded(mut b: std.bytes.Bytes, n: i64, width: u64) {
+    let t = "${n.abs()}"
+    let w = width
+    if n < 0 {
+        b.push_byte('-')
+        w -= 1
+    }
+    for _ in t.len()..std.num.max(w, t.len()) { b.push_byte('0') }
+    b.push_str(t)
+}
+priv fn put_time(mut b: std.bytes.Bytes, h: i64, m: i64, s: i64) {
+    put_zero_padded(mut b, h, 2)
+    b.push_byte(':')
+    put_zero_padded(mut b, m, 2)
+    b.push_byte(':')
+    put_zero_padded(mut b, s, 2)
+}
+/// Magic: the format in bits 4 to 7, and what to write in bits 0 to 3: 1 date, 2 time, 3 both.
+///
+/// - 0 `toUTCString`: "Tue, 02 Jan 2018 23:04:46 GMT"
+/// - 1 `toString`: "Wed Jan 03 2018 00:05:22 GMT+0100"
+/// - 2 `toISOString`: "2018-01-02T23:02:56.927Z"
+/// - 3 `toLocaleString`: "01/02/2018, 11:40:40 PM"
+fn get_date_string(mut cx: Rt, this: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    let fmt = (magic >> 4) & 15
+    let part = magic & 15
+    let (valid, f) = get_date_fields(mut cx, this, (fmt & 1) != 0)?
+    if !valid {
+        if fmt == 2 { fail cx.range_error("Date value is NaN") }
+        return cx.str("Invalid Date")
+    }
+    let b = std.bytes.Bytes.with_capacity(40)
+    let y = f[0]
+    let year_width: u64 = if y < 0 { 5 } else { 4 }
+    let mon = f[1].to_u64() * 3
+    let wd = f[7].to_u64() * 3
+    if (part & 1) != 0 {
+        match fmt {
+            0 => {
+                b.push_str(DAY_NAMES[wd..wd + 3])
+                b.push_str(", ")
+                put_zero_padded(mut b, f[2], 2)
+                b.push_byte(' ')
+                b.push_str(MONTH_NAMES[mon..mon + 3])
+                b.push_byte(' ')
+                put_zero_padded(mut b, y, year_width)
+                b.push_byte(' ')
+            },
+            1 => {
+                b.push_str(DAY_NAMES[wd..wd + 3])
+                b.push_byte(' ')
+                b.push_str(MONTH_NAMES[mon..mon + 3])
+                b.push_byte(' ')
+                put_zero_padded(mut b, f[2], 2)
+                b.push_byte(' ')
+                put_zero_padded(mut b, y, year_width)
+                if part == 3 { b.push_byte(' ') }
+            },
+            2 => {
+                if y >= 0 && y <= 9999 {
+                    put_zero_padded(mut b, y, 4)
+                } else {
+                    b.push_byte(if y < 0 { '-' } else { '+' })
+                    put_zero_padded(mut b, y.abs(), 6)
+                }
+                b.push_byte('-')
+                put_zero_padded(mut b, f[1] + 1, 2)
+                b.push_byte('-')
+                put_zero_padded(mut b, f[2], 2)
+                b.push_byte('T')
+            },
+            _ => {
+                put_zero_padded(mut b, f[1] + 1, 2)
+                b.push_byte('/')
+                put_zero_padded(mut b, f[2], 2)
+                b.push_byte('/')
+                put_zero_padded(mut b, y, year_width)
+                if part == 3 { b.push_str(", ") }
+            },
+        }
+    }
+    if (part & 2) != 0 {
+        put_time(mut b, if fmt == 3 { (f[3] + 11) % 12 + 1 } else { f[3] }, f[4], f[5])
+        match fmt {
+            0 => b.push_str(" GMT"),
+            1 => {
+                b.push_str(" GMT")
+                b.push_byte(if f[8] < 0 { '-' } else { '+' })
+                let tz = f[8].abs()
+                put_zero_padded(mut b, tz / 60, 2)
+                put_zero_padded(mut b, tz % 60, 2)
+            },
+            2 => {
+                b.push_byte('.')
+                put_zero_padded(mut b, f[6], 3)
+                b.push_byte('Z')
+            },
+            _ => b.push_str(if f[3] < 12 { " AM" } else { " PM" }),
+        }
+    }
+    cx.str8(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Milliseconds since 1970.
+fn date_now() -> f64 needs { Host } { Host.now_ms().floor() }
+
+fn js_date_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let n = if new_target.is_undef() { 0 } else { args.n }
+    let val: f64 = 0.0
+    if n == 0 {
+        val = date_now()
+    } else if n == 1 {
+        let v = cx.arg(args, 0)
+        if cx.class_of(v) == CL_DATE && js_object_data(cx, v.payload()).is_number() {
+            val = js_object_data(cx, v.payload()).num()
+        } else {
+            v = js_to_primitive(mut cx, v, HINT_NONE)?
+            if v.is_str() {
+                v = cx.flat(v)
+                val = js_date_parse(cx, v)
+            } else {
+                val = js_to_float64(mut cx, v)?
+            }
+        }
+        val = time_clip(val)
+    } else {
+        let fields = date_args(mut cx, args)?
+        val = set_date_fields_checked(mut fields, true)
+    }
+    let rv = js_create_from_constructor(mut cx, new_target, CL_DATE)?
+    js_set_object_data(mut cx, rv, mk_num(val))?
+    // Called as a function: the text of the current time.
+    if new_target.is_undef() { return get_date_string(mut cx, rv, 0x13)? }
+    rv
+}
+/// Up to 7 arguments as numbers, with the defaults for the others.
+priv fn date_args(mut cx: Rt, args: Args) -> Vec<f64> needs { Host } fails { Throw } {
+    let fields: Vec<f64> = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..std.num.min(args.n, 7) { fields[i] = js_to_float64(mut cx, cx.arg(args, i))? }
+    fields
+}
+fn js_date_utc(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    if args.n == 0 { return mk_f64(D_NAN) }
+    let fields = date_args(mut cx, args)?
+    mk_num(set_date_fields_checked(mut fields, false))
+}
+
+/// A Date object for a time value.
+pub fn js_new_date(mut cx: Rt, epoch_ms: f64) -> Val {
+    let obj = js_new_object_class(mut cx, CL_DATE)
+    let _ = js_set_this_date_value(mut cx, obj, time_clip(epoch_ms))
+    obj
+}
+
+fn js_date_to_primitive(mut cx: Rt, this: Val, arg: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let hint = if arg.is_str() { js_value_to_atom(mut cx, arg)? } else { 0 }
+    let hint_num = match hint {
+        A_number | A_integer => HINT_NUMBER,
+        A_string | A_default => HINT_STRING,
+        _ => { fail cx.type_error("invalid hint") },
+    }
+    js_to_primitive(mut cx, this, hint_num | HINT_FORCE_ORDINARY)?
+}
+fn js_date_to_json(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let obj = js_to_object(mut cx, this)?
+    let tv = js_to_primitive(mut cx, obj, HINT_NUMBER)?
+    if tv.is_number() && !std.f64.is_finite(tv.num()) { return NULL }
+    let method = js_get_property(mut cx, obj, A_toISOString)?
+    if !js_is_function(cx, method) { fail cx.type_error("object needs toISOString method") }
+    js_call(mut cx, method, obj, [])?
+}
+
+// Date string parsing
+
+/// Text as bytes, followed by zeros; the cursor.
+struct DateText {
+    s: Vec<u8> = []
+    p: u64 = 0
+}
+priv fn DateText.c(t: DateText) -> u8 { t.s[t.p] }
+priv fn DateText.is_digit(t: DateText) -> bool { t.c() >= '0' && t.c() <= '9' }
+priv fn DateText.skip_char(mut t: DateText, c: u8) -> bool {
+    if t.c() != c { return false }
+    t.p += 1
+    true
+}
+/// Skips dashes, slashes, dots and commas.
+priv fn DateText.skip_separators(mut t: DateText) {
+    while t.c() == '-' || t.c() == '/' || t.c() == '.' || t.c() == ',' { t.p += 1 }
+}
+/// Skips a word: up to a space, a `-`, a `/`, a `(`, or a digit when `digits`.
+priv fn DateText.skip_until(mut t: DateText, digits: bool) {
+    while !(t.c() == 0 || t.c() == ' ' || t.c() == '-' || t.c() == '/' || t.c() == '(' || (digits && t.is_digit())) { t.p += 1 }
+}
+/// A number of `min` to `max` digits (0: no maximum).
+priv fn DateText.digits(mut t: DateText, min: u64, max: u64) -> Option<i32> {
+    let v: i32 = 0
+    let start = t.p
+    let p = start
+    while t.s[p] >= '0' && t.s[p] <= '9' {
+        // arbitrary limit to 9 digits
+        if v >= 100000000 { return .None }
+        v = v * 10 + (t.s[p] - '0').to_i32()
+        p += 1
+        if p - start == max { break }
+    }
+    if p - start < min { return .None }
+    t.p = p
+    .Some(v)
+}
+/// The optional fraction of a second, truncated to milliseconds.
+priv fn DateText.milliseconds(mut t: DateText) -> i32 {
+    if t.c() != '.' && t.c() != ',' { return 0 }
+    let start = t.p + 1
+    let p = start
+    let mul: i32 = 100
+    let ms: i32 = 0
+    while t.s[p] >= '0' && t.s[p] <= '9' {
+        ms += (t.s[p] - '0').to_i32() * mul
+        mul /= 10
+        p += 1
+        if p - start == 9 { break }
+    }
+    // The separator belongs to the number only if digits follow.
+    if p > start { t.p = p }
+    ms
+}
+/// A time zone offset in minutes: `Z`, `+HH:mm` or `+HHmm`, and shorter forms unless `strict`.
+priv fn DateText.tzoffset(mut t: DateText, strict: bool) -> Option<i32> {
+    let start = t.p
+    let r = t.tzoffset2(strict)
+    if r.is_none() { t.p = start }
+    r
+}
+priv fn DateText.tzoffset2(mut t: DateText, strict: bool) -> Option<i32> {
+    let sgn = t.c()
+    if sgn == 0 { return .None }
+    t.p += 1
+    if sgn == 'Z' { return .Some(0) }
+    if sgn != '+' && sgn != '-' { return .None }
+    let from = t.p
+    let .Some(hh) = t.digits(1, 0) else { return .None }
+    let n = t.p - from
+    if strict && n != 2 && n != 4 { return .None }
+    while n > 4 {
+        n -= 2
+        hh /= 100
+    }
+    let mm: i32 = 0
+    if n > 2 {
+        mm = hh % 100
+        hh = hh / 100
+    } else if t.skip_char(':') {
+        let .Some(x) = t.digits(2, 2) else { return .None }
+        mm = x
+    } else if strict {
+        return .None
+    }
+    if hh > 23 || mm > 59 { return .None }
+    .Some(if sgn == '+' { hh * 60 + mm } else { -(hh * 60 + mm) })
+}
+/// Skips `w`, in any case.
+priv fn DateText.match_word(mut t: DateText, w: str) -> bool {
+    for i in 0..w.len() {
+        if t.p + i >= t.s.len() || upper_ascii(t.s[t.p + i]) != upper_ascii(w.byte(i)) { return false }
+    }
+    t.p += w.len()
+    true
+}
+fn upper_ascii(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
+/// A month name: 1 to 12.
+priv fn DateText.month(mut t: DateText) -> Option<i32> {
+    for n in 0u64..12 {
+        if t.match_word(MONTH_NAMES[n * 3..n * 3 + 3]) { return .Some(n.to_i32() + 1) }
+    }
+    .None
+}
+
+/// Fields of a parsed date: as for `set_date_fields`, a free one, and the time zone in minutes.
+struct ParsedDate {
+    fields: Vec<i32> = [0, 0, 1, 0, 0, 0, 0, 0, 0]
+    is_local: bool = false
+}
+
+/// The format of `toISOString`, and its shorter forms.
+fn js_date_parse_isostring(mut t: DateText) -> Option<ParsedDate> {
+    let d = ParsedDate {}
+    // The year is yyyy or [+-]yyyyyy.
+    let sgn = t.c()
+    if sgn == '-' || sgn == '+' {
+        t.p += 1
+        let .Some(y) = t.digits(6, 6) else { return .None }
+        if sgn == '-' && y == 0 { return .None }
+        d.fields[0] = if sgn == '-' { -y } else { y }
+    } else {
+        let .Some(y) = t.digits(4, 4) else { return .None }
+        d.fields[0] = y
+    }
+    if t.skip_char('-') {
+        let .Some(m) = t.digits(2, 2) else { return .None }
+        if m < 1 { return .None }
+        d.fields[1] = m - 1
+        if t.skip_char('-') {
+            let .Some(day) = t.digits(2, 2) else { return .None }
+            if day < 1 { return .None }
+            d.fields[2] = day
+        }
+    }
+    if t.skip_char('T') {
+        d.is_local = true
+        let hm = t.hour_and_minute()
+        let .Some(x) = hm else {
+            // Invalid, and not to be tried as another format.
+            d.fields[3] = 100
+            return .Some(d)
+        }
+        d.fields[3] = x.0
+        d.fields[4] = x.1
+        if t.skip_char(':') {
+            let .Some(s) = t.digits(2, 2) else { return .None }
+            d.fields[5] = s
+            d.fields[6] = t.milliseconds()
+        }
+    }
+    if t.c() != 0 {
+        d.is_local = false
+        let .Some(tz) = t.tzoffset(true) else { return .None }
+        d.fields[8] = tz
+    }
+    if t.c() != 0 { return .None }
+    .Some(d)
+}
+priv fn DateText.hour_and_minute(mut t: DateText) -> Option<(i32, i32)> {
+    let .Some(h) = t.digits(2, 2) else { return .None }
+    if !t.skip_char(':') { return .None }
+    let .Some(m) = t.digits(2, 2) else { return .None }
+    .Some((h, m))
+}
+
+const TZ_ABBR: [(str, i32); 18] = [
+    ("GMT", 0),
+    ("UTC", 0),
+    ("UT", 0),
+    ("Z", 0),
+    ("EDT", -240),
+    ("EST", -300),
+    ("CDT", -300),
+    ("CST", -360),
+    ("MDT", -360),
+    ("MST", -420),
+    ("PDT", -420),
+    ("PST", -480),
+    ("WET", 0),
+    ("WEST", 60),
+    ("CET", 60),
+    ("CEST", 120),
+    ("EET", 120),
+    ("EEST", 180),
+]
+priv fn DateText.tzabbr(mut t: DateText) -> Option<i32> {
+    for i in 0..TZ_ABBR.len() {
+        if t.match_word(TZ_ABBR[i].0) { return .Some(TZ_ABBR[i].1) }
+    }
+    .None
+}
+/// A year of two digits is between 1950 and 2049.
+fn full_year(y: i32) -> i32 { y + (if y < 100 { 1900 } else { 0 }) + (if y < 50 { 100 } else { 0 }) }
+
+/// The formats of `toString` and `toUTCString`, and others.
+fn js_date_parse_otherstring(mut t: DateText) -> Option<ParsedDate> {
+    let d = ParsedDate { fields: [2001, 1, 1, 0, 0, 0, 0, 0, 0], is_local: true }
+    let has_year = false
+    let has_mon = false
+    let has_time = false
+    let num: Vec<i32> = []
+    while true {
+        while t.c() == ' ' { t.p += 1 }
+        let c = t.c()
+        if c == 0 { break }
+        let start = t.p
+        if c == '+' || c == '-' {
+            let tz: Option<i32> = if has_time { t.tzoffset(false) } else { .None }
+            if tz is .Some(x) {
+                d.fields[8] = x
+                d.is_local = false
+            } else {
+                t.p += 1
+                if t.digits(1, 0) is .Some(val) {
+                    if c == '-' && val == 0 { return .None }
+                    d.fields[0] = if c == '-' { -val } else { val }
+                    has_year = true
+                }
+            }
+        } else if t.digits(1, 0) is .Some(val) {
+            if t.skip_char(':') {
+                d.fields[3] = val
+                let .Some(m) = t.digits(1, 2) else { return .None }
+                d.fields[4] = m
+                if t.skip_char(':') {
+                    let .Some(s) = t.digits(1, 2) else { return .None }
+                    d.fields[5] = s
+                    if t.c() == '.' || t.c() == ',' {
+                        let from = t.p
+                        let ms = t.milliseconds()
+                        if t.p > from { d.fields[6] = ms }
+                    }
+                }
+                has_time = true
+                if t.c() == '+' || t.c() == '-' {
+                    if t.tzoffset(false) is .Some(x) {
+                        d.fields[8] = x
+                        d.is_local = false
+                    }
+                }
+            } else if t.p - start > 2 && !has_year {
+                d.fields[0] = val
+                has_year = true
+            } else if (val < 1 || val > 31) && !has_year {
+                d.fields[0] = full_year(val)
+                has_year = true
+            } else {
+                if num.len() == 3 { return .None }
+                num.push(val)
+            }
+        } else if t.month() is .Some(m) {
+            d.fields[1] = m
+            has_mon = true
+            t.skip_until(true)
+        } else if has_time && t.match_word("PM") {
+            if d.fields[3] < 12 { d.fields[3] += 12 }
+            continue
+        } else if has_time && t.match_word("AM") {
+            if d.fields[3] == 12 { d.fields[3] = 0 }
+            continue
+        } else if t.tzabbr() is .Some(x) {
+            d.fields[8] = x
+            d.is_local = false
+            continue
+        } else if c == '(' {
+            let level: u32 = 0
+            while t.c() != 0 {
+                if t.c() == '(' { level += 1 }
+                if t.c() == ')' { level -= 1 }
+                t.p += 1
+                if level == 0 { break }
+            }
+            if level > 0 { return .None }
+        } else if c == ')' {
+            return .None
+        } else {
+            if has_year || has_mon || has_time || num.len() > 0 { return .None }
+            t.skip_until(false)
+        }
+        t.skip_separators()
+    }
+    let n = num.len()
+    if n + (if has_year { 1 } else { 0 }) + (if has_mon { 1 } else { 0 }) > 3 { return .None }
+    if n == 0 {
+        if !has_year { return .None }
+    } else if n == 1 {
+        if has_mon { d.fields[2] = num[0] } else { d.fields[1] = num[0] }
+    } else if n == 2 && has_mon && !has_year {
+        d.fields[0] = full_year(num[1])
+        d.fields[2] = num[0]
+    } else {
+        if n == 3 { d.fields[0] = full_year(num[2]) }
+        d.fields[1] = num[0]
+        d.fields[2] = num[1]
+    }
+    if d.fields[1] < 1 || d.fields[2] < 1 { return .None }
+    d.fields[1] -= 1
+    .Some(d)
+}
+
+/// The time value of a date in text `v`, a flat string; NaN when it cannot be parsed.
+fn js_date_parse(cx: Rt, v: Val) -> f64 needs { Host } {
+    let s = cx.sv(v)
+    let bytes = Vec.with_capacity<u8>(136)
+    for i in 0..std.num.min(s.len(), 127) {
+        let c = s.at(i)
+        bytes.push(if c > 255 { if c == 0x2212 { '-' } else { 'x' } } else { c.to_u8() })
+    }
+    // Room to look ahead.
+    for _ in 0..8 { bytes.push(0) }
+    let t = DateText { s: move bytes }
+    let r = js_date_parse_isostring(mut t)
+    if r.is_none() {
+        t.p = 0
+        r = js_date_parse_otherstring(mut t)
+    }
+    let .Some(d) = r else { return D_NAN }
+    let f = d.fields
+    if f[1] > 11 || f[2] > 31 || f[3] > 24 || f[4] > 59 || f[5] > 59 { return D_NAN }
+    // 24:00:00.000 is valid.
+    if f[3] == 24 && (f[4] | f[5] | f[6]) != 0 { return D_NAN }
+    let fields: Vec<f64> = []
+    for i in 0u64..7 { fields.push(f[i].to_f64()) }
+    set_date_fields(fields, d.is_local) - (f[8] * 60000).to_f64()
+}

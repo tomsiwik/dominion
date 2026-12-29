@@ -1,0 +1,556 @@
+namespace quickjs
+
+/// Parses one statement or declaration of a function body, script or module.
+pub fn js_parse_source_element(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if s.token.val == TOK_FUNCTION || (token_is_pseudo_keyword(s, A_async) && peek_token(s, true) == TOK_FUNCTION) {
+        js_parse_function_decl(mut cx, mut s, PFT_STATEMENT, FK_NORMAL, 0, s.token.ptr)?
+        return
+    }
+    if s.fds[s.fd].module != 0 {
+        if s.token.val == TOK_EXPORT {
+            js_parse_export(mut cx, mut s)?
+            return
+        }
+        if s.token.val == TOK_IMPORT {
+            // not a dynamic import or import.meta
+            let tok = peek_token(s, false)
+            if tok != '(' && tok != '.' {
+                js_parse_import(mut cx, mut s)?
+                return
+            }
+        }
+    }
+    js_parse_statement_or_decl(mut cx, mut s, DECL_MASK_ALL)?
+}
+
+/// Adds a function to `s.fds`; `parent` is -1 for the top one. `source_pos` is its position.
+pub fn js_new_function_def(mut s: Parser, parent: i64, is_eval: bool, is_func_expr: bool, source_pos: u32) -> u64 {
+    let fd = FuncDef { parent, is_eval, is_func_expr, filename: s.filename, source_pos, last_opcode_source: source_pos }
+    let idx = s.fds.len()
+    if parent >= 0 {
+        s.fds[parent.to_u64()].children.push(idx)
+        fd.strict = s.fds[parent.to_u64()].strict
+        fd.parent_scope_level = s.fds[parent.to_u64()].scope_level
+    }
+    // 0: var/arg scope
+    fd.scopes.push(VarScope { parent: -1, first: -1 })
+    s.fds.push(move fd)
+    idx
+}
+
+/// May a statement start with `tok`, so that a line break before it ends a directive?
+priv fn directive_can_end_before(tok: i32) -> bool {
+    match tok {
+        TOK_NUMBER | TOK_STRING | TOK_TEMPLATE | TOK_IDENT | TOK_REGEXP | TOK_DEC | TOK_INC | TOK_NULL | TOK_FALSE
+        | TOK_TRUE | TOK_IF | TOK_RETURN | TOK_VAR | TOK_THIS | TOK_DELETE | TOK_TYPEOF | TOK_NEW | TOK_DO | TOK_WHILE
+        | TOK_FOR | TOK_SWITCH | TOK_THROW | TOK_TRY | TOK_FUNCTION | TOK_DEBUGGER | TOK_WITH | TOK_CLASS | TOK_CONST
+        | TOK_ENUM | TOK_EXPORT | TOK_IMPORT | TOK_SUPER | TOK_INTERFACE | TOK_LET | TOK_PACKAGE | TOK_PRIVATE
+        | TOK_PROTECTED | TOK_PUBLIC | TOK_STATIC => true,
+        _ => false,
+    }
+}
+
+/// Reads the directive prologue for "use strict"; the tokens are read again afterwards.
+pub fn js_parse_directives(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    if s.token.val != TOK_STRING { return }
+    let pos = js_parse_get_pos(s)
+    while s.token.val == TOK_STRING {
+        // the actual source text, between the quotes
+        let from = s.token.ptr.to_u64() + 1
+        let to = s.at.to_u64() - 1
+        let is_strict = to > from && s.src[from..to] == std.bytes.of_str("use strict")
+        next_token(mut cx, mut s)?
+        let has_semi = false
+        if s.token.val == ';' {
+            next_token(mut cx, mut s)?
+            has_semi = true
+        } else if s.token.val == '}' || s.token.val == TOK_EOF {
+            has_semi = true
+        } else if directive_can_end_before(s.token.val) && s.got_lf {
+            // automatic insertion of ';'
+            has_semi = true
+        }
+        if !has_semi { break }
+        if is_strict {
+            s.fds[s.fd].has_use_strict = true
+            s.fds[s.fd].strict = true
+        }
+    }
+    js_parse_seek_token(mut cx, mut s, pos)?
+}
+
+/// Is the keyword forbidden only in strict mode?
+pub fn is_strict_future_keyword(atom: u32) -> bool { atom > A_super && atom <= A_yield }
+
+pub fn js_parse_function_check_names(mut cx: Rt, mut s: Parser, fd: u64, func_name: u32) needs { Host } fails { Throw } {
+    let n = s.fds[fd].args.len()
+    if s.fds[fd].strict {
+        if !s.fds[fd].has_simple_parameter_list && s.fds[fd].has_use_strict {
+            fail js_parse_error(mut cx, mut s, "\"use strict\" not allowed in function with default or destructuring parameter")
+        }
+        if func_name == A_eval || func_name == A_arguments || is_strict_future_keyword(func_name) {
+            fail js_parse_error(mut cx, mut s, "invalid function name in strict code")
+        }
+        for i in 0..n {
+            let name = s.fds[fd].args[i].name
+            if name == A_eval || name == A_arguments || is_strict_future_keyword(name) {
+                fail js_parse_error(mut cx, mut s, "invalid argument name in strict code")
+            }
+        }
+    }
+    if s.fds[fd].strict || !s.fds[fd].has_simple_parameter_list || s.fds[fd].func_type == PFT_ARROW
+        || s.fds[fd].func_type == PFT_METHOD {
+        if has_duplicate_arg(s, fd) {
+            fail js_parse_error(mut cx, mut s, "duplicate argument names not allowed in this context")
+        }
+    }
+}
+
+/// Does an argument have the name of another one, or of a destructuring parameter?
+priv fn has_duplicate_arg(s: Parser, fd: u64) -> bool {
+    for i in 0..s.fds[fd].args.len() {
+        let name = s.fds[fd].args[i].name
+        if name == 0 { continue }
+        for k in 0..i {
+            if s.fds[fd].args[k].name == name { return true }
+        }
+        for vd in s.fds[fd].vars {
+            if vd.name == name && vd.scope_level == 0 { return true }
+        }
+    }
+    false
+}
+
+/// Creates the function that initializes class fields.
+pub fn js_parse_function_class_fields_init(mut s: Parser) -> u64 {
+    let fd = js_new_function_def(mut s, s.fd.to_i64(), false, false, 0)
+    s.fds[fd].has_prototype = false
+    s.fds[fd].has_home_object = true
+    s.fds[fd].has_arguments_binding = false
+    s.fds[fd].has_this_binding = true
+    s.fds[fd].is_derived_class_constructor = false
+    s.fds[fd].new_target_allowed = true
+    s.fds[fd].super_call_allowed = false
+    s.fds[fd].super_allowed = true
+    s.fds[fd].arguments_allowed = false
+    s.fds[fd].func_kind = FK_NORMAL
+    s.fds[fd].func_type = PFT_METHOD
+    fd
+}
+
+/// Parses a function; `ptr` is where its source text starts. Returns the function.
+/// `func_name0` is 0 for PFT_STATEMENT, PFT_VAR, PFT_EXPR and PFT_ARROW.
+pub fn js_parse_function_decl2(mut cx: Rt, mut s: Parser, func_type: u8, func_kind0: u8, func_name0: u32, ptr: u32, export_flag: u8) -> u64 needs { Host } fails { Throw } {
+    let parent = s.fd
+    let func_kind = func_kind0
+    let func_name = func_name0
+    let lexical_func_idx: i32 = -1
+    let create_func_var = false
+    let is_expr = func_type != PFT_STATEMENT && func_type != PFT_VAR
+
+    if func_type == PFT_STATEMENT || func_type == PFT_VAR || func_type == PFT_EXPR {
+        if func_kind == FK_NORMAL && token_is_pseudo_keyword(s, A_async) && peek_token(s, true) != '\n' {
+            next_token(mut cx, mut s)?
+            func_kind = FK_ASYNC
+        }
+        next_token(mut cx, mut s)?
+        if s.token.val == '*' {
+            next_token(mut cx, mut s)?
+            func_kind = func_kind | FK_GENERATOR
+        }
+        // in function expressions, the function name must be parsed in the function context
+        if func_type == PFT_EXPR { reparse_ident_token(mut s, func_kind.to_i32()) }
+
+        if s.token.val == TOK_IDENT {
+            if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+            func_name = s.token.atom
+            next_token(mut cx, mut s)?
+        } else if func_type != PFT_EXPR && export_flag != EXPORT_DEFAULT {
+            fail js_parse_error(mut cx, mut s, "function name expected")
+        }
+    }
+
+    if !is_expr && s.fds[parent].is_eval && s.fds[parent].eval_type == EVAL_TYPE_MODULE {
+        if global_var_in_scope(s, parent, func_name) {
+            fail js_parse_error(mut cx, mut s, "invalid redefinition of global identifier in module code")
+        }
+    }
+
+    if func_type == PFT_VAR {
+        if !s.fds[parent].strict && func_kind == FK_NORMAL
+            && find_lexical_decl(s, parent, func_name, s.fds[parent].scope_first, false) < 0 {
+            let idx = find_var(s, parent, func_name)
+            create_func_var = !(idx >= 0 && (idx & ARGUMENT_VAR_OFFSET) != 0)
+                && !(func_name == A_arguments && s.fds[parent].has_arguments_binding)
+        }
+        // create the lexical name here so that the function closure contains it
+        if s.fds[parent].is_eval && (s.fds[parent].eval_type == EVAL_TYPE_GLOBAL || s.fds[parent].eval_type == EVAL_TYPE_MODULE)
+            && s.fds[parent].scope_level == s.fds[parent].body_scope {
+            // avoid creating a lexical variable in the global scope
+            if global_var_in_scope(s, parent, func_name) {
+                fail js_parse_error(mut cx, mut s, "invalid redefinition of global identifier")
+            }
+        } else {
+            // Always create a lexical name, fail if at the same scope as existing name. The
+            // variable is initialized upon entering the scope.
+            lexical_func_idx = define_var(mut cx, mut s, parent, func_name,
+                if func_kind != FK_NORMAL { VD_NEW_FUNCTION_DECL } else { VD_FUNCTION_DECL })?
+        }
+    }
+
+    let fd = js_new_function_def(mut s, parent.to_i64(), false, is_expr, ptr)
+    s.fd = fd
+    s.fds[fd].func_name = func_name
+    let is_ctor = func_type == PFT_CLASS_CONSTRUCTOR || func_type == PFT_DERIVED_CLASS_CONSTRUCTOR
+    s.fds[fd].has_prototype = (func_type == PFT_STATEMENT || func_type == PFT_VAR || func_type == PFT_EXPR) && func_kind == FK_NORMAL
+    s.fds[fd].has_home_object = func_type == PFT_METHOD || func_type == PFT_GETTER || func_type == PFT_SETTER || is_ctor
+    s.fds[fd].has_arguments_binding = func_type != PFT_ARROW && func_type != PFT_CLASS_STATIC_INIT
+    s.fds[fd].has_this_binding = s.fds[fd].has_arguments_binding
+    s.fds[fd].is_derived_class_constructor = func_type == PFT_DERIVED_CLASS_CONSTRUCTOR
+    if func_type == PFT_ARROW {
+        s.fds[fd].new_target_allowed = s.fds[parent].new_target_allowed
+        s.fds[fd].super_call_allowed = s.fds[parent].super_call_allowed
+        s.fds[fd].super_allowed = s.fds[parent].super_allowed
+        s.fds[fd].arguments_allowed = s.fds[parent].arguments_allowed
+    } else if func_type == PFT_CLASS_STATIC_INIT {
+        s.fds[fd].new_target_allowed = true // although new.target === undefined
+        s.fds[fd].super_call_allowed = false
+        s.fds[fd].super_allowed = true
+        s.fds[fd].arguments_allowed = false
+    } else {
+        s.fds[fd].new_target_allowed = true
+        s.fds[fd].super_call_allowed = s.fds[fd].is_derived_class_constructor
+        s.fds[fd].super_allowed = s.fds[fd].has_home_object
+        s.fds[fd].arguments_allowed = true
+    }
+
+    // in_function_body == false prevents yield/await during the parsing of the arguments in
+    // generator/async functions. They are parsed as regular identifiers for other function kinds.
+    s.fds[fd].func_kind = func_kind
+    s.fds[fd].func_type = func_type
+
+    // error if not invoked as a constructor
+    if is_ctor { emit_op(mut s, OP_check_ctor) }
+    if func_type == PFT_CLASS_CONSTRUCTOR { emit_class_field_init(mut s) }
+
+    js_parse_function_args(mut cx, mut s, func_type)?
+    if s.fds[fd].has_parameter_expressions { js_copy_arg_scope(mut cx, mut s)? }
+
+    next_token(mut cx, mut s)?
+
+    // generator function: yield after the parameters are evaluated
+    if func_kind == FK_GENERATOR || func_kind == FK_ASYNC_GENERATOR { emit_op(mut s, OP_initial_yield) }
+
+    // in generators, yield expression is forbidden during the parsing of the arguments
+    s.fds[fd].in_function_body = true
+    let _ = push_scope(mut cx, mut s)? // enter body scope
+    s.fds[fd].body_scope = s.fds[fd].scope_level
+
+    cx.depth += 1 // next_token checks the limit
+    js_parse_function_body(mut cx, mut s, func_type, func_kind, func_name, ptr)?
+    cx.depth -= 1
+    s.fd = parent
+
+    // Reparse identifiers after the function is terminated so that the token is parsed in the
+    // enclosing function.
+    reparse_ident_token(mut s, -1)
+
+    js_define_function(mut cx, mut s, fd, func_type, is_expr, create_func_var, lexical_func_idx, export_flag)?
+    fd
+}
+
+/// Is `name` a global definition made at the current scope level of `fd`?
+priv fn global_var_in_scope(s: Parser, fd: u64, name: u32) -> bool {
+    let i = find_global_var(s, fd, name)
+    i >= 0 && s.fds[fd].global_vars[i.to_u64()].scope_level == s.fds[fd].scope_level
+}
+
+priv fn accessor_args_error(mut cx: Rt, mut s: Parser) -> Throw {
+    js_parse_error(mut cx, mut s, "invalid number of arguments for getter or setter")
+}
+
+/// Parses the parameters of the current function, up to the `)`, which stays the current token.
+priv fn js_parse_function_args(mut cx: Rt, mut s: Parser, func_type: u8) needs { Host } fails { Throw } {
+    let fd = s.fd
+    s.fds[fd].has_simple_parameter_list = true
+    s.fds[fd].has_parameter_expressions = false
+    let has_opt_arg = false
+
+    // reparse the potential arrow first parameter in the function context
+    if func_type == PFT_ARROW { reparse_ident_token(mut s, -1) }
+
+    if func_type == PFT_ARROW && s.token.val == TOK_IDENT {
+        if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+        let _ = add_arg(mut cx, mut s, fd, s.token.atom)?
+        s.fds[fd].defined_arg_count = 1
+        return
+    }
+    if func_type == PFT_CLASS_STATIC_INIT { return }
+
+    if s.token.val == '(' {
+        // if there is an '=' inside the parameter list, we consider there is a parameter
+        // expression inside
+        let r = js_parse_skip_parens_token(mut cx, mut s, false)?
+        if (r.1 & SKIP_HAS_ASSIGNMENT) != 0 { s.fds[fd].has_parameter_expressions = true }
+        next_token(mut cx, mut s)?
+    } else {
+        js_parse_expect(mut cx, mut s, '(')?
+    }
+
+    if s.fds[fd].has_parameter_expressions {
+        s.fds[fd].scope_level = -1 // force no parent scope
+        let _ = push_scope(mut cx, mut s)?
+    }
+
+    while s.token.val != ')' {
+        let rest = false
+        if s.token.val == TOK_ELLIPSIS {
+            if func_type == PFT_SETTER { fail accessor_args_error(mut cx, mut s) }
+            s.fds[fd].has_simple_parameter_list = false
+            rest = true
+            next_token(mut cx, mut s)?
+        }
+        if s.token.val == '[' || s.token.val == '{' {
+            s.fds[fd].has_simple_parameter_list = false
+            if rest {
+                emit_op_u16(mut s, OP_rest, s.fds[fd].args.len().to_i32())
+            } else {
+                // unnamed arg for destructuring
+                let idx = add_arg(mut cx, mut s, fd, 0)?
+                emit_op_u16(mut s, OP_get_arg, idx)
+            }
+            let tok = if s.fds[fd].has_parameter_expressions { TOK_LET } else { TOK_VAR }
+            let has_initializer = js_parse_destructuring_element(mut cx, mut s, tok, true, true, -1, true, false)?
+            if has_initializer || rest { has_opt_arg = true }
+            if !has_opt_arg { s.fds[fd].defined_arg_count += 1 }
+        } else if s.token.val == TOK_IDENT {
+            has_opt_arg = js_parse_named_arg(mut cx, mut s, rest, has_opt_arg)?
+        } else {
+            fail js_parse_error(mut cx, mut s, "missing formal parameter")
+        }
+        if rest && s.token.val != ')' { fail js_parse_error(mut cx, mut s, "expecting ')'") }
+        if s.token.val == ')' { break }
+        js_parse_expect(mut cx, mut s, ',')?
+    }
+    let n = s.fds[fd].args.len()
+    if (func_type == PFT_GETTER && n != 0) || (func_type == PFT_SETTER && n != 1) {
+        fail accessor_args_error(mut cx, mut s)
+    }
+}
+
+/// Parses a parameter that is an identifier, with its initializer. Returns the new `has_opt_arg`.
+priv fn js_parse_named_arg(mut cx: Rt, mut s: Parser, rest: bool, has_opt_arg: bool) -> bool needs { Host } fails { Throw } {
+    let fd = s.fd
+    if s.token.is_reserved { fail js_parse_error_reserved_identifier(mut cx, mut s) }
+    let name = s.token.atom
+    let has_exprs = s.fds[fd].has_parameter_expressions
+    if has_exprs {
+        js_parse_check_duplicate_parameter(mut cx, mut s, name)?
+        let _ = define_var(mut cx, mut s, fd, name, VD_LET)?
+    }
+    let idx = add_arg(mut cx, mut s, fd, name)?
+    next_token(mut cx, mut s)?
+    if rest {
+        emit_op_u16(mut s, OP_rest, idx)
+        if has_exprs {
+            emit_op(mut s, OP_dup)
+            emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[fd].scope_level)
+        }
+        emit_op_u16(mut s, OP_put_arg, idx)
+        s.fds[fd].has_simple_parameter_list = false
+        return true
+    }
+    if s.token.val == '=' {
+        s.fds[fd].has_simple_parameter_list = false
+        next_token(mut cx, mut s)?
+        let label = new_label(mut s)
+        emit_op_u16(mut s, OP_get_arg, idx)
+        emit_op(mut s, OP_dup)
+        emit_op(mut s, OP_undefined)
+        emit_op(mut s, OP_strict_eq)
+        let _ = emit_goto(mut s, OP_if_false, label)
+        emit_op(mut s, OP_drop)
+        js_parse_assign_expr(mut cx, mut s)?
+        set_object_name(mut s, name)
+        emit_op(mut s, OP_dup)
+        emit_op_u16(mut s, OP_put_arg, idx)
+        let _ = emit_label(mut s, label)
+        emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[fd].scope_level)
+        return true
+    }
+    if !has_opt_arg { s.fds[fd].defined_arg_count += 1 }
+    if has_exprs {
+        // copy the argument to the argument scope
+        emit_op_u16(mut s, OP_get_arg, idx)
+        emit_scope_op(mut s, OP_scope_put_var_init, name, s.fds[fd].scope_level)
+    }
+    has_opt_arg
+}
+
+/// Copies the variables in the argument scope to the variable scope (see
+/// FunctionDeclarationInstantiation() in the spec) and leaves the argument scope. The normal
+/// arguments are already present, so they are not copied.
+priv fn js_copy_arg_scope(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let fd = s.fd
+    let scope = s.fds[fd].scope_level
+    let idx = s.fds[fd].scopes[scope.to_u64()].first
+    while idx >= 0 {
+        let vd = s.fds[fd].vars[idx.to_u64()]
+        if vd.scope_level != scope { break }
+        if find_var(s, fd, vd.name) < 0 {
+            let _ = add_var(mut cx, mut s, fd, vd.name)?
+            emit_scope_op(mut s, OP_scope_get_var, vd.name, scope)
+            emit_scope_op(mut s, OP_scope_put_var, vd.name, 0)
+        }
+        idx = vd.scope_next
+    }
+    // the argument scope has no parent, hence we don't use pop_scope(s)
+    emit_op_u16(mut s, OP_leave_scope, scope)
+    // set the variable scope as the current scope
+    s.fds[fd].scope_level = 0
+    s.fds[fd].scope_first = s.fds[fd].scopes[0].first
+}
+
+/// Parses the body of the current function, after its parameters.
+priv fn js_parse_function_body(mut cx: Rt, mut s: Parser, func_type: u8, func_kind: u8, func_name: u32, ptr: u32) needs { Host } fails { Throw } {
+    let fd = s.fd
+    if s.token.val == TOK_ARROW && func_type == PFT_ARROW {
+        next_token(mut cx, mut s)?
+        if s.token.val != '{' {
+            js_parse_function_check_names(mut cx, mut s, fd, func_name)?
+            js_parse_assign_expr(mut cx, mut s)?
+            emit_op(mut s, if func_kind != FK_NORMAL { OP_return_async } else { OP_return })
+            // the end of the function source code is after the last token of the function
+            s.fds[fd].source_start = ptr
+            s.fds[fd].source_end = s.last
+            return
+        }
+    }
+    if func_type != PFT_CLASS_STATIC_INIT { js_parse_expect(mut cx, mut s, '{')? }
+
+    js_parse_directives(mut cx, mut s)?
+
+    // in strict_mode, check function and argument names
+    js_parse_function_check_names(mut cx, mut s, fd, func_name)?
+
+    // for potential 'using' declarations
+    let _ = push_break_entry(mut s, fd, 0, -1, -1, 0)
+    while s.token.val != '}' { js_parse_source_element(mut cx, mut s)? }
+    pop_break_entry(mut s)
+
+    s.fds[fd].source_start = ptr
+    s.fds[fd].source_end = s.at
+
+    // consume the '}'
+    next_token(mut cx, mut s)?
+
+    // in case there is no return, add one
+    if js_is_live_code(s) { emit_return(mut s, false) }
+}
+
+/// Emits the creation of function `fd` in the enclosing function, now the current one, and
+/// defines its variable.
+priv fn js_define_function(mut cx: Rt, mut s: Parser, fd: u64, func_type: u8, is_expr: bool, create_func_var: bool, lexical_func_idx: i32, export_flag: u8) needs { Host } fails { Throw } {
+    let cur = s.fd
+    let func_name = s.fds[fd].func_name
+    // the real object will be set at the end of the compilation
+    let idx = cpool_add(mut s, UNDEFINED)
+    s.fds[fd].parent_cpool_idx = idx
+
+    if is_expr {
+        // for constructors, no code needs to be generated here
+        if func_type != PFT_CLASS_CONSTRUCTOR && func_type != PFT_DERIVED_CLASS_CONSTRUCTOR {
+            // OP_fclosure creates the function object from the bytecode and adds the scope
+            // information
+            emit_op(mut s, OP_fclosure)
+            emit_u32(mut s, idx.to_u32())
+            if func_name == 0 {
+                emit_op(mut s, OP_set_name)
+                emit_u32(mut s, 0)
+            }
+        }
+    } else if func_type == PFT_VAR {
+        emit_op(mut s, OP_fclosure)
+        emit_u32(mut s, idx.to_u32())
+        if create_func_var {
+            if s.fds[cur].is_global_var {
+                // the global variable must be defined at the start of the function
+                let hf = add_global_var(mut s, cur, func_name)
+                // it is considered as defined at the top level (needed for annex B.3.3.4 and
+                // B.3.3.5 checks)
+                s.fds[cur].global_vars[hf.to_u64()].scope_level = 0
+                s.fds[cur].global_vars[hf.to_u64()].force_init = s.fds[cur].strict
+            } else if find_var(s, cur, func_name) < 0 {
+                // do not call define_var to bypass lexical scope check
+                let _ = add_var(mut cx, mut s, cur, func_name)?
+            }
+            // store directly into the variable, bypass lexical scope
+            emit_op(mut s, OP_dup)
+            emit_scope_op(mut s, OP_scope_put_var, func_name, 0)
+        }
+        if lexical_func_idx >= 0 {
+            // lexical variable will be initialized upon entering scope
+            s.fds[cur].vars[lexical_func_idx.to_u64()].func_pool_idx = idx
+            emit_op(mut s, OP_drop)
+        } else {
+            // store function object into its lexical name
+            emit_scope_op(mut s, OP_scope_put_var_init, func_name, s.fds[cur].scope_level)
+        }
+    } else if !s.fds[cur].is_global_var {
+        let var_idx = define_var(mut cx, mut s, cur, func_name, VD_VAR)?
+        // the variable will be assigned at the top of the function
+        if (var_idx & ARGUMENT_VAR_OFFSET) != 0 {
+            s.fds[cur].args[(var_idx - ARGUMENT_VAR_OFFSET).to_u64()].func_pool_idx = idx
+        } else {
+            s.fds[cur].vars[var_idx.to_u64()].func_pool_idx = idx
+        }
+    } else {
+        let func_var_name = if func_name == 0 { A__default_ } else { func_name } // export default
+        // the variable will be assigned at the top of the function
+        let hf = add_global_var(mut s, cur, func_var_name)
+        s.fds[cur].global_vars[hf.to_u64()].cpool_idx = idx
+        if export_flag != EXPORT_NONE {
+            let _ = add_export_entry(mut cx, mut s, s.fds[cur].module, func_var_name,
+                if export_flag == EXPORT_NAMED { func_var_name } else { A_default }, EXP_LOCAL)?
+        }
+    }
+}
+
+pub fn js_parse_function_decl(mut cx: Rt, mut s: Parser, func_type: u8, func_kind: u8, func_name: u32, ptr: u32) needs { Host } fails { Throw } {
+    let _ = js_parse_function_decl2(mut cx, mut s, func_type, func_kind, func_name, ptr, EXPORT_NONE)?
+}
+
+/// Parses a whole script or module into the current function.
+pub fn js_parse_program(mut cx: Rt, mut s: Parser) needs { Host } fails { Throw } {
+    let fd = s.fd
+    next_token(mut cx, mut s)?
+    js_parse_directives(mut cx, mut s)?
+
+    s.fds[fd].is_global_var = s.fds[fd].eval_type == EVAL_TYPE_GLOBAL || s.fds[fd].eval_type == EVAL_TYPE_MODULE || !s.fds[fd].strict
+
+    // hidden variable for the return value
+    if !s.is_module { s.fds[fd].eval_ret_idx = add_var(mut cx, mut s, fd, A__ret_)? }
+
+    // for potential 'using' declarations
+    let _ = push_break_entry(mut s, fd, 0, -1, -1, 0)
+    while s.token.val != TOK_EOF { js_parse_source_element(mut cx, mut s)? }
+    pop_break_entry(mut s)
+
+    if s.is_module {
+        emit_return(mut s, false)
+        return
+    }
+    // return the value of the hidden variable
+    let idx = s.fds[fd].eval_ret_idx
+    if s.fds[fd].func_kind == FK_ASYNC {
+        // wrap the return value in an object so that promises can be safely returned
+        emit_op(mut s, OP_object)
+        emit_op(mut s, OP_dup)
+        emit_op_u16(mut s, OP_get_loc, idx)
+        emit_op(mut s, OP_put_field)
+        emit_atom(mut s, A_value)
+    } else {
+        emit_op_u16(mut s, OP_get_loc, idx)
+    }
+    emit_return(mut s, true)
+}

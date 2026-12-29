@@ -1,0 +1,249 @@
+namespace cottontail
+
+const N_PRINT: u32 = 1
+const N_TIMER_START: u32 = 2
+const N_TIMER_CLEAR: u32 = 3
+const N_TIMER_UNREF: u32 = 4
+const N_NOW: u32 = 5
+const N_UTF8_ENCODE: u32 = 6
+const N_UTF8_DECODE: u32 = 7
+const N_BASE64_ENCODE: u32 = 8
+const N_BASE64_DECODE: u32 = 9
+const N_RANDOM_FILL: u32 = 10
+const N_INFO: u32 = 11
+const N_EXIT: u32 = 12
+const N_REF: u32 = 13
+const N_ISATTY: u32 = 14
+const N_GC: u32 = 15
+const N_MODULE_EVALUATE: u32 = 16
+const N_PATH_TO_URL: u32 = 17
+const N_PATH_FROM_URL: u32 = 18
+const N_EXTENSION_CALL: u32 = 19
+const N_EXTENSION_BYTES: u32 = 20
+const N_EXTENSION_EVENTS: u32 = 21
+const N_FS_SYNC: u32 = 22
+const N_FS_ASYNC: u32 = 23
+const N_STDIN_READ: u32 = 24
+const N_MODULE_REQUIRE: u32 = 25
+const N_SPAWN: u32 = 26
+const N_CHILD_READ: u32 = 27
+const N_CHILD_WRITE: u32 = 28
+const N_CHILD_CLOSE: u32 = 29
+const N_CHILD_WAIT: u32 = 30
+const N_CHILD_KILL: u32 = 31
+const N_TCP_CONNECT: u32 = 32
+const N_TCP_CANCEL: u32 = 33
+const N_SOCKET_READ: u32 = 34
+const N_SOCKET_WRITE: u32 = 35
+const N_SOCKET_CLOSE: u32 = 36
+const N_HTTP_REQUEST: u32 = 37
+const N_HTTP_READ: u32 = 38
+const N_HTTP_CLOSE: u32 = 39
+
+fn define(mut out: Vec<engine.Native>, name: str, id: u32, len: u8) { out.push(engine.Native { name: name.clone(), id, len }) }
+
+fn natives() -> Vec<engine.Native> {
+    let out: Vec<engine.Native> = []
+    define(mut out, "print", N_PRINT, 2)
+    define(mut out, "timerStart", N_TIMER_START, 3)
+    define(mut out, "timerClear", N_TIMER_CLEAR, 1)
+    define(mut out, "timerUnref", N_TIMER_UNREF, 1)
+    define(mut out, "now", N_NOW, 0)
+    define(mut out, "utf8Encode", N_UTF8_ENCODE, 1)
+    define(mut out, "utf8Decode", N_UTF8_DECODE, 2)
+    define(mut out, "base64Encode", N_BASE64_ENCODE, 2)
+    define(mut out, "base64Decode", N_BASE64_DECODE, 2)
+    define(mut out, "randomFill", N_RANDOM_FILL, 1)
+    define(mut out, "info", N_INFO, 0)
+    define(mut out, "exit", N_EXIT, 1)
+    define(mut out, "ref", N_REF, 1)
+    define(mut out, "isatty", N_ISATTY, 1)
+    define(mut out, "gc", N_GC, 0)
+    define(mut out, "moduleEvaluate", N_MODULE_EVALUATE, 2)
+    define(mut out, "pathToFileURL", N_PATH_TO_URL, 1)
+    define(mut out, "pathFromFileURL", N_PATH_FROM_URL, 1)
+    define(mut out, "extensionCall", N_EXTENSION_CALL, 2)
+    define(mut out, "extensionBytes", N_EXTENSION_BYTES, 3)
+    define(mut out, "extensionEvents", N_EXTENSION_EVENTS, 1)
+    define(mut out, "fsSync", N_FS_SYNC, 4)
+    define(mut out, "fsAsync", N_FS_ASYNC, 4)
+    define(mut out, "moduleRequire", N_MODULE_REQUIRE, 1)
+    define(mut out, "spawn", N_SPAWN, 1)
+    define(mut out, "childRead", N_CHILD_READ, 2)
+    define(mut out, "childWrite", N_CHILD_WRITE, 2)
+    define(mut out, "childClosePipe", N_CHILD_CLOSE, 2)
+    define(mut out, "childWait", N_CHILD_WAIT, 1)
+    define(mut out, "childKill", N_CHILD_KILL, 2)
+    define(mut out, "tcpConnect", N_TCP_CONNECT, 3)
+    define(mut out, "tcpCancel", N_TCP_CANCEL, 1)
+    define(mut out, "socketRead", N_SOCKET_READ, 1)
+    define(mut out, "socketWrite", N_SOCKET_WRITE, 2)
+    define(mut out, "socketClose", N_SOCKET_CLOSE, 1)
+    define(mut out, "httpRequest", N_HTTP_REQUEST, 4)
+    define(mut out, "httpRead", N_HTTP_READ, 1)
+    define(mut out, "httpClose", N_HTTP_CLOSE, 1)
+    for i in 0..CRYPTO_NAMES.len() { define(mut out, CRYPTO_NAMES[i], N_CRYPTO + i.to_u32(), 5) }
+    define(mut out, "stdinRead", N_STDIN_READ, 0)
+    out
+}
+
+fn done() -> engine.Reply { .Value(.Undefined) }
+fn answer(move v: engine.Value) -> engine.Reply { .Value(move v) }
+
+fn native_call(mut s: State, id: u32, mut args: Vec<engine.Value>) -> engine.Reply needs { Sys, objc.BlockRuntime, std.sys.Clock, Extension } fails { engine.JsError } {
+    match id {
+        N_PRINT => {
+            let fd: i32 = if engine.arg(args, 0).to_int(1) == 2 { 2 } else { 1 }
+            match engine.take_arg(mut args, 1) {
+                .Text(t) => { let _ = try write_all(fd, std.bytes.of_str(t)) }
+                .Bytes(b) => { let _ = try write_all(fd, b) }
+                _ => { fail engine.type_error("Expected a string or BufferSource") }
+            }
+            done()
+        }
+        N_TIMER_START => {
+            let .Some(f) = callback_arg(args, 0) else { fail engine.type_error("timer callback must be a function") }
+            let t = s.add_timer(f, engine.arg(args, 1).to_number(0.0), engine.arg(args, 2).truthy(), std.sys.Clock.now())
+            answer(engine.number(t.to_u64()))
+        }
+        N_TIMER_CLEAR => { s.clear_timer(id_arg(args, 0)); done() }
+        N_TIMER_UNREF => {
+            let t = id_arg(args, 0)
+            for i in 0..s.timers.len() { if s.timers[i].id == t { s.timers[i].referenced = false } }
+            done()
+        }
+        N_NOW => answer(.Number((std.sys.Clock.now() - s.start).to_f64() / 1.0e6))
+        N_UTF8_ENCODE => answer(.Bytes(std.bytes.of_str(engine.arg(args, 0).to_text())))
+        N_UTF8_DECODE => {
+            let fatal = engine.arg(args, 1).truthy()
+            let .Bytes(b) = engine.take_arg(mut args, 0) else { fail engine.type_error("expected a BufferSource") }
+            if fatal && (try std.bytes.validate_utf8(b)).is_err() { fail engine.type_error("The encoded data was not valid utf-8") }
+            answer(.Text(lossy(b)))
+        }
+        N_BASE64_ENCODE => {
+            let url = engine.arg(args, 1).truthy()
+            let b = engine.take_arg(mut args, 0).into_bytes()?
+            answer(.Text(std.enc.base64_str(b, if url { .UrlNoPad } else { .Standard })))
+        }
+        N_BASE64_DECODE => answer(.Bytes(base64_decode(engine.arg(args, 0).to_text(), engine.arg(args, 1).truthy())?))
+        N_RANDOM_FILL => {
+            let .Bytes(b) = engine.take_arg(mut args, 0) else { fail engine.type_error("expected an integer TypedArray") }
+            if b.len() > 65536 { fail engine.coded("QuotaExceededError", "getRandomValues length exceeds 65536 bytes") }
+            .Filled(random_bytes(b.len())?)
+        }
+        N_INFO => answer(info(s))
+        N_EXIT => { s.exit((engine.arg(args, 0).to_int(0) & 255).to_u8()); .Stop }
+        N_REF => {
+            if engine.arg(args, 0).to_int(1) > 0 { s.refs += 1 } else if s.refs > 0 { s.refs -= 1 }
+            done()
+        }
+        N_ISATTY => answer(.Bool(Sys.isatty(match engine.arg(args, 0).to_int(1) { 0 => 0, 2 => 2, _ => 1 }) == 1))
+        N_GC => .Collect
+        N_MODULE_EVALUATE => {
+            let name = engine.arg(args, 1).to_text()
+            if name.starts_with("/") || is_builtin(name) { fail engine.type_error("module name must be a virtual name such as 'workflow:id'") }
+            .Module { name, source: engine.arg(args, 0).to_text() }
+        }
+        N_MODULE_REQUIRE => .Require(engine.arg(args, 0).to_text())
+        N_PATH_TO_URL => answer(.Text(file_url(join(s.cwd, engine.arg(args, 0).to_text()))))
+        N_PATH_FROM_URL => answer(.Text(file_url_path(engine.arg(args, 0).to_text()) ?? fail engine.type_error("Expected a valid file URL")))
+        N_EXTENSION_CALL => answer(.Text(Extension.call(engine.arg(args, 0).to_text(), engine.arg(args, 1).to_text())))
+        N_EXTENSION_BYTES => {
+            let data = engine.take_arg(mut args, 2).into_bytes()?
+            answer(.Bytes(Extension.bytes(engine.arg(args, 0).to_text(), engine.arg(args, 1).to_text(), data)))
+        }
+        N_EXTENSION_EVENTS => { s.on_event = callback_arg(args, 0); done() }
+        N_FS_SYNC => {
+            let r = fs_request(mut args, s)?
+            let out = fs_run(r)
+            match move out { .Ok(v) => answer(move v), .Err(e) => { fail move e } }
+        }
+        N_FS_ASYNC => { let r = fs_request(mut args, s)?; s.submit(.Fs(move r)) }
+        N_STDIN_READ => s.submit(.Read(0))
+        N_TCP_CONNECT | N_TCP_CANCEL | N_SOCKET_READ | N_SOCKET_WRITE | N_SOCKET_CLOSE | N_HTTP_REQUEST | N_HTTP_READ | N_HTTP_CLOSE => net_call(mut s, id, mut args)?
+        N_SPAWN => spawn(mut s, engine.arg(args, 0))?
+        N_CHILD_READ => child_read(mut s, id_arg(args, 0), if engine.arg(args, 1).to_int(1) == 2 { 2 } else { 1 })?
+        N_CHILD_WRITE => {
+            let data = engine.take_arg(mut args, 1).into_bytes()?
+            child_write(mut s, id_arg(args, 0), move data)?
+        }
+        N_CHILD_CLOSE => { child_close(mut s, id_arg(args, 0), engine.arg(args, 1).to_int(-1))?; done() }
+        N_CHILD_WAIT => child_wait(mut s, id_arg(args, 0))?
+        N_CHILD_KILL => answer(.Bool(child_kill(s, id_arg(args, 0), engine.arg(args, 1))?))
+        _ => crypto_call(mut s, CRYPTO_NAMES[(id - N_CRYPTO).to_u64()], mut args)?
+    }
+}
+
+fn callback_arg(args: Vec<engine.Value>, i: u64) -> Option<engine.Callback> {
+    if engine.arg(args, i) is .Function(f) { .Some(f) } else { .None }
+}
+/// A handle's number; 0 for anything else.
+fn id_arg(args: Vec<engine.Value>, i: u64) -> u32 {
+    let n = engine.arg(args, i).to_int(0)
+    if n > 0 && n <= 4294967295 { n.to_u32() } else { 0 }
+}
+/// Hands `w` to another thread: a promise of its result.
+fn State.submit(mut s: State, move w: Work) -> engine.Reply {
+    let op = s.new_op()
+    s.jobs.waiting.push(Job { op, work: move w })
+    .Value(.Later(op))
+}
+fn random_bytes(n: u64) -> Vec<u8> needs { Sys } fails { engine.JsError } {
+    let out = Vec.filled<u8>(n, 0)
+    let at: u64 = 0
+    while at < n {
+        // getentropy gives 256 bytes at most.
+        let end = std.num.min(at + 256, n)
+        let r = try Sys.getentropy(mut out.slice_mut(at, end))
+        if r is .Err(e) { fail os_failed(e, "random source unavailable") }
+        at = end
+    }
+    out
+}
+
+/// Takes padded and unpadded input, with whitespace.
+fn base64_decode(text: str, url: bool) -> Vec<u8> fails { engine.JsError } {
+    let clean: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 12 && c != '=' { clean.push(c) }
+    }
+    std.enc.base64_decode_vec(clean, if url { .UrlNoPad } else { .StandardNoPad }) catch {
+        std.Malformed { .. } => { fail engine.coded("InvalidCharacterError", "Invalid base64 input") }
+    }
+}
+
+fn info(s: State) -> engine.Value needs { Sys } {
+    let args: Vec<engine.Value> = []
+    for a in s.args { args.push(engine.text(a)) }
+    let env: Vec<engine.Field> = []
+    for e in s.env { env.push(engine.field(e.name, engine.text(e.value))) }
+    .Object([
+        engine.field("env", .Object(move env)),
+        engine.field("platform", engine.text("darwin")),
+        engine.field("arch", engine.text("arm64")),
+        engine.field("version", engine.text(VERSION)),
+        engine.field("revision", engine.text("dev")),
+        engine.field("engine", engine.text(engine.Engine.version())),
+        engine.field("execPath", engine.text(s.exec_path)),
+        engine.field("cwd", engine.text(s.cwd)),
+        engine.field("main", if s.main_path.is_empty() { .Undefined } else { engine.text(s.main_path) }),
+        engine.field("pid", .Number(Sys.getpid().to_f64())),
+        engine.field("args", .List(move args)),
+    ])
+}
+
+fn net_call(mut s: State, id: u32, mut args: Vec<engine.Value>) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    match id {
+        N_TCP_CONNECT => tcp_connect(mut s, engine.arg(args, 0).to_text(), engine.arg(args, 1).to_int(-1), engine.arg(args, 2).truthy())?
+        N_SOCKET_READ => socket_read(mut s, id_arg(args, 0))?
+        N_SOCKET_WRITE => {
+            let data = engine.take_arg(mut args, 1).into_bytes()?
+            socket_write(mut s, id_arg(args, 0), data)?
+        }
+        N_HTTP_REQUEST => http_request(mut s, mut args)?
+        N_HTTP_READ => http_read(mut s, id_arg(args, 0))?
+        N_HTTP_CLOSE => { http_close(mut s, id_arg(args, 0)); done() }
+        _ => { socket_close(mut s, id_arg(args, 0)); done() }
+    }
+}

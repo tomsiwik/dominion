@@ -1,0 +1,113 @@
+/// Core on a system in memory. With a script, runs it with `dominion:core`; `call("fake.event", {...})` is what the system
+/// would report. Without one: one JSON command per line on stdin, one JSON answer per line on stdout.
+///
+///     dominion-headless [--compiled ROOT OUT] script args..
+///
+///     {"name":"setDockBadge","args":{"text":"3"}}      a core function
+///     {"name":"nextEvent"}                             the next event as JavaScript would see it, or null
+///     {"name":"fake.event","args":{"type":"..."}}      what the system would report
+namespace launcher.headless
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Fs } {
+    let given = std.os.args()
+    if !given.is_empty() && given[0] == launcher.host.CHILD {
+        return provide { cottontail.Sys, objc.BlockSys, objc.DarwinBlockRuntime, cottontail.Extension.None } { launcher.host.run_child("dominion", .None, given) }
+    }
+    let command = launcher.host.parse(given)
+    let m = platform_fake.Machine.new()
+    let drawn = std.sync.Mutex.new(launcher.pages.FakePages {})
+    let code = provide {
+        cottontail.Sys, objc.BlockSys, objc.DarwinBlockRuntime
+        platform_fake.Dock(m.dock), platform_fake.Webviews(m.webviews), platform_fake.WebviewHost(m.webview_host), platform_fake.Events(m.events), platform_fake.Windows(m.windows), platform_fake.Displays(m.displays)
+        platform_fake.App(m.app), platform_fake.Instance(m.app), platform_fake.Updates(m.updates), platform_fake.Records(m.records), platform_fake.Telemetry(m.telemetry), platform_fake.Sidecars(m.sidecars)
+        platform_fake.Menus(m.desktop.menus), platform_fake.Tray(m.desktop.tray), platform_fake.Images(m.desktop.images)
+        platform_fake.Clipboard(m.desktop.clipboard), platform_fake.Power(m.desktop.power), platform_fake.SystemAppearance(m.desktop.appearance)
+        platform_fake.Secrets(m.desktop.secrets), platform_fake.AppIdentity(m.desktop.secrets), platform_fake.LoginItem(m.desktop.login)
+        platform_fake.Shortcuts(m.desktop.shortcuts), platform_fake.Notifications(m.desktop.notifications), platform_fake.Shell(m.desktop.shell)
+        platform_fake.Dialogs(m.desktop.dialogs), platform_fake.FileDrag(m.desktop.drags), platform_fake.GpuViews(m.gpu), platform_fake.Canvases(m.gpu)
+        ui_view.FakeText, ui_view.FakeShapes, ui_view.FakeImages, launcher.pages.FakeBoard(drawn)
+        launcher.pages.FakeScreen(drawn), launcher.pages.FakeInput(drawn), launcher.pages.FakeField(drawn), launcher.pages.FakeProbe(drawn), launcher.pages.FakePlace(drawn, m.gpu)
+        // Add your layer above.
+    } {
+        if command.rest.is_empty() { try { serve()?; 0 } catch { std.sys.IoError { .. } => 1 } } else { run(command, m.desktop, m.webviews) }
+    }
+    m.drop()
+    let _ = drawn.into_inner()
+    code
+}
+
+/// Runs a script to its end.
+priv fn run(command: launcher.host.Command, desktop: platform_fake.DesktopMachine, webviews: view std.sync.Mutex<platform_fake.WebviewState>) -> u8 needs { std.sys.Clock, std.sys.Threads, std.sys.Fs, cottontail.Sys, objc.BlockRuntime, platform.System, ui_view.Native, launcher.pages.Place } {
+    let pages = std.sync.Mutex.new(launcher.pages.Pages {})
+    let st = std.sync.Mutex.new(core.State.new())
+    let code: u8 = 0
+    provide { FakeCore(st, command.compiled.clone(), pages, desktop, webviews) } {
+        let args: Vec<str> = ["dominion"]
+        for a in command.rest { args.push(a.clone()) }
+        let rt = cottontail.Runtime.new(cottontail.Options { args, extended: true })
+        rt.start_file(command.rest[0])
+        loop {
+            match rt.turn() { .Done => { code = rt.exit_code(); break }, .Wait(until) => {
+                if st.with({ s => core.exit_code(s) }) is .Some(c) { code = c; break }
+                rt.wait(until)
+            } }
+        }
+        rt.close()
+        pages.with { mut p => launcher.pages.stop(mut p) }
+        st.with { mut s => core.stop(mut s) }
+        // As in the launcher: a script that ended well leaves the code to core.
+        if code == 0 { if st.with({ s => core.exit_code(s) }) is .Some(c) { code = c } }
+    }
+    let _ = pages.into_inner()
+    let _ = st.into_inner()
+    code
+}
+
+/// `launcher.host.Core`, `fake.event`, and `fake.set` for platform_fake.choose.
+layer FakeCore(st: view std.sync.Mutex<core.State>, js: launcher.host.Compiled, pages: view std.sync.Mutex<launcher.pages.Pages>, desktop: view platform_fake.DesktopMachine, webviews: view std.sync.Mutex<platform_fake.WebviewState>): cottontail.Extension needs { platform.System, std.sys.Fs, ui_view.Native, launcher.pages.Place } {
+    fn call(name: str, args: str) -> str {
+        if name == "fake.event" { platform.Events.push(args); return "null" }
+        if name == "fake.set" { return try { platform_fake.choose(desktop, std.json.Cursor.new(args))?; "null" } catch { std.json.Bad { .. } => core.failure(.InvalidArgument, "fake.set: $args") } }
+        // What WebKit was answered since the last time.
+        if name == "fake.webviewAnswers" { 
+            let out = ""
+            for a in platform_fake.webview_answers(webviews) { out.push(if out.is_empty() { core.quoted(a) } else { ",${core.quoted(a)}" }) }
+            return "[$out]"
+        }
+        if name == "fake.gpuViews" { let b = platform.Canvases.run("fake.views", "[]", b""); return std.text.from_utf8_lossy(b[1..b.len()]) }
+        match launcher.host.page_call(pages, name, args) { .Some(a) => a, .None => st.with { mut s => core.call(mut s, name, args) } }
+    }
+    fn bytes(name: str, args: str, data: [u8]) -> Vec<u8> { st.with { mut s => core.bytes(mut s, name, args, data) } }
+    fn next_event() -> Option<str> { match st.with({ mut s => core.next_event(mut s) }) { .Some(e) => .Some(e), .None => launcher.host.page_event(pages) } }
+    fn compiled(path: str) -> Option<str> { launcher.host.compiled(js, path) }
+}
+
+priv fn serve() needs { std.sys.Stdio, platform.System } fails { std.sys.IoError } {
+    let st = core.State.new()
+    let input = std.bytes.Bytes.new()
+    let rest: Vec<u8> = []
+    loop {
+        input.clear()
+        let more = std.sys.Stdio.read_in(mut input)? > 0
+        for b in input.view_of() {
+            if b == '\n' {
+                std.sys.Stdio.write_out("${answer(mut st, std.text.from_utf8_lossy(rest))}\n")?
+                rest.clear()
+            } else { rest.push(b) }
+        }
+        if !more || core.exit_code(st) is .Some(_) { break }
+    }
+}
+
+pub fn answer(mut st: core.State, line: str) -> str needs { platform.System } {
+    try {
+        let c = std.json.Cursor.new(line)
+        let name = c.field("name")?.as_str()?
+        let args = match c.get_field("args")? { .Some(a) => std.text.from_utf8_lossy(a.raw()?), .None => "{}" }
+        match name {
+            "nextEvent" => core.next_event(mut st) ?? "null"
+            "fake.event" => { platform.Events.push(args); "null" }
+            _ => core.call(mut st, name, args)
+        }
+    } catch { std.json.Bad { .. } => core.failure(.InvalidArgument, "not a command: $line") }
+}

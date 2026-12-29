@@ -1,0 +1,7 @@
+/// A host without windows for net.mjs: main, one page and its workers, with timers.
+Package {
+    name: "ui_js_host"
+    entry: "ui_js_host.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "ui_js", allow_ffi: true }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }]
+}

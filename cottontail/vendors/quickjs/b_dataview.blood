@@ -1,0 +1,142 @@
+namespace quickjs
+
+/// Magic: the typed array class with the same element type.
+const DATAVIEW_PROTO_FUNCS: [Def; 26] = [
+    Def { name: "buffer", kind: DEF_GETSET, id: M_TYPED | 71 },
+    Def { name: "byteLength", kind: DEF_GETSET, id: M_TYPED | 72 },
+    Def { name: "byteOffset", kind: DEF_GETSET, id: M_TYPED | 73 },
+    Def { name: "getInt8", len: 1, id: M_TYPED | 74, magic: 22 },
+    Def { name: "getUint8", len: 1, id: M_TYPED | 74, magic: 23 },
+    Def { name: "getInt16", len: 1, id: M_TYPED | 74, magic: 24 },
+    Def { name: "getUint16", len: 1, id: M_TYPED | 74, magic: 25 },
+    Def { name: "getInt32", len: 1, id: M_TYPED | 74, magic: 26 },
+    Def { name: "getUint32", len: 1, id: M_TYPED | 74, magic: 27 },
+    Def { name: "getBigInt64", len: 1, id: M_TYPED | 74, magic: 28 },
+    Def { name: "getBigUint64", len: 1, id: M_TYPED | 74, magic: 29 },
+    Def { name: "getFloat16", len: 1, id: M_TYPED | 74, magic: 30 },
+    Def { name: "getFloat32", len: 1, id: M_TYPED | 74, magic: 31 },
+    Def { name: "getFloat64", len: 1, id: M_TYPED | 74, magic: 32 },
+    Def { name: "setInt8", len: 2, id: M_TYPED | 75, magic: 22 },
+    Def { name: "setUint8", len: 2, id: M_TYPED | 75, magic: 23 },
+    Def { name: "setInt16", len: 2, id: M_TYPED | 75, magic: 24 },
+    Def { name: "setUint16", len: 2, id: M_TYPED | 75, magic: 25 },
+    Def { name: "setInt32", len: 2, id: M_TYPED | 75, magic: 26 },
+    Def { name: "setUint32", len: 2, id: M_TYPED | 75, magic: 27 },
+    Def { name: "setBigInt64", len: 2, id: M_TYPED | 75, magic: 28 },
+    Def { name: "setBigUint64", len: 2, id: M_TYPED | 75, magic: 29 },
+    Def { name: "setFloat16", len: 2, id: M_TYPED | 75, magic: 30 },
+    Def { name: "setFloat32", len: 2, id: M_TYPED | 75, magic: 31 },
+    Def { name: "setFloat64", len: 2, id: M_TYPED | 75, magic: 32 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "DataView", flags: PF_CONFIGURABLE },
+]
+pub fn dataview_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_DATAVIEW, "DataView", M_TYPED | 70, 1, CF_CTOR, 0, UNDEFINED, [], DATAVIEW_PROTO_FUNCS, 0)
+}
+pub fn dataview_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        70 => js_dataview_constructor(mut cx, this, args)?,
+        71 => js_dataview_get_buffer(mut cx, this)?,
+        72 => js_dataview_get_byte_length(mut cx, this)?,
+        73 => js_dataview_get_byte_offset(mut cx, this)?,
+        74 => js_dataview_get_value(mut cx, this, args)?,
+        _ => js_dataview_set_value(mut cx, this, args)?,
+    }
+}
+
+fn js_dataview_constructor(mut cx: Rt, new_target: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let buffer = cx.arg(args, 0)
+    let b = js_get_array_buffer(mut cx, buffer)?
+    let offset = js_to_index(mut cx, cx.arg(args, 1))?
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    if offset > abuf_len(cx, b) { fail cx.range_error("invalid byteOffset") }
+    let len = abuf_len(cx, b) - offset
+    let recompute_len = false
+    let track_rab = false
+    let a2 = cx.arg(args, 2)
+    if !a2.is_undef() {
+        let l = js_to_index(mut cx, a2)?
+        if l > len { fail cx.range_error("invalid byteLength") }
+        len = l
+    } else {
+        recompute_len = true
+        track_rab = array_buffer_is_resizable(cx, b)
+    }
+    let obj = js_create_from_constructor(mut cx, new_target, CL_DATAVIEW)?
+    // The buffer could have been detached or resized since.
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    let byte_length = abuf_len(cx, b)
+    if offset > byte_length || (!recompute_len && offset + len > byte_length) { fail cx.range_error("invalid byteOffset or byteLength") }
+    if recompute_len { len = byte_length - offset }
+    typed_array_init(mut cx, obj.obj(), buffer.obj(), offset, len, track_rab)
+    obj
+}
+
+fn dataview_is_oob(cx: Rt, o: u32) -> bool {
+    let b = view_abuf(cx, o)
+    if cx.ext.buf.bufs[b].detached { return true }
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    let len = abuf_len(cx, b)
+    if v.offset.to_u64() > len { return true }
+    if v.track_rab { return false }
+    v.offset.to_u64() + v.length.to_u64() > len
+}
+fn get_dataview(mut cx: Rt, this: Val) -> u32 fails { Throw } {
+    if cx.class_of(this) != CL_DATAVIEW { fail cx.type_error("not a DataView") }
+    this.obj()
+}
+fn js_dataview_get_buffer(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_dataview(mut cx, this)?
+    cx.keep(mk_obj(cx.objs[o].b))
+}
+fn js_dataview_get_byte_length(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_dataview(mut cx, this)?
+    if dataview_is_oob(cx, o) { return mk_int(0) }
+    mk_u32(cx.ext.buf.views[view_of(cx, o)].length)
+}
+fn js_dataview_get_byte_offset(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_dataview(mut cx, this)?
+    if dataview_is_oob(cx, o) { return mk_int(0) }
+    mk_u32(cx.ext.buf.views[view_of(cx, o)].offset)
+}
+
+/// Byte position in buffer `b` of `size` bytes at `pos` of DataView `o`.
+fn dataview_position(mut cx: Rt, o: u32, b: u32, pos: u64, size: u64) -> u64 fails { Throw } {
+    if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    // The order of these two checks matters.
+    if pos + size > v.length.to_u64() { fail cx.range_error("out of bound") }
+    if v.offset.to_u64() + v.length.to_u64() > abuf_len(cx, b) { fail cx.type_error("out of bound") }
+    v.offset.to_u64() + pos
+}
+fn swap_element(shift: u8, x: u64) -> u64 {
+    match shift {
+        0 => x,
+        1 => x.to_u16().swap_bytes().to_u64(),
+        2 => x.to_u32().swap_bytes().to_u64(),
+        _ => x.swap_bytes(),
+    }
+}
+fn js_dataview_get_value(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_DATAVIEW { fail cx.invalid_class(CL_DATAVIEW) }
+    let class = args.magic.to_u16()
+    let shift = typed_array_size_log2(class)
+    let pos = js_to_index(mut cx, cx.arg(args, 0))?
+    let little_endian = js_to_bool(cx, cx.arg(args, 1))
+    let b = view_abuf(cx, this.obj())
+    let at = dataview_position(mut cx, this.obj(), b, pos, 1u64 << shift.to_u64())?
+    let x = buffer_load_raw(cx, shift, b, at)
+    element_value(mut cx, class, if little_endian { x } else { swap_element(shift, x) })
+}
+fn js_dataview_set_value(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_DATAVIEW { fail cx.invalid_class(CL_DATAVIEW) }
+    let class = args.magic.to_u16()
+    let shift = typed_array_size_log2(class)
+    let b = view_abuf(cx, this.obj())
+    if cx.ext.buf.bufs[b].immutable { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    let pos = js_to_index(mut cx, cx.arg(args, 0))?
+    let x = js_typed_array_convert(mut cx, class, cx.arg(args, 1))?
+    let little_endian = js_to_bool(cx, cx.arg(args, 2))
+    let at = dataview_position(mut cx, this.obj(), b, pos, 1u64 << shift.to_u64())?
+    buffer_store(mut cx, shift, b, at, if little_endian { x } else { swap_element(shift, x) })
+    UNDEFINED
+}

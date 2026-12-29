@@ -1,0 +1,215 @@
+/// NSWindows that are never shown. What needs a visible window is in checks/window.md.
+namespace platform_mac
+
+pub extern service WindowTestSys {
+    @objc_class("NSRunLoop") fn loop_class() -> Class
+    @objc("currentRunLoop") fn current(c: Class) -> Id
+    @objc("dateWithTimeIntervalSinceNow:") fn soon(c: Class, s: f64) -> Id
+    @objc("runMode:beforeDate:") fn run(l: Id, mode: Id, until: Id) -> bool
+    @objc("titlebarAppearsTransparent") fn clear_title_bar(w: Id) -> bool
+    @objc("titleVisibility") fn title_visibility(w: Id) -> i64
+    @objc("hasShadow") fn shadow(w: Id) -> bool
+    @objc("canBecomeKeyWindow") fn can_be_key(w: Id) -> bool
+    @objc("subviews") fn subviews(v: Id) -> Id
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse(c: Class, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Id>, n: i64, clicks: i64, pressure: f32) -> Id
+}
+
+const PLAIN: platform.WindowSpec = platform.WindowSpec { rect: platform.Rect { x: 50.0, y: 60.0, width: 300.0, height: 200.0 }, style: 15 }
+
+priv fn events() -> Vec<str> needs { platform.Events } {
+    let out: Vec<str> = []
+    while platform.Events.next() is .Some(e) { out.push(e) }
+    out
+}
+
+test "a hidden window keeps its frame, title and limits, and reports moves" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(501, PLAIN)
+        let w = window_of(501) ?? Rt.new_of(Rt.object_class())
+        assert platform.Windows.exists(501) && !platform.Windows.exists(502)
+        assert !platform.Windows.flag(501, .Visible)
+        assert WindowTestSys.can_be_key(w)
+        let f = platform.Windows.frame(501)
+        assert f.x == 50.0 && f.y == 60.0 && f.width == 300.0 && f.height > 200.0
+        assert platform.Windows.content(501) == platform.Point { x: 300.0, y: 200.0 }
+        platform.Windows.set_title(501, "Größe")
+        assert Rt.utf8(WindowSys.title(w)) == .Some("Größe")
+        assert events().len() == 0
+
+        platform.Windows.set_frame(501, platform.Rect { x: 70.0, y: 80.0, width: 400.0, height: f.height })
+        assert platform.Windows.frame(501) == platform.Rect { x: 70.0, y: 80.0, width: 400.0, height: f.height }
+        // AppKit reports a change of both as a resize.
+        assert events() == ["{\"type\":\"windowResize\",\"id\":501,\"x\":70.0,\"y\":80.0,\"width\":400.0,\"height\":200.0}"]
+        platform.Windows.set_frame(501, platform.Rect { x: 75.0, y: 80.0, width: 400.0, height: f.height })
+        assert events() == ["{\"type\":\"windowMove\",\"id\":501,\"x\":75.0,\"y\":80.0}"]
+
+        // The top left corner stays, and later sizes keep to the limits.
+        platform.Windows.set_limits(501, platform.Point { x: 0.0, y: 250.0 }, platform.Point { x: 350.0, y: 0.0 })
+        assert platform.Windows.content(501) == platform.Point { x: 350.0, y: 250.0 }
+        assert platform.Windows.frame(501).y == 80.0
+        platform.Windows.set_frame(501, platform.Rect { x: 0.0, y: 100.0, width: 9.0, height: 9.0 })
+        assert platform.Windows.content(501) == platform.Point { x: 9.0, y: 250.0 }
+        platform.Windows.set_limits(501, platform.Point {}, platform.Point { x: 0.0, y: 100.0 })
+        assert platform.Windows.content(501).y == 100.0
+        platform.Windows.center(501)
+        assert platform.Windows.frame(501).x > 9.0
+        platform.Windows.close(501)
+        let _ = events()
+    }
+}
+
+test "window states that need no screen" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(511, PLAIN)
+        for f in [platform.WindowFlag.AlwaysOnTop, platform.WindowFlag.AllWorkspaces] {
+            assert !platform.Windows.flag(511, f)
+            platform.Windows.set_flag(511, f, true)
+            assert platform.Windows.flag(511, f)
+            platform.Windows.set_flag(511, f, false)
+            assert !platform.Windows.flag(511, f)
+        }
+        assert !platform.Windows.flag(511, .FullScreen) && !platform.Windows.flag(511, .Minimized)
+        let w = window_of(511) ?? Rt.new_of(Rt.object_class())
+        hide_buttons(w, true)
+        assert platform.Windows.set_resizable(511, false) == .Ok
+        assert WindowSys.style(w) & 8 == 0
+        for i in 0..3 { assert match WindowSys.button(w, i) { .Some(b) => WindowSys.hidden(b), .None => false } }
+        assert platform.Windows.set_resizable(511, true) == .Ok
+        assert WindowSys.style(w) & 8 == 8
+        // A reversal during a full screen change waits for its end.
+        remember_number(w, "fs_busy", 1.0)
+        assert platform.Windows.set_resizable(511, false) == .Busy
+        platform.Windows.set_flag(511, .FullScreen, false)
+        assert recall_number(w, "fs_next") == 2.0
+        WindowSys.later(window_delegate(), Rt.sel(c"dmFullScreenSettled:"), .Some(w), 0.0)
+        for _ in 0..20 { if changing_full_screen(w) { let _ = WindowTestSys.run(WindowTestSys.current(WindowTestSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WindowTestSys.soon(WindowSys.date_class(), 0.05)) } }
+        assert !changing_full_screen(w) && recall_number(w, "fs_next") == 0.0
+        platform.Windows.close(511)
+        let _ = events()
+    }
+}
+
+test "title bar styles, transparency and button positions" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(521, platform.WindowSpec { rect: PLAIN.rect, style: 32783, title_bar_style: "hiddenInset", transparent: true, button_offset: platform.Point { x: 5.0, y: 7.0 } })
+        let w = window_of(521) ?? Rt.new_of(Rt.object_class())
+        assert WindowTestSys.clear_title_bar(w) && WindowTestSys.title_visibility(w) == 1
+        assert !WindowSys.opaque(w) && !WindowTestSys.shadow(w)
+        let before = platform.Windows.buttons(521)
+        assert before.x > 0.0 && before.y > 0.0
+        place_buttons(w)
+        assert platform.Windows.buttons(521) == platform.Point { x: before.x + 5.0, y: before.y + 7.0 }
+        // Placing twice does not add up.
+        place_buttons(w)
+        assert platform.Windows.buttons(521) == platform.Point { x: before.x + 5.0, y: before.y + 7.0 }
+        platform.Windows.set_buttons(521, platform.Point { x: 30.0, y: 40.0 })
+        assert platform.Windows.buttons(521) == platform.Point { x: 30.0, y: 40.0 }
+        platform.Windows.set_frame(521, platform.Rect { x: 50.0, y: 60.0, width: 500.0, height: 400.0 })
+        assert platform.Windows.buttons(521) == platform.Point { x: 30.0, y: 40.0 }
+        platform.Windows.close(521)
+
+        assert platform.Windows.create(522, platform.WindowSpec { rect: PLAIN.rect, style: 15, title_bar_style: "hidden" })
+        let w = window_of(522) ?? Rt.new_of(Rt.object_class())
+        for i in 0..3 { assert match WindowSys.button(w, i) { .Some(b) => WindowSys.hidden(b), .None => false } }
+        platform.Windows.close(522)
+        let _ = events()
+    }
+}
+
+test "closing asks when it should, reports once and forgets the window" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(531, platform.WindowSpec { rect: PLAIN.rect, style: 15, ask_before_close: true })
+        platform.Windows.request_close(531)
+        assert events() == ["{\"type\":\"windowShouldClose\",\"id\":531}"]
+        assert platform.Windows.exists(531)
+        platform.Windows.close(531)
+        assert events() == ["{\"type\":\"windowClose\",\"id\":531}"]
+        assert !platform.Windows.exists(531)
+        assert platform.Windows.create(532, PLAIN)
+        platform.Windows.request_close(532)
+        assert events() == ["{\"type\":\"windowClose\",\"id\":532}"]
+        platform.Windows.close(532)
+        assert events().len() == 0
+    }
+}
+
+test "a hidden child remembers its parent until either closes" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        for id in [541u32, 542, 543] { assert platform.Windows.create(id, PLAIN) }
+        let child = window_of(542) ?? Rt.new_of(Rt.object_class())
+        assert platform.Windows.set_parent(542, 541, false) == .Ok
+        assert platform.Windows.set_parent(543, 542, true) == .Ok
+        assert recall_number(child, "parent") == 541.0
+        // Not attached: AppKit would show it.
+        assert WindowSys.parent_window(child) is .None && !platform.Windows.flag(542, .Visible)
+        assert platform.Windows.set_parent(542, 999, false) == .Refused
+        assert platform.Windows.set_parent(542, 0, false) == .Ok
+        assert recall_number(child, "parent") == 0.0
+        assert platform.Windows.set_parent(542, 541, false) == .Ok
+        platform.Windows.close(541)
+        assert recall_number(child, "parent") == 0.0
+        platform.Windows.close(543)
+        platform.Windows.close(542)
+        let _ = events()
+    }
+}
+
+priv fn mouse(w: Id, kind: u64, x: f64, flags: u64, clicks: i64) -> Id needs { WindowSys, WindowTestSys } {
+    let up = WindowSys.uptime(WindowSys.process(WindowSys.process_class()))
+    WindowTestSys.mouse(WindowSys.event_class(), kind, objc.CgPoint.new(x, 50.0), flags, up, WindowSys.number_in_server(w), .None, 0, clicks, 1.0)
+}
+
+test "a press is kept for the page, matched, and dropped on release" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(551, PLAIN)
+        let w = window_of(551) ?? Rt.new_of(Rt.object_class())
+        WindowSys.send_event(w, mouse(w, 1, 50.0, 262144, 1))
+        assert recall(w, "press") is .None
+        WindowSys.send_event(w, mouse(w, 1, 50.0, 0, 1))
+        assert recall(w, "press") is .Some(_)
+        let at = recall_number(w, "press_time")
+        assert at > 1.7e12
+        // Another press, or another click count.
+        platform.Windows.begin_move(551, .Some((at + 21.0, 1)))
+        platform.Windows.begin_move(551, .Some((at, 2)))
+        assert recall(w, "press") is .Some(_)
+        // The right one uses it up. No button is down, so nothing is dragged.
+        platform.Windows.begin_move(551, .Some((at + 1.0, 1)))
+        assert recall(w, "press") is .None
+        WindowSys.send_event(w, mouse(w, 1, 50.0, 0, 1))
+        WindowSys.send_event(w, mouse(w, 6, 52.0, 0, 1))
+        assert recall_number(w, "dragged") == 0.0
+        WindowSys.send_event(w, mouse(w, 6, 60.0, 0, 1))
+        assert recall_number(w, "dragged") == 1.0
+        WindowSys.send_event(w, mouse(w, 2, 60.0, 0, 1))
+        assert recall(w, "press") is .None
+        // A double click waits for the release, and a drag cancels it.
+        WindowSys.send_event(w, mouse(w, 1, 50.0, 0, 2))
+        platform.Windows.begin_move(551, .None)
+        assert recall_number(w, "double") == 1.0
+        WindowSys.send_event(w, mouse(w, 6, 60.0, 0, 2))
+        assert recall(w, "press") is .None
+        platform.Windows.close(551)
+        let _ = events()
+    }
+}
+
+test "a native view sits at the top left of a window's content" {
+    provide { Rt, WindowSys, WindowTestSys, Events, Windows } {
+        assert platform.Windows.create(561, PLAIN)
+        let v = WindowSys.init_view(WindowSys.alloc(WindowSys.view_class()), objc.CgRect.zero())
+        assert !add_view(562, v, 0.0, 0.0, 1.0, 1.0)
+        assert add_view(561, v, 10.0, 20.0, 30.0, 40.0)
+        assert WindowSys.frame(v) == objc.CgRect.new(10.0, 20.0, 30.0, 40.0)
+        let content = WindowSys.content(window_of(561) ?? v) ?? v
+        assert Rt.array_count(WindowTestSys.subviews(content)) == 1
+        set_view_frame(v, 1.0, 2.0, 3.0, 4.0)
+        assert WindowSys.frame(v) == objc.CgRect.new(1.0, 2.0, 3.0, 4.0)
+        remove_view(v)
+        assert Rt.array_count(WindowTestSys.subviews(content)) == 0
+        Rt.release(v)
+        platform.Windows.close(561)
+        let _ = events()
+    }
+}

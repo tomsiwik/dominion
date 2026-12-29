@@ -1,0 +1,18 @@
+/// Transforms, as CoreGraphics counts them. Pure.
+namespace ui_gfx
+
+pub fn identity() -> Affine { Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 } }
+/// `m` first, then `n`.
+pub fn then(m: Affine, n: Affine) -> Affine {
+    Affine { a: m.a * n.a + m.b * n.c, b: m.a * n.b + m.b * n.d, c: m.c * n.a + m.d * n.c, d: m.c * n.b + m.d * n.d,
+        tx: m.tx * n.a + m.ty * n.c + n.tx, ty: m.tx * n.b + m.ty * n.d + n.ty }
+}
+pub fn moved(m: Affine, x: f64, y: f64) -> Affine { then(Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: x, ty: y }, m) }
+pub fn scaled(m: Affine, x: f64, y: f64) -> Affine { then(Affine { a: x, b: 0.0, c: 0.0, d: y, tx: 0.0, ty: 0.0 }, m) }
+/// Whether it has no inverse.
+pub fn flat(m: Affine) -> bool { !(magnitude(m.a * m.d - m.b * m.c) >= 0.000000000001) || !finite(m.a * m.d - m.b * m.c) || !finite(m.tx + m.ty) }
+pub fn inverse(m: Affine) -> Affine {
+    let k = m.a * m.d - m.b * m.c
+    Affine { a: m.d / k, b: -m.b / k, c: -m.c / k, d: m.a / k, tx: (m.c * m.ty - m.d * m.tx) / k, ty: (m.b * m.tx - m.a * m.ty) / k }
+}
+pub fn mapped(m: Affine, x: f64, y: f64) -> Point { Point { x: m.a * x + m.c * y + m.tx, y: m.b * x + m.d * y + m.ty } }

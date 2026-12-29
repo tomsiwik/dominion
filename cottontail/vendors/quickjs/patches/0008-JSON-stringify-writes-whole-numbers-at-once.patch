@@ -1,0 +1,19 @@
+Subject: [PATCH 8/8] JSON.stringify writes whole numbers without a text in between
+
+An integer went through a formatted text, which was then read back letter by letter. StrBuf.put_int writes the
+digits at once: an array of 1.2 million integers takes 114 ms instead of 183.
+---
+ b_json.blood | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/b_json.blood
++++ b/b_json.blood
+@@ -394,7 +394,7 @@
+         let d = val.as_f64()
+         if d - d == 0.0 { jsc.b.put_val(mut cx, val)? } else { jsc.b.put("null") }
+     } else if val.is_int() {
+-        jsc.b.put("${val.as_int()}")
++        jsc.b.put_int(val.as_int())
+     } else if val.is_bool() || val.is_null() {
+         jsc.b.put(if val.is_null() { "null" } else if val == TRUE { "true" } else { "false" })
+     } else if val.is_bigint() {

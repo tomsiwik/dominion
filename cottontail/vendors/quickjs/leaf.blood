@@ -1,0 +1,108 @@
+namespace quickjs
+
+// Calls of native functions that need no frame: `js_loop` tries `native_leaf` first. A case is for
+// arguments with which the function cannot throw, run JavaScript or look at `cx.stack` (which is
+// empty while `js_loop` runs), and gives what the function of the same id gives.
+
+// Module and index, as in `native_dispatch`.
+const LEAF_ARRAY_POP: u32 = 0x4_0012
+const LEAF_ARRAY_PUSH: u32 = 0x4_0013
+const LEAF_MAP_SET: u32 = 0xd_0003
+const LEAF_MAP_GET: u32 = 0xd_0004
+const LEAF_MAP_HAS: u32 = 0xd_0006
+const LEAF_FROM_CHAR_CODE: u32 = 0x7_0001
+const LEAF_CHAR_CODE_AT: u32 = 0x7_0005
+const LEAF_CHAR_AT: u32 = 0x7_0006
+
+/// The result of native function `h` with `n` arguments, of which `a` and `b` are the first two
+/// (undefined when not passed). UNINIT: nothing has changed, and the call must be done in full.
+@inline(never)
+fn native_leaf(mut cx: Rt, h: u32, this: Val, a: Val, b: Val, n: u64) -> Val {
+    let info = cx.objs[h].a
+    let id = cx.nats[info].id
+    let magic = cx.nats[info].magic
+    match id {
+        LEAF_ARRAY_PUSH => {
+            if n != 1 || magic != 0 || !js_get_fast_array(cx, this) { return UNINIT }
+            let p = this.payload()
+            let count = cx.objs[p].vals.len()
+            let v = prop_value(cx, p, 0)
+            if !can_extend_fast_array(cx, p) || !v.is_int() || v.as_int().to_i64() != count.to_i64() || (prop_flags(cx, p, 0) & PF_WRITABLE) == 0
+                || count >= INT32_MAX.to_u64() { return UNINIT }
+            cx.push_val(p, a)
+            let r = mk_int(count.to_i32() + 1)
+            set_prop_value(mut cx, p, 0, r)
+            r
+        },
+        LEAF_ARRAY_POP => {
+            if magic != 0 || !js_get_fast_array(cx, this) { return UNINIT }
+            let p = this.payload()
+            let count = cx.objs[p].vals.len()
+            let v = prop_value(cx, p, 0)
+            if count == 0 || !v.is_int() || v.as_int().to_i64() != count.to_i64() || (prop_flags(cx, p, 0) & PF_WRITABLE) == 0 { return UNINIT }
+            let r = cx.objs[p].vals[count - 1]
+            cx.objs[p].vals.truncate(count - 1)
+            set_prop_value(mut cx, p, 0, mk_int((count - 1).to_i32()))
+            r
+        },
+        LEAF_MAP_GET => {
+            if cx.class_of(this) != CL_MAP + magic.to_u16() { return UNINIT }
+            let s = cx.objs[this.payload()].a
+            if map_find_record(mut cx, s, map_normalize_key(a)) is .Some(i) { cx.ext.map.states[s].records[i].value } else { UNDEFINED }
+        },
+        LEAF_MAP_HAS => {
+            if cx.class_of(this) != CL_MAP + magic.to_u16() { return UNINIT }
+            mk_bool(map_find_record(mut cx, cx.objs[this.payload()].a, map_normalize_key(a)) is .Some(_))
+        },
+        LEAF_MAP_SET => {
+            // Not for the weak ones, which refuse some keys.
+            if magic > MAGIC_SET || cx.class_of(this) != CL_MAP + magic.to_u16() { return UNINIT }
+            let s = cx.objs[this.payload()].a
+            if cx.ext.map.states[s].records.len() >= INT32_MAX.to_u64() { return UNINIT }
+            let r = try map_put(mut cx, s, map_normalize_key(a), if magic == MAGIC_SET { UNDEFINED } else { b })
+            if r.is_ok() { this } else { UNINIT }
+        },
+        LEAF_CHAR_CODE_AT => {
+            if !this.is_str() || !a.is_int() { return UNINIT }
+            let i = a.as_int()
+            if i < 0 || i.to_u32() >= cx.str_len(this) { return mk_f64(std.f64.NAN) }
+            let _ = cx.flat(this)
+            mk_u32(cx.sv(this).at(i.to_u64()))
+        },
+        LEAF_CHAR_AT => {
+            if magic != 0 || !this.is_str() || !a.is_int() { return UNINIT }
+            let i = a.as_int()
+            if i < 0 || i.to_u32() >= cx.str_len(this) { return cx.empty() }
+            let _ = cx.flat(this)
+            let c = cx.sv(this).at(i.to_u64())
+            cx.str_char(c)
+        },
+        LEAF_FROM_CHAR_CODE => {
+            if n != 1 || !a.is_int() { return UNINIT }
+            cx.str_char(a.as_int().to_u32() & 0xffff)
+        },
+        _ => if (id >> 16) == MOD_MATH { math_leaf(id & 0xffff, magic, a, b, n) } else { UNINIT },
+    }
+}
+fn math_leaf(i: u32, magic: i32, a: Val, b: Val, n: u64) -> Val {
+    if i <= 1 {
+        if n != 2 || !a.is_number() || !b.is_number() { return UNINIT }
+        if a.is_int() && b.is_int() { return if (a.as_int() > b.as_int()) == (magic != 0) { a } else { b } }
+        let x = a.num()
+        let y = b.num()
+        if x != x { return mk_num(x) }
+        if y != y { return mk_num(y) }
+        return mk_num(if magic != 0 { js_fmax(x, y) } else { js_fmin(x, y) })
+    }
+    if n == 0 || !a.is_number() { return UNINIT }
+    match i {
+        10 | 14 | 30 | 31 | 34 | 35 | 36 => {
+            if i == 34 && a.is_int() && b.is_int() { return mk_int(js_imul(a.as_int(), b.as_int())) }
+            if i == 14 && b.is_number() { return mk_num(js_pow(a.num(), b.num())) }
+            UNINIT
+        },
+        _ => if i <= 33 { js_math_f_f(i, a.num()) } else { UNINIT },
+    }
+}
+@overflow(wrap)
+fn js_imul(a: i32, b: i32) -> i32 { a * b }

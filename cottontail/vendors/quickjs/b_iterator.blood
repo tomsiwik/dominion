@@ -1,0 +1,840 @@
+namespace quickjs
+
+const M_ITER: u32 = MOD_ITERATOR << 16
+
+/// Magic numbers of the functions of iterator objects.
+const ITER_MAGIC_NEXT: i32 = 0
+const ITER_MAGIC_RETURN: i32 = 1
+
+const HELPER_CHUNKS: i32 = 0
+const HELPER_DROP: i32 = 1
+const HELPER_EVERY: i32 = 2
+const HELPER_FILTER: i32 = 3
+const HELPER_FIND: i32 = 4
+const HELPER_FLAT_MAP: i32 = 5
+const HELPER_FOR_EACH: i32 = 6
+const HELPER_MAP: i32 = 7
+const HELPER_SOME: i32 = 8
+const HELPER_TAKE: i32 = 9
+const HELPER_WINDOWS: i32 = 10
+
+const ITERATOR_WRAP_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "next", len: 0, id: M_ITER | 1, cf: CF_ITERATOR_NEXT, magic: ITER_MAGIC_NEXT },
+    Def { name: "return", len: 0, id: M_ITER | 1, cf: CF_ITERATOR_NEXT, magic: ITER_MAGIC_RETURN },
+]
+const ITERATOR_FUNCS: [Def; 4] = [
+    Def { name: "concat", len: 0, id: M_ITER | 2 },
+    Def { name: "from", len: 1, id: M_ITER | 3 },
+    Def { name: "zip", len: 1, id: M_ITER | 4, magic: 0 },
+    Def { name: "zipKeyed", len: 1, id: M_ITER | 4, magic: 1 },
+]
+const ITERATOR_PROTO_FUNCS: [Def; 19] = [
+    Def { name: "chunks", len: 1, id: M_ITER | 5, magic: HELPER_CHUNKS },
+    Def { name: "constructor", kind: DEF_GETSET, id: M_ITER | 6, set: M_ITER | 7 },
+    Def { name: "drop", len: 1, id: M_ITER | 5, magic: HELPER_DROP },
+    Def { name: "filter", len: 1, id: M_ITER | 5, magic: HELPER_FILTER },
+    Def { name: "flatMap", len: 1, id: M_ITER | 5, magic: HELPER_FLAT_MAP },
+    Def { name: "map", len: 1, id: M_ITER | 5, magic: HELPER_MAP },
+    Def { name: "take", len: 1, id: M_ITER | 5, magic: HELPER_TAKE },
+    Def { name: "windows", len: 1, id: M_ITER | 5, magic: HELPER_WINDOWS },
+    Def { name: "every", len: 1, id: M_ITER | 8, magic: HELPER_EVERY },
+    Def { name: "find", len: 1, id: M_ITER | 8, magic: HELPER_FIND },
+    Def { name: "forEach", len: 1, id: M_ITER | 8, magic: HELPER_FOR_EACH },
+    Def { name: "some", len: 1, id: M_ITER | 8, magic: HELPER_SOME },
+    Def { name: "includes", len: 1, id: M_ITER | 9 },
+    Def { name: "join", len: 1, id: M_ITER | 10 },
+    Def { name: "reduce", len: 1, id: M_ITER | 11 },
+    Def { name: "toArray", len: 0, id: M_ITER | 12 },
+    Def { name: "[Symbol.dispose]", len: 0, id: M_ITER | 13 },
+    Def { name: "[Symbol.iterator]", len: 0, id: M_ITER | 14 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_GETSET, id: M_ITER | 15, set: M_ITER | 16 },
+]
+const ITERATOR_HELPER_PROTO_FUNCS: [Def; 3] = [
+    Def { name: "next", len: 0, id: M_ITER | 17, cf: CF_ITERATOR_NEXT, magic: ITER_MAGIC_NEXT },
+    Def { name: "return", len: 0, id: M_ITER | 17, cf: CF_ITERATOR_NEXT, magic: ITER_MAGIC_RETURN },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Iterator Helper", flags: PF_CONFIGURABLE },
+]
+
+pub fn b_iterator_init(mut cx: Rt) {
+    let r = cx.realm
+    let ctor = js_new_cconstructor(mut cx, CL_ITERATOR, "Iterator", M_ITER, 0, CF_CTOR_OR_FUNC, 0, UNDEFINED, ITERATOR_FUNCS, ITERATOR_PROTO_FUNCS, NEW_CTOR_CUSTOM_PROTO_CTOR)
+    cx.realms[r].iterator_ctor = ctor
+    let helper = js_new_object_proto_list(mut cx, cx.class_proto(CL_ITERATOR), ITERATOR_HELPER_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_ITERATOR_HELPER, helper)
+    js_set_class_proto(mut cx, CL_ITERATOR_CONCAT, helper)
+    js_set_class_proto(mut cx, CL_ITERATOR_ZIP, helper)
+    let wrap = js_new_object_proto_list(mut cx, cx.class_proto(CL_ITERATOR), ITERATOR_WRAP_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_ITERATOR_WRAP, wrap)
+    b_array_iterator_init(mut cx)
+}
+pub fn b_iterator_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_iterator_constructor(mut cx, this, args)?,
+        1 => js_iterator_wrap_next(mut cx, this, args)?,
+        2 => js_iterator_concat(mut cx, this, args)?,
+        3 => js_iterator_from(mut cx, this, args)?,
+        4 => js_iterator_zip(mut cx, this, args)?,
+        5 => js_create_iterator_helper(mut cx, this, args)?,
+        6 => cx.realms[cx.realm].iterator_ctor,
+        7 => js_iterator_proto_set_ignore_proto_props(mut cx, this, cx.arg(args, 0), A_constructor)?,
+        8 => js_iterator_proto_func(mut cx, this, args)?,
+        9 => js_iterator_proto_includes(mut cx, this, args)?,
+        10 => js_iterator_proto_join(mut cx, this, args)?,
+        11 => js_iterator_proto_reduce(mut cx, this, args)?,
+        12 => js_iterator_proto_to_array(mut cx, this, args)?,
+        13 => js_iterator_proto_dispose(mut cx, this, args)?,
+        14 => this,
+        15 => cx.atom_str(A_Iterator),
+        16 => js_iterator_proto_set_ignore_proto_props(mut cx, this, cx.arg(args, 0), A_Symbol_toStringTag)?,
+        17 => js_iterator_helper_next(mut cx, this, args)?,
+        _ => { fail no_function(mut cx, i) },
+    }
+}
+
+/// The result of an iterator function that is done.
+fn iter_end(mut cx: Rt) -> Val {
+    cx.iter_done = ITER_DONE
+    UNDEFINED
+}
+
+// An object of class ITERATOR_WRAP has the wrapped iterator and its next method in `vals`.
+
+fn js_iterator_wrap_next(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_ITERATOR_WRAP { fail cx.invalid_class(CL_ITERATOR_WRAP) }
+    let iter = cx.objs[this.payload()].vals[0]
+    if args.magic == ITER_MAGIC_NEXT {
+        let r = js_iterator_next3(mut cx, iter, cx.objs[this.payload()].vals[1], [], false)?
+        cx.iter_done = r.1
+        return r.0
+    }
+    let method = js_get_property(mut cx, iter, A_return)?
+    if method.is_nullish() { return iter_end(mut cx) }
+    let ret = js_call(mut cx, method, iter, [])?
+    cx.iter_done = ITER_RESULT
+    ret
+}
+
+fn js_iterator_proto_set_ignore_proto_props(mut cx: Rt, this: Val, val: Val, prop: u32) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    if this == cx.class_proto(CL_ITERATOR) { fail cx.type_error("Cannot assign to read only property") }
+    if js_get_own_property_internal(mut cx, this.payload(), prop)? is .Some(_) {
+        let _ = js_set_property(mut cx, this, prop, val)?
+    } else {
+        let _ = js_define_property_value(mut cx, this, prop, val, PF_C_W_E | PF_THROW)?
+    }
+    UNDEFINED
+}
+fn js_iterator_constructor(mut cx: Rt, new_target: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    if !new_target.is_obj() { fail cx.type_error("constructor requires 'new'") }
+    let p = new_target.payload()
+    if cx.objs[p].class == CL_C_FUNCTION && cx.nats[cx.objs[p].a].id == M_ITER { fail cx.type_error("abstract class not constructable") }
+    js_create_from_constructor(mut cx, new_target, CL_ITERATOR)?
+}
+
+// An object of class ITERATOR_CONCAT has the current iterator, its next method and then a pair of
+// iterable and method for each argument in `vals`. `a` is the number of values used up, and `b` is
+// 1 while it runs.
+
+/// Forgets the current iterator.
+fn iterator_concat_drop(mut cx: Rt, it: u32) {
+    cx.objs[it].vals[0] = UNDEFINED
+    cx.objs[it].vals[1] = UNDEFINED
+}
+/// Forgets everything: it is done.
+fn iterator_concat_end(mut cx: Rt, it: u32) {
+    iterator_concat_drop(mut cx, it)
+    cx.objs[it].vals.truncate(2)
+    cx.objs[it].a = 0
+}
+fn js_iterator_concat_next(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let it = this.payload()
+    if cx.objs[it].b != 0 { fail cx.type_error("already running") }
+    if args.magic == ITER_MAGIC_RETURN {
+        let iter = cx.keep(cx.objs[it].vals[0])
+        let r: Result<(), Throw> = .Ok(())
+        if !iter.is_undef() {
+            cx.objs[it].b = 1
+            r = try js_iterator_close(mut cx, iter, false)
+            cx.objs[it].b = 0
+        }
+        iterator_concat_end(mut cx, it)
+        r?
+        return iter_end(mut cx)
+    }
+    cx.objs[it].b = 1
+    let r = try iterator_concat_step(mut cx, it)
+    cx.objs[it].b = 0
+    if r is .Err(_) { iterator_concat_end(mut cx, it) }
+    let x = r?
+    cx.iter_done = if x is .Some(_) { ITER_VALUE } else { ITER_DONE }
+    x.unwrap_or(UNDEFINED)
+}
+fn iterator_concat_step(mut cx: Rt, it: u32) -> Option<Val> needs { Host } fails { Throw } {
+    let m = cx.mark()
+    while true {
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+        let i = cx.objs[it].a.to_u64() + 2
+        if i >= cx.objs[it].vals.len() { return .None }
+        if cx.objs[it].vals[0].is_undef() {
+            let iter = js_get_iterator2(mut cx, cx.objs[it].vals[i], cx.objs[it].vals[i + 1])?
+            cx.objs[it].vals[0] = iter
+            let next = js_get_property(mut cx, iter, A_next)?
+            cx.objs[it].vals[1] = next
+        }
+        let r = js_iterator_next2(mut cx, cx.objs[it].vals[0], cx.objs[it].vals[1], [])?
+        if r.1 == ITER_VALUE { return .Some(r.0) }
+        if r.1 == ITER_RESULT {
+            let done = js_get_property(mut cx, r.0, A_done)?
+            if !js_to_bool(cx, done) { return .Some(js_get_property(mut cx, r.0, A_value)?) }
+        }
+        iterator_concat_drop(mut cx, it)
+        cx.objs[it].vals[i] = UNDEFINED
+        cx.objs[it].vals[i + 1] = UNDEFINED
+        cx.objs[it].a += 2
+    }
+    .None
+}
+fn js_iterator_concat(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let vals: Vec<Val> = [UNDEFINED, UNDEFINED]
+    for i in 0..args.n {
+        let obj = cx.arg(args, i)
+        if !obj.is_obj() { fail cx.not_an_object() }
+        let method = js_get_property(mut cx, obj, A_Symbol_iterator)?
+        if !js_is_function(cx, method) { fail cx.type_error("not a function") }
+        vals.push(obj)
+        vals.push(method)
+    }
+    let obj = js_new_object_class(mut cx, CL_ITERATOR_CONCAT)
+    cx.alloc += vals.len() * 8
+    cx.objs[obj.payload()].vals = move vals
+    obj
+}
+
+/// GetIteratorFlattenable: the iterator object and its next method.
+fn js_get_iterator_flattenable(mut cx: Rt, obj: Val, allow_string: bool) -> (Val, Val) needs { Host } fails { Throw } {
+    if !obj.is_obj() && !(allow_string && obj.is_str()) { fail cx.not_an_object() }
+    let method = js_get_property(mut cx, obj, A_Symbol_iterator)?
+    let iterator = if method.is_nullish() { obj } else { js_get_iterator2(mut cx, obj, method)? }
+    (iterator, js_get_property(mut cx, iterator, A_next)?)
+}
+fn js_iterator_from(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let r = js_get_iterator_flattenable(mut cx, cx.arg(args, 0), true)?
+    if js_ordinary_is_instance_of(mut cx, r.0, cx.realms[cx.realm].iterator_ctor)? { return r.0 }
+    let w = js_new_object_class(mut cx, CL_ITERATOR_WRAP)
+    cx.objs[w.payload()].vals = [r.0, r.1]
+    w
+}
+
+// Iterator.zip and Iterator.zipKeyed. Each call of `next` pulls one value from every open iterator
+// and combines them into an array (zip) or an object without a prototype (zipKeyed). An object of
+// class ITERATOR_ZIP has four values for each iterator in `vals`: the iterator, its next method,
+// the padding value, and the key as a `CELL_ATOM`, undefined for zip. After them comes a ZIP_ state
+// for each. `a` is the number of iterators, and `b` holds the mode and the ZIPF_ flags.
+
+const ZIP_MODE_SHORTEST: u32 = 0
+const ZIP_MODE_LONGEST: u32 = 1
+const ZIP_MODE_STRICT: u32 = 2
+const ZIPF_KEYED: u32 = 4
+const ZIPF_RUNNING: u32 = 8
+const ZIPF_DONE: u32 = 16
+/// At least one value was yielded.
+const ZIPF_STARTED: u32 = 32
+
+/// The iterator is open and must be closed.
+const ZIP_OPEN: i32 = 0
+/// Closed or completed.
+const ZIP_CLOSED: i32 = 1
+/// Completed: the padding value is used instead.
+const ZIP_EXHAUSTED: i32 = 2
+
+fn zip_state(cx: Rt, it: u32, i: u32) -> i32 { cx.objs[it].vals[cx.objs[it].a * 4 + i].as_int() }
+fn set_zip_state(mut cx: Rt, it: u32, i: u32, state: i32) {
+    let at = cx.objs[it].a * 4 + i
+    cx.objs[it].vals[at] = mk_int(state)
+}
+/// Closes one iterator. With an exception pending, that one stays.
+fn zip_close(mut cx: Rt, iter: Val, mut pending: bool) needs { Host } {
+    if pending {
+        js_iterator_close_pending(mut cx, iter)
+    } else if try { js_iterator_close(mut cx, iter, false)? } is .Err(_) {
+        pending = true
+    }
+}
+/// Closes all the open iterators, the last one first. True: an exception is pending.
+fn js_iterator_zip_close_all(mut cx: Rt, it: u32, pending1: bool) -> bool needs { Host } {
+    let pending = pending1
+    let i = cx.objs[it].a
+    let m = cx.mark()
+    while i > 0 {
+        i -= 1
+        if zip_state(cx, it, i) != ZIP_OPEN { continue }
+        set_zip_state(mut cx, it, i, ZIP_CLOSED)
+        zip_close(mut cx, cx.objs[it].vals[i * 4], mut pending)
+        cx.release(m)
+    }
+    pending
+}
+fn js_iterator_zip_next(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let it = this.payload()
+    if (cx.objs[it].b & ZIPF_RUNNING) != 0 { fail cx.type_error("cannot invoke a running iterator") }
+    if (cx.objs[it].b & ZIPF_DONE) != 0 { return iter_end(mut cx) }
+    if args.magic == ITER_MAGIC_RETURN {
+        // Once a value was yielded, the iterator is running while it closes the others.
+        cx.objs[it].b |= ZIPF_DONE
+        if (cx.objs[it].b & ZIPF_STARTED) != 0 { cx.objs[it].b |= ZIPF_RUNNING }
+        let pending = js_iterator_zip_close_all(mut cx, it, false)
+        cx.objs[it].b &= ~ZIPF_RUNNING
+        if pending { fail Throw {} }
+        return iter_end(mut cx)
+    }
+    cx.objs[it].b |= ZIPF_RUNNING
+    if cx.objs[it].a == 0 {
+        cx.objs[it].b |= ZIPF_DONE
+        return iter_end(mut cx)
+    }
+    let r = try iterator_zip_step(mut cx, it)
+    if r is .Err(_) { let _ = js_iterator_zip_close_all(mut cx, it, true) }
+    cx.objs[it].b &= ~ZIPF_RUNNING
+    let x = r?
+    cx.iter_done = if x is .Some(_) { ITER_VALUE } else { ITER_DONE }
+    x.unwrap_or(UNDEFINED)
+}
+/// One step of iterator number `i`; `None` when it is done. An exception closes it.
+fn zip_pull(mut cx: Rt, it: u32, i: u32) -> Option<Val> needs { Host } fails { Throw } {
+    let r = try js_iterator_next(mut cx, cx.objs[it].vals[i * 4], cx.objs[it].vals[i * 4 + 1])
+    if r is .Ok(x) { if !x.1 { return .Some(x.0) } }
+    set_zip_state(mut cx, it, i, ZIP_CLOSED)
+    if r is .Err(_) { fail Throw {} }
+    .None
+}
+/// The next combined value; `None` when it is done.
+fn iterator_zip_step(mut cx: Rt, it: u32) -> Option<Val> needs { Host } fails { Throw } {
+    let count = cx.objs[it].a
+    let mode = cx.objs[it].b & 3
+    let results = Vec.with_capacity<Val>(count.to_u64())
+    for i in 0..count {
+        let padding = cx.objs[it].vals[i * 4 + 2]
+        if zip_state(cx, it, i) == ZIP_EXHAUSTED {
+            results.push(padding)
+            continue
+        }
+        if zip_pull(mut cx, it, i)? is .Some(v) {
+            results.push(v)
+            continue
+        }
+        if mode == ZIP_MODE_SHORTEST {
+            cx.objs[it].b |= ZIPF_DONE
+            if js_iterator_zip_close_all(mut cx, it, false) { fail Throw {} }
+            return .None
+        }
+        if mode == ZIP_MODE_STRICT {
+            if i != 0 { fail cx.type_error("iterators have different lengths") }
+            for k in 1..count {
+                if zip_pull(mut cx, it, k)? is .Some(_) { fail cx.type_error("iterators have different lengths") }
+            }
+            cx.objs[it].b |= ZIPF_DONE
+            return .None
+        }
+        let open = false
+        for k in 0..count {
+            if zip_state(cx, it, k) == ZIP_OPEN { open = true }
+        }
+        if !open {
+            cx.objs[it].b |= ZIPF_DONE
+            return .None
+        }
+        set_zip_state(mut cx, it, i, ZIP_EXHAUSTED)
+        results.push(padding)
+    }
+    let output = NULL
+    if (cx.objs[it].b & ZIPF_KEYED) != 0 {
+        output = js_new_object_proto(mut cx, NULL)
+        for i in 0..count {
+            let _ = js_define_property_value(mut cx, output, cx.objs[it].vals[i * 4 + 3].payload(), results[i], PF_C_W_E)?
+        }
+    } else {
+        output = js_create_array(mut cx, move results)
+    }
+    cx.objs[it].b |= ZIPF_STARTED
+    .Some(output)
+}
+
+/// The iterators that `Iterator.zip` has so far, as the first part of a zip iterator's `vals`.
+/// They are rooted in `cx.tmp` as well.
+struct ZipInput {
+    vals: Vec<Val> = []
+    /// The iterator of `iterables` must be closed as well after an error.
+    close_input: bool = false
+    input: Val = UNDEFINED
+}
+/// Magic 1: zipKeyed.
+fn js_iterator_zip(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let iterables = cx.arg(args, 0)
+    let options = cx.arg(args, 1)
+    let keyed = args.magic != 0
+    if !iterables.is_obj() { fail cx.not_an_object() }
+    if !options.is_undef() && !options.is_obj() { fail cx.type_error("options must be an object") }
+    let mode = ZIP_MODE_SHORTEST
+    if !options.is_undef() {
+        let v = js_get_property_str(mut cx, options, "mode")?
+        if !v.is_undef() {
+            let t = if v.is_str() { cx.text(v) } else { "" }
+            if t == "longest" { mode = ZIP_MODE_LONGEST } else if t == "strict" { mode = ZIP_MODE_STRICT } else if t != "shortest" {
+                fail cx.type_error("invalid mode")
+            }
+        }
+    }
+    let padding = UNDEFINED
+    if mode == ZIP_MODE_LONGEST && !options.is_undef() {
+        padding = js_get_property_str(mut cx, options, "padding")?
+        if !padding.is_undef() && !padding.is_obj() { fail cx.type_error("padding must be an object") }
+    }
+    let z = ZipInput {}
+    let r = try iterator_zip_collect(mut cx, mut z, iterables, padding, keyed)
+    if r is .Err(_) {
+        let i = z.vals.len()
+        while i > 0 {
+            i -= 4
+            js_iterator_close_pending(mut cx, z.vals[i])
+        }
+        if z.close_input { js_iterator_close_pending(mut cx, z.input) }
+        fail Throw {}
+    }
+    let n = z.vals.len() / 4
+    for _ in 0..n { z.vals.push(mk_int(ZIP_OPEN)) }
+    let obj = js_new_object_class(mut cx, CL_ITERATOR_ZIP)
+    let it = obj.payload()
+    cx.alloc += z.vals.len() * 8
+    cx.objs[it].vals = std.mem.take(mut z.vals)
+    cx.objs[it].a = n.to_u32()
+    cx.objs[it].b = mode | (if keyed { ZIPF_KEYED } else { 0 })
+    obj
+}
+fn iterator_zip_collect(mut cx: Rt, mut z: ZipInput, iterables: Val, padding: Val, keyed: bool) needs { Host } fails { Throw } {
+    if !keyed {
+        z.input = js_get_iterator(mut cx, iterables, false)?
+        z.close_input = true
+        let next = js_get_property(mut cx, z.input, A_next)?
+        while true {
+            js_poll_native(mut cx, 0)?
+            z.close_input = false
+            let x = js_iterator_next(mut cx, z.input, next)?
+            if x.1 { break }
+            z.close_input = true
+            let r = js_get_iterator_flattenable(mut cx, x.0, false)?
+            for v in [r.0, r.1, UNDEFINED, UNDEFINED] { z.vals.push(v) }
+        }
+        z.close_input = false
+    } else {
+        let o = iterables.payload()
+        let tab = js_get_own_property_names_internal(mut cx, o, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+        for e in tab { let _ = cx.keep_atom(e.atom) }
+        for e in tab {
+            if js_get_own_property_internal(mut cx, o, e.atom)? is .Some(d) {
+                if (d.flags & PF_ENUMERABLE) == 0 { continue }
+            }
+            let value = js_get_property(mut cx, iterables, e.atom)?
+            if value.is_undef() { continue }
+            let r = js_get_iterator_flattenable(mut cx, value, false)?
+            for v in [r.0, r.1, UNDEFINED, mk_cell(CELL_ATOM, e.atom)] { z.vals.push(v) }
+        }
+    }
+    if padding.is_undef() { return }
+    let count = z.vals.len() / 4
+    if keyed {
+        for i in 0..count {
+            let v = js_get_property(mut cx, padding, z.vals[i * 4 + 3].payload())?
+            z.vals[i * 4 + 2] = v
+        }
+        return
+    }
+    let iter = js_get_iterator(mut cx, padding, false)?
+    let next = js_get_property(mut cx, iter, A_next)?
+    for i in 0..count {
+        let x = js_iterator_next(mut cx, iter, next)?
+        if x.1 { return }
+        z.vals[i * 4 + 2] = x.0
+    }
+    js_iterator_close(mut cx, iter, false)?
+}
+
+// An object of class ITERATOR_HELPER has the HI_ values in `vals`, and after them the buffered
+// values of chunks and windows. `a` is the HELPER_ kind, plus 256 when windows yields a partial
+// last window, and `b` the HS_ state.
+
+const HI_OBJ: u64 = 0
+const HI_NEXT: u64 = 1
+/// The predicate or mapper.
+const HI_FUNC: u64 = 2
+/// The inner iterator of flatMap, and its next method.
+const HI_INNER: u64 = 3
+const HI_INNER_NEXT: u64 = 4
+/// The limit of drop and take, the size of chunks and windows, or the number of calls so far.
+const HI_COUNT: u64 = 5
+const HI_BUF: u64 = 6
+
+const HS_START: u32 = 0
+const HS_YIELD: u32 = 1
+const HS_EXECUTING: u32 = 2
+const HS_COMPLETED: u32 = 3
+
+fn js_create_iterator_helper(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let r = try iterator_helper_args(mut cx, args)
+    if r is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let x = r?
+    let m = try js_get_property(mut cx, this, A_next)
+    if m is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let method = m?
+    let obj = js_new_object_class(mut cx, CL_ITERATOR_HELPER)
+    let it = obj.payload()
+    let func = if args.magic == HELPER_FILTER || args.magic == HELPER_FLAT_MAP || args.magic == HELPER_MAP { cx.arg(args, 0) } else { UNDEFINED }
+    cx.objs[it].vals = [this, method, func, UNDEFINED, UNDEFINED, mk_i64(x.0)]
+    cx.objs[it].a = args.magic.to_u32() | (if x.1 { 256 } else { 0 })
+    cx.objs[it].b = HS_START
+    obj
+}
+/// Checks the arguments: the count, and whether windows yields partial windows.
+fn iterator_helper_args(mut cx: Rt, args: Args) -> (i64, bool) needs { Host } fails { Throw } {
+    let v = cx.arg(args, 0)
+    match args.magic {
+        HELPER_CHUNKS | HELPER_WINDOWS => {
+            let name = if args.magic == HELPER_CHUNKS { "chunkSize" } else { "windowSize" }
+            let d = if v.is_number() { v.num() } else { std.f64.NAN }
+            if !std.f64.is_finite(d) || std.f64.trunc(d) != d { fail cx.type_error("$name is not an integral number") }
+            if d < 1.0 || d > 4294967295.0 { fail cx.range_error("$name out of range") }
+            let allow_partial = false
+            let u = cx.arg(args, 1)
+            if args.magic == HELPER_WINDOWS && !u.is_undef() {
+                let t = if u.is_str() { cx.text(u) } else { "" }
+                allow_partial = t == "allow-partial"
+                if !allow_partial && t != "only-full" { fail cx.type_error("bad undersized option") }
+            }
+            (d.to_i64(), allow_partial)
+        },
+        HELPER_DROP | HELPER_TAKE => {
+            let r = js_to_int64_sat_f(mut cx, v)?
+            let count = r.0
+            if r.1 == JS_TO_INT64_SAT_NAN || count < 0 { fail cx.range_error("must be positive") }
+            if count > MAX_SAFE_INTEGER {
+                if r.1 != JS_TO_INT64_SAT_INF { fail cx.range_error("must be positive") }
+                count = MAX_SAFE_INTEGER
+            }
+            (count, false)
+        },
+        _ => {
+            check_function(mut cx, v)?
+            (0, false)
+        },
+    }
+}
+
+/// every, find, forEach and some.
+fn js_iterator_proto_func(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let func = cx.arg(args, 0)
+    if try { check_function(mut cx, func)? } is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let method = js_get_property(mut cx, this, A_next)?
+    let idx: i64 = 0
+    let m = cx.mark()
+    while true {
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { break }
+        let c = try js_call(mut cx, func, UNDEFINED, [x.0, mk_i64(idx)])
+        if c is .Err(_) { js_iterator_close(mut cx, this, true)? }
+        let b = js_to_bool(cx, c?)
+        let stop = match args.magic {
+            HELPER_EVERY => !b,
+            HELPER_FIND | HELPER_SOME => b,
+            _ => false,
+        }
+        if stop {
+            js_iterator_close(mut cx, this, false)?
+            return if args.magic == HELPER_FIND { x.0 } else { mk_bool(b) }
+        }
+        idx += 1
+    }
+    match args.magic {
+        HELPER_EVERY => TRUE,
+        HELPER_SOME => FALSE,
+        _ => UNDEFINED,
+    }
+}
+fn iterator_includes_skip(mut cx: Rt, v: Val) -> i64 fails { Throw } {
+    if v.is_undef() { return 0 }
+    if !v.is_number() { fail cx.type_error("not a number") }
+    let d = v.num()
+    let finite = std.f64.is_finite(d)
+    if d != d || (finite && std.f64.trunc(d) != d) { fail cx.type_error("not an integral number") }
+    if d < 0.0 || (finite && d > MAX_SAFE_INTEGER.to_f64()) { fail cx.range_error("must be positive") }
+    if finite { d.to_i64() } else { MAX_SAFE_INTEGER }
+}
+fn js_iterator_proto_includes(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let s = try iterator_includes_skip(mut cx, cx.arg(args, 1))
+    if s is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let to_skip = s?
+    let method = js_get_property(mut cx, this, A_next)?
+    let m = cx.mark()
+    while true {
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { return FALSE }
+        if to_skip > 0 {
+            to_skip -= 1
+        } else if js_same_value_zero(mut cx, x.0, cx.arg(args, 0)) {
+            js_iterator_close(mut cx, this, false)?
+            return TRUE
+        }
+    }
+    FALSE
+}
+fn js_iterator_proto_reduce(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let func = cx.arg(args, 0)
+    if try { check_function(mut cx, func)? } is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let g = try js_get_property(mut cx, this, A_next)
+    if g is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    let method = g?
+    let acc = cx.arg(args, 1)
+    let idx: i64 = 0
+    let m = cx.mark()
+    if args.n < 2 {
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { fail cx.type_error("empty iterator") }
+        acc = x.0
+        idx = 1
+    }
+    while true {
+        cx.release(m)
+        let _ = cx.keep(acc)
+        js_poll_native(mut cx, 0)?
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { return acc }
+        let c = try js_call(mut cx, func, UNDEFINED, [acc, x.0, mk_i64(idx)])
+        if c is .Err(_) { js_iterator_close(mut cx, this, true)? }
+        acc = c?
+        idx += 1
+    }
+    acc
+}
+fn js_iterator_proto_to_array(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let method = js_get_property(mut cx, this, A_next)?
+    let result = js_new_array(mut cx)
+    let idx: i64 = 0
+    let m = cx.mark()
+    while true {
+        cx.release(m)
+        js_poll_native(mut cx, 0)?
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { break }
+        let _ = js_define_property_value_int64(mut cx, result, idx, x.0, PF_C_W_E | PF_THROW)?
+        idx += 1
+    }
+    let _ = js_set_property(mut cx, result, A_length, mk_i64(idx))?
+    result
+}
+fn js_iterator_proto_join(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let sep = UNDEFINED
+    if !cx.arg(args, 0).is_undef() {
+        let s = try js_to_string(mut cx, cx.arg(args, 0))
+        if s is .Err(_) { js_iterator_close(mut cx, this, true)? }
+        sep = s?
+    }
+    let method = js_get_property(mut cx, this, A_next)?
+    let b = StrBuf {}
+    let first = true
+    let m = cx.mark()
+    while true {
+        cx.release(m)
+        js_poll_strbuf(mut cx, b)?
+        let x = js_iterator_next(mut cx, this, method)?
+        if x.1 { break }
+        if !first {
+            if sep.is_undef() { b.put16(44) } else { b.put_str(mut cx, sep) }
+        }
+        first = false
+        if x.0.is_nullish() { continue }
+        if try { b.put_val(mut cx, x.0)? } is .Err(_) { js_iterator_close(mut cx, this, true)? }
+    }
+    b.check(mut cx)?
+    b.end(mut cx)
+}
+fn js_iterator_proto_dispose(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    let method = js_get_property(mut cx, this, A_return)?
+    if method.is_nullish() { return UNDEFINED }
+    js_call(mut cx, method, this, [])?
+}
+
+fn js_iterator_helper_next(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let class = cx.class_of(this)
+    if class == CL_ITERATOR_ZIP { return js_iterator_zip_next(mut cx, this, args)? }
+    if class == CL_ITERATOR_CONCAT { return js_iterator_concat_next(mut cx, this, args)? }
+    if class != CL_ITERATOR_HELPER { fail cx.invalid_class(CL_ITERATOR_HELPER) }
+    let it = this.payload()
+    let state = cx.objs[it].b
+    if state == HS_EXECUTING { fail cx.type_error("cannot invoke a running iterator") }
+    if state == HS_COMPLETED { return iter_end(mut cx) }
+    if args.magic == ITER_MAGIC_RETURN {
+        cx.objs[it].b = if state == HS_START { HS_COMPLETED } else { HS_EXECUTING }
+        let pending = false
+        let inner = cx.keep(cx.objs[it].vals[HI_INNER])
+        if !inner.is_undef() {
+            zip_close(mut cx, inner, mut pending)
+            iterator_helper_drop_inner(mut cx, it)
+        }
+        zip_close(mut cx, cx.objs[it].vals[HI_OBJ], mut pending)
+        cx.objs[it].b = HS_COMPLETED
+        cx.objs[it].vals.truncate(HI_BUF)
+        if pending { fail Throw {} }
+        return iter_end(mut cx)
+    }
+    cx.objs[it].b = HS_EXECUTING
+    let close = false
+    let r = try iterator_helper_step(mut cx, it, mut close)
+    let done = !(r is .Ok(x) && x.is_some())
+    cx.objs[it].b = if done { HS_COMPLETED } else { HS_YIELD }
+    if done { cx.objs[it].vals.truncate(HI_BUF) }
+    if r is .Err(_) {
+        if close {
+            cx.objs[it].b = HS_EXECUTING
+            js_iterator_close_pending(mut cx, cx.objs[it].vals[HI_OBJ])
+            cx.objs[it].b = HS_COMPLETED
+        }
+        fail Throw {}
+    }
+    let x = r?
+    cx.iter_done = if done { ITER_DONE } else { ITER_VALUE }
+    x.unwrap_or(UNDEFINED)
+}
+fn iterator_helper_drop_inner(mut cx: Rt, it: u32) {
+    cx.objs[it].vals[HI_INNER] = UNDEFINED
+    cx.objs[it].vals[HI_INNER_NEXT] = UNDEFINED
+}
+/// Calls the function with a value and the number of calls before.
+fn iterator_helper_call(mut cx: Rt, it: u32, item: Val) -> Val needs { Host } fails { Throw } {
+    let count = cx.objs[it].vals[HI_COUNT]
+    cx.objs[it].vals[HI_COUNT] = mk_i64(count.num().to_i64() + 1)
+    js_call(mut cx, cx.objs[it].vals[HI_FUNC], UNDEFINED, [item, count])?
+}
+/// The buffered values as an array.
+fn iterator_helper_buffer(mut cx: Rt, it: u32) -> Val {
+    let v: Vec<Val> = []
+    for i in HI_BUF..cx.objs[it].vals.len() { v.push(cx.objs[it].vals[i]) }
+    js_create_array(mut cx, move v)
+}
+/// The next value; `None` when it is done. `close`: the exception thrown closes the underlying
+/// iterator.
+fn iterator_helper_step(mut cx: Rt, it: u32, mut close: bool) -> Option<Val> needs { Host } fails { Throw } {
+    let kind = (cx.objs[it].a & 255).to_i32()
+    let obj = cx.objs[it].vals[HI_OBJ]
+    let next = cx.objs[it].vals[HI_NEXT]
+    let count = cx.objs[it].vals[HI_COUNT].num().to_i64()
+    let m = cx.mark()
+    match kind {
+        HELPER_CHUNKS | HELPER_WINDOWS => {
+            let windows = kind == HELPER_WINDOWS
+            while true {
+                js_poll_native(mut cx, 0)?
+                let x = js_iterator_next(mut cx, obj, next)?
+                let n = (cx.objs[it].vals.len() - HI_BUF).to_i64()
+                if x.1 {
+                    // Yield what is left, unless a full window with it was already yielded.
+                    if n < 1 || (windows && ((cx.objs[it].a & 256) == 0 || n >= count)) { return .None }
+                    let r = iterator_helper_buffer(mut cx, it)
+                    cx.objs[it].vals.truncate(HI_BUF)
+                    return .Some(r)
+                }
+                if windows && n == count {
+                    let len = cx.objs[it].vals.len()
+                    cx.objs[it].vals.copy_within(HI_BUF, HI_BUF + 1, len - HI_BUF - 1)
+                    cx.objs[it].vals.truncate(len - 1)
+                    n -= 1
+                }
+                cx.objs[it].vals.push(x.0)
+                cx.alloc += 8
+                cx.release(m)
+                if n + 1 == count {
+                    let r = iterator_helper_buffer(mut cx, it)
+                    if !windows { cx.objs[it].vals.truncate(HI_BUF) }
+                    return .Some(r)
+                }
+            }
+            .None
+        },
+        HELPER_DROP => {
+            while count > 0 {
+                js_poll_native(mut cx, 0)?
+                count -= 1
+                cx.objs[it].vals[HI_COUNT] = mk_i64(count)
+                let r = js_iterator_next2(mut cx, obj, next, [])?
+                if r.1 == ITER_DONE { return .None }
+                if r.1 == ITER_RESULT {
+                    let done = js_get_property(mut cx, r.0, A_done)?
+                    if js_to_bool(cx, done) { return .None }
+                }
+                cx.release(m)
+            }
+            let x = js_iterator_next(mut cx, obj, next)?
+            if x.1 { .None } else { .Some(x.0) }
+        },
+        HELPER_FILTER => {
+            while true {
+                js_poll_native(mut cx, 0)?
+                let x = js_iterator_next(mut cx, obj, next)?
+                if x.1 { return .None }
+                close = true
+                let selected = iterator_helper_call(mut cx, it, x.0)?
+                close = false
+                if js_to_bool(cx, selected) { return .Some(x.0) }
+                cx.release(m)
+            }
+            .None
+        },
+        HELPER_FLAT_MAP => {
+            while true {
+                cx.release(m)
+                js_poll_native(mut cx, 0)?
+                if cx.objs[it].vals[HI_INNER].is_undef() {
+                    let x = js_iterator_next(mut cx, obj, next)?
+                    if x.1 { return .None }
+                    close = true
+                    let ret = iterator_helper_call(mut cx, it, x.0)?
+                    let inner = js_get_iterator_flattenable(mut cx, ret, false)?
+                    cx.objs[it].vals[HI_INNER] = inner.0
+                    cx.objs[it].vals[HI_INNER_NEXT] = inner.1
+                }
+                close = true
+                let y = try js_iterator_next(mut cx, cx.objs[it].vals[HI_INNER], cx.objs[it].vals[HI_INNER_NEXT])
+                if y is .Ok(r) { if !r.1 { return .Some(r.0) } }
+                // Done or failed: in both cases the inner iterator is not closed.
+                iterator_helper_drop_inner(mut cx, it)
+                if y is .Err(_) { fail Throw {} }
+                close = false
+            }
+            .None
+        },
+        HELPER_MAP => {
+            let x = js_iterator_next(mut cx, obj, next)?
+            if x.1 { return .None }
+            close = true
+            .Some(iterator_helper_call(mut cx, it, x.0)?)
+        },
+        _ => {
+            if count > 0 {
+                cx.objs[it].vals[HI_COUNT] = mk_i64(count - 1)
+                let x = js_iterator_next(mut cx, obj, next)?
+                return if x.1 { .None } else { .Some(x.0) }
+            }
+            js_iterator_close(mut cx, obj, false)?
+            .None
+        },
+    }
+}

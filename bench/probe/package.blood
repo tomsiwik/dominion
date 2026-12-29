@@ -1,0 +1,9 @@
+/// The benchmark's look at a running process.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["AppKit"] }
+    }
+}

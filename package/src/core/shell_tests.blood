@@ -1,0 +1,158 @@
+namespace core
+
+test "moveToTrash, showItemInFolder, openExternal and openPath" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "moveToTrash", "{\"path\":\"/a\"}") == "true"
+    assert fake_call(m, mut c, "showItemInFolder", "{\"path\":\"/b\"}") == "null"
+    assert fake_call(m, mut c, "openExternal", "{\"url\":\"https://x.y\"}") == "true"
+    m.desktop.shell.with { mut s => s.ok = false }
+    assert fake_call(m, mut c, "openPath", "{\"path\":\"/c\"}") == "false"
+    assert m.desktop.shell.with { s => s.done.clone() } == ["trash /a", "reveal /b", "url https://x.y", "path /c"]
+    m.drop()
+}
+
+test "openFileDialog answers the paths, and showMessageBox the button" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "openFileDialog", "{}") == "[]"
+    m.desktop.dialogs.with { mut s => s.chosen = ["/a,b", "/c\"d"]; s.button = 1 }
+    assert fake_call(m, mut c, "openFileDialog", "{\"startingFolder\":\"/x\",\"allowedFileTypes\":\"png,jpg\",\"canChooseFiles\":false,\"canChooseDirectory\":true,\"allowsMultipleSelection\":false}") == "[\"/a,b\",\"/c\\\"d\"]"
+    assert fake_call(m, mut c, "showMessageBox", "{\"type\":\"error\",\"title\":\"T\",\"message\":\"M\",\"buttons\":[\" Yes \",\"\",\"No\"]}") == "1"
+    let _ = fake_call(m, mut c, "showMessageBox", "{}")
+    assert m.desktop.dialogs.with { s =>
+        let p = s.opened[1]
+        s.opened[0].types.len() == 0 && p.folder == "/x" && p.types == ["png", "jpg"] && !p.files && p.directories && !p.multiple
+            && s.boxes[0].level == 2 && s.boxes[0].buttons == ["Yes", "No"] && s.boxes[1].buttons == ["OK"]
+    }
+    m.drop()
+}
+
+test "showMessageBox shows its detail and gives the keys to the right buttons" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for args in ["\"message\":\"M\",\"detail\":\"D\",\"defaultId\":1,\"cancelId\":0", "\"detail\":\"D\",\"defaultId\":0,\"cancelId\":-1", "\"message\":\"M\",\"defaultId\":9,\"cancelId\":2"] {
+        assert fake_call(m, mut c, "showMessageBox", "{\"buttons\":[\"No\",\"Yes\"],$args}") == "0"
+    }
+    assert m.desktop.dialogs.with { s =>
+        s.boxes[0].message == "M\n\nD" && s.boxes[0].enter == 1 && s.boxes[0].escape == .Some(0)
+            && s.boxes[1].message == "D" && s.boxes[1].enter == 0 && s.boxes[1].escape is .None
+            && s.boxes[2].message == "M" && s.boxes[2].enter == 0 && s.boxes[2].escape is .None && s.boxes[2].checkbox == ""
+    }
+    m.drop()
+}
+
+test "messageBoxWithCheckbox answers the button and the checkbox" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.dialogs.with { mut s => s.button = 1; s.checked = true }
+    assert fake_call(m, mut c, "messageBoxWithCheckbox", "{\"title\":\"T\",\"buttons\":[\"No\",\"Yes\"],\"checkboxLabel\":\"Always\",\"checkboxChecked\":true}") == "{\"response\":1,\"checked\":true}"
+    assert m.desktop.dialogs.with { s => s.boxes[0].checkbox == "Always" && s.boxes[0].checked && s.boxes[0].title == "T" }
+    m.drop()
+}
+
+test "openFileDialog and electrobunSaveAs pass on how the panel looks" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let look = "\"buttonLabel\":\"Pick\",\"panelMessage\":\"Which?\",\"showsHiddenFiles\":true,\"canCreateDirectories\":false"
+    let _ = fake_call(m, mut c, "openFileDialog", "{$look}")
+    let _ = fake_call(m, mut c, "openFileDialog", "{}")
+    let _ = fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1,$look}")
+    assert m.desktop.dialogs.with { s =>
+        let plain = s.opened[1].look
+        let save = s.saves[0].look
+        s.opened[0].look.button == "Pick" && s.opened[0].look.message == "Which?" && s.opened[0].look.hidden && s.opened[0].look.create == .Some(false)
+            && plain.button == "" && plain.message == "" && !plain.hidden && plain.create is .None
+            && save.button == "Pick" && save.message == "Which?" && save.hidden && save.create == .Some(false)
+    }
+    m.drop()
+}
+
+test "electrobunGetLoginItem and electrobunSetLoginItem answer the state the system reports" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "electrobunGetLoginItem", "{}") == "{\"state\":0}"
+    assert fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":true}") == "{\"state\":1}"
+    assert fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":true}") == "{\"state\":1}"
+    assert m.desktop.login.with { s => s.sets } == 1
+    assert fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":false}") == "{\"state\":0}"
+    // The user has to approve it.
+    m.desktop.login.with { mut s => s.after = .Some(2) }
+    let waits = fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":true}")
+    assert why(waits) == "denied" && waits.contains("\"state\":2")
+    assert why(fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":true}")) == "denied"
+    assert m.desktop.login.with { s => s.sets } == 3
+    for (error, name) in [(4i64, "denied"), (11, "denied"), (7, "unavailable"), (2, "failed")] {
+        m.desktop.login.with { mut s => s.state = 0; s.after = .Some(0); s.error = error }
+        assert why(fake_call(m, mut c, "electrobunSetLoginItem", "{\"enabled\":true}")) == name
+    }
+    m.desktop.login.with { mut s => s.state = 99 }
+    assert why(fake_call(m, mut c, "electrobunGetLoginItem", "{}")) == "failed"
+    m.desktop.login.with { mut s => s.supported = false }
+    assert why(fake_call(m, mut c, "electrobunGetLoginItem", "{}")) == "unavailable"
+    m.drop()
+}
+
+test "hasScreenCaptureAccess reads, and only requestScreenCaptureAccess asks the user" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "hasScreenCaptureAccess", "{}") == "false"
+    assert m.desktop.shell.with { s => s.done.is_empty() }
+    assert fake_call(m, mut c, "requestScreenCaptureAccess", "{}") == "false"
+    assert m.desktop.shell.with { s => s.done.clone() } == ["ask to record"]
+    m.desktop.shell.with { mut s => s.may_record = true }
+    assert fake_call(m, mut c, "hasScreenCaptureAccess", "{}") == "true"
+    m.drop()
+}
+
+test "userFolders names the home and temporary folders" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "userFolders", "{}") == "{\"home\":\"/Users/me\",\"temp\":\"/tmp/me\"}"
+    m.drop()
+}
+
+test "systemBeep beeps" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "systemBeep", "{}") == "null"
+    assert m.desktop.shell.with { s => s.done.clone() } == ["beep"]
+    m.drop()
+}
+
+test "a test chooses what the user and the system answer" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let chosen = "{\"files\":[\"/a\",\"/b\"],\"button\":1,\"checked\":true,\"image\":{\"width\":1,\"height\":1,\"rgba\":[1,2,3,4]},\"app\":[\"id\",\"dev\"],\"idle\":61.5,\"mayRecord\":true}"
+    assert try { platform_fake.choose(m.desktop, std.json.Cursor.new(chosen))?; true } catch { std.json.Bad { .. } => false }
+    assert fake_call(m, mut c, "messageBoxWithCheckbox", "{\"buttons\":[\"A\",\"B\"],\"checkboxLabel\":\"C\"}") == "{\"response\":1,\"checked\":true}"
+    assert fake_call(m, mut c, "systemIdleTime", "{}") == "61"
+    assert fake_call(m, mut c, "hasScreenCaptureAccess", "{}") == "true"
+    assert m.desktop.dialogs.with { s => s.chosen == ["/a", "/b"] } && m.desktop.images.with { s => s.decoded.rgba == [1, 2, 3, 4] }
+    // Only what is given changes.
+    assert try { platform_fake.choose(m.desktop, std.json.Cursor.new("{\"button\":0}"))?; true } catch { std.json.Bad { .. } => false }
+    assert m.desktop.dialogs.with { s => s.button == 0 && s.chosen.len() == 2 }
+    m.drop()
+}
+
+test "systemLocale, networkOnline and appState answer what the system says" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "systemLocale", "{}") == "{\"languages\":[\"en-US\"],\"locale\":\"en_US\",\"country\":\"US\"}"
+    m.desktop.shell.with { mut s => s.locale.country = .None; s.online = .None }
+    assert fake_call(m, mut c, "systemLocale", "{}").ends_with("\"country\":null}")
+    assert fake_call(m, mut c, "networkOnline", "{}") == "null"
+    m.desktop.shell.with { mut s => s.online = .Some(false) }
+    assert fake_call(m, mut c, "networkOnline", "{}") == "false"
+    assert fake_call(m, mut c, "hideApp", "{}") == "null"
+    assert fake_call(m, mut c, "appState", "{}") == "{\"active\":false,\"hidden\":true}"
+    assert fake_call(m, mut c, "showApp", "{}") == "null"
+    assert fake_call(m, mut c, "activateApp", "{\"steal\":true}") == "null"
+    assert fake_call(m, mut c, "appState", "{}") == "{\"active\":true,\"hidden\":false}"
+    assert m.desktop.shell.with { s => s.done == ["activate true"] }
+    assert fake_call(m, mut c, "setAppActiveHandler", "{\"enabled\":true}") == "null"
+    assert m.desktop.shell.with { s => s.watched }
+    fake_push(m, mut c, "{\"type\":\"app-active\",\"active\":false}")
+    assert fake_next(m, mut c) == "{\"type\":\"app-active-changed\",\"active\":false}"
+    m.drop()
+}

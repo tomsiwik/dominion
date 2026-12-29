@@ -1,0 +1,215 @@
+namespace cottontail
+
+/// One file operation. It holds no state of the runtime, so a worker thread can run it.
+struct FsRequest {
+    kind: str
+    path: str
+    /// The second path of `rename` and `copyFile`.
+    path2: str = ""
+    data: Vec<u8> = []
+    recursive: bool = false
+    mode: Option<u32> = .None
+    /// Where `makeTempDir` makes it.
+    temp: str = ""
+}
+
+/// `fsSync` and `fsAsync`: (kind, path, arg, { recursive, mode }).
+fn fs_request(mut args: Vec<engine.Value>, s: State) -> FsRequest fails { engine.JsError } {
+    let kind = engine.arg(args, 0).to_text()
+    let r = FsRequest { kind: kind.clone(), path: engine.arg(args, 1).to_text() }
+    match kind {
+        "writeFile" | "appendFile" => { r.data = engine.take_arg(mut args, 2).into_bytes()? }
+        "rename" | "copyFile" => { r.path2 = engine.arg(args, 2).to_text() }
+        "makeTempDir" => { r.temp = s.getenv(["TMPDIR", "TEMP", "TMP"]) ?? "/tmp" }
+        "readFile" | "readText" | "mkdir" | "readDir" | "stat" | "lstat" | "exists" | "remove" | "realPath" | "chmod" => {}
+        _ => { fail failed("UnknownOperation", "") }
+    }
+    if r.path.contains("\0") || r.path2.contains("\0") { fail failed("BadPathName", "") }
+    let options = engine.arg(args, 3)
+    r.recursive = options.get("recursive").truthy()
+    let mode = options.get("mode")
+    if !mode.is_nullish() { r.mode = .Some((mode.to_int(420) & 4095).to_u32()) }
+    r
+}
+
+fn fs_run(r: FsRequest) -> Result<engine.Value, engine.JsError> needs { Sys } {
+    let out = try fs_do(r)
+    match move out {
+        .Ok(v) => .Ok(move v)
+        .Err(e) => .Err(os_failed(e, r.path))
+    }
+}
+fn fs_do(r: FsRequest) -> engine.Value needs { Sys } fails { std.os.Errno } {
+    match r.kind {
+        "readFile" => engine.Value.Bytes(read_file(r.path)?)
+        "readText" => engine.Value.Text(lossy(read_file(r.path)?))
+        "writeFile" => { write_file(r.path, r.data, O_WRONLY | O_CREAT | O_TRUNC, r.mode ?? 438)?; .Undefined }
+        "appendFile" => { write_file(r.path, r.data, O_WRONLY | O_CREAT | O_APPEND, 438)?; .Undefined }
+        "mkdir" => { if r.recursive { make_dirs(r.path)? } else { let _ = Sys.mkdir(z(r.path), 511)? }; .Undefined }
+        "readDir" => {
+            let out: Vec<engine.Value> = []
+            for e in list_dir(r.path)? { out.push(.Object([engine.field("name", engine.text(e.name)), engine.field("type", engine.text(e.kind))])) }
+            .List(move out)
+        }
+        "stat" => stat_value(stat_of(r.path, true)?)
+        "lstat" => stat_value(stat_of(r.path, false)?)
+        "exists" => {
+            let s = try stat_of(r.path, true)
+            match s {
+                .Ok(_) => .Bool(true)
+                .Err(e) => { if e.code == 2 || e.code == 20 { .Bool(false) } else { fail e } }
+            }
+        }
+        "remove" => { if r.recursive { remove_tree(r.path)? } else { remove_one(r.path)? }; .Undefined }
+        "rename" => { let _ = Sys.rename(z(r.path), z(r.path2))?; .Undefined }
+        "copyFile" => { copy_file(r.path, r.path2)?; .Undefined }
+        "realPath" => {
+            let _ = stat_of(r.path, true)?
+            engine.Value.Text(real_path(r.path) ?? fail std.os.Errno { code: 2 })
+        }
+        "chmod" => { let _ = Sys.chmod(z(r.path), r.mode ?? 420)?; .Undefined }
+        "makeTempDir" => {
+            let random = Vec.filled<u8>(8, 0)
+            let _ = Sys.getentropy(mut random)?
+            let base = r.temp.clone()
+            let full = join(base, "${r.path}${hex(random)}")
+            let _ = Sys.mkdir(z(full), 448)?
+            engine.Value.Text(full)
+        }
+        _ => .Undefined
+    }
+}
+
+fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in b { for d in [x >> 4, x & 15] { out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 }) } }
+    out.to_str() ?? ""
+}
+/// UTF-8 text; the bytes that are not become U+FFFD.
+fn lossy(move b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+fn read_file(path: str) -> Vec<u8> needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.open(z(path), O_RDONLY | O_CLOEXEC, 0)?
+    defer close_quiet(fd)
+    read_all(fd)?
+}
+fn close_quiet(fd: i32) needs { Sys } { let _ = try Sys.close(fd) }
+fn read_all(fd: i32) -> Vec<u8> needs { Sys } fails { std.os.Errno } {
+    let st = FileStat {}
+    let _ = Sys.fstat(fd, mut st)?
+    // One buffer of the right size, and one byte to see the end.
+    let size = if st.mode & S_IFMT == S_IFREG { st.size.to_u64() + 1 } else { 65536 }
+    let out = Vec.filled<u8>(size, 0)
+    let n: u64 = 0
+    loop {
+        if n == out.len() {
+            let more = Vec.filled<u8>(out.len() * 2, 0)
+            for i in 0..n { more[i] = out[i] }
+            out = move more
+        }
+        let r = try Sys.read(fd, mut out.slice_mut(n, out.len()))
+        match r {
+            .Ok(k) => { if k == 0 { break }; n += k.to_u64() }
+            .Err(e) => { if e.code != 4 { fail e } }
+        }
+    }
+    out.truncate(n)
+    out
+}
+fn write_file(path: str, data: [u8], flags: i32, mode: u32) needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.open(z(path), flags | O_CLOEXEC, mode)?
+    defer close_quiet(fd)
+    write_all(fd, data)?
+}
+fn stat_of(path: str, follow: bool) -> FileStat needs { Sys } fails { std.os.Errno } {
+    let st = FileStat {}
+    let _ = if follow { Sys.stat(z(path), mut st)? } else { Sys.lstat(z(path), mut st)? }
+    st
+}
+fn kind_name(mode: u16) -> str {
+    match mode & S_IFMT { S_IFREG => "file", S_IFDIR => "directory", S_IFLNK => "symlink", _ => "other" }
+}
+fn time_ms(t: std.os.Timespec) -> engine.Value { .Number(t.sec.to_f64() * 1000.0 + t.nsec.to_f64() / 1.0e6) }
+fn stat_value(st: FileStat) -> engine.Value {
+    .Object([
+        engine.field("type", engine.text(kind_name(st.mode))),
+        engine.field("size", .Number(st.size.to_f64())),
+        engine.field("mtimeMs", time_ms(st.mtime)),
+        engine.field("ctimeMs", time_ms(st.ctime)),
+        engine.field("atimeMs", time_ms(st.atime)),
+        engine.field("mode", .Number((st.mode & 4095).to_f64())),
+    ])
+}
+fn make_dirs(path: str) needs { Sys } fails { std.os.Errno } {
+    let r = try Sys.mkdir(z(path), 511)
+    let .Err(e) = r else { return }
+    if e.code == 17 || e.code == 21 {
+        if stat_of(path, true)?.mode & S_IFMT == S_IFDIR { return }
+        fail std.os.Errno { code: 20 }
+    }
+    let parent = dir_name(path)
+    if e.code != 2 || parent == path || parent.is_empty() { fail e }
+    make_dirs(parent)?
+    let again = try Sys.mkdir(z(path), 511)
+    if again is .Err(x) && x.code != 17 { fail x }
+}
+
+struct DirItem { name: str, kind: str }
+fn list_dir(path: str) -> Vec<DirItem> needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.open(z(path), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)?
+    defer close_quiet(fd)
+    let out: Vec<DirItem> = []
+    let buf = Vec.filled<u8>(8192, 0)
+    let base = std.sys.DirSeek { pos: 0 }
+    loop {
+        let n = Sys.getdirentries(fd, mut buf, mut base)?.to_u64()
+        if n == 0 { break }
+        let at: u64 = 0
+        // d_ino 8, d_seekoff 8, d_reclen 2, d_namlen 2, d_type 1, d_name
+        while at + 21 <= n {
+            let size = buf[at + 16].to_u64() | (buf[at + 17].to_u64() << 8)
+            let len = buf[at + 18].to_u64() | (buf[at + 19].to_u64() << 8)
+            let name = std.text.from_utf8_lossy(buf.view_of()[at + 21..at + 21 + len])
+            let kind = match buf[at + 20] { 8 => "file", 4 => "directory", 10 => "symlink", _ => "other" }
+            if name != "." && name != ".." { out.push(DirItem { name, kind }) }
+            if size == 0 { break }
+            at += size
+        }
+    }
+    out
+}
+fn remove_one(path: str) needs { Sys } fails { std.os.Errno } {
+    let _ = if stat_of(path, false)?.mode & S_IFMT == S_IFDIR { Sys.rmdir(z(path))? } else { Sys.unlink(z(path))? }
+}
+/// A path that does not exist is fine.
+fn remove_tree(path: str) needs { Sys } fails { std.os.Errno } {
+    let st = try stat_of(path, false)
+    let .Ok(s) = st else { if st is .Err(e) && e.code != 2 { fail e }; return }
+    if s.mode & S_IFMT != S_IFDIR { let _ = Sys.unlink(z(path))?; return }
+    for e in list_dir(path)? { remove_tree(join(path, e.name))? }
+    let _ = Sys.rmdir(z(path))?
+}
+/// Copies to a new file beside the target and renames it, so nobody sees half a file.
+fn copy_file(from: str, to: str) needs { Sys } fails { std.os.Errno } {
+    let input = Sys.open(z(from), O_RDONLY | O_CLOEXEC, 0)?
+    defer close_quiet(input)
+    let st = FileStat {}
+    let _ = Sys.fstat(input, mut st)?
+    if st.mode & S_IFMT == S_IFDIR { fail std.os.Errno { code: 21 } }
+    let random = Vec.filled<u8>(8, 0)
+    let _ = Sys.getentropy(mut random)?
+    let temp = "$to.${hex(random)}"
+    let output = Sys.open(z(temp), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, (st.mode & 4095).to_u32())?
+    let r = try copy_bytes(input, output)
+    close_quiet(output)
+    if r is .Ok(_) { r = try rename_over(temp, to) }
+    if r is .Err(e) { let _ = try Sys.unlink(z(temp)); fail e }
+}
+fn rename_over(from: str, to: str) needs { Sys } fails { std.os.Errno } { let _ = Sys.rename(z(from), z(to))? }
+fn copy_bytes(input: i32, output: i32) needs { Sys } fails { std.os.Errno } {
+    loop {
+        let b = read_some(input, 65536)?
+        if b.is_empty() { break }
+        write_all(output, b)?
+    }
+}

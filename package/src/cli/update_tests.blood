@@ -1,0 +1,425 @@
+// The whole path of an update, in a temporary folder: a release host on 127.0.0.1, ad hoc signatures, and no app is ever started.
+namespace cli
+
+struct Seen { lines: Vec<str> = [], launched: Vec<str> = [], refuse: u64 = 0 }
+
+/// Keeps what the work says. The first `refuse` starts fail.
+layer Heard(st: view std.sync.Mutex<Seen>): Outside {
+    fn tell(line: str) { st.with { mut s => s.lines.push(line.clone()) } }
+    fn launch(app: str) -> bool {
+        st.with { mut s =>
+            s.launched.push(app.clone())
+            if s.refuse > 0 { s.refuse = s.refuse - 1; false } else { true }
+        }
+    }
+}
+
+priv fn said(st: view std.sync.Mutex<Seen>, part: str) -> bool { st.with { s => s.lines.any({ l => l.contains(part) }) } }
+
+priv fn forget(st: view std.sync.Mutex<Seen>) { st.with { mut s => s.lines = []; s.launched = [] } }
+
+priv fn trouble_of(move r: Result<(), Trouble>) -> str { match r { .Ok(_) => "", .Err(e) => e.text } }
+
+/// Serves a folder on 127.0.0.1 with the system's Python.
+priv fn serve(dir: str, port: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    // A failed assertion ends the test without stopping its server, so the server also ends by itself.
+    let c = std.sys.command("/usr/bin/perl")
+    c.args = ["-e", "alarm 120; exec @ARGV", "/usr/bin/python3", "-m", "http.server", port.clone(), "--bind", "127.0.0.1", "--directory", dir.clone()]
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    for _ in 0u64..100 {
+        if (try run_tool("/usr/bin/curl", ["-q", "-s", "http://127.0.0.1:$port/"], "/", "")) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    child
+}
+
+/// A signed build whose updates come from this Mac. The config itself refuses http, so the address goes in afterwards.
+priv fn build(d: str, version: str, page: str, base_url: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let key = extractor.public_key(SEED) ?? ""
+    let (p, c) = sample(d, version, page, key)?
+    c.release.base_url = base_url.clone()
+    bundle_app(p, c, Identity {})?
+}
+
+priv fn publish(d: str, app: str, version: str, base_url: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let (_, c) = sample("$d/unused", version, "", extractor.public_key(SEED) ?? "")?
+    c.release.base_url = base_url.clone()
+    release_app(app, c, "stable", "$d/host", SEED)?
+}
+
+/// A process that has ended, and one that ends soon.
+priv fn sleeper(seconds: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/sleep")
+    c.args = [seconds.clone()]
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// Applies while an "app" runs that quits after `seconds`.
+priv fn apply_while(app: str, root: str, hash: str, seconds: str, patience_ms: u64) needs { Outside, std.os.KqueueSys, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let running = sleeper(seconds) ?? fail Trouble { text: "no process to wait for" }
+    let r = try apply(Job { app: app.clone(), root: root.clone(), pid: std.sys.IoChild.pid(running).to_u64(), patience_ms }, hash)
+    std.sys.IoChild.abort(move running)
+    match r { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+test "an installed app updates by patch or by download, refuses what it should, and survives a bad swap" {
+    let st = std.sync.Mutex.new(Seen {})
+    let wrong = ""
+    provide { std.sys.Host, std.os.KqueueSys, Heard(st) } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("dominion-update")?
+            let given = t.path().clone()
+            defer drop_dir(move t)
+            let d = std.sys.Fs.resolve(given)?
+            let port = "${20000 + std.perf.now_ns() % 20000}"
+            let url = "http://127.0.0.1:$port"
+            make_folder("$d/host")?
+            make_folder("$d/Applications")?
+            io(try std.sys.Fs.exchange("$d/host", "$d/Applications"), "exchange two folders in $d. TMPDIR must be on an APFS disk")?
+            let server = serve("$d/host", port)?
+            defer std.sys.IoChild.abort(move server)
+
+            let app = "$d/Applications/Sample.app"
+            let page = "<p>one</p>".repeat(2000)
+            let first = build(d, "1.0.0", page, url)?
+            let hash = build_hash(first)?
+            copy_tree(first, app)?
+            let job = Job { app: app.clone(), root: "$d/data", patience_ms: 3000 }
+            // Nothing is published yet.
+            check(job)?
+            assert said(st, "{\"document\":null}")
+            assert std.sys.Fs.stat("$d/data/updates")?.mode.to_u64() & 511 == 448
+            let _ = publish(d, first, "1.0.0", url)?
+            copy_tree(first, "$d/first.app")?
+
+            let second = build(d, "1.1.0", "$page<p>two</p>", url)?
+            let next = build_hash(second)?
+            assert publish(d, second, "1.1.0", url)?.len() == 4
+            forget(st)
+            check(job)?
+            assert said(st, "\"ready\":false") && said(st, "1.1.0")
+            prepare(job, next)?
+            assert said(st, "patch-applied") && !said(st, "downloading-full-bundle") && said(st, "{\"prepared\":\"$next\"}")
+            let staged = "$d/data/updates/staged/$next/Sample.app"
+            assert build_hash(staged)? == next
+            check(job)?
+            assert said(st, "\"ready\":true")
+
+            // Another hash than the signed one is not prepared, whoever asks.
+            assert trouble_of(try prepare(job, hash)).contains("another release")
+
+            // A damaged patch costs a download, and a truncated one too.
+            let patch = "$d/host/stable-macos-arm64-${hash[0..16]}-${next[0..16]}.patch"
+            let whole = "$d/host/stable-macos-arm64-$next.tar.zst"
+            let good_patch = std.sys.Fs.read(patch)?
+            let good_whole = std.sys.Fs.read(whole)?
+            for bad in [good_patch.slice(0, good_patch.len() / 2), b"not a patch".to_vec(), []] {
+                clear("$d/data/updates/staged")?
+                save(patch, bad)?
+                forget(st)
+                prepare(job, next)?
+                assert said(st, "patch-failed") && said(st, "downloading-full-bundle") && said(st, "prepared")
+            }
+            // Without a patch, the download must be the signed one.
+            std.sys.Fs.remove(patch)?
+            for bad in [good_whole.slice(0, good_whole.len() / 2), std.compress.zstd.compress(b"another app"), b"no archive".to_vec()] {
+                clear("$d/data/updates/staged")?
+                save(whole, bad)?
+                assert trouble_of(try prepare(job, next)).contains("download")
+                assert !exists(staged) && !exists("$d/data/updates/work")
+            }
+            save(whole, good_whole)?
+            prepare(job, next)?
+
+            // A changed description or signature is refused, and so is a release that is older than the app.
+            let doc = "$d/data/updates/update.json"
+            let document = read_file(doc)?
+            write_file(doc, document.replace("1.1.0", "1.1.1"))?
+            assert trouble_of(try prepare(job, next)).contains("signature")
+            assert trouble_of(try apply(job, next)).contains("signature")
+            write_file(doc, document)?
+            assert trouble_of(try prepare(Job { app: second.clone(), root: "$d/data" }, next)).contains("up to date")
+
+            // A prepared app that was changed afterwards is not swapped in.
+            write_file("$staged/Contents/Resources/app/main/index.js", "changed")?
+            assert trouble_of(try apply(job, next)).contains("changed")
+            assert build_hash(app)? == hash
+            // And it is gone, so nobody is told that an update is ready.
+            forget(st)
+            check(job)?
+            assert said(st, "\"ready\":false") && !exists(staged)
+            prepare(job, next)?
+
+            // While the app runs, nothing is replaced.
+            apply_while(app, "$d/data", next, "60", 100)?
+            assert build_hash(app)? == hash
+            forget(st)
+            result(job)?
+            assert said(st, "\"phase\":\"wait\"") && said(st, "\"success\":false")
+
+            // The new version doesn't start: the old one comes back and is started.
+            prepare(job, next)?
+            st.with { mut s => s.refuse = 1; s.launched = [] }
+            apply_while(app, "$d/data", next, "0.3", 5000)?
+            assert build_hash(app)? == hash
+            verify_code(app)?
+            assert st.with { s => s.launched.len() } == 2
+            forget(st)
+            result(job)?
+            assert said(st, "\"phase\":\"launch\"")
+            result(job)?
+            assert st.with { s => s.lines.len() } == 1
+
+            // And one that goes well.
+            prepare(job, next)?
+            apply_while(app, "$d/data", next, "0.3", 5000)?
+            assert build_hash(app)? == next
+            verify_code(app)?
+            assert said(st, "{\"armed\":true}") && st.with { s => s.launched.len() } == 1
+            forget(st)
+            result(job)?
+            assert said(st, "\"success\":true") && said(st, "1.1.0")
+            assert !exists("$d/data/updates/staged") && !exists("$d/data/updates/swap.json")
+            // The new version finds nothing newer.
+            assert trouble_of(try prepare(job, next)).contains("up to date")
+        } catch {
+            Trouble { text } => { wrong = text }
+            std.sys.IoError { path, .. } => { wrong = "no access to $path" }
+        }
+    }
+    let _ = st.into_inner()
+    assert wrong == ""
+}
+
+test "a swap that was interrupted is told by the app that is there" {
+    let st = std.sync.Mutex.new(Seen {})
+    let wrong = ""
+    provide { std.sys.Host, std.os.KqueueSys, Heard(st) } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("dominion-swap")?
+            let d = t.path().clone()
+            defer drop_dir(move t)
+            let (old, new) = ("a".repeat(64), "b".repeat(64))
+            let app = "$d/Applications/Sample.app"
+            let staged = "$d/data/updates/staged/$new/Sample.app"
+            for (at, hash) in [(app.clone(), old.clone()), (staged.clone(), new.clone())] {
+                make_folder("$at/Contents/Resources")?
+                write_file("$at/Contents/Resources/version.json", "{\"hash\":\"$hash\"}")?
+            }
+            let job = Job { app: app.clone(), root: "$d/data" }
+            // Not even begun: nothing to tell, and the prepared update stays.
+            result(job)?
+            assert st.with { s => s.lines.len() } == 0 && exists(staged)
+            // The swapping program still runs, so this launch leaves its work alone.
+            let journal = "{\"schema_version\":1,\"identifier\":\"dev.example.sample\",\"channel\":\"stable\",\"version\":\"2.0.0\",\"hash\":\"$new\",\"pid\":0}"
+            write_file("$d/data/updates/swap.json", journal.replace("\"pid\":0", "\"pid\":${std.sys.Process.pid()}"))?
+            result(job)?
+            assert st.with { s => s.lines.len() } == 0 && exists(staged)
+            // It stopped before the exchange.
+            write_file("$d/data/updates/swap.json", journal)?
+            result(job)?
+            assert said(st, "\"success\":false") && said(st, "interrupted") && !exists(staged)
+            // It stopped after the exchange.
+            forget(st)
+            make_folder(staged)?
+            write_file("$d/data/updates/swap.json", journal)?
+            write_file("$app/Contents/Resources/version.json", "{\"hash\":\"$new\"}")?
+            result(job)?
+            assert said(st, "\"success\":true") && !exists(staged) && exists(app)
+        } catch {
+            Trouble { text } => { wrong = text }
+            std.sys.IoError { path, .. } => { wrong = "no access to $path" }
+        }
+    }
+    let _ = st.into_inner()
+    assert wrong == ""
+}
+
+priv fn went(n: u64) -> Went { match n { 0 => .Quit, 1 => .StillRuns, 2 => .Changed, 3 => .Refused, 4 => .Proven, 5 => .Dead, 6 => .Back, _ => .NotBack } }
+
+test "a swap goes from one named state to the next, and nowhere else" {
+    assert Swap.Waiting.after(.Quit).word() == "exchanging"
+    assert Swap.Waiting.after(.StillRuns).trouble() == ("wait", "the app did not quit")
+    assert Swap.Waiting.after(.Lost("no queue")).trouble() == ("wait", "no queue")
+    assert Swap.Exchanging.after(.Changed).word() == "proving"
+    assert Swap.Exchanging.after(.Refused).trouble().0 == "swap"
+    assert Swap.Proving.after(.Proven).word() == "starting"
+    assert Swap.Proving.after(.Wrong("changed")).word() == "returning"
+    assert Swap.Starting.after(.Dead).word() == "returning"
+    let back = Swap.Starting.after(.Dead).after(.Back)
+    assert back.word() == "failed" && back.trouble().0 == "launch"
+    let apart = Swap.Proving.after(.Wrong("changed")).after(.NotBack)
+    assert apart.word() == "stuck" && apart.trouble() == ("verify", "changed")
+    // What doesn't belong to a state changes nothing: an end stays an end, and no step is skipped.
+    for n in 0u64..8 {
+        assert Swap.Failed("launch", "no").after(went(n)).word() == "failed" && Swap.Stuck("verify", "no").after(went(n)).word() == "stuck"
+    }
+    assert Swap.Waiting.after(.Changed).word() == "waiting" && Swap.Exchanging.after(.Proven).word() == "exchanging" && Swap.Proving.after(.Back).word() == "proving"
+    for s in [Swap.Waiting, Swap.Exchanging, Swap.Proving, Swap.Starting, Swap.Returning("a", "b"), Swap.Failed("a", "b"), Swap.Stuck("a", "b")] {
+        let again = Swap.named(s.word(), s.trouble().0, s.trouble().1) ?? Swap.Waiting
+        assert again.word() == s.word() && again.trouble() == s.trouble()
+    }
+    assert Swap.named("else", "", "") is .None
+}
+
+/// A swap that stopped in `state`. `here` is the app in the app's place, `there` the one where the update waited. Then the app starts.
+priv fn set_swap(st: view std.sync.Mutex<Seen>, d: str, state: str, here: str, there: str) needs { Outside, std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let new = "b".repeat(64)
+    let app = "$d/Applications/Sample.app"
+    let staged = "$d/data/updates/staged/$new/Sample.app"
+    for (at, hash) in [(app.clone(), here.clone()), (staged.clone(), there.clone())] {
+        make_folder("$at/Contents/Resources")?
+        write_file("$at/Contents/Resources/version.json", "{\"hash\":\"$hash\"}")?
+    }
+    write_file("$d/data/updates/swap.json", "{\"schema_version\":1,\"identifier\":\"dev.example.sample\",\"channel\":\"stable\",\"version\":\"2.0.0\",\"hash\":\"$new\",\"pid\":0,\"state\":\"$state\",\"phase\":\"launch\",\"message\":\"it did not start\",\"old\":${std.json.encode(staged)}}")?
+    forget(st)
+    result(Job { app: app.clone(), root: "$d/data" })?
+}
+
+test "the next start is told from the state and from the app that is there, and the only good app is kept" {
+    let st = std.sync.Mutex.new(Seen {})
+    let wrong = ""
+    provide { std.sys.Host, std.os.KqueueSys, Heard(st) } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("dominion-ends")?
+            let d = t.path().clone()
+            defer drop_dir(move t)
+            let (old, new) = ("a".repeat(64), "b".repeat(64))
+            let app = "$d/Applications/Sample.app"
+            let staged = "$d/data/updates/staged/$new/Sample.app"
+            let job = Job { app: app.clone(), root: "$d/data" }
+            // The update started.
+            set_swap(st, d, "starting", new, old)?
+            assert said(st, "\"success\":true") && !exists(staged) && !exists("$d/data/updates/swap.json")
+            // The journal says the update started, but the old app is here: the helper died while it put the old one back.
+            set_swap(st, d, "starting", old, new)?
+            assert said(st, "\"success\":false") && !said(st, "\"success\":true")
+            // The old app came back.
+            set_swap(st, d, "failed", old, new)?
+            assert said(st, "\"phase\":\"launch\"") && said(st, "it did not start\"") && !exists(staged)
+            // The old app could not be put back. It is the only good one, so it stays, and the message says where it is.
+            set_swap(st, d, "stuck", new, old)?
+            assert said(st, "\"success\":false") && said(st, "could not be put back") && said(st, staged)
+            assert build_hash(staged)? == old && !exists("$d/data/updates/swap.json")
+            // The same when the helper died on the way back, before or after the exchange.
+            set_swap(st, d, "returning", new, old)?
+            assert said(st, "could not be put back") && build_hash(staged)? == old
+            set_swap(st, d, "returning", old, new)?
+            assert said(st, "\"phase\":\"launch\"") && !said(st, "could not be put back") && !exists(staged)
+            // Told once.
+            forget(st)
+            result(job)?
+            assert st.with { s => s.lines.len() } == 0
+        } catch {
+            Trouble { text } => { wrong = text }
+            std.sys.IoError { path, .. } => { wrong = "no access to $path" }
+        }
+    }
+    let _ = st.into_inner()
+    assert wrong == ""
+}
+
+test "a signed archive with a way out of its folder is not staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-hostile")?
+        let d = t.path().clone()
+        defer drop_dir(move t)
+        let (p, c) = sample(d, "1.0.0", "", extractor.public_key(SEED)?)?
+        let app = bundle_app(p, c, Identity {})?
+        let good = packed(app)?
+        let m = extractor.Manifest { identifier: "dev.example.sample", channel: "stable", version: "1.0.0", hash: build_hash(app)?, platform: "macos", arch: "arm64", file: "", tar_sha256: sha(good), tar_size: good.len(), patches: [] }
+        std.sys.Fs.create_dir_mode("$d/work", 448)?
+        // Another root, a link that leaves the app, a cut archive, and a release that names another build.
+        assert trouble_of(try staging(good, "Other.app", m, app, "$d/work", "$d/place")).contains("not safe")
+        make_folder("$d/bad/Sample.app")?
+        std.sys.Fs.symlink("../../../../etc/hosts", "$d/bad/Sample.app/link")?
+        let linked = packed("$d/bad/Sample.app")?
+        assert trouble_of(try staging(linked, "Sample.app", m, app, "$d/work", "$d/place")).contains("not safe")
+        assert trouble_of(try staging(good.slice(0, good.len() / 2), "Sample.app", m, app, "$d/work", "$d/place")).contains("not safe")
+        clear("$d/work")?
+        make_folder("$d/work")?
+        let other = extractor.Manifest { version: "3.0.0", ..m }
+        assert trouble_of(try staging(good, "Sample.app", other, app, "$d/work", "$d/place")).contains("another app")
+        assert !exists("$d/place")
+    }
+}
+
+test "downloads only use https, and the signer must be the same team" {
+    let a = fetch_args("https://example.com/My App.patch", "/f", 5)
+    assert a.contains("=https") && !a.contains("=http") && a.contains("https://example.com/My%20App.patch")
+    assert !fetch_args("http://example.com/x", "/f", 5).contains("=http")
+    assert !fetch_args("http://127.0.0.1.example.com:80/x", "/f", 5).contains("=http")
+    assert fetch_args("http://127.0.0.1:80/x", "/f", 5).contains("=http")
+    assert same_signer("ABCDE12345").contains("leaf[subject.OU] = \"ABCDE12345\"")
+    assert team_id("ABCDE12345") && !team_id("ABCDE1234\"") && !team_id("")
+}
+
+test "wait_any and supervise follow other processes" {
+    provide { std.sys.Host, std.os.KqueueSys } {
+        let long = sleeper("60")?
+        defer std.sys.IoChild.abort(move long)
+        let short = sleeper("0.2")?
+        defer std.sys.IoChild.abort(move short)
+        let (l, s) = (std.sys.IoChild.pid(long).to_u64(), std.sys.IoChild.pid(short).to_u64())
+        assert wait_any([l], 50)? is .None
+        assert wait_any([l, s], 5000)? == .Some(s)
+        // The "app" is gone, so its child is ended.
+        supervise(s, l)?
+        // macOS reports an exit a moment before the parent can collect it.
+        let ended = false
+        for _ in 0u64..500 {
+            ended = std.sys.IoChild.try_wait(mut long)? is .Some(_)
+            if ended { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert ended
+    }
+}
+
+priv fn watched(s: Watch) -> str { match s { .Both => "both", .Asked => "asked", .Ended => "ended", .Killed => "killed" } }
+
+priv fn gone(n: u64) -> Gone { match n { 0 => .Child, 1 => .App, _ => .Nobody } }
+
+test "the watch over a sidecar goes from one named state to the next, and nowhere else" {
+    assert watched(Watch.Both.after(.Child)) == "ended" && watched(Watch.Both.after(.App)) == "asked"
+    assert watched(Watch.Asked.after(.Child)) == "ended" && watched(Watch.Asked.after(.Nobody)) == "killed"
+    // What doesn't belong to a state changes nothing: nobody is asked twice, and an end stays an end.
+    assert watched(Watch.Both.after(.Nobody)) == "both" && watched(Watch.Asked.after(.App)) == "asked"
+    for n in 0u64..3 { assert watched(Watch.Ended.after(gone(n))) == "ended" && watched(Watch.Killed.after(gone(n))) == "killed" }
+}
+
+/// The end of `child`, once the system has it.
+priv fn end_of(mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0u64..500 {
+        if (std.sys.IoChild.try_wait(mut child) ?? .None) is .Some(e) { return .Some(e) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+test "a sidecar that ends first is all that ends, and one that doesn't listen is killed" {
+    provide { std.sys.Host, std.os.KqueueSys } {
+        let app = sleeper("60")?
+        defer std.sys.IoChild.abort(move app)
+        let short = sleeper("0.2")?
+        defer std.sys.IoChild.abort(move short)
+        assert watched(watch(std.sys.IoChild.pid(app).to_u64(), std.sys.IoChild.pid(short).to_u64())?) == "ended"
+        assert std.sys.IoChild.try_wait(mut app)? is .None
+        // The app goes, and its child ends when it is asked.
+        let first = sleeper("0.2")?
+        defer std.sys.IoChild.abort(move first)
+        let polite = sleeper("60")?
+        defer std.sys.IoChild.abort(move polite)
+        assert watched(watch(std.sys.IoChild.pid(first).to_u64(), std.sys.IoChild.pid(polite).to_u64())?) == "ended"
+        assert end_of(mut polite) == .Some(std.sys.Exit.Signal { number: 15 })
+        // This one doesn't hear the polite signal.
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", "trap '' TERM; exec /bin/sleep 60"]
+        let deaf = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move deaf)
+        let second = sleeper("0.5")?
+        defer std.sys.IoChild.abort(move second)
+        assert watched(watch(std.sys.IoChild.pid(second).to_u64(), std.sys.IoChild.pid(deaf).to_u64())?) == "killed"
+        assert end_of(mut deaf) == .Some(std.sys.Exit.Signal { number: 9 })
+    }
+}

@@ -1,0 +1,148 @@
+/// Cookies, storage and network settings of a session, which every view with the same partition shares.
+/// Ported from Electrobun (MIT, see NOTICE.md): core/main.zig, native/macos/nativeWrapper.mm.
+namespace core
+
+priv fn session(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews } fails { std.json.Bad } {
+    let partition = args.str_or("partition", "")?
+    match name {
+        "electrobunConfigureSessionNetwork" => return .Some(status_answer(name, configure_network(mut w, partition, args.str_or("config", "")?)))
+        "electrobunReadSessionNetwork" => return .Some(record_answer(name, w.network.read(partition)))
+        "sessionGetCookies" | "sessionSetCookie" | "sessionRemoveCookie" | "sessionClearCookies" | "sessionClearStorageData" => w.network.touch(partition)
+        _ => return .None
+    }
+    match name {
+        "sessionGetCookies" => {
+            let .Some(all) = platform.Webviews.cookies(partition) else { return .Some(failure(.Failed, "The cookies could not be read")) }
+            .Some(matching_cookies(all, args.str_or("filter", "")?)?)
+        }
+        "sessionSetCookie" => {
+            let .Some(cookie) = cookie_json(args.str_or("cookie", "")?) else { return .Some("false") }
+            .Some(yes_no(platform.Webviews.set_cookie(partition, cookie)))
+        }
+        "sessionRemoveCookie" => {
+            let host = url_host(args.str_or("url", "")?)
+            let wanted = args.str_or("name", "")?
+            if host.is_empty() || wanted.is_empty() { return .Some("false") }
+            let all = std.json.Value.parse(platform.Webviews.cookies(partition) ?? "[]")?
+            for i in 0..all.len() {
+                let .Some(c) = all.at_view(i) else { continue }
+                let domain = value_text(c, "domain")
+                if value_text(c, "name") == wanted && domain_matches(host, domain) { return .Some(yes_no(platform.Webviews.remove_cookie(partition, wanted, domain, value_text(c, "path")))) }
+            }
+            .Some("false")
+        }
+        "sessionClearCookies" => { platform.Webviews.clear_storage(partition, ["cookies"]); .Some("null") }
+        _ => {
+            let text = args.str_or("types", "")?
+            let kinds: Vec<str> = []
+            if text.is_empty() { kinds.push("all") } else {
+                let list = std.json.Value.parse(text)?
+                if !list.is_array() { return .Some(failure(.InvalidArgument, "types must be an array of names")) }
+                for i in 0..list.len() {
+                    let kind = match list.at_view(i) { .Some(k) => k.as_str() ?? "", .None => "" }
+                    if match kind { "all" | "cookies" | "localStorage" | "sessionStorage" | "indexedDB" | "cache" | "serviceWorkers" => true, _ => false } { kinds.push(kind) }
+                }
+            }
+            if !kinds.is_empty() { platform.Webviews.clear_storage(partition, kinds) }
+            .Some("null")
+        }
+    }
+}
+
+priv fn configure_network(mut w: Webviews, partition: str, json: str) -> Option<Status> needs { platform.Webviews } {
+    let .Some(key) = partition_key(partition) else { return .Some(.InvalidArgument) }
+    let .Some(profile) = NetworkProfile.parse(key, json) else { return .Some(.InvalidArgument) }
+    if !w.network.free(key) { return .Some(.Denied) }
+    // WebKit has no hook for single requests of the network, only a proxy for a whole session. Refuse before anything changes.
+    if !profile.rules.is_empty() { return .Some(.Unavailable) }
+    let parts = profile.proxy[7..profile.proxy.len()].clone().split(":")
+    if !platform.Webviews.set_proxy(key, parts[0], std.num.parse_u32(parts[1]) ?? 0) { return .Some(.Unavailable) }
+    w.network.add(profile)
+    .None
+}
+
+priv fn value_text(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(f) => f.as_str() ?? "", .None => "" } }
+
+/// The host of an http address, in lowercase, or "".
+pub fn url_host(url: str) -> str {
+    let at = url.find("://") ?? return ""
+    let rest = url[at + 3..url.len()].clone()
+    for stop in ["/", "?", "#"] { rest = rest.split(stop)[0].clone() }
+    let parts = rest.split("@")
+    let host = parts[parts.len() - 1].clone()
+    lower(if host.starts_with("[") { host.split("]")[0].clone() } else { host.split(":")[0].clone() })
+}
+
+priv fn url_path(url: str) -> str {
+    let at = url.find("://") ?? return "/"
+    let rest = url[at + 3..url.len()].clone()
+    let slash = rest.find("/") ?? return "/"
+    rest[slash..rest.len()].clone().split("?")[0].clone().split("#")[0].clone()
+}
+
+/// `.example.com` covers the name itself and everything below it. `example.com` covers itself only.
+pub fn domain_matches(host: str, domain: str) -> bool {
+    if !domain.starts_with(".") { return host == domain }
+    host.ends_with(domain) || ".$host" == domain
+}
+
+/// A path covers itself and what lies below it, so `/app` does not cover `/apple`.
+priv fn path_matches(path: str, cookie: str) -> bool {
+    path == cookie || (path.starts_with(cookie) && (cookie.ends_with("/") || path[cookie.len()..path.len()].starts_with("/")))
+}
+
+priv fn value_flag(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(f) => f.as_bool() ?? false, .None => false } }
+priv fn value_number(v: std.json.Value, key: str) -> f64 { match v.get_view(key) { .Some(f) => f.as_f64() ?? 0.0, .None => 0.0 } }
+
+priv fn matching_cookies(all: str, filter: str) -> str fails { std.json.Bad } {
+    if filter.is_empty() { return all.clone() }
+    let f = std.json.Value.parse(filter)?
+    let url = value_text(f, "url")
+    let domain = value_text(f, "domain")
+    let list = std.json.Value.parse(all)?
+    let out = "["
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { continue }
+        let own = value_text(c, "domain")
+        let ok = if !url.is_empty() { domain_matches(url_host(url), own) && path_matches(url_path(url), value_text(c, "path")) }
+            else if domain.starts_with(".") { own == domain || own.ends_with(domain) }
+            else if !domain.is_empty() { own == domain || own == ".$domain" }
+            else { true }
+        if ok { if out.len() > 1 { out.push(",") }; out.push(c.encode()) }
+    }
+    out.push("]")
+    out
+}
+
+/// A checked cookie with its defaults filled in, or None.
+pub fn cookie_json(json: str) -> Option<str> {
+    let v = try { std.json.Value.parse(json)? } catch { _ => return .None }
+    if !v.is_object() { return .None }
+    let name = value_text(v, "name")
+    let value = value_text(v, "value")
+    let url = value_text(v, "url")
+    let domain = value_text(v, "domain")
+    if domain.is_empty() { domain = url_host(url) }
+    let path = value_text(v, "path")
+    if path.is_empty() { path = "/" }
+    if name.is_empty() || domain.is_empty() || !path.starts_with("/") { return .None }
+    for text in [name.clone(), value.clone(), domain.clone(), path.clone()] {
+        for c in std.bytes.of_str(text) { if c < 32 || c == 127 || c == 59 { return .None } }
+    }
+    let same = lower(value_text(v, "sameSite"))
+    let same_site = match same { "" => "", "no_restriction" | "none" => "none", "lax" => "lax", "strict" => "strict", _ => return .None }
+    let secure = value_flag(v, "secure")
+    if same_site == "none" && !secure { return .None }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("name", name)
+    out.field_str("value", value)
+    out.field_str("domain", domain)
+    out.field_str("path", path)
+    out.field_bool("secure", secure)
+    out.field_bool("httpOnly", value_flag(v, "httpOnly"))
+    if v.get_view("expirationDate") is .Some(e) { if e.as_f64() is .Some(n) { out.key("expirationDate"); out.f64(n) } }
+    if !same_site.is_empty() { out.field_str("sameSite", same_site) }
+    out.end_object()
+    .Some(std.json.Writer.finish(move out))
+}

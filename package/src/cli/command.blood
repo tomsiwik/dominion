@@ -1,0 +1,247 @@
+namespace cli
+
+const HELP: str = "dominion COMMAND [options]
+
+  init NAME [--template=hello-world]   start a project
+  dev                                  build, run, and do both again when a file changes
+  build                                build the main process and the pages
+  bundle [--installer]                 build, and make a signed .app
+  start                                run the app that bundle made
+  sign PATH                            sign an app again
+  release --key=FILE [--out=release]   write the files for your release host
+  keygen FILE                          make the key that signs releases
+  config                               print the config as the build sees it
+
+  --channel=NAME         dev (default), stable, or a name of your own
+  --project=PATH         the project's folder, if it isn't this one
+  --launcher=PATH        the program that runs the app
+  --identity=NAME        a Developer ID from your keychain. Default: ad hoc, for this Mac only
+  --notary-profile=NAME  let Apple check the app, with the password notarytool stored under NAME
+"
+
+/// Where everything is.
+pub struct Place { pub project: str, pub channel: str, pub sdk: str, pub templates: str, pub launcher: str, pub installer: str, pub helper: str = "" }
+
+pub fn Place.output(p: Place) -> str { "${p.project}/build/${p.channel}" }
+
+struct Options { words: Vec<str> = [], named: Map<str, str> = Map.new() }
+
+fn options(args: Vec<str>) -> Options fails { Trouble } {
+    let o = Options {}
+    for a in args {
+        if !a.starts_with("--") { o.words.push(a.clone()); continue }
+        let eq = a.find("=") ?? a.len()
+        let name = a[2..eq].clone()
+        if !one_of(name, ["template", "channel", "project", "launcher", "identity", "keychain", "notary-profile", "key", "out", "installer", "help"]) { fail Trouble { text: "Unknown option --$name. See \"dominion --help\"" } }
+        o.named.insert(name, if eq < a.len() { a[eq + 1..a.len()].clone() } else { "" })
+    }
+    o
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+/// The folder above this program that has the SDK, whether this is a checkout or an installed copy.
+fn home(program: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let at = program.clone()
+    loop {
+        let up = (std.path.parent(at) ?? break).clone()
+        if up == at { break }
+        if exists("$up/package/src/config/build.mjs") { return up.clone() }
+        at = up.clone()
+    }
+    fail Trouble { text: "Dominion's own files are missing beside this program" }
+}
+
+fn place(o: Options) -> Place needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let me = io(try std.sys.Process.self_path(), "find this program")?
+    let real = io(try std.sys.Fs.resolve(me), "find this program")?
+    let root = home(real)?
+    let bin = std.path.parent(real) ?? root
+    let channel = o.named.lookup("channel") ?? "dev"
+    if !extractor.valid_channel(channel) { fail Trouble { text: "\"$channel\" is not a channel name" } }
+    Place {
+        project: io(try std.sys.Fs.resolve(o.named.lookup("project") ?? "."), "find the project")?, channel, sdk: "$root/package/src", templates: "$root/templates"
+        launcher: o.named.lookup("launcher") ?? "$bin/launcher", installer: "$bin/dominion-installer", helper: "$bin/dominion-helper"
+    }
+}
+
+pub fn command(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let o = options(args)?
+    let name = if o.words.len() > 0 { o.words[0].clone() } else { "help" }
+    if name == "help" || o.named.contains("help") { say(HELP); return }
+    let word = if o.words.len() > 1 { o.words[1].clone() } else { "" }
+    let who = Identity { name: o.named.lookup("identity") ?? "-", keychain: o.named.lookup("keychain") ?? "" }
+    if name == "keygen" {
+        if word == "" { fail Trouble { text: "Where to? dominion keygen FILE" } }
+        let public = new_key(word)?
+        say("The private key is in $word. Keep it secret, keep a copy, and keep it out of git.\nPut this in dominion.config.ts:\n\n  release: { publicKey: \"$public\" }")
+        return
+    }
+    let p = place(o)?
+    match name {
+        "init" => { let to = init_project(p, word, o.named.lookup("template") ?? "hello-world")?; say("Made $to\n\n  cd $word\n  npm install\n  dominion dev") }
+        "config" => say(std.json.encode(load_config(p)?))
+        "build" => { build_app(p, load_config(p)?)?; say("Built ${p.output()}/app") }
+        "bundle" => {
+            let c = load_config(p)?
+            build_app(p, c)?
+            let app = bundle_app(p, c, who)?
+            notarize(app, who, o)?
+            say("Made $app")
+            if o.named.contains("installer") { say("Made ${installer_app(app, c, p, p.installer, who)?}") }
+        }
+        "sign" => {
+            if word == "" { fail Trouble { text: "Which app? dominion sign PATH" } }
+            let rights = "${p.output()}/entitlements.plist"
+            if !exists(rights) { fail Trouble { text: "Run \"dominion bundle\" first. It writes the app's entitlements" } }
+            sign_code(word, who, rights)?
+            verify_code(word)?
+            notarize(word, who, o)?
+            say("Signed $word")
+        }
+        "release" => {
+            let c = load_config(p)?
+            let .Some(key) = o.named.lookup("key") else { fail Trouble { text: "Pass --key=FILE with the private key from \"dominion keygen\"" } }
+            let app = "${p.output()}/${app_name(c, p.channel)}.app"
+            if !exists(app) { fail Trouble { text: "There is no $app. Run \"dominion bundle --channel=${p.channel}\" first" } }
+            let dir = o.named.lookup("out") ?? "${p.project}/release"
+            let files = release_app(app, c, p.channel, dir, read_file(key)?.trim())?
+            say("Upload these from $dir, the update.json files last:\n  ${std.text.join(files, "\n  ")}")
+        }
+        "start" => {
+            let app = "${p.output()}/${app_name(load_config(p)?, p.channel)}.app"
+            if !exists(app) { fail Trouble { text: "There is no $app. Run \"dominion bundle\" first" } }
+            let c = std.sys.command("$app/Contents/MacOS/launcher")
+            c.stdout = .Inherit
+            c.stderr = .Inherit
+            let _ = io(try std.sys.Process.run_status(c), "run $app")?
+        }
+        "dev" => develop(p, 0)?
+        _ => fail Trouble { text: "Unknown command \"$name\"\n\n$HELP" }
+    }
+}
+
+fn notarize(app: str, who: Identity, o: Options) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let .Some(profile) = o.named.lookup("notary-profile") else { return }
+    if who.name == "-" { fail Trouble { text: "Apple only checks apps that are signed with --identity" } }
+    let zip = "$app.zip"
+    for (program, args) in notary_steps(app, zip, profile) { let _ = run_tool(program, args, "", "")? }
+    clear(zip)?
+}
+
+/// Copies a template into a new folder and returns it. It installs nothing.
+pub fn init_project(p: Place, name: str, template: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if !word(name, "-_.") { fail Trouble { text: "Give the project a name of letters, digits, - and _: dominion init my-app" } }
+    let known: Vec<str> = []
+    for e in io(try std.sys.Fs.list(p.templates), "read the templates")? { if exists("${p.templates}/${e.name}/dominion.config.ts") { known.push(e.name.clone()) } }
+    if !known.contains(template) { fail Trouble { text: "There is no template \"$template\". There are: ${std.text.join(known, ", ")}" } }
+    let to = "${p.project}/$name"
+    if exists(to) { fail Trouble { text: "$to exists already" } }
+    // Made under another name and renamed at the end, so the project is there whole or not at all, and a try that failed
+    // doesn't stand in the way of the next.
+    let making = "${p.project}/.$name.making"
+    clear(making)?
+    let made = try {
+        copy_tree("${p.templates}/$template", making)?
+        for f in ["package.json", "dominion.config.ts"] { write_file("$making/$f", read_file("$making/$f")?.replace("dominion-template", name))? }
+        // Until Dominion is on npm, a project uses this copy.
+        let sdk = std.json.encode("file:${std.path.parent(p.sdk) ?? p.sdk}")
+        write_file("$making/package.json", read_file("$making/package.json")?.replace("\"dominion\": \"0.0.0\"", "\"dominion\": $sdk"))?
+        io(try std.sys.Fs.rename(making, to), "make $to")?
+    }
+    if made is .Err(e) { let _ = try clear(making); fail e }
+    to
+}
+
+/// Changes when a file of the project changes.
+fn fingerprint(dir: str, mut h: str) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) ?? return
+    for e in list {
+        if e.name.starts_with(".") || one_of(e.name, ["node_modules", "build", "release", "dist"]) { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        if st.kind == std.sys.FileKind.Dir { fingerprint(path, mut h); continue }
+        h.push("$path ${st.len} ${st.modified.ns}\n")
+    }
+}
+
+/// What `dominion dev` is doing. It is one value, and `Dev.after` is every way from one to the next.
+pub enum Dev {
+    /// The project is built and bundled.
+    Building,
+    /// The app at this path runs.
+    Running(str),
+    /// Nothing runs: the build failed, or the app ended with an error. A changed file starts the next try.
+    Waiting,
+    /// The user quit the app, so there's nothing left to do.
+    Done,
+}
+
+/// What a step of `dominion dev` came to.
+pub enum DevSaw { Built(str), NotBuilt, Changed, Quit, Crashed }
+
+/// A pair that is not here doesn't happen, and changes nothing.
+pub fn Dev.after(move s: Dev, move e: DevSaw) -> Dev {
+    match (s, e) {
+        (.Building, .Built(app)) => .Running(app),
+        (.Building, .NotBuilt) => .Waiting,
+        (.Running(_), .Changed) => .Building,
+        (.Running(_), .Quit) => .Done,
+        (.Running(_), .Crashed) => .Waiting,
+        (.Waiting, .Changed) => .Building,
+        (same, _) => same,
+    }
+}
+
+/// Runs the app at `path` until it ends or a file of the project is no longer as in `before`.
+pub fn run_app(path: str, project: str, before: str) -> DevSaw needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Trouble } {
+    let c = std.sys.command("$path/Contents/MacOS/launcher")
+    // In this program's group, so Ctrl-C ends the app too.
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) ?? fail Trouble { text: "Could not run $path" }
+    let saw = DevSaw.Changed
+    loop {
+        std.sys.Clock.sleep(std.time.millis(300))
+        let now = ""
+        fingerprint(project, mut now)
+        if now != before { break }
+        // Only an app that ended well was quit. One that crashed, also right at its start, is waited for like a build that failed.
+        if (std.sys.IoChild.try_wait(mut child) ?? .None) is .Some(end) { saw = if end == (std.sys.Exit.Code { code: 0 }) { .Quit } else { .Crashed }; break }
+    }
+    std.sys.IoChild.abort(move child)
+    saw
+}
+
+/// Runs the app and builds it again after a change. `rounds` above 0 stops after that many builds, for tests.
+pub fn develop(p: Place, rounds: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Trouble } {
+    let round = 0u64
+    let before = ""
+    let s = Dev.Building
+    loop {
+        let saw = match s {
+            .Building => {
+                if rounds > 0 && round >= rounds { return }
+                before = ""
+                fingerprint(p.project, mut before)
+                let app: Option<str> = try {
+                    let c = load_config(p)?
+                    build_app(p, c)?
+                    Option.Some(bundle_app(p, c, Identity {})?)
+                } catch { Trouble { text } => { say(text); .None } }
+                round = round + 1
+                match app { .Some(path) => DevSaw.Built(path), .None => DevSaw.NotBuilt }
+            },
+            .Running(path) => {
+                say("Running $path")
+                run_app(path, p.project, before)?
+            },
+            .Waiting => {
+                let now = before.clone()
+                while now == before { std.sys.Clock.sleep(std.time.millis(300)); now = ""; fingerprint(p.project, mut now) }
+                DevSaw.Changed
+            },
+            .Done => return,
+        }
+        if saw is .Crashed { say("The app ended with an error. It is built and started again when a file changes") }
+        s = Dev.after(move s, move saw)
+    }
+}

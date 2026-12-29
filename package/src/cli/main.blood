@@ -1,0 +1,12 @@
+/// The `dominion` command.
+namespace cli.main
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    let code = 0u8
+    try { cli.command(args)? } catch {
+        cli.Trouble { text } => { let _ = try std.sys.Stdio.write_err_bytes("$text\n"); code = 1 }
+    }
+    code
+}

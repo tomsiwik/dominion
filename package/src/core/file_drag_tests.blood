@@ -1,0 +1,115 @@
+namespace core
+
+test "electrobunSetFileDrop and electrobunReadFileDrop hand over dropped files in order" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let on = "{\"view\":5,\"actions\":3}"
+    assert why(fake_call(m, mut c, "electrobunSetFileDrop", on)) == "invalid_handle"
+    m.desktop.drags.with { mut s => s.views = [5] }
+    assert why(fake_call(m, mut c, "electrobunSetFileDrop", "{\"view\":5,\"actions\":4}")) == "invalid_argument"
+    assert why(fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}")) == "invalid_handle"
+    assert fake_call(m, mut c, "electrobunSetFileDrop", on) == "null"
+    let g = "${c.desktop.drags.list[0].generation}"
+    assert m.desktop.drags.with { s => s.accepted[0].clone() } == "5 $g 3 64 1048576"
+    assert why(fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}")) == "would_block"
+    fake_push(m, mut c, "{\"type\":\"file-drop\",\"generation\":\"$g\",\"x\":1.5,\"y\":2,\"action\":3,\"path\":\"/é\"}")
+    fake_push(m, mut c, "{\"type\":\"file-drop\",\"generation\":\"$g\",\"x\":1.5,\"y\":2,\"action\":2,\"path\":\"/b\"}")
+    fake_push(m, mut c, "{\"type\":\"file-drop\",\"generation\":\"$g\",\"x\":1.5,\"y\":2,\"action\":3,\"path\":\"relative\"}")
+    fake_push(m, mut c, "{\"type\":\"file-drop\",\"generation\":\"1\",\"x\":1.5,\"y\":2,\"action\":3,\"path\":\"/old\"}")
+    assert fake_next(m, mut c) == "{\"type\":\"file-drop-ready\",\"id\":5}"
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.drags.with { s => s.accepted.contains("5 $g 3 62 1048571") }
+    assert fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}") == "{\"path\":\"/é\",\"x\":1.5,\"y\":2.0,\"action\":1}"
+    assert fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}").contains("\"path\":\"/b\"")
+    assert why(fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}")) == "would_block"
+    // A refused replacement leaves the old registration.
+    m.desktop.drags.with { mut s => s.status = 4 }
+    assert why(fake_call(m, mut c, "electrobunSetFileDrop", "{\"view\":5,\"actions\":1}")) == "failed"
+    assert c.desktop.drags.list[0].actions == 3
+    m.desktop.drags.with { mut s => s.status = 0 }
+    assert fake_call(m, mut c, "electrobunSetFileDrop", "{\"view\":5,\"actions\":0}") == "null"
+    assert why(fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}")) == "invalid_handle"
+    m.drop()
+}
+
+test "a view holds at most 64 dropped files" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.drags.with { mut s => s.views = [5] }
+    let _ = fake_call(m, mut c, "electrobunSetFileDrop", "{\"view\":5,\"actions\":1}")
+    let g = "${c.desktop.drags.list[0].generation}"
+    for _ in 0..70 { fake_push(m, mut c, "{\"type\":\"file-drop\",\"generation\":\"$g\",\"x\":0,\"y\":0,\"action\":1,\"path\":\"/a\"}") }
+    let _ = fake_next(m, mut c)
+    assert fake_next(m, mut c) == "none"
+    assert c.desktop.drags.list[0].files.len() == 64
+    desktop_view_closed(mut c.desktop, 5)
+    assert why(fake_call(m, mut c, "electrobunReadFileDrop", "{\"view\":5}")) == "invalid_handle"
+    m.drop()
+}
+
+test "electrobunDragFiles, electrobunReadDragFiles and electrobunReleaseDragFiles" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let drag = "{\"view\":5,\"actions\":1,\"paths\":[\"/a\",\"/b\"]}"
+    assert why(fake_call(m, mut c, "electrobunDragFiles", drag)) == "invalid_handle"
+    m.desktop.drags.with { mut s => s.views = [5] }
+    for bad in ["{\"view\":5,\"actions\":0,\"paths\":[\"/a\"]}", "{\"view\":5,\"actions\":1,\"paths\":[]}", "{\"view\":5,\"actions\":1,\"paths\":[\"a\"]}"] {
+        assert why(fake_call(m, mut c, "electrobunDragFiles", bad)) == "invalid_argument"
+    }
+    m.desktop.drags.with { mut s => s.status = 8 }
+    assert why(fake_call(m, mut c, "electrobunDragFiles", drag)) == "would_block"
+    m.desktop.drags.with { mut s => s.status = 0 }
+    let t = token_in(fake_call(m, mut c, "electrobunDragFiles", drag))
+    assert m.desktop.drags.with { s => s.started[0].clone() } == "5 2 1 $t"
+    assert why(fake_call(m, mut c, "electrobunDragFilesWithWake", drag)) == "would_block"
+    let mine = "{\"view\":5,\"token\":\"$t\"}"
+    assert why(fake_call(m, mut c, "electrobunReadDragFiles", mine)) == "would_block"
+    fake_push(m, mut c, "{\"type\":\"file-drag\",\"token\":\"$t\",\"status\":0,\"action\":1}")
+    fake_push(m, mut c, "{\"type\":\"file-drag\",\"token\":\"$t\",\"status\":3}")
+    assert fake_next(m, mut c) == "{\"type\":\"drag-files-ready\",\"token\":\"$t\"}"
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "electrobunReadDragFiles", mine) == "{\"action\":1}"
+    assert fake_call(m, mut c, "electrobunReleaseDragFiles", mine) == "null"
+    assert why(fake_call(m, mut c, "electrobunReleaseDragFiles", mine)) == "invalid_handle"
+    let u = token_in(fake_call(m, mut c, "electrobunDragFilesWithWake", drag))
+    assert u != t && u != "0"
+    // An action that was never offered.
+    fake_push(m, mut c, "{\"type\":\"file-drag\",\"token\":\"$u\",\"status\":0,\"action\":2}")
+    let _ = fake_next(m, mut c)
+    assert why(fake_call(m, mut c, "electrobunReadDragFiles", "{\"view\":5,\"token\":\"$u\"}")) == "failed"
+    m.drop()
+}
+
+test "a view that is gone leaves no drags behind" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "configureWebviewRuntime", "{}")
+    assert fake_call(m, mut c, "createWebview", "{\"windowId\":1}") == "1"
+    assert fake_call(m, mut c, "createWebview", "{\"windowId\":1}") == "2"
+    m.desktop.drags.with { mut s => s.views = [1, 2] }
+    assert fake_call(m, mut c, "electrobunSetFileDrop", "{\"view\":1,\"actions\":3}") == "null"
+    let _ = token_in(fake_call(m, mut c, "electrobunDragFiles", "{\"view\":2,\"actions\":1,\"paths\":[\"/a\"]}"))
+    assert c.desktop.drags.list.len() == 2
+    m.desktop.drags.with { mut s => s.views = [2] }
+    assert fake_call(m, mut c, "webviewRemove", "{\"id\":1}") == "null"
+    assert c.desktop.drags.list.len() == 1 && c.desktop.drags.list[0].view == 2
+    // A window takes its views along.
+    m.desktop.drags.with { mut s => s.views = [] }
+    fake_push(m, mut c, "{\"type\":\"windowClose\",\"id\":1}")
+    while fake_next(m, mut c) != "none" {}
+    assert c.desktop.drags.list.is_empty()
+    m.drop()
+}
+
+test "a drag out of a view goes from one named state to the next, and nowhere else" {
+    let none: DragOut = .None
+    assert none.after(.Start(7, 3)) == .Dragging(7, 3)
+    assert DragOut.Dragging(7, 3).after(.End(7, 0, 1)) == .Ended(7, 0, 1) && DragOut.Dragging(7, 3).after(.End(7, 4, 0)) == .Ended(7, 4, 0)
+    assert DragOut.Dragging(7, 3).after(.Release(7)) == .None && DragOut.Ended(7, 0, 1).after(.Release(7)) == .None
+    // One drag at a time, it ends once, and another drag's token changes nothing.
+    assert DragOut.Dragging(7, 3).after(.Start(8, 1)) == .Dragging(7, 3) && DragOut.Ended(7, 0, 1).after(.Start(8, 1)) == .Ended(7, 0, 1)
+    assert DragOut.Ended(7, 0, 1).after(.End(7, 3, 0)) == .Ended(7, 0, 1)
+    assert DragOut.Dragging(7, 3).after(.End(8, 0, 1)) == .Dragging(7, 3) && DragOut.Dragging(7, 3).after(.Release(8)) == .Dragging(7, 3)
+    assert none.after(.End(7, 0, 1)) == .None && none.after(.Release(7)) == .None
+    assert DragOut.Dragging(7, 3).token() == 7 && DragOut.Ended(7, 0, 1).token() == 7 && none.token() == 0
+}

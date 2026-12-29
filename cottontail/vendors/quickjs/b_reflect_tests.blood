@@ -1,0 +1,24 @@
+namespace quickjs
+
+// Programs whose results are what QuickJS gives. They also run with a collection at every safepoint.
+
+test "reflect 1" {
+    same_as_c("log(J(Object.getOwnPropertyNames(Reflect)), Object.prototype.toString.call(Reflect)); var o = { get x() { return this.z }, z: 1 }; log(Reflect.get(o, \"x\", { z: 9 }), Reflect.get(o, \"x\"), Reflect.has(o, \"z\"), Reflect.set(o, \"z\", 4), o.z, Reflect.set(Object.freeze({ a: 1 }), \"a\", 2), Reflect.deleteProperty(o, \"z\"), Reflect.deleteProperty(Object.freeze({ a: 1 }), \"a\"));",
+        "[\"apply\",\"construct\",\"defineProperty\",\"deleteProperty\",\"get\",\"getOwnPropertyDescriptor\",\"getPrototypeOf\",\"has\",\"isExtensible\",\"ownKeys\",\"preventExtensions\",\"set\",\"setPrototypeOf\"] [object Reflect]\n9 1 true true 4 false true false")
+}
+test "reflect 2" {
+    same_as_c("var r = {}; log(Reflect.set({}, \"k\", 1, r), r.k, Reflect.set([], \"length\", 5, r), J(r), Reflect.set({ set k(v) { this.w = v } }, \"k\", 3, r), J(r)); log(J(Reflect.ownKeys({ b: 1, 2: 1, 1: 1, [Symbol.iterator]: 1 }).map(String)));",
+        "true 1 true {\"k\":1,\"length\":5} true {\"k\":1,\"length\":5,\"w\":3}\n[\"1\",\"2\",\"b\",\"Symbol(Symbol.iterator)\"]")
+}
+test "reflect 3" {
+    same_as_c("function F(a) { this.a = a; this.nt = new.target.name } class G {} log(J(Reflect.construct(F, [1], G)), Reflect.construct(F, [1], G) instanceof G, Reflect.apply(function(a, b) { return this + a + b }, 1, { length: 2, 0: 2, 1: 3 })); log(tr(() => Reflect.construct(F, [1], () => 1)), tr(() => Reflect.construct(1, [])), tr(() => Reflect.apply(1)), tr(() => Reflect.apply(F, null)), tr(() => Reflect.construct(F)));",
+        "{\"a\":1,\"nt\":\"G\"} true 6\nTypeError:  is not a constructor TypeError: not a function TypeError: not a function TypeError: not a object TypeError: not a object")
+}
+test "reflect 4" {
+    same_as_c("for (var k of Object.getOwnPropertyNames(Reflect)) { log(k, Reflect[k].length, tr(() => Reflect[k](1, 1, 1))) }",
+        "apply 3 TypeError: not a function\nconstruct 2 TypeError: not a constructor\ndefineProperty 3 TypeError: not an object\ndeleteProperty 2 TypeError: not an object\nget 2 TypeError: not an object\ngetOwnPropertyDescriptor 2 TypeError: not an object\ngetPrototypeOf 1 TypeError: not an object\nhas 2 TypeError: not an object\nisExtensible 1 TypeError: not an object\nownKeys 1 TypeError: not an object\npreventExtensions 1 TypeError: not an object\nset 3 TypeError: not an object\nsetPrototypeOf 2 TypeError: not an object")
+}
+test "reflect 5" {
+    same_as_c("log(Reflect.defineProperty({}, \"a\", { value: 1 }), Reflect.defineProperty(Object.freeze({}), \"a\", { value: 1 }), Reflect.setPrototypeOf(Object.freeze({}), {}), Reflect.setPrototypeOf({}, null), Reflect.preventExtensions({}), Reflect.isExtensible(Object.seal({})), J(Reflect.getOwnPropertyDescriptor({ a: 1 }, \"a\")), tr(() => Reflect.setPrototypeOf({}, 1)));",
+        "true false false true true false {\"value\":1,\"writable\":true,\"enumerable\":true,\"configurable\":true} TypeError: not an object")
+}

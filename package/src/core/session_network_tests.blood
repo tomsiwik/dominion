@@ -1,0 +1,58 @@
+namespace core
+
+const RULES: str = "{\"proxy\":\"http://127.0.0.1:8080\",\"rules\":[{\"origin\":\"https://app.test\",\"method\":\"GET\",\"action\":\"observe\"},{\"origin\":\"http://ads.test:8080\",\"action\":\"block\"},{\"origin\":\"https://api.test\",\"action\":\"setHeader\",\"name\":\"X-Electrobun-Client\",\"value\":\"desktop\"}]}"
+
+priv fn add(mut s: NetworkSessions, key: str) -> bool {
+    match NetworkProfile.parse(key, RULES) { .Some(p) => { if !s.free(key) { return false }; s.add(p.clone()); true }, .None => false }
+}
+
+test "session rules are fixed before the first use and counted per session" {
+    let s = NetworkSessions {}
+    s.touch("guest")
+    assert !s.free("guest")
+    assert add(mut s, "persist:office")
+    assert !s.free("persist:office")
+    s.touch("persist:office")
+    assert add(mut s, "office")
+    assert s.profiles[0].rules[0].method == "GET"
+    assert s.profiles[0].rules[1].origin == "http://ads.test:8080"
+    assert s.profiles[0].rules[2].value == "desktop"
+    s.hit("persist:office", 1)
+    s.hit("persist:office", 1)
+    s.hit("persist:office", 2)
+    assert s.read("persist:office") == .Ok("{\"matches\":[0,2,1]}")
+    assert s.read("office") == .Ok("{\"matches\":[0,0,0]}")
+    s.hit("office", std.u64.MAX)
+    assert s.read("office") == .Ok("{\"matches\":[null,null,null]}")
+    assert s.read("guest") == .Err(.InvalidHandle)
+    s.profiles[0].matches[0] = MAX_ID - 1
+    s.hit("persist:office", 0)
+    s.hit("persist:office", 0)
+    assert s.profiles[0].matches[0] == MAX_ID
+}
+
+test "reserved names, credentials, odd hosts, methods and headers are refused" {
+    for p in ["", "default", "system", "persist:private", "persist:default", "persist:", "persist:Guest", "persist:../guest", "guest ", "123"] { assert partition_key(p) is .None }
+    for u in ["http://user:pw@host:80", "https://proxy:80", "http://proxy", "http://host:80/", "http://proxy:0", "http://host:65536", "http://127.1:80", "http://0x7f000001:80",
+        "http://023.1.2.3:80", "http://999.1.2.3:80", "http://host:80?token=1"] { assert !valid_endpoint(u, true) }
+    for raw in ["{}", "{\"proxy\":\"http://app.test:80\",\"proxy\":\"http://other.test:80\"}", "{\"rules\":[{\"origin\":\"https://host:443\",\"action\":\"block\"}]}",
+        "{\"rules\":[{\"origin\":\"https://host\",\"action\":\"observe\",\"method\":\"CONNECT\"}]}", "{\"rules\":[{\"origin\":\"https://host\",\"action\":\"observe\",\"method\":\"\"}]}",
+        "{\"rules\":[{\"origin\":\"https://host\",\"action\":\"observe\",\"headers\":true}]}",
+        "{\"rules\":[{\"origin\":\"https://host\",\"action\":\"setHeader\",\"name\":\"Authorization\",\"value\":\"test\"}]}",
+        "{\"rules\":[{\"origin\":\"https://host\",\"action\":\"setHeader\",\"name\":\"X-Electrobun-Client\",\"value\":\"test\\r\\n\"}]}",
+        "{\"rules\":[{\"origin\":\"http://host\",\"action\":\"setHeader\",\"name\":\"X-Electrobun-Client\",\"value\":\"test\"}]}", "{\"proxy\":\"http://host:80\",\"insecure\":true}"] {
+        assert NetworkProfile.parse("office", raw) is .None
+    }
+}
+
+test "at most 32 configured sessions and 64 rules" {
+    let s = NetworkSessions {}
+    for i in 0..32 { assert add(mut s, "office$i") }
+    assert !s.free("extra")
+    let earlier = NetworkSessions {}
+    for i in 0..257 { earlier.touch("guest$i") }
+    assert !earlier.free("new")
+    let items = "{\"action\":\"block\",\"origin\":\"https://ads.test\"}"
+    for _i in 0..64 { items.push(",{\"action\":\"block\",\"origin\":\"https://ads.test\"}") }
+    assert NetworkProfile.parse("office", "{\"rules\":[$items]}") is .None
+}

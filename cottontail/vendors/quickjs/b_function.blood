@@ -1,0 +1,182 @@
+namespace quickjs
+
+const M_FUNC: u32 = MOD_FUNCTION << 16
+/// `Function.prototype`, which returns undefined.
+pub const ID_FUNCTION_PROTO: u32 = M_FUNC
+/// `Function`; the magic is the `FK_*` of the functions it makes.
+pub const ID_FUNCTION_CONSTRUCTOR: u32 = M_FUNC | 1
+/// The getter and setter that throw "invalid property access".
+pub const ID_THROW_TYPE_ERROR: u32 = M_FUNC | 2
+
+const FUNCTION_PROTO_FUNCS: [Def; 8] = [
+    Def { name: "call", len: 1, id: M_FUNC | 3 },
+    Def { name: "apply", len: 2, id: M_FUNC | 4 },
+    Def { name: "bind", len: 1, id: M_FUNC | 5 },
+    Def { name: "toString", len: 0, id: M_FUNC | 6 },
+    Def { name: "[Symbol.hasInstance]", len: 1, id: M_FUNC | 7 },
+    Def { name: "fileName", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_FUNC | 8 },
+    Def { name: "lineNumber", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_FUNC | 9, magic: 0 },
+    Def { name: "columnNumber", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_FUNC | 9, magic: 1 },
+]
+
+pub fn b_function_init(mut cx: Rt) {
+    let f = js_new_cconstructor(mut cx, CL_BYTECODE_FUNCTION, "Function", ID_FUNCTION_CONSTRUCTOR, 1, CF_CTOR_OR_FUNC, FK_NORMAL.to_i32(), UNDEFINED, [], FUNCTION_PROTO_FUNCS, NEW_CTOR_PROTO_EXIST)
+    let r = cx.realm
+    cx.realms[r].function_ctor = f
+}
+pub fn b_function_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        1 => js_function_constructor(mut cx, this, args)?,
+        2 => js_throw_type_error(mut cx, this, args)?,
+        3 => js_function_call(mut cx, this, args)?,
+        4 => js_function_apply(mut cx, this, cx.arg(args, 0), cx.arg(args, 1), args.magic)?,
+        5 => js_function_bind(mut cx, this, args)?,
+        6 => js_function_to_string(mut cx, this, args)?,
+        7 => mk_bool(js_ordinary_is_instance_of(mut cx, cx.arg(args, 0), this)?),
+        8 => {
+            let b = js_get_function_bytecode(cx, this)
+            if b != 0 && cx.funcs[b].filename != 0 { cx.atom_str(cx.funcs[b].filename) } else { UNDEFINED }
+        },
+        9 => {
+            let b = js_get_function_bytecode(cx, this)
+            if b == 0 || cx.funcs[b].filename == 0 { return UNDEFINED }
+            let p = find_line_num(cx, b, -1)
+            mk_int(if args.magic != 0 { p.1 } else { p.0 })
+        },
+        _ => UNDEFINED,
+    }
+}
+
+fn js_throw_type_error(mut cx: Rt, this: Val, args: Args) -> Val fails { Throw } {
+    let b = js_get_function_bytecode(cx, this)
+    if b == 0 || cx.funcs[b].strict || !cx.funcs[b].has_prototype || args.n >= 1 { fail cx.type_error("invalid property access") }
+    UNDEFINED
+}
+
+fn js_function_constructor(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let kind = args.magic.to_u8()
+    let b = StrBuf {}
+    b.put("(")
+    if kind == FK_ASYNC || kind == FK_ASYNC_GENERATOR { b.put("async ") }
+    b.put("function")
+    if kind == FK_GENERATOR || kind == FK_ASYNC_GENERATOR { b.put("*") }
+    b.put(" anonymous(")
+    if args.n > 0 {
+        for i in 0..args.n - 1 {
+            if i != 0 { b.put(",") }
+            let a = cx.arg(args, i)
+            b.put_val(mut cx, a)?
+        }
+    }
+    b.put("\n) {\n")
+    if args.n > 0 {
+        let a = cx.arg(args, args.n - 1)
+        b.put_val(mut cx, a)?
+    }
+    b.put("\n})")
+    let s = b.end(mut cx)
+    let g = cx.realms[cx.realm].global_obj
+    let obj = js_eval_object(mut cx, g, s, EVAL_TYPE_INDIRECT, -1)?
+    if !args.nt.is_undef() {
+        let proto = js_get_property(mut cx, args.nt, A_prototype)?
+        if !proto.is_obj() {
+            let r = js_get_function_realm(mut cx, args.nt)?
+            let class = match kind {
+                FK_GENERATOR => CL_GENERATOR_FUNCTION,
+                FK_ASYNC => CL_ASYNC_FUNCTION,
+                FK_ASYNC_GENERATOR => CL_ASYNC_GENERATOR_FUNCTION,
+                _ => CL_BYTECODE_FUNCTION,
+            }
+            proto = cx.keep(cx.realms[r].class_proto[class])
+        }
+        let _ = js_set_prototype_internal(mut cx, obj, proto, true)?
+    }
+    obj
+}
+
+/// `magic`: 0 apply, 1 construct with new.target `this_arg`, 2 Reflect.apply.
+pub fn js_function_apply(mut cx: Rt, this: Val, this_arg: Val, array_arg: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    check_function(mut cx, this)?
+    if array_arg.is_nullish() && magic != 2 { return js_call(mut cx, this, this_arg, [])? }
+    let tab = build_arg_list(mut cx, array_arg)?
+    if (magic & 1) != 0 { return js_call_constructor2(mut cx, this, this_arg, tab)? }
+    js_call(mut cx, this, this_arg, tab)?
+}
+fn js_function_call(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if args.n == 0 { return js_call(mut cx, this, UNDEFINED, [])? }
+    // The other arguments are on top of the stack already.
+    let sp = cx.sp
+    let pc = cx.pc
+    let r = try js_call_at(mut cx, this, cx.arg(args, 0), UNDEFINED, args.n - 1)
+    cx.sp = sp
+    cx.pc = pc
+    match r {
+        .Ok(v) => v,
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+fn js_function_bind(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    check_function(mut cx, this)?
+    let proto = js_get_prototype(mut cx, this)?
+    let f = js_new_object_proto_class(mut cx, proto.obj(), CL_BOUND_FUNCTION)
+    let _ = js_set_constructor_bit(mut cx, f, js_is_constructor(cx, this))
+    let o = f.payload()
+    let arg_count = if args.n > 1 { args.n - 1 } else { 0 }
+    cx.objs[o].vals.push(this)
+    let bound_this = cx.arg(args, 0)
+    cx.objs[o].vals.push(bound_this)
+    for i in 0..arg_count {
+        let a = cx.arg(args, i + 1)
+        cx.objs[o].vals.push(a)
+    }
+    cx.alloc += arg_count.to_u64() * 8
+    let len = mk_int(0)
+    if js_has_own_property(mut cx, this.payload(), A_length)? {
+        let v = js_get_property(mut cx, this, A_length)?
+        if v.is_int() {
+            let n = v.as_int().to_i64() - arg_count.to_i64()
+            len = mk_i64(if n < 0 { 0 } else { n })
+        } else if v.is_f64() {
+            let d = v.as_f64()
+            if d == d {
+                d = d.trunc()
+                len = mk_num(if d <= arg_count.to_f64() { 0.0 } else { d - arg_count.to_f64() })
+            }
+        }
+    }
+    js_init_property(mut cx, f, A_length, len, PF_CONFIGURABLE)
+    let name = js_get_property(mut cx, this, A_name)?
+    if !name.is_str() { name = cx.empty() }
+    name = js_concat_string3(mut cx, "bound ", name, "")?
+    js_init_property(mut cx, f, A_name, name, PF_CONFIGURABLE)
+    f
+}
+
+fn js_function_to_string(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    check_function(mut cx, this)?
+    let kind = FK_NORMAL
+    let b = js_get_function_bytecode(cx, this)
+    if b != 0 {
+        if cx.funcs[b].source != 0 {
+            let s = cx.funcs[b].source_start.to_u64()
+            let e = cx.funcs[b].source_end.to_u64()
+            let t = std.text.from_utf8_lossy(cx.sources[cx.funcs[b].source].view_of()[s..e])
+            return cx.str(t)
+        }
+        kind = cx.funcs[b].kind
+    }
+    let pref = match kind {
+        FK_GENERATOR => "function *",
+        FK_ASYNC => "async function ",
+        FK_ASYNC_GENERATOR => "async function *",
+        _ => "function ",
+    }
+    let name = if cx.class_of(this) == CL_PROXY { UNDEFINED } else { js_get_property(mut cx, this, A_name)? }
+    if name.is_undef() { name = cx.empty() }
+    name = js_to_string(mut cx, name)?
+    // The getters of the legacy RegExp properties have names that are not identifiers.
+    let t = cx.text(name)
+    if t.starts_with("get $") && t.len() > 5 && !lre_js_is_ident_next(t.byte(5).to_u32()) { name = cx.empty() }
+    js_concat_string3(mut cx, pref, name, "() {\n    [native code]\n}")?
+}

@@ -1,0 +1,93 @@
+/// The canvas functions for a caller in another JavaScript engine, as text and bytes: the main process doesn't run in JavaScriptCore. A context that
+/// nobody else sees calls them, so every check in this package applies unchanged. Main thread only.
+namespace ui_gfx
+
+pub extern service DoorSys {
+    fn data(allocator: u64, @ptr bytes: [u8], n: i64) -> Option<Obj> = "CFDataCreate"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
+    fn function(c: Js, name: u64, f: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>) -> Val = "JSObjectMakeFunctionWithCallback"
+}
+
+/// Zeros while it is closed.
+@derive(Copy) pub struct Door { js: u64, run: u64 }
+pub fn no_door() -> Door { Door { js: 0, run: 0 } }
+/// No window has this number.
+priv const DOOR: u64 = 0xd0000000
+
+/// `{"$data":"Float64Array"}` among the arguments becomes the bytes, `{"$number":"Infinity"}` a number that JSON lacks, and `{"$done":1}` a function that posts its arguments.
+priv const SCRIPT: str = "(function (post) {
+  const gfx = __dominion.gfx, types = { __proto__: null, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, DataView }
+  return function (name, json, data) {
+    try {
+      const args = JSON.parse(json).map(v => {
+        if (v === null || typeof v !== 'object') return v
+        if (v.$$data) return v.$$data === 'ArrayBuffer' ? data : new types[v.$$data](data)
+        if (v.$$number) return Number(v.$$number)
+        if (v.$$done) return (...result) => post(JSON.stringify({ type: 'canvasDone', id: v.$$done, result }))
+        return v
+      })
+      let r
+      if (name === 'readMapped') r = gfx.gpu(12, ...args)
+      else if (name === 'writeMapped') { const to = gfx.gpu(12, args[0], args[1], data.byteLength); if (to) new Uint8Array(to).set(new Uint8Array(data)); r = !!to }
+      else r = gfx[name](...args)
+      return r instanceof ArrayBuffer ? [1, r] : [0, JSON.stringify(r ?? null)]
+    } catch (e) { return [2, String(e)] }
+  }
+})"
+
+/// `done` is called with one string of JSON when something that takes a while has ended.
+pub fn door_open(done: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>) -> Door needs { Plain, Kept, DoorSys } { door_open_with(Jsc.cb_call(), done) }
+pub fn door_open_with(call: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>,
+    done: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>) -> Door needs { Plain, Kept, DoorSys } {
+    let js = Jsc.context_new(0)
+    js_set(js, Jsc.global_object(js), c"__dominion", Jsc.object(js, 0, 0))
+    install_with(call, DOOR, js.raw)
+    let text = cf_text(SCRIPT)
+    let script = Jsc.string_cf(text)
+    let make = Jsc.evaluate(js, script, 0, 0, 1, 0)
+    Jsc.string_release(script)
+    Cf.release(text)
+    let run: Option<Val> = match make { .Some(f) => Jsc.call(js, f, 0, 1, [DoorSys.function(js, 0, done)], 0), .None => .None }
+    let .Some(f) = run else { Jsc.context_release(js); return no_door() }
+    Jsc.protect(js, f)
+    Door { js: js.raw, run: f.raw }
+}
+
+/// The first byte says what follows: 0 JSON, 1 bytes, 2 an error's text.
+pub fn door_run(d: Door, name: str, args: str, data: [u8]) -> Vec<u8> needs { Plain, DoorSys } {
+    let js = Js { raw: d.js }
+    if d.js == 0 { return tagged(2, "The canvas functions are closed.") }
+    let .Some(copy) = DoorSys.data(0, data, data.len().to_i64()) else { return tagged(2, "No memory for the bytes.") }
+    let .Some(buffer) = Jsc.buffer_over(js, Cf.data_bytes(copy), data.len(), Jsc.cb_free(), copy.raw, 0) else { return tagged(2, "No memory for the bytes.") }
+    let .Some(answer) = Jsc.call(js, Val { raw: d.run }, 0, 3, [js_text(js, name), js_text(js, args), buffer], 0) else { return tagged(2, "The call failed.") }
+    let kind = match Jsc.at(js, answer, 0, 0) { .Some(v) => Jsc.to_number(js, v, 0), .None => 2.0 }
+    let .Some(value) = Jsc.at(js, answer, 1, 0) else { return tagged(2, "The call failed.") }
+    if kind != 1.0 { return tagged(kind.to_u8(), str_in(js, value)) }
+    let m = memory_of(js, value)
+    let out: Vec<u8> = [1]
+    out.resize_u8(m.size + 1, 0)
+    if m.size > 0 { let _ = DoorSys.copy_out(mut out[1..m.size + 1], m.at, m.size) }
+    out
+}
+
+priv fn tagged(kind: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out
+}
+
+/// Frees its canvases.
+pub fn door_close(mut d: Door) needs { All, Kept } {
+    if d.js == 0 { return }
+    drop(DOOR)
+    Jsc.unprotect(Js { raw: d.js }, Val { raw: d.run })
+    Jsc.context_release(Js { raw: d.js })
+    d = no_door()
+}
+/// The first argument of a callback, as text.
+pub fn first_text(js: Js, args: std.ffi.Ptr<u64>) -> str needs { Jsc, Cf, Heap, std.Unsafe } { str_in(js, Val { raw: args.read() }) }
+/// The CALayer at this address shows the canvas from now on. 0: none does.
+pub fn show_canvas(canvas: u32, layer: u64) needs { Cf, std.Unsafe, Kept } {
+    let root = root_now()
+    if root != 0 { attach_to(root, canvas, if layer == 0 { Option<Obj>.None } else { .Some(Obj { raw: layer }) }) }
+}

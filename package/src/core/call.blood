@@ -1,0 +1,163 @@
+/// The one door into core. Each feature answers the names it owns; the first answer wins.
+namespace core
+
+/// What core remembers between calls. Add one field per feature that has state.
+pub struct State {
+    pub last_error: str = ""
+    pub windows: Windows = Windows {}
+    pub displays: Displays = Displays {}
+    pub launches: Launches = Launches {}
+    pub instances: Instances = Instances {}
+    pub host: HostQueue = HostQueue {}
+    pub life: Lifecycle = Lifecycle {}
+    pub updater: Updater = Updater {}
+    pub insights: Insights = Insights {}
+    pub sidecars: Sidecars = Sidecars {}
+    pub webviews: Webviews = Webviews {}
+    pub desktop: Desktop = Desktop {}
+    pub gpu: GpuViewList = GpuViewList {}
+}
+
+pub fn State.new() -> State { State {} }
+
+/// `args` is one JSON object. The answer is always JSON; see answer.blood for failures.
+pub fn call(mut st: State, name: str, args: str) -> str needs { platform.System } {
+    if name == "electrobun_core_last_error" { return quoted(st.last_error) }
+    if name == "forceExit" { return force_exit(mut st, args) }
+    let given = if args.trim().is_empty() { "{}" } else { args.clone() }
+    let answer = try { route(mut st, name, std.json.Cursor.new(given))? } catch {
+        std.json.Bad { .. } => .Some(failure(.InvalidArgument, "$name: invalid arguments"))
+    }
+    if st.life.ending.stopping() { stop(mut st) }
+    finish(mut st, name, answer ?? failure(.Unavailable, "$name is not a core function"))
+}
+
+/// Ends every feature, once, in this order. One line per feature.
+pub fn stop(mut st: State) needs { platform.System } {
+    if st.life.ending.stopped() { return }
+    st.life.ending = st.life.ending.after(.FeaturesEnded)
+    stop_host_wake(mut st.host)
+    if st.displays.known is .Some(_) { st.displays.known = .None; platform.Displays.watch(false) }
+    stop_instance(mut st.instances, true)
+    close_launches(mut st.launches)
+    update_shutdown(mut st.updater)
+    insight_stop(mut st.insights)
+    sidecar_shutdown(mut st.sidecars, 1000)
+    stop_gpu_views(mut st.gpu)
+    stop_webviews(mut st.webviews)
+    desktop_stop(mut st.desktop)
+    platform.App.stop()
+}
+
+/// The code to exit with, once the program should end.
+pub fn exit_code(st: State) -> Option<u8> { st.life.ending.code() }
+
+priv fn force_exit(mut st: State, args: str) -> str needs { platform.System } {
+    let code = try { std.json.Cursor.new(args).i64_or("code", 0)? } catch { std.json.Bad { .. } => 0 }
+    st.life.ending = st.life.ending.after(.Quit(.Some(code.to_u8())))
+    stop(mut st)
+    platform.App.exit(code.to_u8())
+    "null"
+}
+
+/// One line per feature.
+priv fn route(mut st: State, name: str, args: std.json.Cursor) -> Option<str> needs { platform.System } fails { std.json.Bad } {
+    if desktop(mut st.desktop, name, args)? is .Some(a) { return .Some(a) }
+    if windows(mut st.windows, name, args)? is .Some(a) { return .Some(a) }
+    if displays(mut st.displays, name, args)? is .Some(a) { return .Some(a) }
+    if launches(mut st.launches, name, args)? is .Some(a) { return .Some(a) }
+    if instances(mut st.instances, name, args)? is .Some(a) { return .Some(a) }
+    if host_queue(mut st.host, name, args)? is .Some(a) { return .Some(a) }
+    if lifecycle(mut st.life, name, args)? is .Some(a) { return .Some(a) }
+    if updater(mut st.updater, name, args)? is .Some(a) { return .Some(a) }
+    if gpu_views(mut st.gpu, name, args)? is .Some(a) { return .Some(a) }
+    if webviews(mut st.webviews, name, args)? is .Some(a) { if name == "webviewRemove" { sweep_gpu_views(mut st.gpu, st.webviews, 0); desktop_views_closed(mut st.desktop) }; return .Some(a) }
+    if dock(st.desktop.images, name, args)? is .Some(a) { return .Some(a) }
+    if insights(mut st.insights, name, args)? is .Some(a) { return .Some(a) }
+    if sidecars(mut st.sidecars, name, args)? is .Some(a) { return .Some(a) }
+    .None
+}
+
+/// Like `call`, for images and patches. The answer is raw bytes. A failure answers nothing and sets the last error, which
+/// a feature does through the `error` it is given.
+pub fn bytes(mut st: State, name: str, args: str, data: [u8]) -> Vec<u8> needs { platform.System } {
+    let given = if args.trim().is_empty() { "{}" } else { args.clone() }
+    st.last_error = ""
+    let answer = try { route_bytes(mut st, name, std.json.Cursor.new(given), data)? } catch { std.json.Bad { .. } => .None }
+    match move answer {
+        .Some(v) => v
+        .None => { if st.last_error.is_empty() { st.last_error = "$name: no answer" }; [] }
+    }
+}
+
+/// One line per feature.
+priv fn route_bytes(mut st: State, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.System } fails { std.json.Bad } {
+    let _ = data.len()
+    if desktop_bytes(mut st.desktop, name, args, data) is .Some(a) { return .Some(a) }
+    if displays_bytes(mut st.last_error, name, args)? is .Some(a) { return .Some(a) }
+    if canvas_bytes(mut st.gpu, mut st.last_error, name, args, data)? is .Some(a) { return .Some(a) }
+    if webview_bytes(mut st.webviews, name, args, data)? is .Some(a) { return .Some(a) }
+    if sidecar_bytes(st.sidecars, name, args, data)? is .Some(a) { return .Some(a) }
+    .None
+}
+
+/// What a feature says about a system event.
+pub enum Seen {
+    /// Another feature's event.
+    NotMine
+    /// JavaScript must not see it.
+    Drop
+    /// JavaScript gets this JSON instead, which may be the same.
+    Deliver(str)
+}
+
+/// The next event for JavaScript, after core has updated itself. Call until None. An event is one JSON object with a
+/// `type`. An event nobody claims is delivered as it is.
+pub fn next_event(mut st: State) -> Option<str> needs { platform.System } {
+    while platform.Events.next() is .Some(e) {
+        match observe(mut st, e) {
+            .NotMine => return .Some(e)
+            .Deliver(json) => return .Some(json.clone())
+            .Drop => {}
+        }
+    }
+    .None
+}
+
+/// The `type` of an event, or "" when it has none.
+pub fn event_type(json: str) -> str { try { std.json.Cursor.new(json).str_or("type", "")? } catch { std.json.Bad { .. } => "" } }
+
+/// The `id` of an event, or 0.
+priv fn event_id(json: str) -> u32 { try { id_arg(std.json.Cursor.new(json), "id")? } catch { std.json.Bad { .. } => 0 } }
+
+/// One line per feature that must see events before JavaScript does.
+priv fn observe(mut st: State, event: str) -> Seen needs { platform.System } {
+    let seen = webviews_event(mut st, event)
+    if !(seen is .NotMine) { return seen }
+    let quit_wanted = st.life.quit_handler
+    if event_type(event) == "windowClose" { closed_window(mut st.desktop, event); sweep_gpu_views(mut st.gpu, st.webviews, event_id(event)); desktop_views_closed(mut st.desktop) }
+    let seen = desktop_event(mut st.desktop, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = windows_event(mut st.windows, quit_wanted, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = displays_event(mut st.displays, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = launches_event(mut st.launches, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = instances_event(mut st.instances, mut st.launches, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = host_queue_event(mut st.host, event)
+    if !(seen is .NotMine) { return seen }
+    let seen = lifecycle_event(mut st.life, event)
+    if st.life.ending.stopping() { stop(mut st) }
+    seen
+}
+
+/// Electrobun clears the last error when a call starts, so a success leaves it empty.
+priv fn finish(mut st: State, name: str, answer: str) -> str {
+    st.last_error = ""
+    if answer.starts_with("{\"error\":") {
+        st.last_error = try { std.json.Cursor.new(answer).str_or("message", name)? } catch { std.json.Bad { .. } => name.clone() }
+    }
+    answer.clone()
+}

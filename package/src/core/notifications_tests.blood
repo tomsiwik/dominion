@@ -1,0 +1,98 @@
+namespace core
+
+test "showNotificationWithOptions asks once, and delivers what waited" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert fake_call(m, mut c, "notificationCapabilities", "{}") == "3"
+    assert fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\",\"body\":\"B\",\"silent\":true,\"showWhenFocused\":false,\"data\":{\"x\":null}}") == "true"
+    assert fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"b\",\"title\":\"U\"}") == "true"
+    assert m.desktop.notifications.with { s => s.asked == 1 && s.delivered.len() == 0 }
+    fake_push(m, mut c, "{\"type\":\"notification-allowed\",\"granted\":true}")
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.notifications.with { s =>
+        let a = s.delivered[0]
+        s.delivered.len() == 2 && a.title == "T" && a.body == "B" && !a.sound && !a.when_focused && a.metadata == "{\"id\":\"a\",\"data\":{\"x\":null}}" && s.delivered[1].sound
+    }
+    m.drop()
+}
+
+test "a refusal is final, and nothing goes around it" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let _ = fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\"}")
+    fake_push(m, mut c, "{\"type\":\"notification-allowed\",\"granted\":false}")
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.notifications.with { s => s.delivered.len() } == 0
+    assert c.desktop.notifications.pending.len() == 0
+    for bad in ["{\"id\":\"\",\"title\":\"T\"}", "{\"title\":\"T\"}", "{\"id\":\"a\"}", "{\"id\":\"a\",\"title\":\"T\",\"silent\":\"no\"}"] {
+        assert fake_call(m, mut c, "showNotificationWithOptions", bad) != "true"
+    }
+    for _ in 0..1024 { let _ = fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\"}") }
+    assert fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\"}") == "false"
+    m.drop()
+}
+
+test "showNotification delivers at once where no permission is needed" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    m.desktop.notifications.with { mut s => s.kind = 1 }
+    assert fake_call(m, mut c, "showNotification", "{\"title\":\"T\",\"body\":\"B\",\"subtitle\":\"S\",\"silent\":false}") == "null"
+    assert m.desktop.notifications.with { s => s.asked == 0 && s.delivered[0].subtitle == "S" && s.delivered[0].sound }
+    m.desktop.notifications.with { mut s => s.kind = 0 }
+    assert fake_call(m, mut c, "notificationCapabilities", "{}") == "0"
+    assert fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\"}") == "false"
+    m.drop()
+}
+
+test "setNotificationHandler turns clicks on" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let click = "{\"type\":\"notification-click\",\"metadata\":\"{\\\"id\\\":\\\"a\\\",\\\"data\\\":[1]}\",\"action\":\"com.apple.UNNotificationDefaultActionIdentifier\"}"
+    fake_push(m, mut c, click)
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "setNotificationHandler", "{\"enabled\":true}") == "true"
+    fake_push(m, mut c, click)
+    assert fake_next(m, mut c) == "{\"type\":\"notification-clicked\",\"id\":\"a\",\"data\":[1],\"actionIdentifier\":\"default\"}"
+    fake_push(m, mut c, "{\"type\":\"notification-click\",\"metadata\":\"{\\\"id\\\":\\\"a\\\"}\",\"action\":\"com.apple.UNNotificationDismissActionIdentifier\"}")
+    fake_push(m, mut c, "{\"type\":\"notification-click\",\"metadata\":\"{\",\"action\":\"x\"}")
+    assert fake_next(m, mut c) == "none"
+    m.drop()
+}
+
+test "closeNotification removes one that is shown or waits" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    for id in ["a", "b"] { let _ = fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"$id\",\"title\":\"T\"}") }
+    assert fake_call(m, mut c, "closeNotification", "{\"id\":\"a\"}") == "null"
+    fake_push(m, mut c, "{\"type\":\"notification-allowed\",\"granted\":true}")
+    assert fake_next(m, mut c) == "none"
+    assert m.desktop.notifications.with { s => s.delivered.len() == 1 && s.delivered[0].id == "b" && !s.delivered[0].tells_close && s.removed == ["a"] }
+    assert fake_call(m, mut c, "closeNotification", "{\"id\":\"\"}") == "null"
+    assert m.desktop.notifications.with { s => s.removed.len() } == 1
+    m.drop()
+}
+
+test "setNotificationCloseHandler tells when the user dismisses a notification" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let gone = "{\"type\":\"notification-click\",\"metadata\":\"{\\\"id\\\":\\\"a\\\"}\",\"action\":\"com.apple.UNNotificationDismissActionIdentifier\"}"
+    let _ = fake_call(m, mut c, "setNotificationHandler", "{\"enabled\":true}")
+    fake_push(m, mut c, gone)
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "setNotificationCloseHandler", "{\"enabled\":true}") == "true"
+    fake_push(m, mut c, gone)
+    assert fake_next(m, mut c) == "{\"type\":\"notification-closed\",\"id\":\"a\"}"
+    m.desktop.notifications.with { mut s => s.kind = 1 }
+    let _ = fake_call(m, mut c, "showNotificationWithOptions", "{\"id\":\"a\",\"title\":\"T\"}")
+    assert m.desktop.notifications.with { s => s.delivered[0].tells_close }
+    m.drop()
+}
+
+test "asking the user to allow notifications goes from one named state to the next, and nowhere else" {
+    let idle: Permit = .Idle
+    assert idle.after(.Ask) == .Asking && Permit.Asking.after(.Answered) == .Idle
+    // One question at a time, and an answer nobody asked for changes nothing.
+    assert Permit.Asking.after(.Ask) == .Asking && idle.after(.Answered) == .Idle
+    for p in [Permit.Idle, Permit.Asking, Permit.Stopped] { assert p.after(.Stop) == .Stopped }
+    assert Permit.Stopped.after(.Ask) == .Stopped && Permit.Stopped.after(.Answered) == .Stopped
+}

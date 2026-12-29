@@ -1,0 +1,100 @@
+/// Real views in a window that is never shown. No GPU: the layers stay empty. Whether a user sees and clicks them is not covered here.
+namespace platform_mac
+
+pub extern service GpuTestSys {
+    @objc("autoresizingMask") fn mask(v: Id) -> u64
+    @objc("opacity") fn opacity(l: Id) -> f32
+    @objc("isOpaque") fn opaque(l: Id) -> bool
+    @objc("mask") fn holes(l: Id) -> Option<Id>
+    @objc("hitTest:") fn hit(v: Id, move p: objc.CgPoint) -> Option<Id>
+    @objc("acceptsFirstMouse:") fn first_mouse(v: Id, e: Option<Id>) -> bool
+    @objc("keyDown:") fn key_down(v: Id, e: Id)
+    @objc("keyUp:") fn key_up(v: Id, e: Id)
+    @objc("flagsChanged:") fn flags(v: Id, e: Id)
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key_event(c: Class, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, window: i64, context: Option<Id>, text: Id, raw: Id, again: bool, code: u16) -> Id
+}
+
+priv fn seen_keys() -> Vec<str> needs { platform.Events } {
+    let out: Vec<str> = []
+    while platform.Events.next() is .Some(e) { if e.contains("windowKey") { out.push(e) } }
+    out
+}
+
+test "a GPU view is placed, switched, clicked through and removed" {
+    provide { Rt, WindowSys, WebSys, WebMoreSys, GpuViewSys, GpuTestSys, Events, Windows, GpuViews } {
+        let spec = platform.GpuView { id: 7, window: 571, x: 10.0, y: 20.0, width: 100.0, height: 50.0, auto_resize: true, transparent: true, passthrough: false }
+        assert !platform.GpuViews.create(spec)
+        assert platform.Windows.create(571, platform.WindowSpec { rect: platform.Rect { x: 50.0, y: 60.0, width: 400.0, height: 300.0 }, style: 15 })
+        let w = window_of(571) ?? Rt.new_of(Rt.object_class())
+        assert WindowSys.opaque(w) && platform.GpuViews.layer(7) == 0
+        assert platform.GpuViews.create(spec)
+        assert !WindowSys.opaque(w)
+        let v = gpu_view(7) ?? w
+        let f = WindowSys.frame(v)
+        assert f.origin.x == 10.0 && f.origin.y == 20.0 && f.size.width == 100.0 && f.size.height == 50.0
+        assert GpuTestSys.mask(v) == 18
+        assert match WindowSys.responder(w) { .Some(r) => r.raw == v.raw, .None => false }
+        let l = WebMoreSys.layer(v) ?? w
+        assert platform.GpuViews.layer(7) == l.raw && l.raw != w.raw
+        assert GpuTestSys.opacity(l) == 0.0f32
+        platform.GpuViews.set_transparent(7, false)
+        assert GpuTestSys.opacity(l) == 1.0f32
+        platform.GpuViews.set_blending(7, false)
+        assert GpuTestSys.opaque(l)
+        platform.GpuViews.set_blending(7, true)
+        assert !GpuTestSys.opaque(l)
+
+        platform.GpuViews.set_frame(7, 30.0, 40.0, 60.0, 50.0)
+        assert WindowSys.frame(v).origin.x == 30.0
+        platform.GpuViews.set_masks(7, [10.0, 10.0, 20.0, 20.0, 4.0])
+        assert GpuTestSys.holes(l) is .Some(_)
+        assert GpuTestSys.first_mouse(v, .None)
+        platform.GpuViews.set_masks(7, [])
+        assert GpuTestSys.holes(l) is .None
+        platform.GpuViews.set_hidden(7, true)
+        assert WindowSys.hidden(v)
+        platform.GpuViews.set_hidden(7, false)
+        assert !WindowSys.hidden(v)
+
+        platform.GpuViews.remove(7)
+        platform.GpuViews.remove(7)
+        assert gpu_view(7) is .None && platform.GpuViews.layer(7) == 0
+        assert WindowSys.parent_view(v) is .None
+        platform.Windows.close(571)
+        while platform.Events.next() is .Some(_) {}
+    }
+}
+
+/// What lies under a point of the content, from its top left. A view is asked in its parent's coordinates, and the window's count from the bottom.
+priv fn under(content: Id, x: f64, y: f64) -> u64 needs { GpuTestSys } { match GpuTestSys.hit(content, objc.CgPoint.new(x, 300.0 - y)) { .Some(o) => o.raw, .None => 0 } }
+
+test "clicks go through holes and a view that lets them, and keys are reported with their window" {
+    provide { Rt, WindowSys, WebSys, WebMoreSys, GpuViewSys, GpuTestSys, Events, Windows, GpuViews } {
+        assert platform.Windows.create(572, platform.WindowSpec { rect: platform.Rect { x: 50.0, y: 60.0, width: 400.0, height: 300.0 }, style: 15 })
+        assert platform.GpuViews.create(platform.GpuView { id: 8, window: 572, x: 30.0, y: 40.0, width: 60.0, height: 50.0, auto_resize: false, transparent: false, passthrough: false })
+        let w = window_of(572) ?? Rt.new_of(Rt.object_class())
+        let v = gpu_view(8) ?? w
+        assert GpuTestSys.mask(v) == 0
+        let parent = WindowSys.parent_view(v) ?? w
+        assert under(parent, 35.0, 45.0) == v.raw
+        assert under(parent, 5.0, 5.0) != v.raw
+        platform.GpuViews.set_masks(8, [10.0, 10.0, 20.0, 20.0, 0.0])
+        assert under(parent, 45.0, 55.0) != v.raw && under(parent, 35.0, 45.0) == v.raw && under(parent, 61.0, 55.0) == v.raw
+        platform.GpuViews.set_masks(8, [])
+        platform.GpuViews.set_passthrough(8, true)
+        assert under(parent, 35.0, 45.0) != v.raw
+        platform.GpuViews.set_passthrough(8, false)
+        assert under(parent, 35.0, 45.0) == v.raw
+
+        let key = nsstring("a")
+        let event = GpuTestSys.key_event(WindowSys.event_class(), 10, objc.CgPoint.zero(), 1179648, 0.0, 0, .None, key, key, true, 0)
+        GpuTestSys.key_down(v, event)
+        GpuTestSys.key_up(v, GpuTestSys.key_event(WindowSys.event_class(), 11, objc.CgPoint.zero(), 0, 0.0, 0, .None, key, key, false, 7))
+        assert seen_keys() == ["{\"type\":\"windowKey\",\"id\":572,\"keyCode\":0,\"modifiers\":9,\"down\":true,\"repeat\":true}", "{\"type\":\"windowKey\",\"id\":572,\"keyCode\":7,\"modifiers\":0,\"down\":false,\"repeat\":false}"]
+        assert modifier_down(56, 131072) == .Some(true) && modifier_down(60, 0) == .Some(false) && modifier_down(58, 524288) == .Some(true) && modifier_down(59, 131072) == .Some(false) && modifier_down(0, 131072) is .None
+        platform.GpuViews.remove(8)
+        platform.Windows.close(572)
+        while platform.Events.next() is .Some(_) {}
+    }
+}

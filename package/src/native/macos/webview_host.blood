@@ -1,0 +1,155 @@
+/// platform.WebviewHost: the files behind `views://` and `appdata://`, and the socket pages use to reach their host.
+namespace platform_mac
+
+pub extern service HostSys {
+    @objc_class("NSBundle") fn bundle_class() -> Class
+    @objc("mainBundle") fn main_bundle(c: Class) -> Id
+    @objc("resourcePath") fn resources(b: Id) -> Option<Id>
+    fn folders(kind: u64, domain: u64, tilde: bool) -> Id = "NSSearchPathForDirectoriesInDomains"
+    fn new_socket(a: Option<Id>, family: i32, kind: i32, protocol: i32, calls: u64, f: std.ffi.CFn<fn(Id, u64, Option<Id>, Option<std.ffi.Ptr<i32>>, u64) -> ()>, info: u64) -> Option<Id> = "CFSocketCreate"
+    fn wrap_socket(a: Option<Id>, fd: i32, calls: u64, f: std.ffi.CFn<fn(Id, u64, Option<Id>, Option<std.ffi.Ptr<i32>>, u64) -> ()>, info: u64) -> Option<Id> = "CFSocketCreateWithNative"
+    fn bind(s: Id, address: Id) -> i64 = "CFSocketSetAddress"
+    fn source(a: Option<Id>, s: Id, order: i64) -> Option<Id> = "CFSocketCreateRunLoopSource"
+    fn main_loop() -> Id = "CFRunLoopGetMain"
+    fn add_source(l: Id, s: Id, mode: Id) = "CFRunLoopAddSource"
+    fn enable(s: Id, calls: u64) = "CFSocketEnableCallBacks"
+    fn set_flags(s: Id, flags: u64) = "CFSocketSetSocketFlags"
+    fn invalidate(s: Id) = "CFSocketInvalidate"
+    fn fd(s: Id) -> i32 = "CFSocketGetNative"
+    fn set_option(fd: i32, level: i32, name: i32, @ptr v: [i32], n: u32) -> i32 = "setsockopt"
+    fn recv(fd: i32, mut b: [u8], flags: i32) -> i64 = "recv"
+    fn send(fd: i32, b: [u8], flags: i32) -> i64 = "send"
+    fn poll(@ptr mut p: [u32], n: u32, ms: i32) -> i32 = "poll"
+    fn close(fd: i32) -> i32 = "close"
+    @c_symbol("dm_web_accept") fn accept_ptr() -> std.ffi.CFn<fn(Id, u64, Option<Id>, Option<std.ffi.Ptr<i32>>, u64) -> ()>
+    @c_symbol("dm_web_readable") fn readable_ptr() -> std.ffi.CFn<fn(Id, u64, Option<Id>, Option<std.ffi.Ptr<i32>>, u64) -> ()>
+}
+
+/// MSG_DONTWAIT. The sockets block, and this is the thread that draws.
+priv const NOW: i32 = 128
+
+priv fn watch(s: Id) needs { Rt, HostSys } {
+    let .Some(source) = HostSys.source(.None, s, 0) else { return }
+    // Also while the user drags or a panel is open.
+    for mode in ["kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode", "NSModalPanelRunLoopMode"] { HostSys.add_source(HostSys.main_loop(), source, nsstring(mode)) }
+    Rt.release(source)
+}
+
+/// A new connection. Core learns only its number.
+@c_fn("dm_web_accept")
+pub fn on_accept(s: Id, kind: u64, address: Option<Id>, handle: Option<std.ffi.Ptr<i32>>, info: u64) {
+    provide { Rt, WindowSys, HostSys } {
+        let .Some(p) = handle else { return }
+        let fd = provide { std.Unsafe } { p.read() }
+        // SOL_SOCKET, SO_NOSIGPIPE: a page that is gone must not end the app.
+        let _ = HostSys.set_option(fd, 65535, 4130, [1i32], 4)
+        let .Some(c) = HostSys.wrap_socket(.None, fd, 1, HostSys.readable_ptr(), 0) else { let _ = HostSys.close(fd); return }
+        // Closes the socket at the end (128). Reports data once, until core has read it.
+        HostSys.set_flags(c, 128)
+        let n = next_number("connections")
+        web_keep("conn.$n", .Some(c))
+        set_web_id(c, n.to_u32())
+        post("{\"type\":\"webview.socket\",\"conn\":$n,\"state\":\"open\"}")
+        watch(c)
+        Rt.release(c)
+    }
+}
+
+@c_fn("dm_web_readable")
+pub fn on_readable(s: Id, kind: u64, address: Option<Id>, handle: Option<std.ffi.Ptr<i32>>, info: u64) {
+    provide { Rt, WindowSys } { post("{\"type\":\"webview.socket\",\"conn\":${web_id(.Some(s))},\"state\":\"data\"}") }
+}
+
+/// The folder and channel in the app's own version.json, for `appdata://`.
+priv fn app_folder(resources: str, home: str) -> str needs { std.sys.Fs } {
+    let .Some(text) = small_json("$resources/version.json") else { return "" }
+    try {
+        let v = std.json.Cursor.new(text)
+        let id = v.field("identifier")?.as_str()?
+        let channel = v.field("channel")?.as_str()?
+        if plain_folder(id) && plain_folder(channel) { channel_root(home, id, channel) } else { "" }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+pub layer WebviewHost: platform.WebviewHost needs { Rt, WindowSys, WebSys, HttpSys, HostSys, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    fn resolve(path: str) -> Option<str> {
+        // `Fs.resolve` also answers for a last part that doesn't exist.
+        let real = std.sys.Fs.resolve(path) ?? return .None
+        if std.sys.Fs.exists(real) ?? false { .Some(real) } else { .None }
+    }
+    fn read(path: str) -> Option<Vec<u8>> {
+        // The path has no links left. If someone puts one there now, it isn't followed.
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1073741824) ?? return .None
+        .Some(raw.view_of().to_vec())
+    }
+    fn create_file(path: str, body: [u8]) -> platform.Stored {
+        // Whole or not at all: written beside the target, then moved without replacing.
+        let next = "$path.${random_id()}"
+        let written = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.CreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, body)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let moved = written && provide { std.mem.Arena } { WebSys.rename_new(std.ffi.CStr.from_str(next) ?? c"", std.ffi.CStr.from_str(path) ?? c"", 4) == 0 }
+        if moved { return .Done }
+        let _ = try std.sys.Fs.remove(next)
+        if written && (std.sys.Fs.exists(path) ?? false) { .Exists } else { .Failed }
+    }
+    fn views_folder() -> str { match HostSys.resources(HostSys.main_bundle(HostSys.bundle_class())) { .Some(p) => "${text_of(p)}/app/views", .None => "" } }
+    fn app_data_folder() -> str {
+        let home = std.sys.Env.var("HOME") ?? return ""
+        match HostSys.resources(HostSys.main_bundle(HostSys.bundle_class())) { .Some(p) => app_folder(text_of(p), home), .None => "" }
+    }
+    // 15 is the Downloads folder, 1 the user's own.
+    fn downloads_folder() -> str { match WebSys.first(HostSys.folders(15, 1, true)) { .Some(p) => text_of(p), .None => "" } }
+    fn random(n: u64) -> Vec<u8> {
+        let raw = std.sys.Random.bytes(n) ?? []
+        assert raw.len() == n
+        raw
+    }
+    fn listen(port: u32) -> bool {
+        if port == 0 || port > 65535 || web_kept("listener") is .Some(_) { return false }
+        // 2 reports new connections.
+        let .Some(s) = HostSys.new_socket(.None, 2, 1, 6, 2, HostSys.accept_ptr(), 0) else { return false }
+        // struct sockaddr_in for 127.0.0.1.
+        let address: Vec<u8> = [16, 2, (port / 256).to_u8(), (port % 256).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        if HostSys.bind(s, HttpSys.data(HttpSys.data_class(), address)) != 0 { HostSys.invalidate(s); Rt.release(s); return false }
+        watch(s)
+        web_keep("listener", .Some(s))
+        Rt.release(s)
+        true
+    }
+    fn receive(conn: u32) -> Vec<u8> {
+        let .Some(c) = web_kept("conn.$conn") else { return [] }
+        let out: Vec<u8> = []
+        let b: Vec<u8> = Vec.filled(65536, 0)
+        loop {
+            let n = HostSys.recv(HostSys.fd(c), mut b, NOW)
+            if n == 0 { post("{\"type\":\"webview.socket\",\"conn\":$conn,\"state\":\"closed\"}"); return out }
+            // Nothing more for now.
+            if n < 0 { break }
+            out.append_copy(b.slice(0, n.to_u64()))
+            if out.len() >= 4194304 { break }
+        }
+        HostSys.enable(c, 1)
+        out
+    }
+    fn send(conn: u32, data: [u8]) -> bool {
+        let .Some(c) = web_kept("conn.$conn") else { return false }
+        let at: u64 = 0
+        while at < data.len() {
+            let n = HostSys.send(HostSys.fd(c), data[at..data.len()], NOW)
+            if n > 0 { at = at + n.to_u64(); continue }
+            // The page reads slowly. struct pollfd: the socket, then POLLOUT.
+            let p: Vec<u32> = [HostSys.fd(c).to_u32(), 4]
+            if HostSys.poll(mut p, 1, 2000) != 1 || p[1] / 65536 != 4 { return false }
+        }
+        true
+    }
+    fn hang_up(conn: u32) {
+        let .Some(c) = web_kept("conn.$conn") else { return }
+        HostSys.invalidate(c)
+        web_keep("conn.$conn", .None)
+    }
+}

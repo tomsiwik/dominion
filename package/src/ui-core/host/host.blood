@@ -1,0 +1,117 @@
+/// What a program calls: `start`, then for each turn of its event loop `event` with what the system reported, `turn`, and a wait.
+namespace ui_host
+
+pub struct Options {
+    /// The app's directory, with dominion.json.
+    pub dir: str
+    /// This program, and the arguments after it.
+    pub exe: str
+    pub args: Vec<str> = []
+    /// Added to the ids of the app's windows for `platform.Windows`.
+    pub first: u32 = 0
+}
+
+pub struct Host { core: Core, steps: Automation }
+
+/// Starts the app's main script. None when it can't, which stderr has the reason for.
+pub fn start(o: Options) -> Option<Host> needs { Os } {
+    let file = std.path.join(o.dir, "dominion.json")
+    let app: Manifest = try { std.json.decode(std.sys.Fs.read_text(file)?)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("dominion: cannot read $file")
+            return .None
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let user_data = std.path.join(home, "Library/Application Support/${app.name}")
+    let c = Core {
+        dir: o.dir.clone()
+        info: static_info(app, o, home, user_data)
+        first: o.first
+        user_data: move user_data
+        dark: platform.SystemAppearance.read().style == .Some("Dark")
+        app: move app
+        timers: std.BinaryHeap.new()
+        trace: std.sys.Env.var("DOMINION_TRACE") is .Some(_)
+    }
+    let _ = platform.SystemAppearance.watch(true)
+    Desk.watch()
+    ui_view.allow_images(c.dir)
+    let steps = Automation.load()
+    // No step may read or change what the user has copied.
+    if steps.text != "[]" { ui_view.own_board() }
+    if !(c.open_context(0, Desk.screen()) && c.run(0, c.app.r#main)) { return .None }
+    c.trace_line("main-evaluated")
+    c.event("app:ready", 0, "{}")
+    .Some(Host { core: move c, steps: move steps })
+}
+
+/// Takes an event of `platform.Events`. True when it was about one of the app's windows, so that nobody else needs it.
+pub fn Host.event(mut h: Host, json: str) -> bool {
+    let mine = h.core.owns(json)
+    h.core.inbox.push(json.clone())
+    mine
+}
+
+/// Does what is due. Answers when to call again, on `std.sys.Clock.now()` and 0 for at once, or None when only an event can bring something.
+pub fn Host.turn(mut h: Host) -> Option<u64> needs { Os } {
+    let next = h.core.work()
+    if h.steps.turn(mut h.core) is .Some(at) { next = .Some(std.num.min(at, next ?? at)) }
+    if h.core.exit is .Some(_) { return .Some(0) }
+    let told = h.core.show_pages()
+    if h.core.open_windows() || told { .Some(0) } else { next }
+}
+
+/// How many windows the app has, hidden ones and those about to open too.
+pub fn Host.window_count(h: Host) -> u64 { h.core.wins.len() }
+
+/// The code to end the program with, once the app wants that, or can do nothing more. From then on `turn` does nothing: call `stop`.
+pub fn Host.exit_code(h: Host) -> Option<u8> { h.core.exit }
+
+/// Closes what the app still has open, without asking or telling it.
+pub fn Host.stop(mut h: Host) needs { Os } {
+    while h.core.wins.try_remove(0) is .Some(w) {
+        h.core.close_context(w.id)
+        ui_view.close(w.id)
+        if w.life.opened() { platform.Windows.close(h.core.native(w.id)) }
+    }
+    Desk.uninstall(0)
+    ui_js.close(0)
+    ui_js.drop_queued(0)
+}
+
+/// The members of `Info` that never change, without the braces.
+priv fn static_info(app: Manifest, o: Options, home: str, user_data: str) -> str needs { std.sys.Env } {
+    let b = std.bytes.Bytes.new()
+    for (key, value) in [
+        ("name", app.name.clone()), ("version", app.version.clone()), ("platform", "darwin"), ("arch", "arm64"),
+        ("appPath", o.dir.clone()), ("exePath", o.exe.clone()), ("home", home.clone()),
+        ("temp", std.sys.Env.var("TMPDIR") ?? "/tmp"),
+        ("userData", user_data.clone()),
+    ] {
+        b.push_str("\"$key\":")
+        std.json.push_str(mut b, value)
+        b.push_byte(',')
+    }
+    b.push_str("\"argv\":")
+    let argv: Vec<str> = [o.exe.clone()]
+    for a in o.args { argv.push(a.clone()) }
+    b.push_str(std.json.encode(argv))
+    b.into_str_lossy()
+}
+
+/// The environment, as the member of main's `Info`.
+fn environment() -> str needs { std.sys.Env } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\"env\":{")
+    let first = true
+    for e in std.sys.Env.vars_bytes() {
+        if !first { b.push_byte(',') }
+        first = false
+        std.json.push_str(mut b, std.text.from_utf8_lossy(e.key.view_of()))
+        b.push_byte(':')
+        std.json.push_str(mut b, std.text.from_utf8_lossy(e.value.view_of()))
+    }
+    b.push_byte('}')
+    b.into_str_lossy()
+}

@@ -1,0 +1,18 @@
+namespace quickjs
+
+test "value encoding" {
+    assert mk_int(-5).as_int() == -5
+    assert mk_int(-5).is_int()
+    assert mk_num(3.0).is_int()
+    assert mk_num(-0.0).is_f64()
+    assert mk_num(0.0) == mk_int(0)
+    assert mk_num(4294967296.0).is_f64()
+    assert mk_num(1.5).as_f64() == 1.5
+    let nan = 0.0 / 0.0
+    assert mk_f64(-nan).bits == NAN_BITS
+    assert mk_num(nan).is_f64()
+    assert mk_f64(-1.0 / 0.0).is_f64()
+    assert mk_i64(-2147483649).is_f64()
+    assert mk_cell(CELL_CATCH, 77).cell_kind() == CELL_CATCH
+    assert mk_obj(9).obj() == 9 && mk_int(9).obj() == 0
+}

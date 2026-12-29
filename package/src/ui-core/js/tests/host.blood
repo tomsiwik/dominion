@@ -1,0 +1,48 @@
+namespace ui_js_host
+
+struct Due { at: f64, ctx: u64, id: i64 }
+
+/// Tells a context something, and says so when nobody listens.
+fn tell(ctx: u64, json: str) needs { ui_js.Js, std.Unsafe, std.sys.Stdio } { if !ui_js.send(ctx, json) { std.sys.Stdio.eprintln("FAIL nobody listens in $ctx") } }
+
+fn handle(dir: str, info: str, m: ui_js.Message, mut timers: Vec<Due>) -> bool needs { ui_js.Js, std.Unsafe, std.sys.Stdio } fails { std.json.Bad } {
+    if m.ops { return true }
+    let bytes = std.bytes.of_str(m.text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match c.str_or("k", "")? {
+        "log" => std.sys.Stdio.eprintln("[ctx ${m.ctx}] info: ${c.str_or("text", "")?}")
+        "timer" => timers.push(Due { at: ui_js.now() + c.f64_or("ms", 0.0)?, ctx: m.ctx, id: c.i64_or("id", 0)? })
+        "post" => tell(0, "{\"k\":\"post\",\"from\":${m.ctx},\"d\":${std.json.encode(c.str_or("d", "")?)}}")
+        "call" => match c.str_or("m", "")? {
+            "window.create" => { if !ui_js.open(1, info) { std.sys.Stdio.eprintln("FAIL no page") } }
+            "window.load" => { let _ = ui_js.eval(1, "$dir/runtime.js"); let _ = ui_js.eval(1, "$dir/page.js") }
+            _ => return false
+        }
+        _ => {}
+    }
+    true
+}
+
+pub fn main() {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { ui_js.Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let dir = std.os.args().get_cloned(0) ?? "."
+        let info = "{\"appPath\":${std.json.encode(dir)}}"
+        if !ui_js.open(0, info) { std.sys.Stdio.eprintln("FAIL no main"); return }
+        let _ = ui_js.eval(0, "$dir/runtime.js")
+        if ui_js.eval(0, "$dir/main.js") != .Ran { std.sys.Stdio.eprintln("FAIL main did not run"); return }
+        let timers: Vec<Due> = []
+        loop {
+            while ui_js.next() is .Some(m) {
+                let go = handle(dir, info, m, mut timers) catch { _ => false }
+                if !go { return }
+            }
+            let now = ui_js.now()
+            let i: u64 = 0
+            while i < timers.len() {
+                if timers[i].at > now { i += 1; continue }
+                if timers.try_remove(i) is .Some(d) { tell(d.ctx, "{\"k\":\"timer\",\"id\":${d.id}}") }
+            }
+            let _ = ui_js.Sys.nap(1000)
+        }
+    } } }
+}

@@ -1,0 +1,121 @@
+namespace quickjs
+
+priv fn realm_rt() -> Rt {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    cx
+}
+priv fn message(mut cx: Rt) -> str {
+    let e = cx.take_exc()
+    cx.text(prop_value(cx, e.payload(), find_own_property(cx, e.payload(), A_message)))
+}
+
+test "private fields and brands" {
+    let cx = realm_rt()
+    let o = js_new_object(mut cx)
+    let desc = cx.str("#x")
+    let name = mk_symbol(cx.new_symbol(desc, ATOM_PRIVATE))
+    assert (try { js_get_private_field(mut cx, o, name)? }) is .Err(_)
+    assert message(mut cx) == "private class field '#x' does not exist"
+    js_define_private_field(mut cx, o, name, mk_int(1))?
+    assert (try { js_define_private_field(mut cx, o, name, mk_int(1))? }) is .Err(_)
+    assert message(mut cx) == "private class field '#x' already exists"
+    js_set_private_field(mut cx, o, name, mk_int(2))?
+    assert js_get_private_field(mut cx, o, name)? == mk_int(2)
+    provide { Host.Null } {
+        assert js_get_own_property_names(mut cx, o, GPN_STRING_MASK | GPN_SYMBOL_MASK)?.len() == 0
+        assert js_get_own_property_names(mut cx, o, GPN_PRIVATE_MASK)?.len() == 1
+    }
+    let home = js_new_object(mut cx)
+    js_add_brand(mut cx, o, home)?
+    assert (try { js_add_brand(mut cx, o, home)? }) is .Err(_)
+    assert message(mut cx) == "private method is already present"
+}
+
+test "global variables" {
+    let cx = realm_rt()
+    let x = cx.atom("x")
+    let g = cx.realms[1].global_obj
+    let use = ClosureVar { ctype: CV_GLOBAL, name: x }
+    let r = js_closure_global_var(mut cx, use).payload()
+    assert cx.vrefs[r].v.is_uninit()
+    // A definition fills the reference that code has already.
+    js_init_property(mut cx, g, x, mk_int(5), PF_C_W_E)
+    assert cx.vrefs[r].v == mk_int(5)
+    provide { Host.Null } {
+        assert js_get_property(mut cx, g, x)? == mk_int(5)
+        assert js_delete_global_var(mut cx, x)?
+        assert cx.vrefs[r].v.is_uninit()
+        assert js_get_global_var_ref(mut cx, x)?.0.is_undef()
+        let _ = js_set_property(mut cx, g, x, mk_int(6))?
+        assert cx.vrefs[r].v == mk_int(6)
+        // A lexical variable takes over the uses of the global object's variable.
+        let c = js_closure_define_global_var(mut cx, ClosureVar { ctype: CV_GLOBAL_DECL, name: x, is_lexical: true, is_const: true }, false)
+        assert c.payload() == r && cx.vrefs[r].v.is_uninit() && cx.vrefs[r].is_const
+        assert js_get_property(mut cx, g, x)? == mk_int(6)
+        assert (try { js_check_define_global_var(mut cx, x, 0)? }) is .Err(_)
+        assert message(mut cx) == "redeclaration of 'x'"
+        assert (try { js_get_global_var_ref(mut cx, x)? }) is .Err(_)
+        assert message(mut cx) == "x is not initialized"
+    }
+    let inf = cx.atom("undefinedvar")
+    js_check_define_global_var(mut cx, inf, DEFINE_GLOBAL_FUNC_VAR)?
+    let _ = cx.atom("x")
+}
+
+test "deleting many properties compacts the shape" {
+    let cx = realm_rt()
+    let o = js_new_object(mut cx)
+    for i in 0u32..100 {
+        let a = cx.atom("p$i")
+        js_init_property(mut cx, o, a, mk_u32(i), PF_C_W_E)
+    }
+    for i in 0u32..100 {
+        if i % 10 != 0 {
+            let a = cx.atom("p$i")
+            assert delete_own_property(mut cx, o.payload(), a)
+        }
+    }
+    assert cx.shapes[cx.objs[o.payload()].shape].props.len() < 60
+    for i in 0u32..100 {
+        let a = cx.atom("p$i")
+        let k = find_own_property(cx, o.payload(), a)
+        assert (k != NO_PROP) == (i % 10 == 0)
+        if k != NO_PROP { assert prop_value(cx, o.payload(), k) == mk_u32(i) }
+    }
+    provide { Host.Null } {
+        let names = js_get_own_property_names(mut cx, o, GPN_STRING_MASK)?
+        assert names.len() == 10 && cx.atom_text(names[9].atom) == "p90"
+    }
+}
+
+test "a realm of its own" {
+    let cx = realm_rt()
+    let r = js_new_context(mut cx)
+    assert r == 2 && cx.realm == 2
+    cx.realm = 1
+    assert cx.realms[1].global_obj != cx.realms[2].global_obj
+    cx.tmp.clear()
+    js_run_gc(mut cx)
+    provide { Host.Null } {
+        let a = cx.atom("Object")
+        let o1 = js_get_property(mut cx, cx.realms[1].global_obj, a)?
+        let o2 = js_get_property(mut cx, cx.realms[2].global_obj, a)?
+        assert o1 != o2 && js_is_constructor(cx, o2)
+        assert js_get_function_realm(mut cx, o2)? == 2
+    }
+}
+
+test "error in native code has a backtrace" {
+    let cx = realm_rt()
+    let _ = cx.type_error("m")
+    let e = cx.take_exc()
+    assert !is_backtrace_needed(cx, e)
+    build_backtrace_at(mut cx, e, "a.js", 3, 4, 0)
+    assert cx.text(js_object_data(cx, e.payload())) == "    at a.js:3:4\n"
+    let i = find_own_property(cx, e.payload(), A_lineNumber)
+    assert prop_value(cx, e.payload(), i) == mk_int(3)
+    let long = "é".repeat(200)
+    let _ = cx.type_error(long)
+    assert message(mut cx) == "é".repeat(127)
+}

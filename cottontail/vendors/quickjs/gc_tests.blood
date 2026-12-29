@@ -1,0 +1,13 @@
+namespace quickjs
+
+test "a string kept over a collection still names the same property" {
+    provide { Host.Null } {
+        let cx = js_new_engine(Limits {})
+        // Two strings with the same text; the second one learns the property name from the object that has the first.
+        let _ = try js_eval(mut cx, "var k = (function () { var o = {}; o[['act', 'ive'].join('')] = 1; var k = ['act', 'ive'].join(''); o[k]; return k })()", "a.js", 0)
+        cx.release(0)
+        js_run_gc(mut cx)
+        let v = try js_eval(mut cx, "var p = {}; for (var i = 0; i < 50; i++) p[['n', i, 'x'].join('')] = i; var q = {}; q[k] = 2; Object.keys(q)[0] + q[['act', 'ive'].join('')]", "b.js", 0)
+        assert v is .Ok(x) && (js_to_text(mut cx, x) ?? "") == "active2"
+    }
+}

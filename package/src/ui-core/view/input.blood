@@ -1,0 +1,579 @@
+/// Where things are after scrolling and transforms, what lies under a point, and what the user's input does.
+namespace ui_view
+
+const EV_WHEEL: u8 = 1u8
+const EV_SCROLL: u8 = 2u8
+
+/// A map of the plane with perspective, for row vectors: [x y 1] times m.
+struct Plane { m: Vec<f64> }
+fn Plane.one() -> Plane { Plane { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] } }
+fn Plane.by(dx: f64, dy: f64) -> Plane { Plane { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, dx, dy, 1.0] } }
+/// What a 4 by 4 matrix does to the plane z = 0.
+fn Plane.of(m: Vec<f64>) -> Plane { Plane { m: [m[0], m[1], m[3], m[4], m[5], m[7], m[12], m[13], m[15]] } }
+/// First p, then q.
+fn Plane.then(p: Plane, q: Plane) -> Plane {
+    let o: Vec<f64> = Vec.filled(9, 0.0)
+    for i in 0..3 { for j in 0..3 { for k in 0..3 { o[i * 3 + j] += p.m[i * 3 + k] * q.m[k * 3 + j] } } }
+    Plane { m: move o }
+}
+fn Plane.at(p: Plane, x: f64, y: f64) -> (f64, f64) {
+    let w = x * p.m[2] + y * p.m[5] + p.m[8]
+    ((x * p.m[0] + y * p.m[3] + p.m[6]) / w, (x * p.m[1] + y * p.m[4] + p.m[7]) / w)
+}
+/// The way back. None for a plane seen edge-on.
+fn Plane.back(p: Plane) -> Option<Plane> {
+    let m: view Vec<f64> = p.m
+    let (a, b, c) = (m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4])
+    let d = m[0] * a + m[3] * b + m[6] * c
+    if std.f64.abs(d) < 1.0e-9 { return .None }
+    let o: Vec<f64> = [a, b, c, m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5], m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]]
+    for i in 0..9 { o[i] /= d }
+    .Some(Plane { m: move o })
+}
+
+/// A node's own transform around its origin, when its box is at x, y.
+fn turn(t: Tree, ss: Vec<Style>, n: u64, x: f64, y: f64) -> Plane {
+    let s: view Style = style_of(t, ss, n)
+    let (w, h) = (t.nodes[n].w, t.nodes[n].h)
+    let (ox, oy) = (x + s.len(s.org_x, w), y + s.len(s.org_y, h))
+    Plane.by(-ox, -oy).then(Plane.of(node_matrix(t, ss, n))).then(Plane.by(ox, oy))
+}
+
+/// Works out px and py down to node n and returns the way from there to the window.
+fn Page.locate(mut p: Page, n: u64, turned: bool) -> Plane {
+    let path: Vec<u64> = []
+    let up = n.to_u32() + 1u32
+    while up != 0u32 { path.push(up.to_u64() - 1); up = p.t.nodes[up.to_u64() - 1].parent }
+    let r = p.t.root.to_u64()
+    let m = Plane.by(-p.t.nodes[r].scroll_x, -p.t.nodes[r].scroll_y)
+    let see = p.seen()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let k = path[i]
+        if k == r { p.t.nodes[k].px = 0.0; p.t.nodes[k].py = 0.0; continue }
+        let s: view Style = style_of(p.t, p.styles, k)
+        if p.t.nodes[k].line || s.disp == .Contents { continue }
+        put_in_page(mut p.t, p.styles, k, see)
+        let (x, y) = (p.t.nodes[k].px, p.t.nodes[k].py)
+        if turned && turns(p.t, s, k) { m = turn(p.t, p.styles, k, x, y).then(m) }
+        if k != n && s.clips() && k != p.t.body {
+            let e = edge_of(p.t, p.styles, k, 0.0)
+            let pad = Quad { a: x + e.bl, b: y + e.bt, c: x + p.t.nodes[k].w - e.br, d: y + p.t.nodes[k].h - e.bb }
+            see = Seen { near: see.near, shown: cut_to(see.shown, pad, p.t.nodes[k].scroll_x, p.t.nodes[k].scroll_y), win_x: see.win_x, win_y: see.win_y }
+            m = Plane.by(-p.t.nodes[k].scroll_x, -p.t.nodes[k].scroll_y).then(m)
+        }
+    }
+    m
+}
+
+/// The box of a node in the window: with transforms the smallest upright box around it, or without them.
+fn Page.bounds(mut p: Page, n: u64, turned: bool) -> Quad {
+    if p.t.nodes[n].kind == .Missing || !p.t.has_root { return Quad {} }
+    if p.t.nodes[n].kind == .Text && !p.t.nodes[n].frags.is_empty() {
+        // Bare text in a flex or grid container: its lines, not the box made for it.
+        let m = p.locate(n, turned)
+        let z = Quad { a: std.f64.INFINITY, b: std.f64.INFINITY, c: std.f64.NEG_INFINITY, d: std.f64.NEG_INFINITY }
+        for f in p.t.nodes[n].frags { z = Quad { a: std.f64.min(z.a, f.x), b: std.f64.min(z.b, f.y), c: std.f64.max(z.c, f.x + f.w), d: std.f64.max(z.d, f.y + f.h) } }
+        let (x0, y0) = m.at(p.t.nodes[n].px + z.a, p.t.nodes[n].py + z.b)
+        let (x1, y1) = m.at(p.t.nodes[n].px + z.c, p.t.nodes[n].py + z.d)
+        return Quad { a: x0, b: y0, c: x1 - x0, d: y1 - y0 }
+    }
+    let (q, m) = if p.t.nodes[n].line || p.t.nodes[n].kind == .Text && p.t.nodes[n].frags.is_empty() {
+        let .Some((c, q)) = pieces(p.t, n) else { return Quad {} }
+        let m = p.locate(c, turned)
+        let s: view Style = style_of(p.t, p.styles, c)
+        let (sx, sy) = if c != p.t.root.to_u64() && s.clips() { (p.t.nodes[c].scroll_x, p.t.nodes[c].scroll_y) } else { (0.0f64, 0.0f64) }
+        (Quad { a: p.t.nodes[c].px + q.a - sx, b: p.t.nodes[c].py + q.b - sy, c: q.c, d: q.d }, m)
+    } else {
+        if style_of(p.t, p.styles, n).disp == .None { return Quad {} }
+        let m = p.locate(n, turned)
+        (Quad { a: p.t.nodes[n].px, b: p.t.nodes[n].py, c: p.t.nodes[n].w, d: p.t.nodes[n].h }, m)
+    }
+    if n == p.t.root.to_u64() { return q }
+    let (x0, y0, x1, y1) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for (x, y) in [(q.a, q.b), (q.a + q.c, q.b), (q.a, q.b + q.d), (q.a + q.c, q.b + q.d)] {
+        let (u, v) = m.at(x, y)
+        x0 = std.f64.min(x0, u); y0 = std.f64.min(y0, v); x1 = std.f64.max(x1, u); y1 = std.f64.max(y1, v)
+    }
+    Quad { a: x0, b: y0, c: x1 - x0, d: y1 - y0 }
+}
+
+/// Size of what a node scrolls, then the size it shows.
+fn extent_of(t: Tree, ss: Vec<Style>, n: u64) -> (f64, f64, f64, f64) {
+    let e = edge_of(t, ss, n, 0.0)
+    let (cw, ch) = (t.nodes[n].w - e.bl - e.br, t.nodes[n].h - e.bt - e.bb)
+    (at_least(cw, t.nodes[n].reach_w - e.bl), at_least(ch, t.nodes[n].reach_h - e.bt), cw, ch)
+}
+
+/// Scrolls to a place as far as the content goes. False when it is there already.
+fn Page.scroll_to(mut p: Page, n: u64, x: f64, y: f64) -> bool needs { Native } {
+    let s: view Style = style_of(p.t, p.styles, n)
+    if n != p.t.root.to_u64() && !s.clips() { return false }
+    let (sw, sh, cw, ch) = extent_of(p.t, p.styles, n)
+    let k = p.scale
+    let (nx, ny) = (std.f64.round(std.f64.clamp(x, 0.0, at_least(sw - cw, 0.0)) * k) / k, std.f64.round(std.f64.clamp(y, 0.0, at_least(sh - ch, 0.0)) * k) / k)
+    if nx == p.t.nodes[n].scroll_x && ny == p.t.nodes[n].scroll_y { return false }
+    p.t.nodes[n].scroll_x = nx
+    p.t.nodes[n].scroll_y = ny
+    p.t.nodes[n].flash = Screen.clock()
+    if !p.scrolled.any({ x => x.to_u64() == n }) { p.scrolled.push(n.to_u32()) }
+    p.owed = p.owed.after(.Look)
+    true
+}
+
+/// Content that got smaller pulls its scroll position back.
+fn Page.keep_scroll(mut p: Page) needs { Native } {
+    for i in 0..p.t.nodes.len() {
+        if p.t.nodes[i].scroll_x != 0.0 || p.t.nodes[i].scroll_y != 0.0 { let _ = p.scroll_to(i, p.t.nodes[i].scroll_x, p.t.nodes[i].scroll_y) }
+    }
+}
+
+/// The innermost element under a point of the window.
+fn Page.hit(mut p: Page, x: f64, y: f64) -> Option<u64> needs { Native } {
+    if !p.t.has_root { return .None }
+    p.settle()
+    if p.owed != .Nothing { p.owed = p.owed.after(.Shown); p.show(); p.show_field() }
+    let r = p.t.root.to_u64()
+    if x < 0.0 || y < 0.0 || x >= p.w || y >= p.h { return .None }
+    let out: Vec<(i64, u64)> = []
+    probe(p.t, p.styles, p.ink.pass, r, x + p.t.nodes[r].scroll_x, y + p.t.nodes[r].scroll_y, mut out)
+    .Some(topmost(out) ?? r)
+}
+
+/// The id that events at a point of node n carry: the shape there, when n is an svg.
+fn Page.id_at(mut p: Page, n: u64, x: f64, y: f64) -> u64 needs { Native } {
+    if p.t.nodes[n].kind != .Svg || p.t.nodes[n].prog.is_empty() { return p.t.nodes[n].id }
+    let .Some(back) = p.locate(n, true).back() else { return p.t.nodes[n].id }
+    let (u, v) = back.at(x, y)
+    let (m, dx, dy) = p.svg_map(n)
+    let out: Vec<f64> = Vec.filled(4, 0.0)
+    let id = Shapes.shape(p.t.nodes[n].prog.view_of(), p.t.nodes[n].prog_text.view_of(), 0, (u - dx - m[4]) / m[0], (v - dy - m[5]) / m[3], mut out.view_of_mut())
+    if id == 0 { p.t.nodes[n].id } else { id }
+}
+/// From an svg's coordinates to its content box, and where that starts on the page.
+priv fn Page.svg_map(p: Page, n: u64) -> (Vec<f64>, f64, f64) {
+    let e = style_of(p.t, p.styles, n).edge(0.0)
+    (fit_box(p.t.nodes[n].box, p.t.nodes[n].aspect, p.t.nodes[n].w - e.l - e.r, p.t.nodes[n].h - e.t - e.b), p.t.nodes[n].px + e.l, p.t.nodes[n].py + e.t)
+}
+/// The box in the window of an element of an svg, which has an id but no node.
+fn Page.shape_bounds(mut p: Page, id: u64) -> Quad needs { Native } {
+    for n in 0..p.t.nodes.len() {
+        if p.t.nodes[n].kind != .Svg || p.t.nodes[n].prog.is_empty() { continue }
+        let q: Vec<f64> = Vec.filled(4, 0.0)
+        if Shapes.shape(p.t.nodes[n].prog.view_of(), p.t.nodes[n].prog_text.view_of(), id, 0.0, 0.0, mut q.view_of_mut()) == 0 { continue }
+        let (m, dx, dy) = p.svg_map(n)
+        let place = p.locate(n, true)
+        let (x0, y0, x1, y1) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+        for (x, y) in [(q[0], q[1]), (q[2], q[1]), (q[0], q[3]), (q[2], q[3])] {
+            let (u, v) = place.at(dx + m[4] + x * m[0], dy + m[5] + y * m[3])
+            x0 = std.f64.min(x0, u); y0 = std.f64.min(y0, v); x1 = std.f64.max(x1, u); y1 = std.f64.max(y1, v)
+        }
+        return Quad { a: x0, b: y0, c: x1 - x0, d: y1 - y0 }
+    }
+    Quad {}
+}
+
+/// Entries come in painting order, so among equal ranks the last one is on top.
+priv fn topmost(out: Vec<(i64, u64)>) -> Option<u64> {
+    let best: Option<(i64, u64)> = .None
+    for e in out { if best is .Some(b) { if e.0 >= b.0 { best = .Some(e) } } else { best = .Some(e) } }
+    match best { .Some(b) => .Some(b.1), .None => .None }
+}
+
+/// Collects what lies at a point given in the coordinates that n is placed in. The same walk as `show`.
+priv fn probe(t: Tree, ss: Vec<Style>, pass: u32, n: u64, x0: f64, y0: f64, mut out: Vec<(i64, u64)>) {
+    let s: view Style = style_of(t, ss, n)
+    if s.disp == .None || t.nodes[n].kind == .Missing || n != t.root.to_u64() && t.nodes[n].pass != pass && !t.nodes[n].line && s.disp != .Contents { return }
+    if t.nodes[n].line || s.disp == .Contents { for k in t.nodes[n].kids { probe(t, ss, pass, k.to_u64(), x0, y0, mut out) }; return }
+    if t.nodes[n].kind == .Text && t.nodes[n].frags.is_empty() { return }
+    let (px, py) = (t.nodes[n].px, t.nodes[n].py)
+    let (x, y) = if turns(t, s, n) { match turn(t, ss, n, px, py).back() { .Some(m) => m.at(x0, y0), .None => return } } else { (x0, y0) }
+    let (rank, context) = rank_of(t, s, n)
+    let mine: Vec<(i64, u64)> = []
+    let inside = x >= px && y >= py && x < px + t.nodes[n].w && y < py + t.nodes[n].h
+    if inside && !s.inert && !s.hidden && t.nodes[n].kind != .Text { mine.push((-1000000000i64, n)) }
+    let clips = n != t.root.to_u64() && n != t.body && s.clips()
+    if inside || !clips {
+        let (sx, sy) = if clips { (t.nodes[n].scroll_x, t.nodes[n].scroll_y) } else { (0.0f64, 0.0f64) }
+        for f in t.nodes[n].frags {
+            if x + sx < px + f.x || y + sy < py + f.y || x + sx >= px + f.x + f.w || y + sy >= py + f.y + f.h { continue }
+            let of = if f.text && t.nodes[f.node.to_u64()].parent != 0u32 { t.nodes[f.node.to_u64()].parent.to_u64() - 1 } else { f.node.to_u64() }
+            let q: view Style = style_of(t, ss, of)
+            if !q.inert && !q.hidden { mine.push((0i64, of)) }
+        }
+        for k in t.nodes[n].kids { probe(t, ss, pass, k.to_u64(), x + sx, y + sy, mut mine) }
+    }
+    if context || rank != 0i64 {
+        if context { if topmost(mine) is .Some(k) { out.push((rank, k)) }; return }
+        // Positioned without a z-index: children that have one take part outside.
+        let own: Vec<(i64, u64)> = []
+        for e in mine { if e.0 < -1i64 && e.0 > -1000000000i64 || e.0 > 1i64 || rank < 0i64 && e.0 > 0i64 { out.push(e) } else { own.push(e) } }
+        if topmost(own) is .Some(k) { out.push((rank, k)) }
+    } else { for e in mine { out.push(e) } }
+}
+
+// ---- Input ----
+
+/// What the core still has to do after the page's JS has seen an event and let it pass.
+/// Wait: the page may change things first, so call `resume` when its messages are handled.
+pub enum Act { None, Scroll(f64, f64, f64, f64), Key(str, u64), Click(str), Press(f64, f64, bool, u64), Drag(f64, f64), Wait(Step) }
+
+/// A message for the window's JS, and what follows it. user: it is a click, pointerdown or keydown, which counts for `user` on posts.
+pub struct Send { pub json: str, pub act: Act = .None, pub gesture: bool = false, pub user: bool = false }
+
+/// The next event of any window, as messages. None when there is none.
+pub fn next_input() -> Option<(u64, Vec<Send>)> needs { Native } {
+    let win: u64 = 0
+    let n: Vec<f64> = Vec.filled(8, 0.0)
+    let size: u64 = 0
+    let kind = Input.event(mut win, mut n.view_of_mut(), mut size)
+    if kind == 0i32 { return .None }
+    let text: Vec<u8> = Vec.filled(size, 0u8)
+    if size > 0 { Input.event_text(mut text.view_of_mut()) }
+    let .Some((held, p)) = lend(win) else { return .Some((win, [])) }
+    let out = p.on_input(kind, n, std.bytes.Bytes.from_vec(move text).into_str_lossy())
+    std.hot.box_put<Page>(held, move p)
+    .Some((win, out))
+}
+
+/// Does what follows an event. More messages can come from it.
+pub fn follow(win: u64, act: Act) -> Vec<Send> needs { Native } {
+    let .Some((held, p)) = lend(win) else { return [] }
+    let press = false
+    let out = p.on_act(act, mut press)
+    std.hot.box_put<Page>(held, move p)
+    // Editing calls back into the core's queue only, but AppKit may resize or redraw on the way.
+    if press { Field.press(win) }
+    out
+}
+
+/// Goes on with the last `Wait` that was followed.
+pub fn resume(win: u64) -> Vec<Send> needs { Native } {
+    let .Some((held, p)) = lend(win) else { return [] }
+    let next = p.waiting.take()
+    let out = if next is .Some(s) { p.step(s) } else { [] }
+    std.hot.box_put<Page>(held, move p)
+    out
+}
+
+priv fn pointer(mut p: Page, n: u64, kind: str, v: Vec<f64>) -> str needs { Native } {
+    pointer_to(p.id_at(n, v[0], v[1]), kind, v)
+}
+priv fn pointer_to(id: u64, kind: str, v: Vec<f64>) -> str {
+    "{\"k\":\"ui\",\"id\":$id,\"t\":\"$kind\",\"x\":${v[0]},\"y\":${v[1]},\"button\":${v[2]},\"buttons\":${v[3]},\"mods\":${v[4]},\"clicks\":${v[5]}}"
+}
+
+/// What the button holds from a press to its release. It is one value: a press is on an element, on text or on a scroll bar, never two of them.
+@derive(Copy) pub enum Press {
+    /// No button is down.
+    Up,
+    /// Down on the element with this id. A release on it is a click.
+    Down(u64),
+    /// Down on text of that element, and a drag selects from the `Pick`: 1 by character, 2 by word, 3 by line.
+    Selecting(u64, u64, Pick),
+    /// Down on a scroll bar, which follows the pointer.
+    Bar(Grab),
+}
+
+/// What happens to a press: a button goes down on an element or on a bar, the press takes hold of text, that text is gone, a button comes up.
+@derive(Copy) pub enum Pressed { On(u64), OnBar(Grab), Took(u64, Pick), Lost, Released }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Press.after(p: Press, e: Pressed) -> Press {
+    match (p, e) {
+        (.Up, .On(id)) => .Down(id),
+        (.Down(_), .On(id)) => .Down(id),
+        (.Selecting(_, _, _), .On(id)) => .Down(id),
+        (.Up, .OnBar(g)) => .Bar(g),
+        (.Down(_), .OnBar(g)) => .Bar(g),
+        (.Selecting(_, _, _), .OnBar(g)) => .Bar(g),
+        (.Down(id), .Took(unit, from)) => .Selecting(id, unit, from),
+        (.Selecting(id, _, _), .Took(unit, from)) => .Selecting(id, unit, from),
+        (.Selecting(id, _, _), .Lost) => .Down(id),
+        (_, .Released) => .Up,
+        (same, _) => same,
+    }
+}
+
+fn Page.on_input(mut p: Page, kind: i32, v: Vec<f64>, text: str) -> Vec<Send> needs { Native } {
+    let out: Vec<Send> = []
+    if !p.t.has_root { return out }
+    let root = p.t.root.to_u64()
+    match kind {
+        1i32 | 2i32 | 3i32 => {
+            // With a button down, the pointer can leave the window.
+            let n = p.hit(v[0], v[1]) ?? root
+            if p.press is .Bar(g) {
+                if kind == 2i32 { p.drag_bar(g, v[0], v[1]); return [Send { json: "" }] }
+                // Not a click, wherever the pointer is.
+                if kind == 3i32 { p.press = p.press.after(.Released); return [Send { json: pointer_to(g.node, "pointerup", v), gesture: true }] }
+            }
+            if kind == 1i32 && v[2] == 0.0 && !(p.press is .Bar(_)) && p.grab_bar(n, v[0], v[1]) is .Some(on) {
+                return [Send { json: pointer_to(p.t.nodes[on].id, "pointerdown", v), gesture: true, user: true }]
+            }
+            if kind == 1i32 {
+                p.press = p.press.after(.On(p.t.nodes[n].id))
+                let act: Act = if v[2] == 0.0 { .Press(v[0], v[1], v[4].to_u64() & 1 != 0, v[5].to_u64()) } else { .None }
+                out.push(Send { json: pointer(mut p, n, "pointerdown", v), act: move act, gesture: true, user: true })
+                if v[2] == 2.0 { out.push(Send { json: pointer(mut p, n, "contextmenu", v), gesture: true }) }
+            } else if kind == 2i32 {
+                let selecting = p.press is .Selecting(_, _, _)
+                if !selecting && p.point_bar(n, v[0], v[1]) { p.point("default") } else { p.set_cursor(n, v[0], v[1]) }
+                let act: Act = if selecting { .Drag(v[0], v[1]) } else { .None }
+                out.push(Send { json: pointer(mut p, n, "pointermove", v), act: move act })
+            } else {
+                let json = pointer(mut p, n, "pointerup", v)
+                // A click is on the innermost element that has both ends of it.
+                let down = match p.press { .Down(id) => id, .Selecting(id, _, _) => id, _ => 0 }
+                let click: Act = match p.t.slot(down) {
+                    .Some(d) => match shared(p.t, d.to_u64(), n) { .Some(c) => .Click(pointer(mut p, c, "click", v)), .None => .None }
+                    .None => .None
+                }
+                p.press = p.press.after(.Released)
+                out.push(Send { json, act: move click, gesture: true })
+            }
+        }
+        4i32 => {
+            let n = p.hit(v[0], v[1]) ?? root
+            let act: Act = .Scroll(v[0], v[1], v[2], v[3])
+            let wants = p.t.nodes[root].ev & EV_WHEEL != 0u8
+            out.push(Send {
+                json: if wants { "{\"k\":\"ui\",\"id\":${p.t.nodes[n].id},\"t\":\"wheel\",\"x\":${v[0]},\"y\":${v[1]},\"dx\":${v[2]},\"dy\":${v[3]},\"mods\":${v[4]}}" } else { "" }
+                act: move act
+            })
+        }
+        5i32 | 6i32 => {
+            let cut = text.find("\0") ?? text.len()
+            let (key, code) = (text[0..cut].clone(), if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" })
+            let b = std.bytes.Bytes.new()
+            let to = if p.t.slot(p.focus) is .Some(n) { p.t.nodes[n.to_u64()].id } else { p.t.nodes[root].id }
+            b.push_str("{\"k\":\"ui\",\"id\":$to,\"t\":\"${if kind == 5i32 { "keydown" } else { "keyup" }}\",\"mods\":${v[0]},\"repeat\":${v[1] != 0.0},\"code\":\"$code\",\"key\":")
+            std.json.push_str(mut b, key)
+            b.push_str(",\"v\":")
+            std.json.push_str(mut b, key)
+            b.push_byte(125u8)
+            let act: Act = if kind == 5i32 { .Key(key.clone(), v[0].to_u64()) } else { .None }
+            out.push(Send { json: b.into_str_lossy(), act: move act, gesture: kind == 5i32, user: kind == 5i32 })
+        }
+        7i32 => { if p.ink.hot is .Some(h) { p.t.nodes[h.0].flash = Screen.clock(); p.ink.hot = .None; p.owed = p.owed.after(.Look) }; out.push(Send { json: pointer(mut p, root, "pointermove", [-1.0, -1.0, 0.0, 0.0, 0.0, 0.0]) }) }
+        8i32 => out.push(Send { json: "{\"k\":\"raf\",\"t\":${v[0]}}" })
+        9i32 => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"k\":\"ui\",\"id\":${v[0]},\"t\":\"animationend\",\"v\":")
+            std.json.push_str(mut b, text)
+            b.push_byte(125u8)
+            out.push(Send { json: b.into_str_lossy() })
+        }
+        10i32 | 11i32 => {
+            let id = v[0].to_u64()
+            let .Some(n) = p.t.slot(id) else { return out }
+            let n = n.to_u64()
+            // The answer names its source. One for a source that the image no longer has, or has the answer for, is not news.
+            let next = p.t.nodes[n].load.after(if kind == 10i32 { .Came } else { .Missed })
+            if text != p.t.nodes[n].src || !(p.t.nodes[n].load is .Asked) { return out }
+            p.t.nodes[n].load = next
+            if kind == 10i32 {
+                p.t.nodes[n].nat_w = v[1]
+                p.t.nodes[n].nat_h = v[2]
+                p.t.nodes[n].ink += 1u32
+                touch(mut p.t, n)
+                p.owed = p.owed.after(.Move)
+            }
+            out.push(Send { json: if kind == 10i32 { "{\"k\":\"ui\",\"id\":$id,\"t\":\"load\",\"w\":${v[1]},\"h\":${v[2]}}" } else { "{\"k\":\"ui\",\"id\":$id,\"t\":\"error\"}" } })
+        }
+        12i32 => {
+            let id = v[0].to_u64()
+            if p.t.slot(id) is .Some(n) { p.t.nodes[n.to_u64()].text = std.bytes.of_str(text); touch(mut p.t, n.to_u64()); p.owed = p.owed.after(.Move) }
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"k\":\"ui\",\"id\":$id,\"t\":\"input\",\"start\":${v[1]},\"end\":${v[2]},${if v[3] == 1.0 { "\"how\":\"insertFromPaste\"," } else if v[3] == 2.0 { "\"how\":\"deleteByCut\"," } else { "" }}\"v\":")
+            std.json.push_str(mut b, text)
+            b.push_byte(125u8)
+            out.push(Send { json: b.into_str_lossy(), gesture: true })
+        }
+        14i32 => if p.t.slot(v[0].to_u64()) is .Some(n) {
+            // A screen reader presses in the middle, as a mouse would, or moves the focus.
+            let n = n.to_u64()
+            p.reveal(n)
+            if v[1] == 1.0 {
+                return p.focus_on(n)
+            }
+            let q = p.bounds(n, true)
+            for kind in ["pointerdown", "pointerup", "click"] {
+                out.push(Send { json: pointer_to(p.t.nodes[n].id, kind, [q.a + q.c / 2.0, q.b + q.d / 2.0, 0.0, if kind == "pointerdown" { 1.0 } else { 0.0 }, 0.0, 1.0]), gesture: true, user: kind != "pointerup" })
+            }
+        }
+        13i32 => out.push(Send { json: "", act: .Key(text.clone(), 8) })
+        16i32 => { p.owed = p.owed.after(.Move); p.t.changed = true }
+        // The user's typing or selecting scrolled a text area. What it typed has to count first.
+        17i32 => if v[0].to_u64() == p.focus && p.t.slot(p.focus) is .Some(n) {
+            p.settle()
+            p.slid = v[1]
+            let _ = p.scroll_to(n.to_u64(), 0.0, v[1])
+        }
+        15i32 => if p.pick is .Some(_) { p.owed = p.owed.after(.Look) }
+        _ => {}
+    }
+    out
+}
+
+priv fn shared(t: Tree, a: u64, b: u64) -> Option<u64> {
+    let x = a
+    loop {
+        let y = b
+        loop {
+            if x == y { return .Some(x) }
+            if t.nodes[y].parent == 0u32 { break }
+            y = t.nodes[y].parent.to_u64() - 1
+        }
+        if t.nodes[x].parent == 0u32 { return .None }
+        x = t.nodes[x].parent.to_u64() - 1
+    }
+}
+
+priv fn Page.set_cursor(mut p: Page, n: u64, x: f64, y: f64) needs { Native } {
+    let s: view Style = style_of(p.t, p.styles, n)
+    let field = p.t.nodes[n].kind == .Input || p.t.nodes[n].kind == .Area
+    let name = if (s.cursor == "" || s.cursor == "auto") && (field || p.on_text(n, x, y)) { "text" } else { s.cursor.clone() }
+    p.point(name)
+}
+fn Page.point(mut p: Page, name: str) needs { Native } {
+    if name == p.cursor { return }
+    let b = std.bytes.of_str(name)
+    Screen.cursor(b.view_of())
+    p.cursor = name.clone()
+}
+
+fn Page.on_act(mut p: Page, act: Act, mut press: bool) -> Vec<Send> needs { Native } {
+    match act {
+        .None => []
+        .Click(json) => [Send { json: json.clone(), gesture: true, user: true }]
+        .Scroll(x, y, dx, dy) => { p.wheel(p.hit(x, y) ?? p.t.root.to_u64(), dx, dy); [] }
+        .Press(x, y, more, clicks) => { p.press(x, y, more, clicks); p.tell() }
+        .Drag(x, y) => { p.drag(x, y); p.tell() }
+        .Wait(s) => { p.waiting = .Some(s.clone()); [] }
+        .Key(key, mods) => {
+            if key == "Tab" && mods & 14 == 0 { return p.tab(mods & 1 != 0) }
+            if mods & 14 == 8 && (key == "c" || key == "x" || key == "v" || key == "C" || key == "X" || key == "V") { return p.clip(key.lower()) }
+            let field = match p.t.slot(p.focus) { .Some(n) => p.t.nodes[n.to_u64()].kind == .Input || p.t.nodes[n.to_u64()].kind == .Area, .None => false }
+            if field { press = true; return [] }
+            if mods == 8 && key == "a" { p.pick_all(); return p.tell() }
+            let far = p.h * 0.875
+            let (dx, dy) = match key {
+                "ArrowDown" => (0.0f64, 40.0f64), "ArrowUp" => (0.0f64, -40.0f64), "ArrowRight" => (40.0f64, 0.0f64), "ArrowLeft" => (-40.0f64, 0.0f64)
+                "PageDown" => (0.0f64, far), "PageUp" => (0.0f64, -far), "Home" => (0.0f64, -1.0e9f64), "End" => (0.0f64, 1.0e9f64)
+                " " => (0.0f64, if mods & 1 != 0 { -far } else { far })
+                _ => return []
+            }
+            let from = match p.t.slot(p.focus) { .Some(n) => n.to_u64(), .None => p.t.root.to_u64() }
+            p.wheel(from, dx, dy)
+            []
+        }
+    }
+}
+
+/// Scrolls the innermost container that can still move that way, each axis on its own.
+fn Page.wheel(mut p: Page, from: u64, dx: f64, dy: f64) needs { Native } {
+    for (x, y) in [(dx, 0.0f64), (0.0f64, dy)] {
+        if x == 0.0 && y == 0.0 { continue }
+        let n = from
+        loop {
+            let over = over_of(p.t, p.styles, n, x == 0.0)
+            if (over == .Auto || over == .Scroll) && p.scroll_to(n, p.t.nodes[n].scroll_x + x, p.t.nodes[n].scroll_y + y) { break }
+            if p.t.nodes[n].parent == 0u32 { break }
+            n = p.t.nodes[n].parent.to_u64() - 1
+        }
+    }
+}
+
+/// Moves the focus to the next or previous node that takes it.
+priv fn Page.tab(mut p: Page, back: bool) -> Vec<Send> needs { Native } {
+    let all: Vec<u64> = []
+    stops_of(p.t, p.styles, p.t.root.to_u64(), mut all)
+    if all.is_empty() { return [] }
+    let at = match p.t.slot(p.focus) { .Some(n) => all.find_index({ x => x == n.to_u64() }), .None => Option<u64>.None }
+    let i = match at {
+        .Some(i) => if back { if i == 0 { all.len() - 1 } else { i - 1 } } else { (i + 1) % all.len() }
+        .None => if back { all.len() - 1 } else { 0 }
+    }
+    p.focus_on(all[i])
+}
+priv fn Page.focus_on(mut p: Page, n: u64) -> Vec<Send> needs { Native } {
+    let out: Vec<Send> = []
+    if p.focus == p.t.nodes[n].id { return out }
+    if p.focus != 0 { out.push(Send { json: "{\"k\":\"ui\",\"id\":${p.focus},\"t\":\"blur\"}" }) }
+    p.set_focus(p.t.nodes[n].id)
+    p.reveal(n)
+    out.push(Send { json: "{\"k\":\"ui\",\"id\":${p.focus},\"t\":\"focus\"}" })
+    out
+}
+priv fn stops_of(t: Tree, ss: Vec<Style>, n: u64, mut out: Vec<u64>) {
+    let s: view Style = style_of(t, ss, n)
+    if t.nodes[n].kind == .Text || s.disp == .None { return }
+    if t.nodes[n].tab >= 0 && !t.nodes[n].disabled && !s.hidden { out.push(n) }
+    for k in t.nodes[n].kids { stops_of(t, ss, k.to_u64(), mut out) }
+}
+
+/// A selection that a page asked for: nothing, or bytes `from` to `to` of the field with that id, which had the focus then.
+@derive(Copy) pub enum Chosen { Nothing, Waits(u64, u64, u64) }
+
+/// What happens to it: the page asks, the focus goes to an element, or AppKit's view lies over the field with the focus.
+@derive(Copy) pub enum Chose { Asked(u64, u64, u64), Focus(u64), Laid }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Chosen.after(c: Chosen, e: Chose) -> Chosen {
+    match (c, e) {
+        (_, .Asked(id, from, to)) => .Waits(id, from, to),
+        (.Waits(id, from, to), .Focus(now)) => if now == id { .Waits(id, from, to) } else { .Nothing },
+        (.Waits(_, _, _), .Laid) => .Nothing,
+        (same, _) => same,
+    }
+}
+
+fn Page.set_focus(mut p: Page, id: u64) needs { Native } {
+    if p.focus == id { return }
+    p.focus = id
+    p.select = p.select.after(.Focus(id))
+    p.slid = std.f64.NAN
+    p.owed = p.owed.after(.Look)
+    if Screen.held(p.win) != 0 { Field.blur(p.win) }
+}
+
+/// Scrolls a node into view.
+fn Page.reveal(mut p: Page, n: u64) needs { Native } {
+    let q = p.bounds(n, true)
+    let r = p.t.root.to_u64()
+    let dy = if q.b < 0.0 { q.b } else if q.b + q.d > p.h { std.f64.min(q.b, q.b + q.d - p.h) } else { 0.0 }
+    if dy != 0.0 { let _ = p.scroll_to(r, p.t.nodes[r].scroll_x, p.t.nodes[r].scroll_y + dy) }
+}
+
+/// Lays AppKit's text view over the field that has the focus.
+fn Page.show_field(mut p: Page) needs { Native } {
+    let .Some(n) = p.t.slot(p.focus) else { return }
+    let n = n.to_u64()
+    // Taken out of the page, it has no place for the view, and no keyboard: the page's DOM forgot its focus without a word.
+    let top = n
+    while p.t.nodes[top].parent != 0u32 { top = p.t.nodes[top].parent.to_u64() - 1 }
+    if top != p.t.root.to_u64() { p.set_focus(0); return }
+    if p.t.nodes[n].kind != .Input && p.t.nodes[n].kind != .Area { return }
+    let single = p.t.nodes[n].kind == .Input
+    let q = p.bounds(n, true)
+    let s: view Style = style_of(p.t, p.styles, n)
+    let e = edge_of(p.t, p.styles, n, p.t.nodes[n].w)
+    let lh = s.line_height()
+    // A text area's view covers the padding, under which its text scrolls.
+    let (x, y, w, h) = if single { (e.l, e.t, q.c - e.l - e.r, q.d - e.t - e.b) } else { (e.bl, e.bt, q.c - e.bl - e.br, q.d - e.bt - e.bb) }
+    let slide = p.t.nodes[n].scroll_y
+    let top = if single { std.f64.round((h - lh) / 2.0) } else { 0.0 }
+    let flags = (if single { 1.0 } else { 0.0 }) + (if p.t.nodes[n].password { 2.0 } else { 0.0 }) + (if p.t.nodes[n].read_only { 4.0 } else { 0.0 })
+    let v: Vec<f64> = [
+        p.focus.to_f64(), q.a + x, q.b + y + top, w, if single { lh } else { h }, s.font.to_f64(), s.fg.to_f64()
+        if s.caret != 0u32 { s.caret.to_f64() } else { s.fg.to_f64() }, lh, s.ls, s.ta.to_f64(), flags, p.t.nodes[n].most
+        if single { 0.0 } else { e.t - e.bt }, if single { 0.0 } else { e.r - e.br }, if single { 0.0 } else { e.b - e.bb }, if single { 0.0 } else { e.l - e.bl }
+        if single || slide == p.slid { NAN } else { slide }
+    ]
+    if Field.field(p.win, v.view_of(), p.t.nodes[n].text.view_of()) == 0 { return }
+    p.slid = slide
+    if p.select is .Waits(_, a, b) { Field.select(p.win, a, b) }
+    p.select = p.select.after(.Laid)
+}

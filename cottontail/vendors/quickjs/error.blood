@@ -1,0 +1,309 @@
+namespace quickjs
+
+/// Throws `v`: `fail cx.throw(v)`.
+pub fn Rt.throw(mut cx: Rt, v: Val) -> Throw {
+    cx.exc = v
+    cx.exc_uncatchable = false
+    Throw {}
+}
+/// Takes the pending exception, so that execution can go on.
+pub fn Rt.take_exc(mut cx: Rt) -> Val {
+    let v = cx.exc
+    cx.exc = UNINIT
+    cx.keep(v)
+}
+pub fn js_has_exception(cx: Rt) -> bool { !cx.exc.is_uninit() }
+
+/// A string property of `obj` or its prototype, found without running JavaScript.
+pub fn get_prop_string_val(cx: Rt, obj: Val, atom: u32) -> Option<Val> {
+    if !obj.is_obj() { return .None }
+    let p = obj.payload()
+    let i = find_own_property(cx, p, atom)
+    if i == NO_PROP {
+        p = cx.proto(p)
+        if p == 0 { return .None }
+        i = find_own_property(cx, p, atom)
+        if i == NO_PROP { return .None }
+    }
+    if (prop_flags(cx, p, i) & PF_TMASK) != 0 { return .None }
+    let v = prop_value(cx, p, i)
+    if v.is_str() { .Some(v) } else { .None }
+}
+
+/// Leave the innermost call out of the trace.
+pub const BACKTRACE_SKIP_FIRST_LEVEL: u32 = 1
+
+/// Records the calls in progress in an error object, for its `stack`.
+pub fn build_backtrace(mut cx: Rt, error_obj: Val, flags: u32) {
+    if error_obj.is_obj() { build_backtrace2(mut cx, error_obj, "", flags) }
+}
+/// The same with a first line for a position in source text (syntax errors), which also sets
+/// `fileName`, `lineNumber` and `columnNumber`.
+pub fn build_backtrace_at(mut cx: Rt, error_obj: Val, filename: str, line_num: i32, col_num: i32, flags: u32) {
+    if !error_obj.is_obj() { return }
+    let first = "    at $filename"
+    if line_num != -1 { first.push(":$line_num:$col_num") }
+    first.push("\n")
+    let f = cx.str(filename)
+    js_init_property(mut cx, error_obj, A_fileName, f, PF_WRITABLE | PF_CONFIGURABLE)
+    js_init_property(mut cx, error_obj, A_lineNumber, mk_int(line_num), PF_WRITABLE | PF_CONFIGURABLE)
+    js_init_property(mut cx, error_obj, A_columnNumber, mk_int(col_num), PF_WRITABLE | PF_CONFIGURABLE)
+    build_backtrace2(mut cx, error_obj, first, flags)
+}
+fn build_backtrace2(mut cx: Rt, error_obj: Val, first: str, flags: u32) {
+    let b = StrBuf {}
+    b.put(first)
+    let i = cx.frames.len()
+    let skip = (flags & BACKTRACE_SKIP_FIRST_LEVEL) != 0
+    let top = i
+    while i > 0 {
+        i -= 1
+        let f = cx.frames[i]
+        let native = (f.flags & FR_NATIVE) != 0
+        if (f.flags & FR_BARRIER) != 0 || (!native && cx.funcs[f.fb].backtrace_barrier) { break }
+        // C runs these without a stack frame.
+        if (f.flags & FR_HIDDEN) != 0 || (native && cx.class_of(f.func) == CL_C_FUNCTION_DATA) { continue }
+        if skip {
+            skip = false
+            continue
+        }
+        b.put("    at ")
+        let name = get_prop_string_val(cx, f.func, A_name) ?? cx.empty()
+        if cx.str_len(name) == 0 {
+            b.put("<anonymous>")
+        } else {
+            let _ = cx.flat(name)
+            let s = cx.sv(name)
+            b.put_sv(s, 0, s.len())
+        }
+        if native {
+            b.put(" (native)")
+        } else {
+            let pc = if i + 1 == top { cx.pc } else { f.pc }
+            let p = find_line_num(cx, f.fb, pc.to_i32() - cx.funcs[f.fb].code.to_i32() - 1)
+            let file = if cx.funcs[f.fb].filename == 0 { "<null>" } else { cx.atom_text(cx.funcs[f.fb].filename) }
+            b.put(" ($file")
+            if p.0 != 0 { b.put(":${p.0}:${p.1}") }
+            b.put(")")
+        }
+        b.put("\n")
+    }
+    let s = b.end(mut cx)
+    let o = error_obj.payload()
+    if cx.objs[o].class == CL_ERROR {
+        cx.objs[o].vals.clear()
+        cx.objs[o].vals.push(s)
+    } else {
+        js_init_property(mut cx, error_obj, A_stack, s, PF_WRITABLE | PF_CONFIGURABLE)
+    }
+}
+
+/// An error object without a backtrace. The interpreter adds one when it unwinds.
+pub fn is_backtrace_needed(cx: Rt, obj: Val) -> bool {
+    obj.is_obj() && cx.objs[obj.payload()].class == CL_ERROR && cx.objs[obj.payload()].vals.len() == 0
+}
+
+pub fn js_new_error(mut cx: Rt) -> Val { js_new_object_class(mut cx, CL_ERROR) }
+
+/// A new native error object thrown as an exception: `fail cx.throw_error(ERR_TYPE_ERROR, "..")`.
+pub fn Rt.throw_error(mut cx: Rt, kind: u8, msg: str) -> Throw {
+    let n = cx.frames.len()
+    // For an error in bytecode the interpreter adds the backtrace, when the position is known.
+    cx.throw_error2(kind, msg, n == 0 || (cx.frames[n - 1].flags & FR_NATIVE) != 0)
+}
+pub fn Rt.throw_error2(mut cx: Rt, kind: u8, msg: str, add_backtrace: bool) -> Throw {
+    let p = if kind.to_u64() < cx.realms[cx.realm].native_error_proto.len() { cx.realms[cx.realm].native_error_proto[kind].obj() } else { 0 }
+    let o = js_new_object_proto_class(mut cx, p, CL_ERROR)
+    let m = if msg.len() > 255 { cx.str(msg[0..msg.floor_char_boundary(255)]) } else { cx.str(msg) }
+    add_property(mut cx, o.obj(), A_message, PF_WRITABLE | PF_CONFIGURABLE, m)
+    if add_backtrace { build_backtrace(mut cx, o, 0) }
+    cx.throw(o)
+}
+pub fn Rt.type_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_TYPE_ERROR, msg) }
+pub fn Rt.range_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_RANGE_ERROR, msg) }
+pub fn Rt.syntax_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_SYNTAX_ERROR, msg) }
+pub fn Rt.reference_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_REFERENCE_ERROR, msg) }
+pub fn Rt.internal_error(mut cx: Rt, msg: str) -> Throw { cx.throw_error(ERR_INTERNAL_ERROR, msg) }
+
+/// The text of an atom for a message: it ends at a NUL, and long text that is not ASCII is cut
+/// (JS_AtomGetStr).
+pub fn js_atom_get_str(mut cx: Rt, atom: u32) -> str {
+    if atom == 0 { return "<null>" }
+    let t = cx.atom_text(atom)
+    if t.len() > 58 {
+        let v = cx.atom_str(atom)
+        if t.len() != cx.str_len(v).to_u64() {
+            let n: u64 = 58
+            while !t.is_char_boundary(n) { n += 1 }
+            t = t[0..n].clone()
+        }
+    }
+    until_nul(t)
+}
+
+/// Throws a TypeError or returns false, as `flags` asks (`PF_THROW`, `PF_THROW_STRICT`).
+pub fn js_throw_type_error_or_false(mut cx: Rt, flags: u32, msg: str) -> bool fails { Throw } {
+    if (flags & PF_THROW) != 0 || ((flags & PF_THROW_STRICT) != 0 && is_strict_mode(cx)) { fail cx.type_error(msg) }
+    false
+}
+/// The same for a read-only property.
+pub fn js_throw_read_only(mut cx: Rt, flags: u32, atom: u32) -> bool fails { Throw } {
+    if (flags & PF_THROW) != 0 || ((flags & PF_THROW_STRICT) != 0 && is_strict_mode(cx)) {
+        let n = js_atom_get_str(mut cx, atom)
+        fail cx.type_error("'$n' is read-only")
+    }
+    false
+}
+/// Throws "out of memory".
+pub fn Rt.out_of_memory(mut cx: Rt) -> Throw { cx.internal_error("out of memory") }
+pub fn Rt.stack_overflow(mut cx: Rt) -> Throw { cx.internal_error("stack overflow") }
+pub fn Rt.not_an_object(mut cx: Rt) -> Throw { cx.type_error("not an object") }
+pub fn Rt.not_a_symbol(mut cx: Rt) -> Throw { cx.type_error("not a symbol") }
+pub fn Rt.not_a_constructor(mut cx: Rt, f: Val) -> Throw {
+    if js_is_function(cx, f) && get_prop_string_val(cx, f, A_name) is .Some(n) {
+        let t = cx.text(n)
+        return cx.type_error("$t is not a constructor")
+    }
+    cx.type_error("not a constructor")
+}
+/// Throws "X object expected" for a `this` of the wrong class.
+pub fn Rt.invalid_class(mut cx: Rt, class: u16) -> Throw {
+    let n = js_class_name(class)
+    let t = cx.atom_text(n)
+    cx.type_error("$t object expected")
+}
+pub fn Rt.not_defined_error(mut cx: Rt, atom: u32) -> Throw {
+    let n = js_atom_get_str(mut cx, atom)
+    cx.reference_error("'$n' is not defined")
+}
+/// `atom` 0: the variable's name is not known.
+pub fn Rt.uninitialized_error(mut cx: Rt, atom: u32) -> Throw {
+    let n = if atom == 0 { "lexical variable" } else { js_atom_get_str(mut cx, atom) }
+    cx.reference_error("$n is not initialized")
+}
+/// The same for local variable `idx` of function `fb`, or its closure variable (`is_ref`).
+pub fn Rt.uninitialized_error2(mut cx: Rt, fb: u32, idx: u32, is_ref: bool) -> Throw {
+    let atom: u32 = 0
+    if is_ref {
+        atom = cx.funcs[fb].closure[idx].name
+    } else {
+        let i = (cx.funcs[fb].arg_count + idx).to_u64()
+        if i < cx.funcs[fb].vardefs.len() { atom = cx.funcs[fb].vardefs[i].name }
+    }
+    cx.uninitialized_error(atom)
+}
+
+/// Throws the error of an interrupted program, which no handler catches.
+pub fn Rt.interrupted_error(mut cx: Rt) -> Throw {
+    let t = cx.internal_error("interrupted")
+    cx.exc_uncatchable = true
+    t
+}
+/// For loops in native code that can go on for long: stops the program when its time is up.
+pub fn js_poll_interrupts(mut cx: Rt) needs { Host } fails { Throw } {
+    if cx.ticks > 1 {
+        cx.ticks -= 1
+        return
+    }
+    cx.ticks = INTERRUPT_TICKS
+    if cx.interrupted || (cx.deadline != 0 && Host.now_ns() >= cx.deadline) || Host.interrupted() { fail cx.interrupted_error() }
+}
+
+/// Throws "out of memory" when the program holds more than it may, `extra` bytes included. Can
+/// collect.
+pub fn js_check_memory(mut cx: Rt, extra: u64) fails { Throw } {
+    if cx.mem_limit == 0 || cx.live_bytes + cx.alloc + extra <= cx.mem_limit { return }
+    // After a failure there is a little room, so that a handler can run while the program still
+    // holds everything. It isn't for large blocks: with them a program would go on past the limit.
+    let most = if cx.oom_wait > 0 && extra < 65536 { cx.mem_limit + cx.mem_limit / 4 } else { cx.mem_limit }
+    if cx.live_bytes + extra <= most && cx.alloc < gc_step(cx) { return }
+    // A program that goes on without letting anything go fails more and more often without a
+    // collection.
+    if cx.oom_skip == 0 && extra <= cx.mem_limit {
+        js_run_gc(mut cx)
+        if cx.live_bytes + extra <= cx.mem_limit { return }
+        if cx.oom_wait < 1000 { cx.oom_wait = cx.oom_wait * 2 + 1 }
+        cx.oom_skip = cx.oom_wait
+    }
+    if cx.oom_skip > 0 { cx.oom_skip -= 1 }
+    fail cx.out_of_memory()
+}
+/// The same after a step that costs as much as `n` simple ones.
+@inline(always)
+pub fn js_poll_work(mut cx: Rt, n: u32) needs { Host } fails { Throw } {
+    cx.ticks = if cx.ticks > n + 1 { cx.ticks - n } else { 1 }
+    js_poll_interrupts(mut cx)?
+}
+
+pub fn js_is_error(cx: Rt, v: Val) -> bool { cx.class_of(v) == CL_ERROR }
+
+/// The atom of a class's name.
+pub fn js_class_name(class: u16) -> u32 {
+    match class {
+        CL_ARRAY => A_Array,
+        CL_ERROR => A_Error,
+        CL_NUMBER => A_Number,
+        CL_STRING => A_String,
+        CL_BOOLEAN => A_Boolean,
+        CL_SYMBOL => A_Symbol,
+        CL_ARGUMENTS | CL_MAPPED_ARGUMENTS => A_Arguments,
+        CL_DATE => A_Date,
+        CL_C_FUNCTION | CL_BYTECODE_FUNCTION | CL_BOUND_FUNCTION | CL_C_FUNCTION_DATA => A_Function,
+        CL_GENERATOR_FUNCTION => A_GeneratorFunction,
+        CL_FOR_IN_ITERATOR => A_ForInIterator,
+        CL_REGEXP => A_RegExp,
+        CL_ARRAY_BUFFER => A_ArrayBuffer,
+        CL_SHARED_ARRAY_BUFFER => A_SharedArrayBuffer,
+        CL_UINT8C_ARRAY => A_Uint8ClampedArray,
+        CL_INT8_ARRAY => A_Int8Array,
+        CL_UINT8_ARRAY => A_Uint8Array,
+        CL_INT16_ARRAY => A_Int16Array,
+        CL_UINT16_ARRAY => A_Uint16Array,
+        CL_INT32_ARRAY => A_Int32Array,
+        CL_UINT32_ARRAY => A_Uint32Array,
+        CL_BIG_INT64_ARRAY => A_BigInt64Array,
+        CL_BIG_UINT64_ARRAY => A_BigUint64Array,
+        CL_FLOAT16_ARRAY => A_Float16Array,
+        CL_FLOAT32_ARRAY => A_Float32Array,
+        CL_FLOAT64_ARRAY => A_Float64Array,
+        CL_DATAVIEW => A_DataView,
+        CL_BIG_INT => A_BigInt,
+        CL_MAP => A_Map,
+        CL_SET => A_Set,
+        CL_WEAKMAP => A_WeakMap,
+        CL_WEAKSET => A_WeakSet,
+        CL_ITERATOR => A_Iterator,
+        CL_ITERATOR_CONCAT => A_IteratorConcat,
+        CL_ITERATOR_HELPER => A_IteratorHelper,
+        CL_ITERATOR_WRAP => A_IteratorWrap,
+        CL_ITERATOR_ZIP => A_IteratorZip,
+        CL_ARRAY_FROM_ASYNC => A_ArrayFromAsync,
+        CL_MAP_ITERATOR => A_Map_Iterator,
+        CL_SET_ITERATOR => A_Set_Iterator,
+        CL_ARRAY_ITERATOR => A_Array_Iterator,
+        CL_STRING_ITERATOR => A_String_Iterator,
+        CL_REGEXP_STRING_ITERATOR => A_RegExp_String_Iterator,
+        CL_GENERATOR => A_Generator,
+        CL_DISPOSABLE_STACK => A_DisposableStack,
+        CL_PROXY => A_Proxy,
+        CL_PROMISE => A_Promise,
+        CL_PROMISE_RESOLVE_FUNCTION => A_PromiseResolveFunction,
+        CL_PROMISE_REJECT_FUNCTION => A_PromiseRejectFunction,
+        CL_ASYNC_FUNCTION => A_AsyncFunction,
+        CL_ASYNC_FUNCTION_RESOLVE => A_AsyncFunctionResolve,
+        CL_ASYNC_FUNCTION_REJECT => A_AsyncFunctionReject,
+        CL_ASYNC_FROM_SYNC_ITERATOR => A_empty_string,
+        CL_ASYNC_GENERATOR_FUNCTION => A_AsyncGeneratorFunction,
+        CL_ASYNC_GENERATOR => A_AsyncGenerator,
+        CL_ASYNC_DISPOSABLE_STACK => A_AsyncDisposableStack,
+        CL_WEAK_REF => A_WeakRef,
+        CL_FINALIZATION_REGISTRY => A_FinalizationRegistry,
+        _ => A_Object,
+    }
+}
+
+/// Names a class for `print`, once per runtime.
+pub fn js_set_class_name(mut cx: Rt, class: u16, name: str) {
+    for i in 0..cx.ext.class_names.len() { if cx.ext.class_names[i].0 == class { return } }
+    cx.ext.class_names.push((class, name.clone()))
+}

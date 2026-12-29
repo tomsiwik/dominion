@@ -1,0 +1,89 @@
+namespace core
+
+priv fn saved(token: str) -> str { "{\"window\":1,\"token\":\"$token\"}" }
+
+test "electrobunSaveAsWithWake tells the app when electrobunReadSaveAs has a path" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let t = token_in(fake_call(m, mut c, "electrobunSaveAsWithWake", "{\"window\":1,\"folder\":\"/tmp\",\"filename\":\"a.txt\",\"extensions\":\"txt,md\"}"))
+    assert t == "5999076178634211329"
+    assert m.desktop.dialogs.with { s => s.saves[0].folder == "/tmp" && s.saves[0].name == "a.txt" && s.saves[0].extensions == ["txt", "md"] }
+    assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}")) == "would_block"
+    assert why(fake_call(m, mut c, "electrobunReadSaveAs", saved(t))) == "would_block"
+    assert why(fake_call(m, mut c, "electrobunReleaseSaveAs", saved(t))) == "would_block"
+    fake_push(m, mut c, "{\"type\":\"save-panel\",\"token\":\"$t\",\"status\":0,\"path\":\"/tmp/é.txt\"}")
+    fake_push(m, mut c, "{\"type\":\"save-panel\",\"token\":\"$t\",\"status\":3}")
+    assert fake_next(m, mut c) == "{\"type\":\"save-as-ready\",\"token\":\"$t\"}"
+    assert fake_next(m, mut c) == "none"
+    assert fake_call(m, mut c, "electrobunReadSaveAs", saved(t)) == "{\"path\":\"/tmp/é.txt\"}"
+    assert fake_call(m, mut c, "electrobunReadSaveAs", saved(t)) == "{\"path\":\"/tmp/é.txt\"}"
+    assert why(fake_call(m, mut c, "electrobunReadSaveAs", "{\"window\":2,\"token\":\"$t\"}")) == "invalid_handle"
+    assert fake_call(m, mut c, "electrobunReleaseSaveAs", saved(t)) == "null"
+    assert why(fake_call(m, mut c, "electrobunReleaseSaveAs", saved(t))) == "invalid_handle"
+    m.drop()
+}
+
+test "electrobunCancelSaveAs closes the panel once, and a relative path is a failure" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    let t = token_in(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}"))
+    assert fake_call(m, mut c, "electrobunCancelSaveAs", saved(t)) == "null"
+    assert fake_call(m, mut c, "electrobunCancelSaveAs", saved(t)) == "null"
+    assert m.desktop.dialogs.with { s => s.dismissed.len() } == 1
+    assert why(fake_call(m, mut c, "electrobunReadSaveAs", saved(t))) == "cancelled"
+    let _ = fake_call(m, mut c, "electrobunReleaseSaveAs", saved(t))
+    let u = token_in(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}"))
+    assert u != t
+    fake_push(m, mut c, "{\"type\":\"save-panel\",\"token\":\"$u\",\"status\":0,\"path\":\"relative\"}")
+    let _ = fake_next(m, mut c)
+    assert why(fake_call(m, mut c, "electrobunReadSaveAs", saved(u))) == "failed"
+    m.drop()
+}
+
+test "a save panel needs a window, goes with it, and a refusal leaves nothing behind" {
+    let m = platform_fake.Machine.new()
+    let c = State.new()
+    assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":0}")) == "invalid_handle"
+    m.desktop.dialogs.with { mut s => s.status = 6 }
+    assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}")) == "invalid_handle"
+    m.desktop.dialogs.with { mut s => s.status = 0 }
+    let t = token_in(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}"))
+    provide { platform_fake.Dialogs(m.desktop.dialogs) } { desktop_window_closed(mut c.desktop, 1) }
+    assert m.desktop.dialogs.with { s => s.dismissed.len() } == 1
+    assert why(fake_call(m, mut c, "electrobunReadSaveAs", saved(t))) == "invalid_handle"
+    provide { platform_fake.Dialogs(m.desktop.dialogs) } { stop_saves(mut c.desktop.saves) }
+    assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}")) == "closed"
+    m.drop()
+}
+
+test "names and extensions of save panels" {
+    assert valid_save("", "résumé.txt", "txt,md,tar.gz,c++")
+    assert valid_save("", "", "")
+    let long = "a"
+    for _ in 0..8 { long = "$long$long" }
+    for name in [".", "..", "../a", "a/b", "a\\b", "c:a", "bad\n", long] { assert !valid_save("", name, "") }
+    let wide = "a"
+    for _ in 0..6 { wide = "$wide$wide" }
+    let many = "a"
+    for _ in 0..32 { many = "$many,a" }
+    for ext in [".", "*.png", ",txt", "a,", "tar..gz", wide, many] { assert !valid_save("", "", ext) }
+    assert !valid_save("relative", "", "")
+}
+
+test "a save panel goes from open to one outcome, and nowhere else" {
+    let open: Save = .Open
+    assert open.after(.Cancel) == .Ended(3)
+    assert open.after(.Outcome(0, "/tmp/a.txt")) == .Chosen("/tmp/a.txt")
+    assert open.after(.Outcome(0, "relative")) == .Ended(4)
+    for code in [1u64, 2, 3, 6, 9] { assert open.after(.Outcome(code, "")) == .Ended(code.to_u32()) }
+    assert open.after(.Outcome(8, "")) == .Ended(4)
+    assert open.after(.Outcome(77, "/tmp/a.txt")) == .Ended(4)
+    // The first outcome counts.
+    let ends: Vec<Save> = [.Chosen("/tmp/a.txt"), .Ended(3), .Ended(4)]
+    for s in ends {
+        assert s.after(.Cancel) == s
+        assert s.after(.Outcome(0, "/tmp/b.txt")) == s
+        assert s.after(.Outcome(1, "")) == s
+    }
+    assert open.code() == 8 && open.after(.Outcome(0, "/tmp/a.txt")).code() == 0 && open.after(.Cancel).code() == 3
+}

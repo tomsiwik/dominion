@@ -1,0 +1,607 @@
+namespace quickjs
+
+// Promise objects: `a` is the state, `b` is 1 once the promise has a handler, `vals[0]` the
+// result; then four values for each reaction while the promise is pending: the resolving functions
+// of the derived promise, and the handlers for fulfillment and rejection.
+//
+// Resolving functions: `a` is the promise, `b` the "already resolved" flag that both share (a
+// variable reference).
+
+pub const PROMISE_PENDING: i32 = 0
+pub const PROMISE_FULFILLED: i32 = 1
+pub const PROMISE_REJECTED: i32 = 2
+
+const M_PROM: u32 = MOD_PROMISE << 16
+
+const PROMISE_FUNCS: [Def; 11] = [
+    Def { name: "resolve", len: 1, id: M_PROM | 1, magic: 0 },
+    Def { name: "reject", len: 1, id: M_PROM | 1, magic: 1 },
+    Def { name: "all", len: 1, id: M_PROM | 2, magic: PROMISE_MAGIC_ALL },
+    Def { name: "allSettled", len: 1, id: M_PROM | 2, magic: PROMISE_MAGIC_ALL_SETTLED },
+    Def { name: "allKeyed", len: 1, id: M_PROM | 3, magic: 0 },
+    Def { name: "allSettledKeyed", len: 1, id: M_PROM | 3, magic: PROMISE_KEYED_MAGIC_ALL_SETTLED },
+    Def { name: "any", len: 1, id: M_PROM | 2, magic: PROMISE_MAGIC_ANY },
+    Def { name: "try", len: 1, id: M_PROM | 4 },
+    Def { name: "race", len: 1, id: M_PROM | 5 },
+    Def { name: "withResolvers", len: 0, id: M_PROM | 6 },
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, flags: PF_CONFIGURABLE, id: M_PROM | 7 },
+]
+const PROMISE_PROTO_FUNCS: [Def; 4] = [
+    Def { name: "then", len: 2, id: M_PROM | 8 },
+    Def { name: "catch", len: 1, id: M_PROM | 9 },
+    Def { name: "finally", len: 1, id: M_PROM | 10 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, s: "Promise", flags: PF_CONFIGURABLE },
+]
+const ID_PROMISE_EXECUTOR: u32 = M_PROM | 11
+const ID_PROMISE_ALL_RESOLVE_ELEMENT: u32 = M_PROM | 12
+const ID_PROMISE_ALL_KEYED_RESOLVE_ELEMENT: u32 = M_PROM | 13
+const ID_PROMISE_FINALLY_VALUE_THUNK: u32 = M_PROM | 14
+const ID_PROMISE_FINALLY_THROWER: u32 = M_PROM | 15
+const ID_PROMISE_THEN_FINALLY_FUNC: u32 = M_PROM | 16
+const ID_PROMISE_REACTION_JOB: u32 = M_PROM | 17
+const ID_PROMISE_RESOLVE_THENABLE_JOB: u32 = M_PROM | 18
+const ASYNC_ITERATOR_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "[Symbol.asyncIterator]", len: 0, id: M_PROM | 7 },
+    Def { name: "[Symbol.asyncDispose]", len: 0, id: M_PROM | 19 },
+]
+const ASYNC_FROM_SYNC_ITERATOR_PROTO_FUNCS: [Def; 3] = [
+    Def { name: "next", len: 1, id: M_PROM | 20, magic: AFS_NEXT },
+    Def { name: "return", len: 1, id: M_PROM | 20, magic: AFS_RETURN },
+    Def { name: "throw", len: 1, id: M_PROM | 20, magic: AFS_THROW },
+]
+const ID_ASYNC_FROM_SYNC_ITERATOR_UNWRAP: u32 = M_PROM | 21
+const ID_ASYNC_FROM_SYNC_ITERATOR_CLOSE_WRAP: u32 = M_PROM | 22
+
+/// Promise, async functions and async iterators (JS_AddIntrinsicPromise).
+pub fn b_promise_init(mut cx: Rt) {
+    let r = cx.realm
+    let c = js_new_cconstructor(mut cx, CL_PROMISE, "Promise", M_PROM, 1, CF_CTOR, 0, UNDEFINED, PROMISE_FUNCS, PROMISE_PROTO_FUNCS, 0)
+    cx.realms[r].promise_ctor = c
+    js_add_intrinsic_async_function(mut cx)
+    let ip = js_new_object_proto_list(mut cx, cx.class_proto(CL_OBJECT), ASYNC_ITERATOR_PROTO_FUNCS)
+    cx.realms[r].async_iterator_proto = ip
+    let sp = js_new_object_proto_list(mut cx, ip, ASYNC_FROM_SYNC_ITERATOR_PROTO_FUNCS)
+    js_set_class_proto(mut cx, CL_ASYNC_FROM_SYNC_ITERATOR, sp)
+    js_add_intrinsic_async_generator(mut cx)
+    b_async_disposable_stack_init(mut cx)
+}
+pub fn b_promise_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let arg = cx.arg(args, 0)
+    match i {
+        0 => js_promise_constructor(mut cx, this, arg)?,
+        1 => js_promise_resolve(mut cx, this, arg, args.magic != 0)?,
+        2 => js_promise_all(mut cx, this, arg, args.magic)?,
+        3 => js_promise_all_keyed(mut cx, this, arg, args.magic)?,
+        4 => js_promise_try(mut cx, this, args)?,
+        5 => js_promise_race(mut cx, this, arg)?,
+        6 => js_promise_with_resolvers(mut cx, this)?,
+        7 => this,
+        8 => js_promise_then(mut cx, this, [arg, cx.arg(args, 1)])?,
+        9 => js_invoke(mut cx, this, A_then, [UNDEFINED, arg])?,
+        10 => js_promise_finally(mut cx, this, arg)?,
+        11 => js_promise_executor(mut cx, args)?,
+        12 => js_promise_all_resolve_element(mut cx, args)?,
+        13 => js_promise_all_keyed_resolve_element(mut cx, args)?,
+        14 => cx.func_data(args, 0),
+        15 => { fail cx.throw(cx.func_data(args, 0)) },
+        16 => js_promise_then_finally_func(mut cx, args)?,
+        17 => promise_reaction_job(mut cx, args)?,
+        18 => js_promise_resolve_thenable_job(mut cx, args)?,
+        19 => js_async_iterator_proto_dispose(mut cx, this)?,
+        20 => js_async_from_sync_iterator_next(mut cx, this, args)?,
+        21 => js_create_iterator_result(mut cx, arg, cx.func_data(args, 0) == TRUE),
+        22 => {
+            let _ = cx.throw(arg)
+            js_iterator_close(mut cx, cx.func_data(args, 0), true)?
+            UNDEFINED
+        },
+        _ => { fail cx.internal_error("unknown native function $i") },
+    }
+}
+
+/// Takes the pending exception; fails when no handler may catch it.
+fn js_catch(mut cx: Rt) -> Val fails { Throw } {
+    if cx.exc_uncatchable { fail Throw {} }
+    cx.take_exc()
+}
+
+/// `PROMISE_*`, or -1 when `v` is not a promise.
+pub fn js_promise_state(cx: Rt, v: Val) -> i32 { if cx.class_of(v) == CL_PROMISE { cx.objs[v.payload()].a.to_i32() } else { -1 } }
+/// The value of a fulfilled promise, the reason of a rejected one, else undefined.
+pub fn js_promise_result(cx: Rt, v: Val) -> Val { if cx.class_of(v) == CL_PROMISE { js_object_data(cx, v.payload()) } else { UNDEFINED } }
+
+/// Arguments: the resolving functions of the derived promise (or undefined), the handler or
+/// undefined, "rejected", the value.
+fn promise_reaction_job(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let handler = cx.arg(args, 2)
+    let is_reject = cx.arg(args, 3) == TRUE
+    let res = cx.arg(args, 4)
+    if !handler.is_undef() {
+        let r = try js_call(mut cx, handler, UNDEFINED, [res])
+        is_reject = r.is_err()
+        res = if r is .Ok(v) { v } else { js_catch(mut cx)? }
+    }
+    let func = cx.arg(args, if is_reject { 1 } else { 0 })
+    // As an extension, undefined is supported to avoid a dummy promise in `await`.
+    if func.is_undef() { return UNDEFINED }
+    js_call(mut cx, func, UNDEFINED, [res])?
+}
+
+fn fulfill_or_reject_promise(mut cx: Rt, promise: Val, value: Val, is_reject: bool) {
+    let o = promise.payload()
+    if js_promise_state(cx, promise) != PROMISE_PENDING { return }
+    cx.objs[o].a = (if is_reject { PROMISE_REJECTED } else { PROMISE_FULFILLED }).to_u32()
+    cx.objs[o].vals[0] = value
+    if is_reject && cx.objs[o].b == 0 { js_host_promise_rejection_tracker(mut cx, promise, value, false) }
+    if cx.objs[o].vals.len() == 1 { return }
+    let reactions = std.mem.replace(mut cx.objs[o].vals, [value])
+    let i: u64 = 1
+    while i < reactions.len() {
+        let handler = reactions[i + if is_reject { 3 } else { 2 }]
+        js_enqueue_job_in(mut cx, reactions[i + 4], ID_PROMISE_REACTION_JOB, [reactions[i], reactions[i + 1], handler, mk_bool(is_reject), value])
+        i += 5
+    }
+}
+
+/// Arguments: the promise, the thenable, its `then`.
+fn js_promise_resolve_thenable_job(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let (resolve, reject) = js_create_resolving_functions(mut cx, cx.arg(args, 0))
+    let r = try js_call(mut cx, cx.arg(args, 2), cx.arg(args, 1), [resolve, reject])
+    if r is .Ok(v) { return v }
+    let e = js_catch(mut cx)?
+    js_call(mut cx, reject, UNDEFINED, [e])?
+}
+
+/// The functions that fulfill and reject a promise.
+pub fn js_create_resolving_functions(mut cx: Rt, promise: Val) -> (Val, Val) {
+    let flag = cx.new_vref(FALSE)
+    let a = resolving_function(mut cx, promise, flag, CL_PROMISE_RESOLVE_FUNCTION)
+    let b = resolving_function(mut cx, promise, flag, CL_PROMISE_REJECT_FUNCTION)
+    (a, b)
+}
+priv fn resolving_function(mut cx: Rt, promise: Val, flag: u32, class: u16) -> Val {
+    let f = js_new_unnamed_function(mut cx, class, 1)
+    cx.objs[f.payload()].a = promise.payload()
+    cx.objs[f.payload()].b = flag
+    f
+}
+
+/// Calls a resolving function.
+pub fn js_promise_resolve_func_call(mut cx: Rt, f: Val, _this: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let o = f.payload()
+    let flag = cx.objs[o].b
+    if cx.vrefs[flag].v == TRUE { return UNDEFINED }
+    cx.vrefs[flag].v = TRUE
+    let promise = cx.keep(mk_obj(cx.objs[o].a))
+    let is_reject = cx.objs[o].class == CL_PROMISE_REJECT_FUNCTION
+    let resolution = if args.len() > 0 { args[0] } else { UNDEFINED }
+    if is_reject || !resolution.is_obj() {
+        fulfill_or_reject_promise(mut cx, promise, resolution, is_reject)
+        return UNDEFINED
+    }
+    let r = try resolution_then(mut cx, promise, resolution)
+    if r is .Ok(then) {
+        if js_is_function(cx, then) {
+            js_enqueue_job(mut cx, ID_PROMISE_RESOLVE_THENABLE_JOB, [promise, resolution, then])
+        } else {
+            fulfill_or_reject_promise(mut cx, promise, resolution, false)
+        }
+    } else {
+        let e = js_catch(mut cx)?
+        fulfill_or_reject_promise(mut cx, promise, e, true)
+    }
+    UNDEFINED
+}
+priv fn resolution_then(mut cx: Rt, promise: Val, resolution: Val) -> Val needs { Host } fails { Throw } {
+    if resolution == promise { fail cx.type_error("promise self resolution") }
+    js_get_property(mut cx, resolution, A_then)?
+}
+
+fn js_promise_constructor(mut cx: Rt, new_target: Val, executor: Val) -> Val needs { Host } fails { Throw } {
+    check_function(mut cx, executor)?
+    let obj = js_create_from_constructor(mut cx, new_target, CL_PROMISE)?
+    cx.objs[obj.payload()].vals = [UNDEFINED]
+    let (resolve, reject) = js_create_resolving_functions(mut cx, obj)
+    let r = try js_call(mut cx, executor, UNDEFINED, [resolve, reject])
+    if r is .Err(_) {
+        let e = js_catch(mut cx)?
+        let _ = js_call(mut cx, reject, UNDEFINED, [e])?
+    }
+    obj
+}
+
+fn js_promise_executor(mut cx: Rt, args: Args) -> Val fails { Throw } {
+    let o = args.func.payload()
+    for i in 0u32..2 {
+        if !cx.objs[o].vals[i].is_undef() { fail cx.type_error("resolving function already set") }
+        cx.objs[o].vals[i] = cx.arg(args, i)
+    }
+    UNDEFINED
+}
+/// A new promise of constructor `ctor` (undefined: the intrinsic one), and the functions that
+/// fulfill and reject it.
+pub fn js_new_promise_capability(mut cx: Rt, ctor: Val) -> (Val, Val, Val) needs { Host } fails { Throw } {
+    // With the constructor itself nobody can see the calls that the specification makes.
+    if ctor.is_undef() || ctor == cx.realms[cx.realm].promise_ctor {
+        let p = js_new_object_class(mut cx, CL_PROMISE)
+        cx.objs[p.payload()].vals = [UNDEFINED]
+        let f = js_create_resolving_functions(mut cx, p)
+        return (p, f.0, f.1)
+    }
+    let executor = js_new_cfunction_data(mut cx, ID_PROMISE_EXECUTOR, 2, 0, [UNDEFINED, UNDEFINED])
+    let p = js_call_constructor(mut cx, ctor, [executor])?
+    let resolve = cx.keep(cx.objs[executor.payload()].vals[0])
+    let reject = cx.keep(cx.objs[executor.payload()].vals[1])
+    check_function(mut cx, resolve)?
+    check_function(mut cx, reject)?
+    (p, resolve, reject)
+}
+
+/// Promise.resolve, or Promise.reject, of constructor `ctor`.
+pub fn js_promise_resolve(mut cx: Rt, ctor: Val, v: Val, is_reject: bool) -> Val needs { Host } fails { Throw } {
+    if !ctor.is_obj() { fail cx.not_an_object() }
+    if !is_reject && cx.class_of(v) == CL_PROMISE {
+        let c = js_get_property(mut cx, v, A_constructor)?
+        if js_same_value(mut cx, c, ctor) { return v }
+    }
+    let c = js_new_promise_capability(mut cx, ctor)?
+    let _ = js_call(mut cx, if is_reject { c.2 } else { c.1 }, UNDEFINED, [v])?
+    c.0
+}
+
+fn js_promise_with_resolvers(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let c = js_new_promise_capability(mut cx, this)?
+    let obj = js_new_object(mut cx)
+    js_init_property(mut cx, obj, A_promise, c.0, PF_C_W_E)
+    js_init_property(mut cx, obj, A_resolve, c.1, PF_C_W_E)
+    js_init_property(mut cx, obj, A_reject, c.2, PF_C_W_E)
+    obj
+}
+
+fn js_promise_try(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let rest: Vec<Val> = []
+    for i in 1..args.n { rest.push(cx.arg(args, i)) }
+    let r = try js_call(mut cx, cx.arg(args, 0), UNDEFINED, rest)
+    if r is .Ok(v) { return js_promise_resolve(mut cx, this, v, false)? }
+    let e = js_catch(mut cx)?
+    js_promise_resolve(mut cx, this, e, true)?
+}
+
+/// Adds to the counter in object `env`. True: it is zero now.
+priv fn remaining_elements_count_add(mut cx: Rt, env: Val, addend: i32) -> bool {
+    let o = env.payload()
+    let n = cx.objs[o].vals[0].as_int() + addend
+    cx.objs[o].vals[0] = mk_int(n)
+    n == 0
+}
+/// An internal object that holds `v`, for functions that share a variable.
+priv fn new_box(mut cx: Rt, class: u16, v: Val) -> Val {
+    let b = js_new_object_proto_class(mut cx, 0, class)
+    cx.objs[b.payload()].vals = [v]
+    b
+}
+/// `{ status, value }` or `{ status, reason }`.
+priv fn settled_result(mut cx: Rt, v: Val, is_reject: bool) -> Val {
+    let obj = js_new_object(mut cx)
+    let s = cx.str(if is_reject { "rejected" } else { "fulfilled" })
+    js_init_property(mut cx, obj, A_status, s, PF_C_W_E)
+    js_init_property(mut cx, obj, if is_reject { A_reason } else { A_value }, v, PF_C_W_E)
+    obj
+}
+/// Rejects with the pending exception: the end of the functions that take an iterable.
+priv fn reject_with_exception(mut cx: Rt, reject: Val) needs { Host } fails { Throw } {
+    let e = js_catch(mut cx)?
+    let _ = js_call(mut cx, reject, UNDEFINED, [e])?
+}
+
+const PROMISE_MAGIC_ALL: i32 = 0
+const PROMISE_MAGIC_ALL_SETTLED: i32 = 1
+const PROMISE_MAGIC_ANY: i32 = 2
+
+/// Data: the "already called" box that both handlers of an element share, the index, the array of
+/// values, the function that settles the result, the box with the number of remaining elements.
+/// Magic: `PROMISE_MAGIC_*`, plus 4 for a rejection.
+fn js_promise_all_resolve_element(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let called = cx.func_data(args, 0).payload()
+    let values = cx.func_data(args, 2)
+    let resolve = cx.func_data(args, 3)
+    let env = cx.func_data(args, 4)
+    let resolve_type = args.magic & 3
+    if cx.objs[called].vals[0] == TRUE { return UNDEFINED }
+    cx.objs[called].vals[0] = TRUE
+    let index = cx.func_data(args, 1).as_int().to_u32()
+    let obj = cx.arg(args, 0)
+    if resolve_type == PROMISE_MAGIC_ALL_SETTLED { obj = settled_result(mut cx, obj, (args.magic & 4) != 0) }
+    let _ = js_define_property_value_uint32(mut cx, values, index, obj, PF_C_W_E)?
+    if remaining_elements_count_add(mut cx, env, -1) {
+        let result = if resolve_type == PROMISE_MAGIC_ANY { js_aggregate_error_constructor(mut cx, values) } else { values }
+        let _ = js_call(mut cx, resolve, UNDEFINED, [result])?
+    }
+    UNDEFINED
+}
+
+/// Promise.all, Promise.allSettled and Promise.any.
+fn js_promise_all(mut cx: Rt, this: Val, iterable: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let c = js_new_promise_capability(mut cx, this)?
+    let r = try js_promise_all_loop(mut cx, this, iterable, magic, c)
+    if r is .Err(_) { reject_with_exception(mut cx, c.2)? }
+    c.0
+}
+priv fn js_promise_all_loop(mut cx: Rt, this: Val, iterable: Val, magic: i32, c: (Val, Val, Val)) needs { Host } fails { Throw } {
+    let settle = if magic == PROMISE_MAGIC_ANY { c.2 } else { c.1 }
+    let promise_resolve = js_get_property(mut cx, this, A_resolve)?
+    check_function(mut cx, promise_resolve)?
+    let iter = js_get_iterator(mut cx, iterable, false)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    let values = js_new_array(mut cx)
+    let env = new_box(mut cx, CL_NUMBER, mk_int(1))
+    let index: i32 = 0
+    let m = cx.mark()
+    while true {
+        let n = js_iterator_next(mut cx, iter, next_method)?
+        if n.1 { break }
+        let r = try js_promise_all_element(mut cx, this, promise_resolve, n.0, magic, c, [mk_int(index), values, settle, env])
+        if r is .Err(_) { js_iterator_close(mut cx, iter, true)? }
+        cx.release(m)
+        index += 1
+    }
+    if remaining_elements_count_add(mut cx, env, -1) {
+        let result = if magic == PROMISE_MAGIC_ANY { js_aggregate_error_constructor(mut cx, values) } else { values }
+        let _ = js_call(mut cx, settle, UNDEFINED, [result])?
+    }
+}
+/// One element; `data` is the index, the values, the settling function and the counter.
+priv fn js_promise_all_element(mut cx: Rt, this: Val, promise_resolve: Val, item: Val, magic: i32, c: (Val, Val, Val), data: [Val]) needs { Host } fails { Throw } {
+    let next_promise = js_call(mut cx, promise_resolve, this, [item])?
+    let called = new_box(mut cx, CL_BOOLEAN, FALSE)
+    let element_data = [called, data[0], data[1], data[2], data[3]]
+    let on_resolve = js_new_cfunction_data(mut cx, ID_PROMISE_ALL_RESOLVE_ELEMENT, 1, magic, element_data)
+    let on_reject = c.2
+    if magic == PROMISE_MAGIC_ALL_SETTLED {
+        on_reject = js_new_cfunction_data(mut cx, ID_PROMISE_ALL_RESOLVE_ELEMENT, 1, magic | 4, element_data)
+    } else if magic == PROMISE_MAGIC_ANY {
+        let _ = js_define_property_value_uint32(mut cx, data[1], data[0].as_int().to_u32(), UNDEFINED, PF_C_W_E)?
+        on_reject = on_resolve
+        on_resolve = c.1
+    }
+    let _ = remaining_elements_count_add(mut cx, data[3], 1)
+    let _ = js_invoke(mut cx, next_promise, A_then, [on_resolve, on_reject])?
+}
+
+const PROMISE_KEYED_MAGIC_ALL_SETTLED: i32 = 1
+const PROMISE_KEYED_MAGIC_REJECT: i32 = 2
+
+/// An object without prototype that has `values[i]` as property `keys[i]`.
+priv fn promise_keyed_result_object(mut cx: Rt, keys: Val, values: Val) -> Val needs { Host } fails { Throw } {
+    let obj = js_new_object_proto(mut cx, NULL)
+    let len = js_get_length32(mut cx, values)?
+    let m = cx.mark()
+    for i in 0..len {
+        let key = js_get_property_uint32(mut cx, keys, i)?
+        let atom = js_value_to_atom(mut cx, key)?
+        let val = js_get_property_uint32(mut cx, values, i)?
+        let _ = js_define_property_value(mut cx, obj, atom, val, PF_C_W_E | PF_THROW)?
+        cx.release(m)
+    }
+    obj
+}
+/// Data: the "already called" box, the index, the values, the keys, the resolve function, the box
+/// with the number of remaining elements.
+fn js_promise_all_keyed_resolve_element(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let called = cx.func_data(args, 0).payload()
+    if cx.objs[called].vals[0] == TRUE { return UNDEFINED }
+    cx.objs[called].vals[0] = TRUE
+    let index = cx.func_data(args, 1).as_int().to_u32()
+    let values = cx.func_data(args, 2)
+    let keys = cx.func_data(args, 3)
+    let handler = cx.func_data(args, 4)
+    let env = cx.func_data(args, 5)
+    let obj = cx.arg(args, 0)
+    if (args.magic & PROMISE_KEYED_MAGIC_ALL_SETTLED) != 0 { obj = settled_result(mut cx, obj, (args.magic & PROMISE_KEYED_MAGIC_REJECT) != 0) }
+    let _ = js_define_property_value_uint32(mut cx, values, index, obj, PF_C_W_E)?
+    if remaining_elements_count_add(mut cx, env, -1) {
+        let result = promise_keyed_result_object(mut cx, keys, values)?
+        let _ = js_call(mut cx, handler, UNDEFINED, [result])?
+    }
+    UNDEFINED
+}
+
+/// Promise.allKeyed and Promise.allSettledKeyed (the "await dictionary" proposal).
+fn js_promise_all_keyed(mut cx: Rt, this: Val, promises: Val, magic: i32) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let c = js_new_promise_capability(mut cx, this)?
+    let r = try js_promise_all_keyed_loop(mut cx, this, promises, magic, c)
+    if r is .Err(_) { reject_with_exception(mut cx, c.2)? }
+    c.0
+}
+priv fn js_promise_all_keyed_loop(mut cx: Rt, this: Val, promises: Val, magic: i32, c: (Val, Val, Val)) needs { Host } fails { Throw } {
+    let promise_resolve = js_get_property(mut cx, this, A_resolve)?
+    check_function(mut cx, promise_resolve)?
+    if !promises.is_obj() { fail cx.not_an_object() }
+    let keys = js_new_array(mut cx)
+    let values = js_new_array(mut cx)
+    let env = new_box(mut cx, CL_NUMBER, mk_int(1))
+    let props = js_get_own_property_names(mut cx, promises, GPN_STRING_MASK | GPN_SYMBOL_MASK)?
+    let index: u32 = 0
+    let m = cx.mark()
+    for p in props {
+        cx.release(m)
+        let .Some(d) = js_get_own_property(mut cx, promises, p.atom)? else { continue }
+        if (d.flags & PF_ENUMERABLE) == 0 { continue }
+        let value = js_get_property(mut cx, promises, p.atom)?
+        let key = cx.atom_value(p.atom)
+        let _ = js_define_property_value_uint32(mut cx, keys, index, key, PF_C_W_E)?
+        let _ = js_define_property_value_uint32(mut cx, values, index, UNDEFINED, PF_C_W_E)?
+        let next_promise = js_call(mut cx, promise_resolve, this, [value])?
+        let called = new_box(mut cx, CL_BOOLEAN, FALSE)
+        let data = [called, mk_u32(index), values, keys, c.1, env]
+        let on_resolve = js_new_cfunction_data(mut cx, ID_PROMISE_ALL_KEYED_RESOLVE_ELEMENT, 1, magic, data)
+        let on_reject = c.2
+        if (magic & PROMISE_KEYED_MAGIC_ALL_SETTLED) != 0 {
+            on_reject = js_new_cfunction_data(mut cx, ID_PROMISE_ALL_KEYED_RESOLVE_ELEMENT, 1, magic | PROMISE_KEYED_MAGIC_REJECT, data)
+        }
+        let _ = remaining_elements_count_add(mut cx, env, 1)
+        let _ = js_invoke(mut cx, next_promise, A_then, [on_resolve, on_reject])?
+        index += 1
+    }
+    cx.release(m)
+    if remaining_elements_count_add(mut cx, env, -1) {
+        let result = promise_keyed_result_object(mut cx, keys, values)?
+        let _ = js_call(mut cx, c.1, UNDEFINED, [result])?
+    }
+}
+
+fn js_promise_race(mut cx: Rt, this: Val, iterable: Val) -> Val needs { Host } fails { Throw } {
+    if !this.is_obj() { fail cx.not_an_object() }
+    let c = js_new_promise_capability(mut cx, this)?
+    let r = try js_promise_race_loop(mut cx, this, iterable, c)
+    if r is .Err(_) { reject_with_exception(mut cx, c.2)? }
+    c.0
+}
+priv fn js_promise_race_loop(mut cx: Rt, this: Val, iterable: Val, c: (Val, Val, Val)) needs { Host } fails { Throw } {
+    let promise_resolve = js_get_property(mut cx, this, A_resolve)?
+    check_function(mut cx, promise_resolve)?
+    let iter = js_get_iterator(mut cx, iterable, false)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    let m = cx.mark()
+    while true {
+        let n = js_iterator_next(mut cx, iter, next_method)?
+        if n.1 { break }
+        let r = try js_promise_race_element(mut cx, this, promise_resolve, n.0, c)
+        if r is .Err(_) { js_iterator_close(mut cx, iter, true)? }
+        cx.release(m)
+    }
+}
+priv fn js_promise_race_element(mut cx: Rt, this: Val, promise_resolve: Val, item: Val, c: (Val, Val, Val)) needs { Host } fails { Throw } {
+    let next_promise = js_call(mut cx, promise_resolve, this, [item])?
+    let _ = js_invoke(mut cx, next_promise, A_then, [c.1, c.2])?
+}
+
+/// Adds the handlers `resolve_reject` to a promise. `cap_resolving_funcs` are the resolving
+/// functions of the derived promise, or undefined when nothing uses it.
+pub fn perform_promise_then(mut cx: Rt, promise: Val, resolve_reject: [Val], cap_resolving_funcs: [Val]) needs { Host } fails { Throw } {
+    let o = promise.payload()
+    let on_fulfill = if js_is_function(cx, resolve_reject[0]) { resolve_reject[0] } else { UNDEFINED }
+    let on_reject = if js_is_function(cx, resolve_reject[1]) { resolve_reject[1] } else { UNDEFINED }
+    let state = js_promise_state(cx, promise)
+    if state == PROMISE_PENDING {
+        cx.ext.job.waits += 1
+        cx.alloc += 40
+        let context = js_context(cx)
+        for v in [cap_resolving_funcs[0], cap_resolving_funcs[1], on_fulfill, on_reject, context] { cx.objs[o].vals.push(v) }
+    } else {
+        let is_reject = state == PROMISE_REJECTED
+        let value = cx.objs[o].vals[0]
+        if is_reject && cx.objs[o].b == 0 { js_host_promise_rejection_tracker(mut cx, promise, value, true) }
+        js_enqueue_job(mut cx, ID_PROMISE_REACTION_JOB, [cap_resolving_funcs[0], cap_resolving_funcs[1], if is_reject { on_reject } else { on_fulfill }, mk_bool(is_reject), value])
+    }
+    cx.objs[o].b = 1
+}
+/// Promise.prototype.then: a new promise.
+pub fn js_promise_then(mut cx: Rt, promise: Val, resolve_reject: [Val]) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(promise) != CL_PROMISE { fail cx.invalid_class(CL_PROMISE) }
+    let ctor = js_species_constructor(mut cx, promise, UNDEFINED)?
+    let c = js_new_promise_capability(mut cx, ctor)?
+    perform_promise_then(mut cx, promise, resolve_reject, [c.1, c.2])?
+    c.0
+}
+
+/// Data: the constructor and the function given to `finally`. Magic 1: the promise was rejected.
+fn js_promise_then_finally_func(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let ctor = cx.func_data(args, 0)
+    let on_finally = cx.func_data(args, 1)
+    let res = js_call(mut cx, on_finally, UNDEFINED, [])?
+    let promise = js_promise_resolve(mut cx, ctor, res, false)?
+    let id = if args.magic == 0 { ID_PROMISE_FINALLY_VALUE_THUNK } else { ID_PROMISE_FINALLY_THROWER }
+    let then_func = js_new_cfunction_data(mut cx, id, 0, 0, [cx.arg(args, 0)])
+    js_invoke(mut cx, promise, A_then, [then_func])?
+}
+fn js_promise_finally(mut cx: Rt, this: Val, on_finally: Val) -> Val needs { Host } fails { Throw } {
+    let ctor = js_species_constructor(mut cx, this, UNDEFINED)?
+    if !js_is_function(cx, on_finally) { return js_invoke(mut cx, this, A_then, [on_finally, on_finally])? }
+    let a = js_new_cfunction_data(mut cx, ID_PROMISE_THEN_FINALLY_FUNC, 1, 0, [ctor, on_finally])
+    let b = js_new_cfunction_data(mut cx, ID_PROMISE_THEN_FINALLY_FUNC, 1, 1, [ctor, on_finally])
+    js_invoke(mut cx, this, A_then, [a, b])?
+}
+
+/// Calls the iterator's `return` method: a promise of undefined.
+fn js_async_iterator_proto_dispose(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let ctor = cx.realms[cx.realm].promise_ctor
+    let r = try async_iterator_return(mut cx, this)
+    if r is .Err(_) {
+        let e = js_catch(mut cx)?
+        return js_promise_resolve(mut cx, ctor, e, true)?
+    }
+    let .Ok(.Some(v)) = r else { return js_promise_resolve(mut cx, ctor, UNDEFINED, false)? }
+    let promise = js_promise_resolve(mut cx, ctor, v, false)?
+    let undef_fn = js_new_cfunction_data(mut cx, ID_ASYNC_DISPOSE_TO_UNDEF, 0, 0, [])
+    js_invoke(mut cx, promise, A_then, [undef_fn])?
+}
+/// None: the iterator has no `return` method.
+priv fn async_iterator_return(mut cx: Rt, this: Val) -> Option<Val> needs { Host } fails { Throw } {
+    let method = js_get_property(mut cx, this, A_return)?
+    if method.is_nullish() { return .None }
+    .Some(js_call(mut cx, method, this, [])?)
+}
+
+// Async-from-sync iterators: `vals` is the iterator and its `next` method.
+const AFS_NEXT: i32 = 0
+const AFS_RETURN: i32 = 1
+const AFS_THROW: i32 = 2
+
+/// An async iterator that takes its values from `sync_iter`.
+pub fn js_create_async_from_sync_iterator(mut cx: Rt, sync_iter: Val) -> Val needs { Host } fails { Throw } {
+    let next_method = js_get_property(mut cx, sync_iter, A_next)?
+    let it = js_new_object_class(mut cx, CL_ASYNC_FROM_SYNC_ITERATOR)
+    cx.objs[it.payload()].vals = [sync_iter, next_method]
+    it
+}
+fn js_async_from_sync_iterator_next(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let c = js_new_promise_capability(mut cx, UNDEFINED)?
+    let r = try async_from_sync_step(mut cx, this, args, c)
+    if r is .Err(_) {
+        let e = js_catch(mut cx)?
+        let s = try js_call(mut cx, c.2, UNDEFINED, [e])
+        if s is .Err(_) { let _ = js_catch(mut cx)? }
+    }
+    c.0
+}
+priv fn async_from_sync_step(mut cx: Rt, this: Val, args: Args, c: (Val, Val, Val)) needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_ASYNC_FROM_SYNC_ITERATOR || cx.objs[this.payload()].vals.len() == 0 { fail cx.type_error("not an Async-from-Sync Iterator") }
+    let arg = cx.arg(args, 0)
+    let sync_iter = cx.objs[this.payload()].vals[0]
+    let method = cx.objs[this.payload()].vals[1]
+    if args.magic != AFS_NEXT {
+        method = js_get_property(mut cx, sync_iter, if args.magic == AFS_RETURN { A_return } else { A_throw })?
+        if method.is_nullish() {
+            if args.magic == AFS_RETURN {
+                let r = js_create_iterator_result(mut cx, arg, true)
+                let _ = js_call(mut cx, c.1, UNDEFINED, [r])?
+                return
+            }
+            js_iterator_close(mut cx, sync_iter, false)?
+            fail cx.type_error("throw is not a method")
+        }
+    }
+    let list: Vec<Val> = if args.n > 0 { [arg] } else { [] }
+    let n = js_iterator_next2(mut cx, sync_iter, method, list)?
+    let value = n.0
+    let done = n.1 == ITER_DONE
+    if n.1 == ITER_RESULT {
+        let v = js_iterator_get_complete_value(mut cx, n.0)?
+        value = v.0
+        done = v.1
+    }
+    let w = try js_promise_resolve(mut cx, cx.realms[cx.realm].promise_ctor, value, false)
+    let .Ok(wrapper) = w else {
+        if args.magic != AFS_RETURN && !done { js_iterator_close(mut cx, sync_iter, true)? }
+        fail Throw {}
+    }
+    let on_resolve = js_new_cfunction_data(mut cx, ID_ASYNC_FROM_SYNC_ITERATOR_UNWRAP, 1, 0, [mk_bool(done)])
+    let on_reject = UNDEFINED
+    if !done && args.magic != AFS_RETURN { on_reject = js_new_cfunction_data(mut cx, ID_ASYNC_FROM_SYNC_ITERATOR_CLOSE_WRAP, 1, 0, [sync_iter]) }
+    perform_promise_then(mut cx, wrapper, [on_resolve, on_reject], [c.1, c.2])?
+}

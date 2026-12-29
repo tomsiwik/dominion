@@ -1,0 +1,139 @@
+namespace engine
+
+/// A JavaScript value outside the engine. Natives get and return these, so they never hold anything of the engine's.
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(str)
+    /// The content of an ArrayBuffer or a view; a Uint8Array on the way back.
+    Bytes(Vec<u8>)
+    List(Vec<Value>)
+    Object(Vec<Field>)
+    /// A function that JavaScript passed as an argument. Whoever gets it calls `Engine.release`.
+    Function(Callback)
+    /// Only on the way back: a promise that `Engine.settle` settles by this number.
+    Later(u32)
+}
+pub struct Field { pub name: str, pub value: Value }
+
+@derive(Copy, Eq)
+pub struct Callback { a: u32, b: u32 }
+
+/// What a native function answers.
+pub enum Reply {
+    Value(Value)
+    /// Puts the bytes into the first argument, a view, and returns that argument.
+    Filled(Vec<u8>)
+    /// Runs the text as a module: `{ promise, namespace }`.
+    Module { name: str, source: str }
+    /// The exports of a built-in module, which must not wait with a top-level `await`.
+    Require(str)
+    /// Collects garbage.
+    Collect
+    /// Stops JavaScript here and now; no `catch` or `finally` sees it.
+    Stop
+}
+
+/// An error to throw.
+pub struct JsError {
+    pub message: str
+    /// The property `code`; "" for none.
+    pub code: str = ""
+    /// "TypeError" makes one, "null" is the value null, anything else is a plain Error.
+    pub name: str = ""
+}
+/// Something JavaScript threw, as text.
+pub struct Thrown {
+    pub text: str
+    /// It is an Error object, and `text` ends in its stack.
+    pub is_error: bool
+}
+
+pub struct Meta { pub url: str, pub filename: str, pub dirname: str }
+
+/// A native function: `id` is what `Host.native` gets.
+pub struct Native { pub name: str, pub id: u32, pub len: u8 }
+
+/// What the engine asks of the runtime. No method gets the engine, so none can run JavaScript.
+pub service Host {
+    fn now_ms() -> f64
+    fn now_ns() -> u64
+    fn wall_ns() -> i64
+    fn tz_offset(ms: f64) -> i32
+    fn time_zone() -> str
+    fn random_seed() -> u64
+    fn sleep_ns(ns: u64)
+    fn native(id: u32, move args: Vec<Value>) -> Reply fails { JsError }
+    /// The canonical name of the module `name` imported from `base`.
+    fn resolve(base: str, name: str) -> str fails { JsError }
+    /// The text of a module by canonical name. One that ends in `.json` is parsed as JSON.
+    fn load(name: str) -> str fails { JsError }
+    fn meta(name: str) -> Meta
+}
+
+/// The module whose one export `native` holds the native functions.
+pub const INTERNAL: str = "cottontail:internal"
+
+/// How a module's evaluation stands.
+pub enum Progress { Pending, Done, Failed(Thrown) }
+
+pub fn text(s: str) -> Value { .Text(s.clone()) }
+pub fn number(n: u64) -> Value { .Number(n.to_f64()) }
+pub fn field(name: str, move value: Value) -> Field { Field { name: name.clone(), value: move value } }
+
+/// Argument `i`, or undefined.
+pub fn arg(args: Vec<Value>, i: u64) -> Value { if i < args.len() { args[i].clone() } else { .Undefined } }
+/// Takes argument `i` without copying it.
+pub fn take_arg(mut args: Vec<Value>, i: u64) -> Value { if i < args.len() { std.mem.replace(mut args[i], Value.Undefined) } else { .Undefined } }
+pub fn Value.is_nullish(v: Value) -> bool { v is .Undefined || v is .Null }
+/// `String(v)` for the simple values.
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        .Text(s) => s.clone()
+        .Number(n) => if n == n.floor() && n.abs() < 1.0e15 { "${n.to_i64()}" } else { "$n" }
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => "null"
+        .Undefined => "undefined"
+        _ => "[object Object]"
+    }
+}
+pub fn Value.to_number(v: Value, default: f64) -> f64 {
+    match v {
+        .Number(n) => n
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Text(s) => std.num.parse_f64(s) ?? default
+        _ => default
+    }
+}
+/// An integer; `default` for nothing, NaN and infinity.
+pub fn Value.to_int(v: Value, default: i64) -> i64 {
+    let n = v.to_number(default.to_f64())
+    if n != n || n.abs() > 9.0e15 { default } else { n.to_i64() }
+}
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool(b) => b
+        .Number(n) => n == n && n != 0.0
+        .Text(s) => s.len() > 0
+        _ => true
+    }
+}
+/// Property `name` of an object value, or undefined.
+pub fn Value.get(v: Value, name: str) -> Value {
+    if v is .Object(fields) { for f in fields { if f.name == name { return f.value.clone() } } }
+    .Undefined
+}
+/// The bytes of a view, of a string as UTF-8, or none for null and undefined.
+pub fn Value.into_bytes(move v: Value) -> Vec<u8> fails { JsError } {
+    match move v {
+        .Bytes(b) => move b
+        .Text(s) => std.bytes.of_str(s)
+        .Undefined | .Null => []
+        _ => { fail type_error("Expected a string or BufferSource") }
+    }
+}
+pub fn type_error(message: str) -> JsError { JsError { message: message.clone(), name: "TypeError" } }
+pub fn coded(code: str, message: str) -> JsError { JsError { message: message.clone(), code: code.clone() } }

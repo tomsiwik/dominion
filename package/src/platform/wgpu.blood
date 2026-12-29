@@ -1,0 +1,46 @@
+namespace platform
+
+pub struct GpuView {
+    pub id: u32
+    pub window: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub auto_resize: bool
+    pub transparent: bool
+    pub passthrough: bool
+}
+
+/// Views that show a canvas drawn by the main process. No view has a GPU device of its own.
+///
+/// Posts `windowKey {id,keyCode,modifiers,down,repeat}` for the window whose view has the keyboard. Modifiers: 1 shift, 2 control, 4 option, 8 command.
+pub service GpuViews {
+    /// An empty view above the others. False when the window is gone.
+    fn create(v: GpuView) -> bool
+    fn remove(id: u32)
+    /// From the top left of the window's content.
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64)
+    /// Holes that show what is behind the view: x, y, width, height, corner radius each.
+    fn set_masks(id: u32, rects: Vec<f64>)
+    fn set_hidden(id: u32, on: bool)
+    fn set_transparent(id: u32, on: bool)
+    fn set_passthrough(id: u32, on: bool)
+    /// Whether what is behind the view shows through where the canvas is not opaque.
+    fn set_blending(id: u32, on: bool)
+    /// The CALayer's address, 0 for a view that is gone.
+    fn layer(id: u32) -> u64
+}
+
+/// The canvas functions of ui-core/gfx for the main process, whose JavaScript engine is another one.
+///
+/// Posts `canvasDone {id,result}` when a call with `{"$done":id}` among its arguments ends.
+pub service Canvases {
+    /// Calls `name` with a JSON array. `{"$data":"Float64Array"}` in it stands for `data`. The first byte of the answer says what follows: 0 JSON,
+    /// 1 bytes, 2 an error's text.
+    fn run(name: str, args: str, data: [u8]) -> Vec<u8>
+    /// The layer shows the canvas from now on. 0: none does.
+    fn attach(canvas: u32, layer: u64)
+    /// Frees all canvases.
+    fn stop()
+}

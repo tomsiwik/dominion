@@ -1,0 +1,59 @@
+namespace cli
+
+/// Something the user must hear. The text says what to do about it.
+@derive(Show)
+pub struct Trouble { pub text: str }
+
+fn io<T>(move r: Result<T, std.sys.IoError>, what: str) -> T fails { Trouble } {
+    match r { .Ok(v) => v, .Err(_) => fail Trouble { text: "Could not $what" } }
+}
+
+fn one_of(s: str, list: Vec<str>) -> bool { list.contains(s) }
+
+fn base(path: str) -> str { (std.path.file_name(path) ?? path).clone() }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false } }
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Trouble } { std.sys.Fs.read_text(path) ?? fail Trouble { text: "Could not read $path" } }
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Trouble } { io(try std.sys.write_text(path, text), "write $path")? }
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { Trouble } { io(try std.sys.Fs.make_dir_all(path), "make the folder $path")? }
+
+fn clear(path: str) needs { std.sys.Fs } fails { Trouble } { io(try std.sys.Fs.remove_tree(path), "remove $path")? }
+
+/// What tools and the app's own build code get to see. Nothing else of this shell reaches them, so a secret there can't end up in a page.
+fn tool_variables(channel: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["DOMINION_CHANNEL=$channel"]
+    for (name, value) in std.sys.Env.vars() {
+        if one_of(name, ["PATH", "HOME", "TMPDIR", "LANG", "USER", "TERM"]) || name.starts_with("VITE_") { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Runs a tool and returns what it printed. A tool that fails is an error with its own words.
+fn run_tool(program: str, args: Vec<str>, cwd: str, channel: str) -> str needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = cwd.clone()
+    c.env = .Some(tool_variables(channel))
+    let done = io(try std.sys.Process.run_status(c), "run $program. Is it installed?")?
+    if done.status != (std.sys.Exit.Code { code: 0 }) { fail Trouble { text: "${base(program)} failed:\n${done.stderr.trim()}${done.stdout.trim()}" } }
+    "${done.stdout}${done.stderr}"
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Trouble } {
+    if !exists(from) { fail Trouble { text: "$from does not exist" } }
+    // Without -p and with -X, system flags and extended attributes stay behind. Links stay links.
+    if is_folder(from) { make_folder(to)? }
+    let _ = run_tool("/bin/cp", ["-RX", if is_folder(from) { "$from/." } else { from.clone() }, to.clone()], "", "")?
+}
+
+/// `path` inside the project, without a way out of it.
+fn inside(path: str) -> bool {
+    if path == "" || path.starts_with("/") { return false }
+    if path == "." { return true }
+    path.split("/").all { p => extractor.safe_component(p) }
+}

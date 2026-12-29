@@ -1,0 +1,32 @@
+/// The whole of core on the whole fake system, for tests.
+namespace core
+
+pub enum Ask { Call(str, str), Bytes(str, str), Next, Push(str) }
+
+priv fn on_machine(m: view platform_fake.Machine, mut c: State, ask: Ask) -> str {
+    provide {
+        platform_fake.Dock(m.dock), platform_fake.Webviews(m.webviews), platform_fake.WebviewHost(m.webview_host), platform_fake.Events(m.events), platform_fake.Windows(m.windows), platform_fake.Displays(m.displays)
+        platform_fake.App(m.app), platform_fake.Instance(m.app), platform_fake.Updates(m.updates), platform_fake.Records(m.records), platform_fake.Telemetry(m.telemetry), platform_fake.Sidecars(m.sidecars)
+        platform_fake.Menus(m.desktop.menus), platform_fake.Tray(m.desktop.tray), platform_fake.Images(m.desktop.images)
+        platform_fake.Clipboard(m.desktop.clipboard), platform_fake.Power(m.desktop.power), platform_fake.SystemAppearance(m.desktop.appearance)
+        platform_fake.Secrets(m.desktop.secrets), platform_fake.AppIdentity(m.desktop.secrets), platform_fake.LoginItem(m.desktop.login)
+        platform_fake.Shortcuts(m.desktop.shortcuts), platform_fake.Notifications(m.desktop.notifications), platform_fake.Shell(m.desktop.shell)
+        platform_fake.Dialogs(m.desktop.dialogs), platform_fake.FileDrag(m.desktop.drags), platform_fake.GpuViews(m.gpu), platform_fake.Canvases(m.gpu)
+    } {
+        match ask {
+            .Call(name, args) => call(mut c, name, args)
+            .Bytes(name, args) => "${bytes(mut c, name, args, b"").len()} bytes"
+            .Next => next_event(mut c) ?? "none"
+            .Push(json) => { platform.Events.push(json); "" }
+        }
+    }
+}
+
+/// `call`, on the fake system `m`.
+pub fn fake_call(m: view platform_fake.Machine, mut c: State, name: str, args: str) -> str { on_machine(m, mut c, .Call(name.clone(), args.clone())) }
+/// "N bytes".
+pub fn fake_bytes(m: view platform_fake.Machine, mut c: State, name: str, args: str) -> str { on_machine(m, mut c, .Bytes(name.clone(), args.clone())) }
+/// The next event for JavaScript, or "none".
+pub fn fake_next(m: view platform_fake.Machine, mut c: State) -> str { on_machine(m, mut c, .Next) }
+/// What the system would report.
+pub fn fake_push(m: view platform_fake.Machine, mut c: State, json: str) { let _ = on_machine(m, mut c, .Push(json.clone())) }

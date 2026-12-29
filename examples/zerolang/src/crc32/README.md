@@ -1,0 +1,1 @@
+`crc32.hex` and `contract.json` are unmodified copies of `core-wasm/crc32@0.0.0` from the catalog of [vercel-labs/zerolang](https://github.com/vercel-labs/zerolang) at commit 0460d2545ce9364ca666f463ebd0318a71a5a350. Apache-2.0, see `LICENSE`.

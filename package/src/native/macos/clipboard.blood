@@ -1,0 +1,105 @@
+/// NSPasteboard, after Electrobun's native/macos/clipboard.h and nativeWrapper.mm. Copyright Blackboard Technologies Inc.,
+/// MIT license; see NOTICE.md. The functions take the pasteboard, so that tests can use a private one.
+namespace platform_mac
+
+pub extern service PasteSys {
+    @objc_class("NSPasteboard") fn board_class() -> Class
+    @objc_class("NSPasteboardItem") fn item_class() -> Class
+    @objc_class("NSBitmapImageRep") fn bitmap_class() -> Class
+    @objc("generalPasteboard") fn general(c: Class) -> Id
+    @objc("clearContents") fn clear(b: Id) -> i64
+    @objc("writeObjects:") fn write(b: Id, items: Id) -> bool
+    @objc("pasteboardItems") fn items(b: Id) -> Option<Id>
+    @objc("types") fn types(item: Id) -> Id
+    @objc("containsObject:") fn contains(a: Id, o: Id) -> bool
+    @objc("availableTypeFromArray:") fn available(b: Id, types: Id) -> Option<Id>
+    @objc("dataForType:") fn data(o: Id, kind: Id) -> Option<Id>
+    @objc("setString:forType:") fn set_string(i: Id, s: Id, kind: Id) -> bool
+    @objc("setData:forType:") fn set_data(i: Id, d: Id, kind: Id) -> bool
+    @objc("respondsToSelector:") fn responds(o: Id, s: Sel) -> bool
+    @objc("accessBehavior") fn access(b: Id) -> i64
+    @objc("imageRepWithData:") fn bitmap(c: Class, d: Id) -> Option<Id>
+    @objc("representationUsingType:properties:") fn encoded(b: Id, kind: u64, properties: Id) -> Option<Id>
+}
+
+const TEXT_TYPE: str = "public.utf8-plain-text"
+const HTML_TYPE: str = "public.html"
+const PNG_TYPE: str = "public.png"
+const TIFF_TYPE: str = "public.tiff"
+const FILE_TYPE: str = "public.file-url"
+
+pub fn write_board(board: Id, content: platform.ClipboardContent) -> u32 needs { Rt, DeskSys, PasteSys } {
+    let items = DeskSys.array(Rt.array_class())
+    // Every form of one thing belongs to the first item, and every other file is an item of its own.
+    let first = DeskSys.autorelease(Rt.new_of(PasteSys.item_class()))
+    if content.text is .Some(s) { if !PasteSys.set_string(first, nsstring(s), nsstring(TEXT_TYPE)) { return 4 } }
+    if content.html is .Some(s) { if !PasteSys.set_string(first, nsstring(s), nsstring(HTML_TYPE)) { return 4 } }
+    if !content.png.is_empty() && !PasteSys.set_data(first, data_of(content.png), nsstring(PNG_TYPE)) { return 4 }
+    Rt.array_add(items, first)
+    for i in 0..content.files.len() {
+        let .Some(url) = DeskSys.url_text(DeskSys.file_url(DeskSys.url_class(), nsstring(content.files[i]))) else { return 4 }
+        let item = if i == 0 { first } else { DeskSys.autorelease(Rt.new_of(PasteSys.item_class())) }
+        if !PasteSys.set_string(item, url, nsstring(FILE_TYPE)) { return 4 }
+        if i > 0 { Rt.array_add(items, item) }
+    }
+    // All is ready before the old content goes.
+    let _ = PasteSys.clear(board)
+    if PasteSys.write(board, items) { 0 } else { 4 }
+}
+
+pub fn read_board(board: Id, format: u32) -> platform.ClipboardRead needs { Rt, DeskSys, PasteSys } {
+    let kind = nsstring(match format { 1 => TEXT_TYPE, 2 => HTML_TYPE, 4 => PNG_TYPE, _ => FILE_TYPE })
+    let .Some(items) = PasteSys.items(board) else { return platform.ClipboardRead { status: 4 } }
+    let found: Vec<Vec<u8>> = []
+    for i in 0..Rt.array_count(items) {
+        let item = Rt.array_at(items, i)
+        if !PasteSys.contains(PasteSys.types(item), kind) { continue }
+        if found.len() == 64 { return platform.ClipboardRead { status: 4 } }
+        let .Some(d) = PasteSys.data(item, kind) else { return platform.ClipboardRead { status: 4 } }
+        // Core has its own limits. This one only keeps a huge clipboard out of memory.
+        if DeskSys.data_length(d) > 33554432 { return platform.ClipboardRead { status: 4 } }
+        let raw = bytes_of(d)
+        if format != 8 { return platform.ClipboardRead { items: [raw] } }
+        let url = std.text.from_utf8_slice(raw) ?? return platform.ClipboardRead { status: 4 }
+        let .Some(path) = local_file_path(url) else { return platform.ClipboardRead { status: 4 } }
+        found.push(std.bytes.of_str(path))
+    }
+    if found.is_empty() { platform.ClipboardRead { status: 1 } } else { platform.ClipboardRead { items: found } }
+}
+
+priv fn has_type(board: Id, kinds: Vec<str>) -> Option<Id> needs { Rt, DeskSys, PasteSys } {
+    let all = DeskSys.array(Rt.array_class())
+    for k in kinds { Rt.array_add(all, nsstring(k)) }
+    PasteSys.available(board, all)
+}
+
+pub fn board_image(board: Id) -> Option<Vec<u8>> needs { Rt, DeskSys, PasteSys } {
+    let .Some(kind) = has_type(board, [PNG_TYPE, TIFF_TYPE]) else { return .None }
+    let .Some(d) = PasteSys.data(board, kind) else { return .None }
+    if DeskSys.same(kind, nsstring(PNG_TYPE)) { return .Some(bytes_of(d)) }
+    let .Some(b) = PasteSys.bitmap(PasteSys.bitmap_class(), d) else { return .None }
+    // 4 is PNG.
+    match PasteSys.encoded(b, 4, DeskSys.dictionary(DeskSys.dictionary_class())) { .Some(png) => .Some(bytes_of(png)), .None => .None }
+}
+
+pub fn board_formats(board: Id) -> Vec<str> needs { Rt, DeskSys, PasteSys } {
+    let out: Vec<str> = []
+    if has_type(board, [TEXT_TYPE]) is .Some(_) { out.push("text") }
+    if has_type(board, [PNG_TYPE, TIFF_TYPE]) is .Some(_) { out.push("image") }
+    if has_type(board, [FILE_TYPE]) is .Some(_) { out.push("files") }
+    if has_type(board, [HTML_TYPE]) is .Some(_) { out.push("html") }
+    out
+}
+
+pub layer Clipboard: platform.Clipboard needs { Rt, DeskSys, PasteSys } {
+    fn write(content: platform.ClipboardContent) -> u32 { write_board(PasteSys.general(PasteSys.board_class()), content) }
+    fn read(format: u32) -> platform.ClipboardRead {
+        let b = PasteSys.general(PasteSys.board_class())
+        // From macOS 15.4 on the user can forbid it, and 3 means always.
+        if PasteSys.responds(b, Rt.sel(c"accessBehavior")) && PasteSys.access(b) == 3 { return platform.ClipboardRead { status: 2 } }
+        read_board(b, format)
+    }
+    fn read_image() -> Option<Vec<u8>> { board_image(PasteSys.general(PasteSys.board_class())) }
+    fn clear() { let _ = PasteSys.clear(PasteSys.general(PasteSys.board_class())) }
+    fn formats() -> Vec<str> { board_formats(PasteSys.general(PasteSys.board_class())) }
+}

@@ -1,0 +1,90 @@
+/// Ported from Electrobun (core/clipboard.zig, core/main.zig). Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md.
+namespace core
+
+const MAX_CLIPBOARD_TEXT: u64 = 4194304
+
+pub fn clipboard(images: Images, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Clipboard, platform.Images } fails { std.json.Bad } {
+    match name {
+        "clipboardReadText" => {
+            let r = platform.Clipboard.read(1)
+            if r.status != 0 || r.items.is_empty() { return .Some("null") }
+            .Some(quoted(std.text.from_utf8_lossy(r.items[0])))
+        }
+        "clipboardWriteText" => {
+            let _ = platform.Clipboard.write(platform.ClipboardContent { text: .Some(args.field("text")?.as_str()?) })
+            .Some("null")
+        }
+        "clipboardClear" => { platform.Clipboard.clear(); .Some("null") }
+        "clipboardAvailableFormats" => .Some(std.json.encode<Vec<str>>(platform.Clipboard.formats()))
+        "electrobunWriteClipboardImage" => {
+            let e = encode_image(images, args.field("id")?.as_u64()?, 2, 0)
+            if e.status != 0 { return .Some(reply(e.status, name)) }
+            .Some(reply(platform.Clipboard.write(platform.ClipboardContent { png: e.data.clone() }), name))
+        }
+        _ => .None
+    }
+}
+
+pub fn clipboard_bytes(name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Clipboard } fails { std.json.Bad } {
+    match name {
+        "clipboardReadImage" => .Some(match platform.Clipboard.read_image() { .Some(png) => with_status(0, png), .None => [1] })
+        "clipboardCopyPNG" => {
+            let .Some(png) = platform.Clipboard.read_image() else { return .Some([1]) }
+            if png.len() < 8 || png.len() > 16777216 || png[0..8] != b"\x89PNG\r\n\x1a\n"[..] { return .Some([4]) }
+            .Some(with_status(0, png))
+        }
+        "clipboardWriteImage" => {
+            if data.len == 0 { return .Some([5]) }
+            .Some([status_byte(platform.Clipboard.write(platform.ClipboardContent { png: data.to_vec() }))])
+        }
+        "electrobunWriteClipboard" => .Some([write_clipboard(args, data)?])
+        "electrobunReadClipboard" => .Some(read_clipboard(args.field("format")?.as_u64()?))
+        _ => .None
+    }
+}
+
+/// `data` is the PNG, or empty for none.
+priv fn write_clipboard(args: std.json.Cursor, data: [u8]) -> u8 needs { platform.Clipboard } fails { std.json.Bad } {
+    let c = platform.ClipboardContent { text: args.opt_str("text")?, html: args.opt_str("html")?, png: data.to_vec() }
+    let has_files = args.opt_field("files")?
+    if has_files is .Some(list) {
+        c.files = strings(list)?
+        if !valid_paths(c.files) { return 5 }
+    }
+    if c.text is .None && (c.html is .Some(_) || data.len == 0 && has_files is .None) { return 5 }
+    for t in [c.text.clone(), c.html.clone()] {
+        if t is .Some(s) { if s.len() > MAX_CLIPBOARD_TEXT || s.contains("\0") { return 5 } }
+    }
+    if data.len != 0 && !valid_png(data) { return 5 }
+    status_byte(platform.Clipboard.write(c))
+}
+
+/// Other apps fill the clipboard, so everything read is checked again. Files are answered as a JSON array.
+priv fn read_clipboard(format: u64) -> Vec<u8> needs { platform.Clipboard } {
+    if format != 1 && format != 2 && format != 4 && format != 8 { return [5] }
+    let r = platform.Clipboard.read(format.to_u32())
+    if r.status == 7 { return [4] }
+    if r.status != 0 { return [status_byte(r.status)] }
+    if r.items.is_empty() { return [1] }
+    if format == 8 {
+        let paths: Vec<str> = []
+        for item in r.items {
+            let .Some(p) = clipboard_text(item) else { return [4] }
+            paths.push(p)
+        }
+        if !valid_paths(paths) { return [4] }
+        return with_status(0, std.json.encode<Vec<str>>(paths))
+    }
+    if r.items.len() != 1 { return [4] }
+    let item = r.items[0].clone()
+    if format == 4 { return if valid_png(item) { with_status(0, item) } else { [4] } }
+    if item.len() > MAX_CLIPBOARD_TEXT || clipboard_text(item) is .None { return [4] }
+    with_status(0, item)
+}
+
+/// None for broken UTF-8 or a NUL.
+priv fn clipboard_text(b: [u8]) -> Option<str> {
+    let s = try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => return .None }
+    if s.contains("\0") { .None } else { .Some(s) }
+}

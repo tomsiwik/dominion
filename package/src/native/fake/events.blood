@@ -1,0 +1,6 @@
+namespace platform_fake
+
+pub layer Events(q: view std.sync.Mutex<Vec<str>>): platform.Events {
+    fn push(json: str) { q.with { mut v => v.push(json.clone()) } }
+    fn next() -> Option<str> { q.with { mut v => if v.len() == 0 { Option.None } else { Option.Some(v.remove(0) ?? "") } } }
+}

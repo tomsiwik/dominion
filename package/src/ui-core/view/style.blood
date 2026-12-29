@@ -1,0 +1,780 @@
+/// `Style` of the protocol, parsed once into flat records. Nodes share them by number.
+namespace ui_view
+
+/// Points plus percent, or an entry of the style's `calcs`.
+@derive(Copy)
+struct Len { px: f64 = 0.0, pct: f64 = 0.0, calc: u32 = 0u32 }
+
+struct Calc { max: bool, of: Vec<Len> }
+
+@derive(Copy, Eq)
+enum Ext { Auto, Len, Min, Max, Fit, Stretch, Content }
+
+@derive(Copy)
+struct Extent { k: Ext = .Auto, len: Len = Len {} }
+
+@derive(Copy, Eq)
+enum Disp { Inline, None, Contents, Block, FlowRoot, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, Row, Cell, RowGroup, Head, Foot, Caption, Column, ColGroup }
+
+@derive(Copy, Eq)
+enum Pos { Static, Relative, Absolute, Fixed, Sticky }
+
+@derive(Copy, Eq)
+enum Al { Normal, Start, Center, End, Stretch, Baseline, Between, Around, Evenly }
+
+@derive(Copy, Eq)
+enum Over { Visible, Hidden, Clip, Scroll, Auto }
+
+@derive(Copy, Eq)
+enum TrackKind { Len, Auto, Min, Max, Fr, Fit, MinMax }
+
+@derive(Copy)
+struct Side { k: TrackKind = .Auto, len: Len = Len {}, fr: f64 = 0.0 }
+
+/// A track's two sizing functions.
+@derive(Copy)
+struct Track { min: Side, max: Side, fit: bool = false }
+
+struct Tracks {
+    list: Vec<Track> = Vec.new()
+    /// Where the repeated part goes, and its tracks. Empty when there is none.
+    at: u64 = 0
+    repeat: Vec<Track> = Vec.new()
+    fit: bool = false
+    /// Line names with the line's index in `list`, from 0.
+    names: Vec<(str, u64)> = Vec.new()
+}
+
+/// A grid line: k 0 auto, 1 a number, 2 a span, 3 a name.
+struct Line { k: u8 = 0u8, n: i64 = 0i64, name: str = "" }
+
+struct Shadow { x: f64 = 0.0, y: f64 = 0.0, blur: f64 = 0.0, spread: f64 = 0.0, color: u32 = 0u32, inset: bool = false }
+
+/// at is NaN when CSS leaves the position to be worked out. A hint has no color.
+@derive(Copy)
+struct Stop { color: u32, at: Len, has_at: bool, hint: bool }
+
+@derive(Copy, Eq)
+enum ImageKind { Url, Linear, Radial, Conic }
+
+struct Layer {
+    k: ImageKind = .Url
+    url: str = ""
+    /// Linear and conic angle. `corner` is 0, or 1 to 4 for tl, tr, br and bl.
+    deg: f64 = 0.0
+    corner: u8 = 0u8
+    circle: bool = false
+    /// 0 to 3: closest-side, closest-corner, farthest-side, farthest-corner. 4: rx and ry.
+    extent: u8 = 3u8
+    rx: Len = Len {}
+    ry: Len = Len {}
+    cx: Len = Len { pct: 50.0 }
+    cy: Len = Len { pct: 50.0 }
+    stops: Vec<Stop> = Vec.new()
+    repeating: bool = false
+    /// 0 auto, 1 cover, 2 contain, 3 w and h, where NaN points are auto.
+    size: u8 = 0u8
+    w: Len = Len {}
+    h: Len = Len {}
+    px: Len = Len {}
+    py: Len = Len {}
+    /// 0 repeat, 1 no-repeat, 2 space, 3 round
+    rep_x: u8 = 0u8
+    rep_y: u8 = 0u8
+    origin: u8 = 1u8
+    clip: u8 = 0u8
+}
+
+struct Deco { under: bool = false, over: bool = false, through: bool = false, color: u32 = 0u32, style: str = "", thick: f64 = 0.0, offset: f64 = 0.0, has_offset: bool = false }
+
+struct Tf { k: str = "", a: Len = Len {}, b: Len = Len {}, n: Vec<f64> = Vec.new() }
+
+/// Filters put together: a blur, one color matrix, 5 columns by 4 rows, and drop shadows.
+struct Effects { on: bool = false, blur: f64 = 0.0, matrix: Vec<f64> = Vec.new(), shadow: Vec<Shadow> = Vec.new() }
+
+/// k: 0 none, 1 inset, 2 circle, 3 ellipse, 4 polygon, 5 path. `lens` are its lengths in the contract's order.
+struct Clip { k: u8 = 0u8, lens: Vec<Len> = Vec.new(), rad: Vec<Len> = Vec.new(), at_x: Len = Len { pct: 50.0 }, at_y: Len = Len { pct: 50.0 }, path: str = "", evenodd: bool = false, extent: str = "" }
+
+struct Style {
+    calcs: Vec<Calc> = Vec.new()
+    disp: Disp = .Inline
+    pos: Pos = .Static
+    inset: Vec<Extent> = [Extent {}, Extent {}, Extent {}, Extent {}]
+    w: Extent = Extent {}
+    h: Extent = Extent {}
+    min_w: Extent = Extent {}
+    min_h: Extent = Extent {}
+    max_w: Extent = Extent {}
+    max_h: Extent = Extent {}
+    border_box: bool = false
+    ratio: f64 = 0.0
+    margin: Vec<Extent> = [Extent { k: .Len }, Extent { k: .Len }, Extent { k: .Len }, Extent { k: .Len }]
+    pad: Vec<Len> = [Len {}, Len {}, Len {}, Len {}]
+    ox: Over = .Visible
+    oy: Over = .Visible
+    z: i64 = 0i64
+    has_z: bool = false
+    isolate: bool = false
+    order: i64 = 0i64
+    col: bool = false
+    reverse: bool = false
+    wrap: bool = false
+    wrap_reverse: bool = false
+    grow: f64 = 0.0
+    shrink: f64 = 1.0
+    basis: Extent = Extent {}
+    ai: Al = .Normal
+    as_self: Al = .Normal
+    ac: Al = .Normal
+    ji: Al = .Normal
+    js: Al = .Normal
+    jc: Al = .Normal
+    row_gap: Len = Len {}
+    col_gap: Len = Len {}
+    cols: Tracks = Tracks {}
+    rows: Tracks = Tracks {}
+    auto_cols: Tracks = Tracks {}
+    auto_rows: Tracks = Tracks {}
+    flow_col: bool = false
+    dense: bool = false
+    /// Name, first and last row and column line, from 1.
+    areas: Vec<(str, i64, i64, i64, i64)> = Vec.new()
+    area_rows: u64 = 0
+    area_cols: u64 = 0
+    /// Column start and end, row start and end
+    place: Vec<Line> = [Line {}, Line {}, Line {}, Line {}]
+    fg: u32 = 255u32
+    families: str = ""
+    fs: f64 = 16.0
+    fw: f64 = 400.0
+    italic: bool = false
+    stretch: f64 = 100.0
+    /// NaN is normal.
+    lh: f64 = std.f64.NAN
+    ls: f64 = 0.0
+    word_space: f64 = 0.0
+    ta: u8 = 0u8
+    /// Keep spaces, keep line breaks, wrap.
+    keep_ws: bool = false
+    keep_nl: bool = false
+    wraps: bool = true
+    break_all: bool = false
+    break_word: bool = false
+    anywhere: bool = false
+    indent: Len = Len {}
+    tab: f64 = 8.0
+    thin: bool = false
+    va: str = ""
+    /// Of a table: space between cells, collapsed borders, `table-layout: fixed`. Of a caption: below. Of a cell: `empty-cells: hide`.
+    gap_x: f64 = 0.0
+    gap_y: f64 = 0.0
+    collapse: bool = false
+    fixed_cols: bool = false
+    caption_below: bool = false
+    hide_empty: bool = false
+    float: u8 = 0u8
+    clear: u8 = 0u8
+    va_len: Len = Len {}
+    ellipsis: bool = false
+    clamp: u64 = 0
+    deco: Vec<Deco> = Vec.new()
+    text_shadow: Vec<Shadow> = Vec.new()
+    settings: str = ""
+    bg: u32 = 0u32
+    layers: Vec<Layer> = Vec.new()
+    bg_clip: str = ""
+    bw: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    bc: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    bs: Vec<str> = Vec.new()
+    /// Horizontal and vertical radius of each corner.
+    rad: Vec<Len> = Vec.new()
+    outline_w: f64 = 0.0
+    outline_c: u32 = 0u32
+    outline_off: f64 = 0.0
+    shadow: Vec<Shadow> = Vec.new()
+    opacity: f64 = 1.0
+    hidden: bool = false
+    tf: Vec<Tf> = Vec.new()
+    /// Index in page.m's list, 0 for normal.
+    blend: u32 = 0u32
+    filter: Effects = Effects {}
+    backdrop: Effects = Effects {}
+    clip: Clip = Clip {}
+    mask: Vec<Layer> = Vec.new()
+    /// 0 fill, 1 contain, 2 cover, 3 none, 4 scale-down
+    fit: u8 = 0u8
+    fit_x: Len = Len { pct: 50.0 }
+    fit_y: Len = Len { pct: 50.0 }
+    persp: f64 = 0.0
+    persp_x: Len = Len { pct: 50.0 }
+    persp_y: Len = Len { pct: 50.0 }
+    hide_back: bool = false
+    preserve3d: bool = false
+    cursor: str = ""
+    inert: bool = false
+    no_select: bool = false
+    caret: u32 = 0u32
+    no_bar: bool = false
+    thin_bar: bool = false
+    /// scrollbar-color: thumb and track.
+    bar_colors: Option<(u32, u32)> = .None
+    /// Of selected text. Without one the background is the system's, and the letters keep their color.
+    sel_bg: Option<u32> = .None
+    sel_fg: Option<u32> = .None
+    /// The color scheme, for scroll bars.
+    dark: bool = false
+    org_x: Len = Len { pct: 50.0 }
+    org_y: Len = Len { pct: 50.0 }
+    /// From text.m, set when the style is added.
+    font: u32 = 0u32
+    asc: f64 = 0.0
+    desc: f64 = 0.0
+    gap: f64 = 0.0
+    x_height: f64 = 0.0
+    space: f64 = 0.0
+}
+
+fn Style.len(s: Style, l: Len, base: f64) -> f64 {
+    if l.calc == 0u32 { return if l.pct == 0.0 { l.px } else { l.px + l.pct * base / 100.0 } }
+    let c: view Calc = s.calcs[l.calc.to_u64() - 1]
+    let v = s.len(c.of[0], base)
+    for i in 1..c.of.len() {
+        let x = s.len(c.of[i], base)
+        v = if c.max { std.f64.max(v, x) } else { std.f64.min(v, x) }
+    }
+    v
+}
+
+fn Style.has_pct(s: Style, l: Len) -> bool {
+    if l.calc == 0u32 { return l.pct != 0.0 }
+    s.calcs[l.calc.to_u64() - 1].of.any { x => s.has_pct(x) }
+}
+
+fn Style.is_abs(s: Style) -> bool { s.pos == .Absolute || s.pos == .Fixed }
+fn Style.scrolls(s: Style) -> bool { s.ox != .Visible && s.ox != .Clip || s.oy != .Visible && s.oy != .Clip }
+fn Style.clips(s: Style) -> bool { s.ox != .Visible || s.oy != .Visible }
+fn Style.inline_level(s: Style) -> bool {
+    match s.disp { .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => true, _ => false }
+}
+
+priv fn parse_len(mut s: Style, c: std.json.Cursor) -> Len fails { std.json.Bad } {
+    if c.kind()? == .Number { return Len { px: c.as_f64()? } }
+    let first = c.index(0)?
+    if first.kind()? == .Number { return Len { px: first.as_f64()?, pct: c.index(1)?.as_f64()? } }
+    let of: Vec<Len> = []
+    let items = c
+    let head = true
+    while items.next_elem()? is .Some(x) {
+        if !head { of.push(parse_len(mut s, x)?) }
+        head = false
+    }
+    let max = first.as_str()? == "max"
+    if of.is_empty() { return Len {} }
+    s.calcs.push(Calc { max, of: move of })
+    Len { calc: s.calcs.len().to_u32() }
+}
+
+priv fn parse_extent(mut s: Style, c: std.json.Cursor) -> Extent fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => Extent {}
+        .Str => {
+            let t = c.as_str()?
+            let k: Ext = match t {
+                "min-content" => .Min
+                "max-content" => .Max
+                "fit-content" => .Fit
+                "stretch" => .Stretch
+                "content" => .Content
+                _ => .Auto
+            }
+            Extent { k }
+        }
+        _ => Extent { k: .Len, len: parse_len(mut s, c)? }
+    }
+}
+
+priv fn parse_al(t: str) -> Al {
+    match t {
+        "start" | "flex-start" | "left" => .Start
+        "center" => .Center
+        "end" | "flex-end" | "right" | "last baseline" => .End
+        "stretch" => .Stretch
+        "baseline" => .Baseline
+        "space-between" => .Between
+        "space-around" => .Around
+        "space-evenly" => .Evenly
+        _ => .Normal
+    }
+}
+
+priv fn parse_over(t: str) -> Over {
+    match t { "hidden" => .Hidden, "clip" => .Clip, "scroll" => .Scroll, "auto" => .Auto, _ => .Visible }
+}
+
+priv fn parse_side(mut s: Style, c: std.json.Cursor) -> Side fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => { let t = c.as_str()?; Side { k: if t == "min-content" { .Min } else if t == "max-content" { .Max } else { .Auto } } }
+        .Object => Side { k: .Fr, fr: c.f64_or("fr", 1.0)? }
+        _ => Side { k: .Len, len: parse_len(mut s, c)? }
+    }
+}
+
+priv fn parse_track(mut s: Style, c: std.json.Cursor) -> Track fails { std.json.Bad } {
+    if c.kind()? == .Object {
+        if c.get_field("min")? is .Some(lo) {
+            let min = parse_side(mut s, lo)?
+            let max = parse_side(mut s, c.field("max")?)?
+            return Track { min: if min.k == .Fr { Side {} } else { min }, max }
+        }
+        if c.get_field("fit")? is .Some(f) { return Track { min: Side {}, max: Side { k: .Fit, len: parse_len(mut s, f)? }, fit: true } }
+    }
+    let one = parse_side(mut s, c)?
+    Track { min: if one.k == .Fr { Side {} } else { one }, max: one }
+}
+
+priv fn parse_tracks(mut s: Style, c: std.json.Cursor) -> Tracks fails { std.json.Bad } {
+    let t = Tracks {}
+    let items = c
+    while items.next_elem()? is .Some(x) {
+        if x.kind()? == .Object {
+            if x.get_field("names")? is .Some(names) {
+                for name in names.decode<Vec<str>>()? { t.names.push((name.clone(), t.list.len())) }
+                continue
+            }
+            if x.opt_str("repeat")? is .Some(k) {
+                t.at = t.list.len()
+                t.fit = k == "auto-fit"
+                let of = x.field("tracks")?
+                while of.next_elem()? is .Some(y) {
+                    if y.kind()? == .Object && y.get_field("names")? is .Some(_) { continue }
+                    t.repeat.push(parse_track(mut s, y)?)
+                }
+                continue
+            }
+        }
+        t.list.push(parse_track(mut s, x)?)
+    }
+    t
+}
+
+priv fn parse_line(c: std.json.Cursor) -> Line fails { std.json.Bad } {
+    match c.kind()? {
+        .Number => Line { k: 1u8, n: c.as_i64()? }
+        .Str => Line { k: 3u8, name: c.as_str()? }
+        .Object => Line { k: 2u8, n: c.i64_or("span", 1i64)? }
+        _ => Line {}
+    }
+}
+
+priv fn color_of(c: std.json.Cursor) -> u32 fails { std.json.Bad } { (c.as_u64()? & 0xffffffffu64).to_u32() }
+
+priv fn parse_shadow(c: std.json.Cursor) -> Shadow fails { std.json.Bad } {
+    Shadow {
+        x: c.f64_or("x", 0.0)?, y: c.f64_or("y", 0.0)?, blur: c.f64_or("blur", 0.0)?, spread: c.f64_or("spread", 0.0)?
+        color: color_of(c.field("color")?)?, inset: c.bool_or("inset", false)?
+    }
+}
+
+priv fn repeat_of(t: str) -> u8 { match t { "no-repeat" => 1u8, "space" => 2u8, "round" => 3u8, _ => 0u8 } }
+
+priv fn parse_layer(mut s: Style, c: std.json.Cursor) -> Layer fails { std.json.Bad } {
+    let l = Layer {}
+    let img = c.field("img")?
+    if img.opt_str("url")? is .Some(u) { l.url = u }
+    if img.get_field("linear")? is .Some(a) {
+        l.k = .Linear
+        if a.kind()? == .Number { l.deg = a.as_f64()? } else {
+            let t = a.as_str()?
+            let (top, right) = (t.contains("top"), t.contains("right"))
+            l.corner = if top { if right { 2u8 } else { 1u8 } } else if right { 3u8 } else { 4u8 }
+        }
+    }
+    if img.opt_str("radial")? is .Some(t) {
+        l.k = .Radial
+        l.circle = t == "circle"
+        let z = img.field("size")?
+        if z.kind()? == .Str {
+            let t = z.as_str()?
+            l.extent = match t { "closest-side" => 0u8, "closest-corner" => 1u8, "farthest-side" => 2u8, _ => 3u8 }
+        } else {
+            l.extent = 4u8
+            l.rx = parse_len(mut s, z.index(0)?)?
+            l.ry = parse_len(mut s, z.index(1)?)?
+        }
+    }
+    if img.get_field("conic")? is .Some(a) { l.k = .Conic; l.deg = a.as_f64()? }
+    if img.get_field("at")? is .Some(at) {
+        l.cx = parse_len(mut s, at.index(0)?)?
+        l.cy = parse_len(mut s, at.index(1)?)?
+    }
+    l.repeating = img.bool_or("repeat", false)?
+    if img.get_field("stops")? is .Some(v) {
+        let stops = v
+        while stops.next_elem()? is .Some(x) {
+            let first = x.index(0)?
+            let rest = x
+            let _ = rest.next_elem()?
+            let at = rest.next_elem()?
+            let hint = first.kind()? == .Null
+            l.stops.push(Stop {
+                color: if hint { 0u32 } else { color_of(first)? }
+                at: match at { .Some(p) => parse_len(mut s, p)?, .None => Len {} }
+                has_at: at is .Some(_), hint
+            })
+        }
+    }
+    if c.get_field("size")? is .Some(z) {
+        if z.kind()? == .Str { l.size = if z.as_str()? == "cover" { 1u8 } else { 2u8 } } else {
+            l.size = 3u8
+            let (w, h) = (z.index(0)?, z.index(1)?)
+            l.w = if w.kind()? == .Str { Len { px: std.f64.NAN } } else { parse_len(mut s, w)? }
+            l.h = if h.kind()? == .Str { Len { px: std.f64.NAN } } else { parse_len(mut s, h)? }
+        }
+    }
+    if c.get_field("pos")? is .Some(p) { l.px = parse_len(mut s, p.index(0)?)?; l.py = parse_len(mut s, p.index(1)?)? }
+    if c.get_field("repeat")? is .Some(r) { l.rep_x = repeat_of(r.index(0)?.as_str()?); l.rep_y = repeat_of(r.index(1)?.as_str()?) }
+    let origin = c.str_or("origin", "")?
+    l.origin = if origin == "border" { 0u8 } else if origin == "content" { 2u8 } else { 1u8 }
+    let clip = c.str_or("clip", "")?
+    l.clip = match clip { "padding" => 1u8, "content" => 2u8, "text" => 3u8, _ => 0u8 }
+    l
+}
+
+
+fn parse_style(src: [u8]) -> Style fails { std.json.Bad } {
+    let s = Style {}
+    let has_bc = false
+    let c = std.json.Cursor.new(src)
+    while c.next_field()? is .Some(f) {
+        let v = f.value
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "disp" => { let t = v.as_str()?; s.disp = match t {
+                "none" => .None, "contents" => .Contents, "block" | "list-item" => .Block, "flow-root" => .FlowRoot
+                "inline-block" => .InlineBlock, "flex" => .Flex, "inline-flex" => .InlineFlex, "grid" => .Grid, "inline-grid" => .InlineGrid
+                "table" => .Table, "inline-table" => .InlineTable, "table-row" => .Row, "table-cell" => .Cell
+                "table-row-group" => .RowGroup, "table-header-group" => .Head, "table-footer-group" => .Foot, "table-caption" => .Caption
+                "table-column" => .Column, "table-column-group" => .ColGroup, _ => .Inline
+            } }
+            "pos" => { let t = v.as_str()?; s.pos = match t { "relative" => .Relative, "absolute" => .Absolute, "fixed" => .Fixed, "sticky" => .Sticky, _ => .Static } }
+            "inset" => for i in 0..4 { s.inset[i] = parse_extent(mut s, v.index(i)?)? }
+            "w" => s.w = parse_extent(mut s, v)?
+            "h" => s.h = parse_extent(mut s, v)?
+            "minW" => s.min_w = parse_extent(mut s, v)?
+            "minH" => s.min_h = parse_extent(mut s, v)?
+            "maxW" => s.max_w = parse_extent(mut s, v)?
+            "maxH" => s.max_h = parse_extent(mut s, v)?
+            "bb" => s.border_box = v.as_bool()?
+            "borderSpacing" => { s.gap_x = v.index(0)?.as_f64()?; s.gap_y = v.index(1)?.as_f64()? }
+            "borderCollapse" => s.collapse = v.as_str()? == "collapse"
+            "tableLayout" => s.fixed_cols = v.as_str()? == "fixed"
+            "captionSide" => s.caption_below = v.as_str()? == "bottom"
+            "emptyCells" => s.hide_empty = v.as_str()? == "hide"
+            "ratio" => s.ratio = v.as_f64()?
+            "margin" => for i in 0..4 { s.margin[i] = parse_extent(mut s, v.index(i)?)? }
+            "pad" => for i in 0..4 { s.pad[i] = parse_len(mut s, v.index(i)?)? }
+            "ox" => s.ox = parse_over(v.as_str()?)
+            "oy" => s.oy = parse_over(v.as_str()?)
+            "z" => { s.z = v.as_i64()?; s.has_z = true }
+            "float" => s.float = if v.as_str()? == "left" { 1u8 } else { 2u8 }
+            "clear" => { let t = v.as_str()?; s.clear = if t == "left" { 1u8 } else if t == "right" { 2u8 } else { 3u8 } }
+            "isolate" => s.isolate = v.as_bool()?
+            "order" => s.order = v.as_i64()?
+            "dir" => { let t = v.as_str()?; s.col = t.starts_with("column"); s.reverse = t.ends_with("reverse") }
+            "wrap" => { s.wrap = true; s.wrap_reverse = v.as_str()? == "wrap-reverse" }
+            "grow" => s.grow = v.as_f64()?
+            "shrink" => s.shrink = v.as_f64()?
+            "basis" => s.basis = parse_extent(mut s, v)?
+            "ai" => s.ai = parse_al(v.as_str()?)
+            "as" => s.as_self = parse_al(v.as_str()?)
+            "ac" => s.ac = parse_al(v.as_str()?)
+            "ji" => s.ji = parse_al(v.as_str()?)
+            "js" => s.js = parse_al(v.as_str()?)
+            "jc" => s.jc = parse_al(v.as_str()?)
+            "gap" => { s.row_gap = parse_len(mut s, v.index(0)?)?; s.col_gap = parse_len(mut s, v.index(1)?)? }
+            "cols" => s.cols = parse_tracks(mut s, v)?
+            "rows" => s.rows = parse_tracks(mut s, v)?
+            "autoCols" => s.auto_cols = parse_tracks(mut s, v)?
+            "autoRows" => s.auto_rows = parse_tracks(mut s, v)?
+            "flow" => { let t = v.as_str()?; s.flow_col = t.starts_with("column"); s.dense = t.ends_with("dense") }
+            "areas" => parse_areas(mut s, v.decode<Vec<Vec<Option<str>>>>()?)
+            "gridCol" => { s.place[0] = parse_line(v.index(0)?)?; s.place[1] = parse_line(v.index(1)?)? }
+            "gridRow" => { s.place[2] = parse_line(v.index(0)?)?; s.place[3] = parse_line(v.index(1)?)? }
+            "fg" => s.fg = color_of(v)?
+            "ff" => { let t: str = ""; for name in v.decode<Vec<str>>()? { t.push(name); t.push("\n") }; s.families = t }
+            "fs" => s.fs = v.as_f64()?
+            "fw" => s.fw = v.as_f64()?
+            "italic" => s.italic = v.as_bool()?
+            "stretch" => s.stretch = v.as_f64()?
+            "lh" => s.lh = v.as_f64()?
+            "ls" => s.ls = v.as_f64()?
+            "wordSpace" => s.word_space = v.as_f64()?
+            "ta" => { let t = v.as_str()?; s.ta = match t { "right" | "end" => 2u8, "center" => 1u8, "justify" => 3u8, _ => 0u8 } }
+            "ws" => { let t = v.as_str()?; s.keep_nl = true; s.keep_ws = t != "preserve-breaks" }
+            "nowrap" => s.wraps = !v.as_bool()?
+            "wb" => s.break_all = v.as_str()? == "break-all"
+            "ow" => { s.break_word = true; s.anywhere = v.as_str()? == "anywhere" }
+            "indent" => s.indent = parse_len(mut s, v)?
+            "tab" => s.tab = v.as_f64()?
+            "thin" => s.thin = v.as_bool()?
+            "va" => if v.kind()? == .Str { s.va = v.as_str()? } else { s.va = "len"; s.va_len = parse_len(mut s, v)? }
+            "ellipsis" => s.ellipsis = v.as_bool()?
+            "clamp" => s.clamp = v.as_u64()?
+            "deco" => { let items = v; while items.next_elem()? is .Some(d) {
+                let lines = d.field("line")?.decode<Vec<str>>()?
+                s.deco.push(Deco {
+                    under: lines.any { x => x == "under" }, over: lines.any { x => x == "over" }, through: lines.any { x => x == "through" }
+                    color: color_of(d.field("color")?)?, style: d.str_or("style", "")?, thick: d.f64_or("thick", 0.0)?
+                    offset: d.f64_or("offset", 0.0)?, has_offset: d.opt_f64("offset")? is .Some(_)
+                })
+            } }
+            "feat" => for (k, x) in v.decode<Map<str, f64>>()?.entries() { s.settings.push("$k=$x\n") }
+            "axes" => for (k, x) in v.decode<Map<str, f64>>()?.entries() { s.settings.push("@$k=$x\n") }
+            "textShadow" => { let items = v; while items.next_elem()? is .Some(x) { s.text_shadow.push(parse_shadow(x)?) } }
+            "bg" => s.bg = color_of(v)?
+            "layers" => { let items = v; while items.next_elem()? is .Some(x) { let l = parse_layer(mut s, x)?; s.layers.push(move l) } }
+            "bgClip" => s.bg_clip = v.as_str()?
+            "bw" => for i in 0..4 { s.bw[i] = v.index(i)?.as_f64()? }
+            "bc" => { has_bc = true; for i in 0..4 { s.bc[i] = color_of(v.index(i)?)? } }
+            "bs" => s.bs = v.decode<Vec<str>>()?
+            "rad" => for i in 0..4 {
+                let r = v.index(i)?
+                let (x, y) = if r.kind()? == .Object { (parse_len(mut s, r.field("x")?)?, parse_len(mut s, r.field("y")?)?) } else { let l = parse_len(mut s, r)?; (l, l) }
+                s.rad.push(x)
+                s.rad.push(y)
+            }
+            "outline" => if v.str_or("style", "none")? != "none" { s.outline_w = v.f64_or("w", 0.0)?; s.outline_c = color_of(v.field("color")?)?; s.outline_off = v.f64_or("offset", 0.0)? }
+            "shadow" => { let items = v; while items.next_elem()? is .Some(x) { s.shadow.push(parse_shadow(x)?) } }
+            "opacity" => s.opacity = v.as_f64()?
+            "hidden" => s.hidden = v.as_bool()?
+            "tf" => { let items = v; while items.next_elem()? is .Some(x) { let t = parse_tf(mut s, x)?; s.tf.push(move t) } }
+            "blend" => s.blend = blend_of(v.as_str()?)
+            "filter" => s.filter = parse_effects(v)?
+            "backdrop" => s.backdrop = parse_effects(v)?
+            "clip" => { let clip = parse_clip(mut s, v)?; s.clip = move clip }
+            "mask" => { let items = v; while items.next_elem()? is .Some(x) { let l = parse_layer(mut s, x)?; s.mask.push(move l) } }
+            "fit" => { let t = v.as_str()?; s.fit = match t { "contain" => 1u8, "cover" => 2u8, "none" => 3u8, "scale-down" => 4u8, _ => 0u8 } }
+            "fitPos" => { s.fit_x = parse_len(mut s, v.index(0)?)?; s.fit_y = parse_len(mut s, v.index(1)?)? }
+            "persp" => s.persp = v.as_f64()?
+            "perspOrg" => { s.persp_x = parse_len(mut s, v.index(0)?)?; s.persp_y = parse_len(mut s, v.index(1)?)? }
+            "preserve3d" => s.preserve3d = v.as_bool()?
+            "hideBack" => s.hide_back = v.as_bool()?
+            "cursor" => s.cursor = v.as_str()?
+            "inert" => s.inert = v.as_bool()?
+            "selBg" => s.sel_bg = .Some(color_of(v)?)
+            "selFg" => s.sel_fg = .Some(color_of(v)?)
+            "noSelect" => s.no_select = v.as_bool()?
+            "caret" => s.caret = color_of(v)?
+            "dark" => s.dark = v.as_bool()?
+            "noBar" => s.no_bar = v.as_bool()?
+            "scrollbarWidth" => s.thin_bar = v.as_str()? == "thin"
+            "scrollbarColor" => s.bar_colors = .Some((color_of(v.index(0)?)?, color_of(v.index(1)?)?))
+            "org" => { s.org_x = parse_len(mut s, v.index(0)?)?; s.org_y = parse_len(mut s, v.index(1)?)? }
+            _ => {}
+        }
+    }
+    if !has_bc { for i in 0..4 { s.bc[i] = s.fg } }
+    s
+}
+
+priv fn blend_of(t: str) -> u32 {
+    let names = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"]
+    (names.find_index({ x => x == t }) ?? 0).to_u32()
+}
+
+/// The color matrices are those of the Filter Effects specification.
+fn parse_effects(c: std.json.Cursor) -> Effects fails { std.json.Bad } {
+    let e = Effects { on: true }
+    let items = c
+    while items.next_elem()? is .Some(x) {
+        let k = x.index(0)?.as_str()?
+        if k == "drop-shadow" { e.shadow.push(parse_shadow(x.index(1)?)?); continue }
+        let v = x.index(1)?.as_f64()?
+        if k == "blur" { e.blur = std.f64.hypot(e.blur, v); continue }
+        let (lr, lg, lb) = (0.2126f64, 0.7152f64, 0.0722f64)
+        let m: Vec<f64> = match k {
+            "brightness" => spread_matrix(v, 0.0)
+            "contrast" => spread_matrix(v, 0.5 - 0.5 * v)
+            "invert" => spread_matrix(1.0 - 2.0 * v, v)
+            "opacity" => { let o = spread_matrix(1.0, 0.0); o[18] = v; o }
+            "saturate" | "grayscale" => {
+                let s = if k == "saturate" { v } else { 1.0 - std.f64.min(v, 1.0) }
+                [lr + (1.0 - lr) * s, lg * (1.0 - s), lb * (1.0 - s), 0.0, 0.0, lr * (1.0 - s), lg + (1.0 - lg) * s, lb * (1.0 - s), 0.0, 0.0, lr * (1.0 - s), lg * (1.0 - s), lb + (1.0 - lb) * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            }
+            "sepia" => {
+                let q = 1.0 - std.f64.min(v, 1.0)
+                [0.393 + 0.607 * q, 0.769 * (1.0 - q), 0.189 * (1.0 - q), 0.0, 0.0, 0.349 * (1.0 - q), 0.686 + 0.314 * q, 0.168 * (1.0 - q), 0.0, 0.0, 0.272 * (1.0 - q), 0.534 * (1.0 - q), 0.131 + 0.869 * q, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            }
+            "hue-rotate" => {
+                let (n, c) = std.f64.sin_cos(v * std.f64.PI / 180.0)
+                [0.213 + c * 0.787 - n * 0.213, 0.715 - c * 0.715 - n * 0.715, 0.072 - c * 0.072 + n * 0.928, 0.0, 0.0
+                 0.213 - c * 0.213 + n * 0.143, 0.715 + c * 0.285 + n * 0.14, 0.072 - c * 0.072 - n * 0.283, 0.0, 0.0
+                 0.213 - c * 0.213 - n * 0.787, 0.715 - c * 0.715 + n * 0.715, 0.072 + c * 0.928 + n * 0.072, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            }
+            _ => continue
+        }
+        e.matrix = if e.matrix.is_empty() { m } else { after(m, e.matrix) }
+    }
+    e
+}
+priv fn spread_matrix(k: f64, plus: f64) -> Vec<f64> { [k, 0.0, 0.0, 0.0, plus, 0.0, k, 0.0, 0.0, plus, 0.0, 0.0, k, 0.0, plus, 0.0, 0.0, 0.0, 1.0, 0.0] }
+/// The matrix that does b and then a.
+priv fn after(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let o: Vec<f64> = Vec.filled(20, 0.0)
+    for r in 0..4 { for c in 0..5 {
+        for k in 0..4 { o[r * 5 + c] += a[r * 5 + k] * b[k * 5 + c] }
+        if c == 4 { o[r * 5 + 4] += a[r * 5 + 4] }
+    } }
+    o
+}
+
+priv fn parse_clip(mut s: Style, c: std.json.Cursor) -> Clip fails { std.json.Bad } {
+    let k = Clip { evenodd: c.bool_or("evenodd", false)? }
+    if c.get_field("at")? is .Some(at) { k.at_x = parse_len(mut s, at.index(0)?)?; k.at_y = parse_len(mut s, at.index(1)?)? }
+    if c.get_field("inset")? is .Some(v) {
+        k.k = 1u8
+        for i in 0..4 { k.lens.push(parse_len(mut s, v.index(i)?)?) }
+        if c.get_field("rad")? is .Some(r) { for i in 0..4 {
+            let q = r.index(i)?
+            let (x, y) = if q.kind()? == .Object { (parse_len(mut s, q.field("x")?)?, parse_len(mut s, q.field("y")?)?) } else { let l = parse_len(mut s, q)?; (l, l) }
+            k.rad.push(x)
+            k.rad.push(y)
+        } }
+    } else if c.get_field("circle")? is .Some(v) {
+        k.k = 2u8
+        if v.kind()? == .Str { k.extent = v.as_str()? } else { k.lens.push(parse_len(mut s, v)?) }
+    } else if c.get_field("ellipse")? is .Some(v) {
+        k.k = 3u8
+        for i in 0..2 { let q = v.index(i)?; if q.kind()? == .Str { k.extent = q.as_str()? } else { k.lens.push(parse_len(mut s, q)?) } }
+    } else if c.get_field("polygon")? is .Some(v) {
+        k.k = 4u8
+        let items = v
+        while items.next_elem()? is .Some(q) { k.lens.push(parse_len(mut s, q.index(0)?)?); k.lens.push(parse_len(mut s, q.index(1)?)?) }
+    } else if c.opt_str("path")? is .Some(t) { k.k = 5u8; k.path = t }
+    k
+}
+
+/// Writes one Shape as a drawing program, in the coordinates of the svg's box.
+fn shape_program(c: std.json.Cursor, mut o: Vec<f64>, mut text: Vec<u8>) needs { Native } fails { std.json.Bad } {
+    let alpha = c.f64_or("opacity", 1.0)?
+    o.push(4.0)
+    if c.opt_u64("id")? is .Some(id) { o.push(29.0); o.push(id.to_f64()) }
+    if alpha < 1.0 { o.push(22.0); o.push(alpha) }
+    if c.get_field("m")? is .Some(m) { o.push(21.0); for x in m.decode<Vec<f64>>()? { o.push(x) } }
+    let evenodd = c.bool_or("evenodd", false)?
+    if c.opt_str("d")? is .Some(d) {
+        o.push(18.0)
+        o.push(text.len().to_f64())
+        text.push_str(d)
+        o.push(std.bytes.of_str(d).len().to_f64())
+        if c.get_field("fill")? is .Some(p) {
+            if p.kind()? == .Number { for x in [19.0f64, p.as_f64()?, if evenodd { 1.0 } else { 0.0 }] { o.push(x) } } else {
+                o.push(4.0)
+                o.push(if evenodd { 24.0 } else { 3.0 })
+                paint_program(p, mut o)?
+                o.push(5.0)
+            }
+        }
+        if c.get_field("stroke")? is .Some(p) {
+            let flat = p.kind()? == .Number
+            if !flat { o.push(4.0) }
+            let cap = c.str_or("cap", "")?
+            let join = c.str_or("join", "")?
+            let dash: Vec<f64> = if c.get_field("dash")? is .Some(v) { v.decode<Vec<f64>>()? } else { [] }
+            for x in [20.0f64, c.f64_or("strokeW", 1.0)?, if cap == "round" { 1.0 } else if cap == "square" { 2.0 } else { 0.0 }, if join == "round" { 1.0 } else if join == "bevel" { 2.0 } else { 0.0 }, c.f64_or("miter", 4.0)?, c.f64_or("dashOffset", 0.0)?, dash.len().to_f64()] { o.push(x) }
+            for x in dash { o.push(x) }
+            o.push(if flat { p.as_f64()? } else { 0.0 })
+            o.push(if flat { 0.0 } else { 1.0 })
+            if !flat { paint_program(p, mut o)?; o.push(5.0) }
+        }
+    }
+    if c.get_field("text")? is .Some(t) {
+        let spec: Vec<u8> = []
+        if t.get_field("ff")? is .Some(v) { for name in v.decode<Vec<str>>()? { spec.push_str(name); spec.push_str("\n") } }
+        spec.push_str("|\n")
+        let m: Vec<f64> = Vec.filled(7, 0.0)
+        let font = Text.font(spec.view_of(), t.f64_or("fs", 16.0)?, t.f64_or("fw", 400.0)?, 0u32, 100.0, mut m.view_of_mut())
+        let s = t.str_or("t", "")?
+        let anchor = t.str_or("anchor", "")?
+        let b = std.bytes.of_str(s)
+        let w = if anchor == "" { 0.0 } else { Text.width(font, 0.0, b.view_of()) }
+        let x = t.f64_or("x", 0.0)? - (if anchor == "middle" { w / 2.0 } else if anchor == "end" { w } else { 0.0 })
+        if c.get_field("fill")? is .Some(p) { if p.kind()? == .Number {
+            for v in [9.0f64, font.to_f64(), p.as_f64()?, x, t.f64_or("y", 0.0)?, 0.0, text.len().to_f64(), b.len().to_f64()] { o.push(v) }
+            text.push_str(s)
+        } }
+    }
+    if alpha < 1.0 { o.push(23.0) }
+    o.push(5.0)
+}
+
+/// Fills everything with a gradient given in points.
+priv fn paint_program(p: std.json.Cursor, mut o: Vec<f64>) fails { std.json.Bad } {
+    if p.get_field("linear")? is .Some(v) { o.push(6.0); for x in v.decode<Vec<f64>>()? { o.push(x) } }
+    if p.get_field("radial")? is .Some(v) { let q = v.decode<Vec<f64>>()?; for x in [7.0f64, q[0], q[1], q[2], q[2]] { o.push(x) } }
+    let stops = p.field("stops")?.decode<Vec<Vec<f64>>>()?
+    o.push(stops.len().to_f64())
+    for x in stops { o.push(x[1]); o.push(x[0]) }
+}
+
+fn parse_tf(mut s: Style, c: std.json.Cursor) -> Tf fails { std.json.Bad } {
+    let t = Tf { k: c.index(0)?.as_str()? }
+    let rest = c
+    let _ = rest.next_elem()?
+    let i: u64 = 0
+    while rest.next_elem()? is .Some(x) {
+        if t.k == "translate" && i < 2 {
+            let l = parse_len(mut s, x)?
+            if i == 0 { t.a = l } else { t.b = l }
+        } else { t.n.push(x.as_f64()?) }
+        i += 1
+    }
+    t
+}
+
+fn parse_fast(c: std.json.Cursor) -> Fast fails { std.json.Bad } {
+    let f = Fast { opacity: c.f64_or("opacity", -1.0)?, bg: (c.u64_or("bg", 0)? & 0xffffffffu64).to_u32(), has_bg: c.opt_u64("bg")? is .Some(_) }
+    let s = Style {}
+    if c.get_field("tf")? is .Some(tf) {
+        let items = tf
+        while items.next_elem()? is .Some(x) {
+            let q = parse_tf(mut s, x)?
+            // min() and max() would need a style to live in.
+            if q.a.calc != 0u32 { q.a = Len {} }
+            if q.b.calc != 0u32 { q.b = Len {} }
+            f.tf.push(move q)
+        }
+    }
+    if c.get_field("m")? is .Some(m) { f.tf.push(Tf { k: "matrix", n: m.decode<Vec<f64>>()? }) }
+    f
+}
+
+priv fn parse_areas(mut s: Style, rows: Vec<Vec<Option<str>>>) {
+    s.area_rows = rows.len()
+    for r in 0..rows.len() {
+        s.area_cols = std.num.max(s.area_cols, rows[r].len())
+        for c in 0..rows[r].len() {
+            let .Some(name) = rows[r][c] else { continue }
+            let (y, x) = (r.to_i64() + 1, c.to_i64() + 1)
+            let known = s.areas.find_index { a => a.0 == name }
+            match known {
+                .Some(i) => {
+                    let (n, r0, r1, c0, c1) = s.areas[i].clone()
+                    s.areas[i] = (n, r0, std.num.max(r1, y + 1), std.num.min(c0, x), std.num.max(c1, x + 1))
+                }
+                .None => s.areas.push((name.clone(), y, y + 1, x, x + 1))
+            }
+        }
+    }
+}
+
+test "a style parses, unknown fields and all" {
+    let s = parse_style(b"{\"disp\":\"flex\",\"w\":[-8,50],\"minW\":[\"min\",100,[0,50]],\"margin\":[1,null,3,[0,10]],\"cols\":[{\"fr\":1},{\"min\":100,\"max\":{\"fr\":2}},{\"repeat\":\"auto-fit\",\"tracks\":[40]}],\"future\":{\"x\":[1]},\"layers\":[{\"img\":{\"linear\":\"to top right\",\"stops\":[[255],[null,[0,30]],[4278190335,10]]}}],\"areas\":[[\"a\",\"a\"],[null,\"b\"]]}")?
+    assert s.disp == .Flex
+    assert s.len(s.w.len, 200.0) == 92.0
+    assert s.len(s.min_w.len, 100.0) == 50.0
+    assert s.margin[1].k == .Auto
+    assert s.len(s.margin[3].len, 50.0) == 5.0
+    assert s.cols.list.len() == 2 && s.cols.at == 2 && s.cols.repeat.len() == 1
+    assert s.layers[0].corner == 2u8 && s.layers[0].stops.len() == 3 && s.layers[0].stops[1].hint
+    assert s.areas.len() == 2 && s.areas[0].4 == 3i64
+}

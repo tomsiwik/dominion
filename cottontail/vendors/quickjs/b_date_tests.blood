@@ -1,0 +1,179 @@
+namespace quickjs
+
+priv const DATE_PARSE_CASES: str = r#"Date.parse	undefined	"2020"	=> 1577836800000
+Date.parse	undefined	"2020-02"	=> 1580515200000
+Date.parse	undefined	"2020-02-30"	=> 1583020800000
+Date.parse	undefined	"2020-02-31"	=> 1583107200000
+Date.parse	undefined	"2020-01-01T00:00"	=> 1577836800000
+Date.parse	undefined	"2020-01-01T24:00"	=> 1577923200000
+Date.parse	undefined	"2020-01-01T24:01"	=> NaN
+Date.parse	undefined	"2020-01-01T25:00"	=> NaN
+Date.parse	undefined	"2020-01-01T10:20:30.123456789Z"	=> 1577874030123
+Date.parse	undefined	"2020-01-01T10:20:30,5Z"	=> 1577874030500
+Date.parse	undefined	"2020-01-01T10:20:30.Z"	=> NaN
+Date.parse	undefined	"2020-01-01T10:20+05"	=> NaN
+Date.parse	undefined	"2020-01-01T10:20+0530"	=> 1577854200000
+Date.parse	undefined	"2020-01-01T10:20+05:30"	=> 1577854200000
+Date.parse	undefined	"2020-01-01T10:20-23:59"	=> 1577960340000
+Date.parse	undefined	"2020-01-01T10:20+24:00"	=> NaN
+Date.parse	undefined	"-000000-01-01"	=> NaN
+Date.parse	undefined	"+275760-09-13"	=> 8640000000000000
+Date.parse	undefined	"+275760-09-13T00:00:00.001Z"	=> NaN
+Date.parse	undefined	"-271821-04-20"	=> -8640000000000000
+Date.parse	undefined	"-271821-04-19"	=> NaN
+Date.parse	undefined	"0000-01-01"	=> -62167219200000
+Date.parse	undefined	"2020-13-01"	=> NaN
+Date.parse	undefined	"2020-00-01"	=> NaN
+Date.parse	undefined	"2020-01-00"	=> NaN
+Date.parse	undefined	"T10:00"	=> NaN
+Date.parse	undefined	"2020-01-01T"	=> NaN
+Date.parse	undefined	"2020-01-01 10:20"	=> 1577874000000
+Date.parse	undefined	"2020-01-01 10:20 PM"	=> 1577917200000
+Date.parse	undefined	"2020-01-01 12:20 AM"	=> 1577838000000
+Date.parse	undefined	"Jan 1 2020"	=> 1577836800000
+Date.parse	undefined	"1 Jan 2020"	=> 1577836800000
+Date.parse	undefined	"1 January 20"	=> 1577836800000
+Date.parse	undefined	"Jan 1 49"	=> 2493072000000
+Date.parse	undefined	"Jan 1 50"	=> -631152000000
+Date.parse	undefined	"Jan 1 99"	=> 915148800000
+Date.parse	undefined	"1/2/2020"	=> 1577923200000
+Date.parse	undefined	"1/2/20"	=> 1577923200000
+Date.parse	undefined	"13/2/2020"	=> NaN
+Date.parse	undefined	"2020/1/2"	=> 1577923200000
+Date.parse	undefined	"1-2-2020"	=> 1577923200000
+Date.parse	undefined	"2020 Jan"	=> 1577836800000
+Date.parse	undefined	"Jan 2020"	=> 1577836800000
+Date.parse	undefined	"Sat, 01 Jan 2020 10:20:30 GMT"	=> 1577874030000
+Date.parse	undefined	"Sat Jan 01 2020 10:20:30 GMT+0100 (CET)"	=> 1577870430000
+Date.parse	undefined	"Sat Jan 01 2020 10:20:30 GMT-0730"	=> 1577901030000
+Date.parse	undefined	"Jan 1 2020 10:20 EST"	=> 1577892000000
+Date.parse	undefined	"Jan 1 2020 10:20 PDT"	=> 1577899200000
+Date.parse	undefined	"Jan 1 2020 10:20 cest"	=> 1577866800000
+Date.parse	undefined	"Jan 1 2020 10:20 xyz"	=> NaN
+Date.parse	undefined	"Jan 1 2020 (a (b) c) 10:20"	=> 1577874000000
+Date.parse	undefined	"Jan 1 2020 (a (b"	=> NaN
+Date.parse	undefined	"Jan 1 2020 )"	=> NaN
+Date.parse	undefined	"foo 1 2 2020"	=> 1577923200000
+Date.parse	undefined	"foo"	=> NaN
+Date.parse	undefined	""	=> NaN
+Date.parse	undefined	"   "	=> NaN
+Date.parse	undefined	"1"	=> 978307200000
+Date.parse	undefined	"12"	=> 1007164800000
+Date.parse	undefined	"32"	=> 1956528000000
+Date.parse	undefined	"100"	=> -59011459200000
+Date.parse	undefined	"99999"	=> 3093496444800000
+Date.parse	undefined	"999999999"	=> NaN
+Date.parse	undefined	"1000000000"	=> NaN
+Date.parse	undefined	"12345678901234567890"	=> NaN
+Date.parse	undefined	"Jan"	=> NaN
+Date.parse	undefined	"1 2 3 4"	=> NaN
+Date.parse	undefined	"1 2 3"	=> 1041465600000
+Date.parse	undefined	"10:20"	=> NaN
+Date.parse	undefined	"Jan 1 -5"	=> -62324985600000
+Date.parse	undefined	"Jan 1 -0 10:00"	=> NaN
+Date.parse	undefined	"Jan 1 2020 10:20:30.5"	=> 1577874030500
+Date.parse	undefined	"Jan 1 2020 10:20:30."	=> 1577874030000
+Date.parse	undefined	"Jan 1 2020 10:20:30.x"	=> NaN
+Date.parse	undefined	"Jan 1 2020 10:20+1"	=> 1577870400000
+Date.parse	undefined	"Jan 1 2020 10:20+123"	=> 1577869020000
+Date.parse	undefined	"Jan 1 2020 10:20 +12345"	=> 1577869020000
+Date.parse	undefined	"Jan 1 2020 10:20+99999"	=> 3093496482000000
+Date.parse	undefined	"Jan 1 2020 10:20-"	=> 1577874000000
+Date.parse	undefined	"\u22121 Jan 2020"	=> NaN
+Date.parse	undefined	"2020\u22121\u22122"	=> 1577923200000
+Date.parse	undefined	"J\u0100n 1 2020"	=> 1577836800000
+Date.parse	undefined	"Jan 1 2020 25:00"	=> NaN
+Date.parse	undefined	"Jan 1 2020 23:60"	=> NaN
+Date.parse	undefined	"2020-01-01T10:20:60"	=> NaN
+Date.parse	undefined	"Mon Jan 01 2001"	=> 978307200000
+Date.parse	undefined	"Tue, 1. Feb. 2011"	=> 1296518400000
+Date.parse	undefined	"Dec 25, 1995"	=> 819849600000
+Date.parse	undefined	"2020-1-1"	=> 1577836800000
+Date.parse	undefined	"2020-01-1"	=> 1577836800000
+Date.parse	undefined	"1970-01-01T00:00:00Z "	=> NaN
+Date.parse	undefined	"+002020-01-01T00:00Z"	=> 1577836800000
+Date.parse	undefined	"Jan 1 2020 1:2:3pm"	=> 1577883723000
+Date.parse	undefined	"Jan 1 2020 1:2 p"	=> NaN
+Date.parse	undefined	"1 2 2020 3"	=> NaN
+Date.parse	undefined	"Sept 5 2020"	=> 1599264000000
+Date.parse	undefined	"MAY 5 2020 UTC"	=> 1588636800000
+Date.parse	undefined	"5 2020 Z"	=> 1588291200000
+Date.parse	undefined	"-1"	=> -62198755200000
+Date.parse	undefined	"-2020"	=> -125912275200000
+Date.parse	undefined	"+2020 1 1"	=> 1577836800000
+Date.parse	undefined	"Jan 1 2020 10:20:30 GMT+0000                                                                                                                                                                                                        x"	=> 1577874030000"#
+
+test "Date.parse matches the C engine" { assert test_cases(DATE_PARSE_CASES) == "" }
+
+/// Local time is 5:30 ahead of UTC.
+priv layer ZoneHost: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 1.6e12 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 330 }
+    fn random_seed() -> u64 { 1 }
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { fail cx.type_error("no such extension") }
+    fn call(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { fail cx.type_error("no such host function") }
+    fn module_name(_base: str, name: str) -> str fails { NoModule } { name.clone() }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn sleep_ns(_ns: u64) {}
+}
+// The output of the C engine with TZ=Asia/Kolkata.
+priv const DATE_SCRIPT: [str; 9] = [
+    "function f(t){ var d=new Date(t); print(d.toString(),d.toUTCString(),d.toLocaleString(),d.getTimezoneOffset(),d.getYear(),d.getHours(),d.getUTCHours(),d.getMinutes(),d.getDay(),d.toJSON()) }",
+    "for(var t=0,T=[0,-1,NaN,951782400000,1e12,8.64e15];t<T.length;t++) f(T[t]);",
+    "var S=['Milliseconds','Seconds','Minutes','Hours','Date','Month','UTCHours','UTCMonth'], A=[[],[5],[-1.5],[NaN],[1,2],[70,-3,400],[1e9],[1950,3,20]];",
+    "for(var i=0;i<S.length;i++){ var s=S[i]; for(var j=0;j<A.length;j++){ var d=new Date(951782400123); s+=' '+d['set'+S[i]].apply(d,A[j]) } print(s) } print(new Date(951782400123).setFullYear(1999,5,31), new Date(NaN).setFullYear(1950));",
+    "for(j=0;j<A.length;j++) print(Date.UTC.apply(null,A[j]), +new Date(A[j][0],A[j][1],A[j][2]));",
+    "print(+new Date('2020-02-02'), +new Date('Feb 2 2020'), +new Date(new Date(77)), +new Date(true), new Date(3)+1, new Date(3)-1, typeof Date());",
+    "function g(f){ try{print(f())}catch(e){print(e.name+': '+e.message)} }",
+    "g(()=>Date.prototype.getTime.call({})); g(()=>new Date(1n)); g(()=>new Date(NaN).toISOString()); g(()=>Date.prototype.toString()); g(()=>Date.prototype.toJSON.call({toISOString:1})); g(()=>Date.prototype.toGMTString===Date.prototype.toUTCString);",
+    "var log=''; var o=n=>({valueOf(){log+=n;return n}}); new Date(NaN).setHours(o(1),o(2),o(3),o(4),o(5)); print(log);",
+]
+priv const DATE_OUT: [str; 31] = [
+    "Thu Jan 01 1970 05:30:00 GMT+0530 Thu, 01 Jan 1970 00:00:00 GMT 01/01/1970, 05:30:00 AM -330 70 5 0 30 4 1970-01-01T00:00:00.000Z",
+    "Thu Jan 01 1970 05:29:59 GMT+0530 Wed, 31 Dec 1969 23:59:59 GMT 01/01/1970, 05:29:59 AM -330 70 5 23 29 4 1969-12-31T23:59:59.999Z",
+    "Invalid Date Invalid Date Invalid Date NaN NaN NaN NaN NaN NaN null",
+    "Tue Feb 29 2000 05:30:00 GMT+0530 Tue, 29 Feb 2000 00:00:00 GMT 02/29/2000, 05:30:00 AM -330 100 5 0 30 2 2000-02-29T00:00:00.000Z",
+    "Sun Sep 09 2001 07:16:40 GMT+0530 Sun, 09 Sep 2001 01:46:40 GMT 09/09/2001, 07:16:40 AM -330 101 7 1 16 0 2001-09-09T01:46:40.000Z",
+    "Sat Sep 13 275760 05:30:00 GMT+0530 Sat, 13 Sep 275760 00:00:00 GMT 09/13/275760, 05:30:00 AM -330 273860 5 0 30 6 +275760-09-13T00:00:00.000Z",
+    "Milliseconds NaN 951782400005 951782399999 NaN 951782400001 951782400070 952782400000 951782401950",
+    "Seconds NaN 951782405123 951782399123 NaN 951782401002 951782469997 1951782400123 951784350003",
+    "Minutes NaN 951780900123 951780540123 NaN 951780662123 951784797400 60951780600123 951897603020",
+    "Hours NaN 951782400123 951760800123 NaN 951766320123 952014820123 3600951764400123 958782800123",
+    "Date NaN 949708800123 949190400123 NaN 949363200123 955324800123 NaN 1117756800123",
+    "Month NaN 962236800123 946425600123 NaN 949449600123 1130457600123 NaN 6074784000123",
+    "UTCHours NaN 951800400123 951778800123 NaN 951786120123 952034620123 3600951782400123 958802600123",
+    "UTCMonth NaN 962236800123 946425600123 NaN 949449600123 1130457600123 NaN 6074784000123",
+    "930787200123 -631171800000",
+    "NaN NaN",
+    "-2051222400000 NaN",
+    "-62198755200000 NaN",
+    "NaN NaN",
+    "-2172355200000 NaN",
+    "26524800000 26505000000",
+    "NaN NaN",
+    "-621734400000 -621754200000",
+    "1580601600000 1580581800000 77 1 Thu Jan 01 1970 05:30:00 GMT+05301 2 string",
+    "TypeError: not a Date object",
+    "TypeError: cannot convert bigint to number",
+    "RangeError: Date value is NaN",
+    "TypeError: not a Date object",
+    "TypeError: object needs toISOString method",
+    "true",
+    "1234",
+]
+test "dates in a time zone" {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    provide { ZoneHost } {
+        cx.gc_stress = true
+        let text = "var out='';function print(){for(var i=0;i<arguments.length;i++)out+=(i?' ':'')+arguments[i];out+='\\n'}"
+        for l in DATE_SCRIPT { text.push(l) }
+        let r = try js_eval(mut cx, text, "t.js", 0)
+        assert (if r.is_ok() { "" } else { test_failure(mut cx) }) == ""
+        let lines = cx.text(js_eval(mut cx, "out", "t.js", 0)?).lines()
+        for i in 0..DATE_OUT.len() { assert lines[i] == DATE_OUT[i] }
+        assert cx.text(js_eval(mut cx, "Date()+Date.now()", "t.js", 0)?) == "Sun Sep 13 2020 17:56:40 GMT+05301600000000000"
+    }
+}

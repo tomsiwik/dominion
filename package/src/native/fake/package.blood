@@ -1,0 +1,2 @@
+/// An operating system in memory, for tests. It opens nothing and touches nothing.
+Package { name: "platform_fake", caps: [], deps: [Dep { name: "platform" }] }

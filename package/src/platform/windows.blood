@@ -1,0 +1,63 @@
+namespace platform
+
+/// Points, from the top left of the primary display. The system files convert to their own axes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub struct WindowSpec {
+    /// The top left corner of the window, and the size of its content.
+    pub rect: Rect
+    /// NSWindowStyleMask bits.
+    pub style: u32 = 0
+    /// "default", "hidden" or "hiddenInset".
+    pub title_bar_style: str = "default"
+    pub transparent: bool = false
+    pub button_offset: Point = Point {}
+    /// The close button and `request_close` only post `windowShouldClose`.
+    pub ask_before_close: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum WindowFlag { Minimized, Maximized, FullScreen, AlwaysOnTop, AllWorkspaces, Visible }
+
+/// What the system answered to a change it can refuse.
+@derive(Copy, Eq)
+pub enum Outcome { Ok, Busy, Refused }
+
+/// Windows by core's id. A window is created hidden. Calls for an id that has no window do nothing.
+///
+/// Posts: `windowClose {id}` once a window is gone; `windowShouldClose {id}`; `windowMove {id,x,y}`;
+/// `windowResize {id,x,y,width,height}` with the size of the content; `windowFocus {id}`; `windowBlur {id}`.
+pub service Windows {
+    fn create(id: u32, spec: WindowSpec) -> bool
+    fn exists(id: u32) -> bool
+    /// Closes without asking.
+    fn close(id: u32)
+    /// What the close button does.
+    fn request_close(id: u32)
+    fn show(id: u32, activate: bool)
+    fn hide(id: u32)
+    fn activate(id: u32)
+    fn set_title(id: u32, title: str)
+    /// `Visible` can only be read.
+    fn set_flag(id: u32, flag: WindowFlag, on: bool)
+    fn flag(id: u32, flag: WindowFlag) -> bool
+    fn frame(id: u32) -> Rect
+    /// Keeps to the content limits, with the top left corner fixed.
+    fn set_frame(id: u32, r: Rect)
+    fn content(id: u32) -> Point
+    fn center(id: u32)
+    fn buttons(id: u32) -> Point
+    fn set_buttons(id: u32, at: Point)
+    /// Zero means no maximum.
+    fn set_limits(id: u32, min: Point, max: Point)
+    fn set_resizable(id: u32, on: bool) -> Outcome
+    /// `parent` 0 makes the window independent.
+    fn set_parent(id: u32, parent: u32, modal: bool) -> Outcome
+    /// Drags the window with the mouse press the user is making. A time (milliseconds since 1970) and a click count tie
+    /// the request to one press; None takes the current one.
+    fn begin_move(id: u32, press: Option<(f64, u32)>)
+}

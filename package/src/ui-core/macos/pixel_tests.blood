@@ -1,0 +1,31 @@
+namespace ui_mac
+
+const DOTS: str = "[[\"c\",1,\"view\",{\"yi\":1,\"y\":{\"disp\":\"block\",\"bg\":4294967295}}],[\"c\",2,\"view\",{\"yi\":2,\"y\":{\"disp\":\"block\",\"h\":50,\"bg\":4278190335}}],[\"c\",3,\"view\",{\"yi\":3,\"y\":{\"disp\":\"block\",\"h\":20.5,\"bg\":65407}}],[\"k\",1,[2,3]],[\"r\",1]]"
+
+test "a pixel of a page, alone and in the view of a hidden window" {
+    provide { std.Unsafe } { provide { Mac, Dot, ViewTest, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = rig_open(0)
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } {
+            let _ = App.shared(App.class())
+            assert pixel(r, 911, 0.0, 0.0) is .None
+            ui_view.open(911, 400.0, 300.0, 2.0, 1.0)
+            ui_view.apply(911, DOTS)?
+            let _ = ui_view.frame(911)
+            for turn in 0..2 {
+                assert pixel(r, 911, 10.0, 0.0) == .Some(0xff0000ff)
+                assert pixel(r, 911, 10.0, 49.9) == .Some(0xff0000ff)
+                // Blue at 0x7f of 0xff on white, down to half a CSS pixel.
+                assert match pixel(r, 911, 399.0, 50.0) { .Some(c) => c & 0xffff == 0xffff && c >> 24 > 0x7d && c >> 24 < 0x83 && c >> 16 & 255 == c >> 24, .None => false }
+                assert pixel(r, 911, 10.0, 70.4) != .Some(0xffffffff)
+                assert pixel(r, 911, 10.0, 70.6) == .Some(0xffffffff)
+                assert pixel(r, 911, 10.0, 299.0) == .Some(0xffffffff)
+                if turn == 0 {
+                    let w = ViewTest.window(Ns.alloc(ViewTest.window_class()), box(0.0, 0.0, 400.0, 300.0), 15, 2, true)
+                    ViewTest.keeps(w, false)
+                    if make_view(r, 911, 400.0, 300.0) is .Some(v) { Ev.add(ViewTest.content(w), v) }
+                }
+            }
+            ui_view.close(911)
+        }
+    } }
+}

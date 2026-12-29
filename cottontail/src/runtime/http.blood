@@ -1,0 +1,529 @@
+namespace cottontail
+
+// An HTTP/1.1 client: one request per exchange. Redirects are JavaScript's business.
+
+/// How far the body is. The bytes that are still to come travel with the states that count them.
+@derive(Copy, Eq)
+enum Frame { Length(u64), ChunkSize, Chunk(u64), ChunkEnd, Trailer, ToClose, Done }
+/// Deflate is unpacked when all of it is there: until then the packed bytes wait here, and never among the body bytes.
+enum Coding { Plain, Gzip(std.compress.gzip.Decoder), Deflate(Vec<u8>) }
+
+/// Where an exchange stands. It ends by leaving the list.
+enum Stand {
+    /// The head is awaited, for this promise. True: on a connection that served before, which the server may have closed since.
+    Head(u32, bool)
+    /// The head is given, and nobody reads the body.
+    Rest(Frame)
+    /// A read waits, with its promise.
+    Reading(Frame, u32)
+}
+/// What happens to an exchange.
+enum Step {
+    /// It got a connection that served before, or a new one.
+    Reused
+    Fresh
+    /// The head is parsed: how the body is framed.
+    Answered(Frame)
+    /// JavaScript asks for body bytes, with this promise.
+    Read(u32)
+    /// The parser went on in the body.
+    Framed(Frame)
+    /// The read got its bytes.
+    Given
+}
+/// The one place that says which step belongs to which state. Any other pair changes nothing.
+fn Stand.after(move s: Stand, move e: Step) -> Stand {
+    match (move s, move e) {
+        (.Head(op, false), .Reused) => .Head(op, true)
+        (.Head(op, true), .Fresh) => .Head(op, false)
+        (.Head(_, _), .Answered(f)) => .Rest(f)
+        (.Rest(f), .Read(op)) => .Reading(f, op)
+        (.Rest(_), .Framed(f)) => .Rest(f)
+        (.Reading(_, op), .Framed(f)) => .Reading(f, op)
+        (.Reading(f, _), .Given) => .Rest(f)
+        (same, _) => same
+    }
+}
+/// The promise that waits for this exchange.
+fn Stand.waiting(s: Stand) -> Option<u32> {
+    match s { .Head(op, _) => .Some(op), .Reading(_, op) => .Some(op), _ => .None }
+}
+/// How far the body is; none before the head.
+fn Stand.frame(s: Stand) -> Option<Frame> {
+    match s { .Head(_, _) => .None, .Rest(f) => .Some(f), .Reading(f, _) => .Some(f) }
+}
+fn Stand.done(s: Stand) -> bool { s.frame() == .Some(Frame.Done) }
+
+struct Exchange {
+    id: u32
+    conn: u32
+    url: str
+    /// Host, port and scheme: what a connection can be used again for.
+    key: str
+    host: str
+    port: i64
+    tls: bool
+    head_only: bool
+    /// Asking twice does no harm.
+    repeatable: bool
+    request: Vec<u8>
+    stand: Stand
+    /// Received and not parsed yet.
+    input: Vec<u8> = []
+    keep: bool = true
+    coding: Coding = .Plain
+    /// Body bytes for JavaScript.
+    out: Vec<u8> = []
+}
+fn Exchange.step(mut x: Exchange, move e: Step) {
+    let was = std.mem.replace(mut x.stand, Stand.Rest(.Done))
+    x.stand = was.after(move e)
+}
+/// An open connection that waits for another request.
+struct Idle { key: str, conn: u32 }
+const MAX_IDLE: u64 = 8
+const MAX_HEAD: u64 = 262144
+
+struct Target { host: str, port: i64, tls: bool, path: str, authority: str }
+fn parse_target(url: str) -> Option<Target> {
+    let tls = url.starts_with("https://")
+    if !tls && !url.starts_with("http://") { return .None }
+    let start: u64 = if tls { 8 } else { 7 }
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let authority = url[start..end].clone()
+    if (try authority.rfind("@")).ok() is .Some(i) { authority = authority[i + 1..authority.len()].clone() }
+    let stop = url.find_from("#", end) ?? url.len()
+    let path = url[end..stop].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    let host = authority.clone()
+    let port: i64 = if tls { 443 } else { 80 }
+    let from = (authority.rfind("]") ?? 0)
+    if (try authority.rfind(":")).ok() is .Some(i) && i >= from {
+        host = authority[0..i].clone()
+        if i + 1 < authority.len() { port = std.num.parse_i64(authority[i + 1..authority.len()]) ?? return .None }
+    }
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.is_empty() || port <= 0 || port > 65535 { return .None }
+    .Some(Target { host, port, tls, path, authority })
+}
+
+/// An HTTP proxy that the environment names.
+struct Proxy { host: str, port: i64, tls: bool, login: bool = false, user: str = "", password: str = "" }
+/// The proxy for requests to `host`, by upstream's rules: no `no_proxy`, and never through itself.
+fn State.proxy_for(s: State, host: str, port: i64, tls: bool) -> Option<Proxy> {
+    for name in [if tls { "https_proxy" } else { "http_proxy" }, if tls { "HTTPS_PROXY" } else { "HTTP_PROXY" }, "all_proxy", "ALL_PROXY"] {
+        let url = s.getenv([name.clone()]) ?? ""
+        if url.is_empty() { continue }
+        if !url.contains("://") { url = "http://$url" }
+        let .Some(t) = parse_target(url) else { return .None }
+        if lower(t.host) == lower(host) && t.port == port && t.tls == tls { return .None }
+        let p = Proxy { host: t.host.clone(), port: t.port, tls: t.tls }
+        let start: u64 = if t.tls { 8 } else { 7 }
+        let end = start
+        while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+        let whole = url[start..end].clone()
+        if (try whole.rfind("@")).ok() is .Some(i) {
+            let colon = whole[0..i].find(":") ?? i
+            p.login = true
+            p.user = percent_decode(whole[0..colon])
+            if colon < i { p.password = percent_decode(whole[colon + 1..i]) }
+        }
+        return .Some(move p)
+    }
+    .None
+}
+fn percent_decode(t: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '%' && i + 2 < t.len() && hex_value(t.byte(i + 1)) is .Some(a) && hex_value(t.byte(i + 2)) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 3
+        } else { out.push(t.byte(i)); i += 1 }
+    }
+    lossy(move out)
+}
+
+fn http_failed(name: str, about: str) -> engine.JsError { let e = failed(name, about); e.name = "TypeError"; e }
+
+/// `httpRequest(method, url, headers, body)`: `{ id, promise }`.
+fn http_request(mut s: State, mut args: Vec<engine.Value>) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    let method = engine.arg(args, 0).to_text()
+    let known = false
+    for m in ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"] { if m == method { known = true } }
+    if !known { fail engine.type_error("unsupported HTTP method $method") }
+    let url = engine.arg(args, 1).to_text()
+    let head = std.bytes.Bytes.new()
+    let has_host = false
+    let has_agent = false
+    let has_coding = false
+    if engine.take_arg(mut args, 2) is .List(list) {
+        for p in list {
+            let .List(h) = p else { continue }
+            let name = engine.arg(h, 0).to_text()
+            let value = engine.arg(h, 1).to_text()
+            if name.is_empty() || name.contains("\r") || name.contains("\n") || name.contains(":") || value.contains("\r") || value.contains("\n") { fail engine.type_error("invalid header $name") }
+            let l = lower(name)
+            // Computed from the body.
+            if l == "content-length" || l == "transfer-encoding" { continue }
+            if l == "host" { has_host = true }
+            if l == "user-agent" { has_agent = true }
+            if l == "accept-encoding" { has_coding = true }
+            head.push_str("$name: $value\r\n")
+        }
+    }
+    let no_body = engine.arg(args, 3).is_nullish()
+    let body = engine.take_arg(mut args, 3).into_bytes()?
+    let op = s.new_op()
+    let id = s.net.next_id
+    s.net.next_id += 1
+    let reply = answer(.Object([engine.field("id", engine.number(id.to_u64())), engine.field("promise", .Later(op))]))
+    let .Some(t) = parse_target(url) else { s.settle(op, .Err(http_failed("InvalidFormat", url))); return reply }
+
+    let first = std.bytes.Bytes.new()
+    let via: Option<Proxy> = if t.tls { .None } else { s.proxy_for(t.host, t.port, false) }
+    if via is .Some(p) {
+        first.push_str("$method http://${t.authority}${t.path} HTTP/1.1\r\n")
+        if p.login {
+            let pass = "${p.user}:${p.password}"
+            let code = std.enc.base64_str(std.bytes.of_str(pass), .Standard)
+            first.push_str("proxy-authorization: Basic $code\r\n")
+        }
+    } else { first.push_str("$method ${t.path} HTTP/1.1\r\n") }
+    if !has_host { first.push_str("host: ${t.authority}\r\n") }
+    if !has_agent { first.push_str("user-agent: cottontail/$VERSION\r\n") }
+    if !has_coding { first.push_str("accept-encoding: gzip, deflate\r\n") }
+    if !no_body || method == "POST" || method == "PUT" || method == "PATCH" { first.push_str("content-length: ${body.len()}\r\n") }
+    let request: Vec<u8> = Vec.with_capacity<u8>(first.len() + head.len() + body.len() + 2)
+    for i in 0..first.len() { request.push(first.byte(i)) }
+    for i in 0..head.len() { request.push(head.byte(i)) }
+    request.push('\r')
+    request.push('\n')
+    request.append_copy(body)
+    let x = Exchange {
+        id, conn: 0, url, key: "${t.tls} ${t.port} ${t.host}", host: t.host.clone(), port: t.port, tls: t.tls, head_only: method == "HEAD",
+        repeatable: method == "GET" || method == "HEAD" || method == "OPTIONS", request: move request, stand: .Head(op, false),
+    }
+    s.net.exchanges.push(move x)
+    s.start_exchange(s.net.exchanges.len() - 1, true)
+    reply
+}
+/// Gives exchange `x` a connection: one that is open already, if it may, or a new one.
+fn State.start_exchange(mut s: State, x: u64, reuse: bool) needs { Sys, objc.BlockRuntime } {
+    let id = s.net.exchanges[x].id
+    if reuse && s.net.exchanges[x].repeatable {
+        for i in 0..s.net.idle.len() {
+            if s.net.idle[i].key != s.net.exchanges[x].key { continue }
+            let conn = s.net.idle[i].conn
+            let _ = try s.net.idle.remove(i)
+            let .Some(c) = s.conn_at(conn) else { break }
+            s.net.exchanges[x].conn = conn
+            s.net.exchanges[x].step(.Reused)
+            s.net.conns[c].owner = .Http(id)
+            s.send(c, s.net.exchanges[x].request)
+            s.receive(c, .None)
+            return
+        }
+    }
+    s.net.exchanges[x].step(.Fresh)
+    let host = s.net.exchanges[x].host.clone()
+    let port = s.net.exchanges[x].port
+    let tls = s.net.exchanges[x].tls
+    let via = s.proxy_for(host, port, tls)
+    // A proxy takes requests for http itself; https needs a tunnel.
+    let r = if !tls && via is .Some(p) { try s.connect(p.host, p.port, p.tls, .Http(id), .None, .None) } else { try s.connect(host, port, tls, .Http(id), via, .None) }
+    match r {
+        .Ok(c) => { s.net.exchanges[x].conn = c }
+        .Err(e) => s.end_exchange(x, .Some(error_name(e.code)))
+    }
+}
+fn State.exchange_at(s: State, id: u32) -> Option<u64> {
+    for i in 0..s.net.exchanges.len() { if s.net.exchanges[i].id == id { return .Some(i) } }
+    .None
+}
+/// Forgets exchange `x`. Its connection serves again if the response was read to its end; `error` rejects its promise.
+fn State.end_exchange(mut s: State, x: u64, error: Option<str>) needs { Sys, objc.BlockRuntime } {
+    let op = s.net.exchanges[x].stand.waiting()
+    let url = s.net.exchanges[x].url.clone()
+    let head = s.net.exchanges[x].stand is .Head(_, _)
+    let keep = error.is_none() && s.net.exchanges[x].keep && s.net.exchanges[x].stand.done() && s.net.exchanges[x].input.is_empty()
+    if s.conn_at(s.net.exchanges[x].conn) is .Some(c) {
+        if keep && s.net.conns[c].link == Link.Open && s.net.idle.len() < MAX_IDLE {
+            s.net.conns[c].owner = .Idle
+            s.net.idle.push(Idle { key: s.net.exchanges[x].key.clone(), conn: s.net.conns[c].id })
+            // Listens, so that a server that closes it is heard: see `idle_event`. The next exchange takes what comes instead.
+            s.receive(c, .None)
+        } else { s.drop_conn(c) }
+    }
+    let _ = try s.net.exchanges.remove(x)
+    if op is .Some(waits) && error is .Some(name) { s.settle(waits, .Err(if head { http_failed(name, url) } else { failed(name, url) })) }
+}
+
+/// Something happened on a connection that waits. Nothing is asked there, so whatever arrives, or an end, or an error,
+/// means that it cannot serve again: its place is for another.
+fn State.idle_event(mut s: State, c: u64, rec: Record) needs { Sys } {
+    let gone = rec.kind == M_RECEIVED || rec.domain != 0 || (rec.kind == M_STATE && (rec.a == 1 || rec.a == 4))
+    if !gone { return }
+    let id = s.net.conns[c].id
+    for i in 0..s.net.idle.len() { if s.net.idle[i].conn == id { let _ = try s.net.idle.remove(i); break } }
+    s.drop_conn(c)
+}
+fn State.http_event(mut s: State, id: u32, c: u64, rec: Record, move data: Vec<u8>) needs { Sys, objc.BlockRuntime } {
+    let .Some(x) = s.exchange_at(id) else { return }
+    if rec.kind == M_STATE && rec.a == 3 {
+        s.net.conns[c].link = s.net.conns[c].link.after(.Ready)
+        s.send(c, s.net.exchanges[x].request)
+        s.receive(c, .None)
+        return
+    }
+    let broken = rec.domain != 0 || (rec.kind == M_STATE && (rec.a == 1 || rec.a == 4))
+    if rec.kind == M_RECEIVED && data.len() > 0 {
+        s.net.exchanges[x].input.append_copy(data)
+        broken = false
+    }
+    let ended = rec.kind == M_RECEIVED && s.net.conns[c].link == Link.Ended
+    // A server may refuse the rest of a request and still answer.
+    if rec.kind == M_SENT { return }
+    let fresh = s.net.exchanges[x].stand is .Head(_, true) && s.net.exchanges[x].input.is_empty()
+    if (broken || ended) && fresh {
+        // The server closed the connection while it was idle.
+        s.drop_conn(c)
+        s.start_exchange(x, false)
+        return
+    }
+    if broken {
+        // Nobody waits who could be told now. The exchange stays: the next read gets what had arrived, and then the error
+        // from the connection itself. Ending here would leave that read without an answer.
+        if s.net.exchanges[x].stand is .Rest(_) { return }
+        s.end_exchange(x, .Some(match rec.domain { 1 => error_name(rec.code), 2 => "UnknownHostName", 3 => "TlsInitializationFailed", _ => "Unexpected" }))
+        return
+    }
+    s.advance(x)
+}
+
+/// Goes on with exchange `x` as far as its input allows, and asks for more when JavaScript waits.
+fn State.advance(mut s: State, x: u64) needs { Sys, objc.BlockRuntime } {
+    let .Some(c) = s.conn_at(s.net.exchanges[x].conn) else { return }
+    let eof = s.net.conns[c].link == Link.Ended
+    if s.net.exchanges[x].stand is .Head(op, _) {
+        let r = try parse_head(mut s.net.exchanges[x])
+        match move r {
+            .Err(e) => { s.end_exchange(x, .Some(e.name)); return }
+            .Ok(.Some(given)) => {
+                let (v, frame) = move given
+                s.net.exchanges[x].step(.Answered(frame))
+                s.settle(op, .Ok(move v))
+                if frame == Frame.Done { s.end_exchange(x, .None) }
+                return
+            }
+            .Ok(.None) => {
+                if eof { s.end_exchange(x, .Some("HttpConnectionClosing")) } else { s.receive(c, .None) }
+                return
+            }
+        }
+    }
+    let .Reading(_, op) = s.net.exchanges[x].stand else { return }
+    let r = try decode_body(mut s.net.exchanges[x], eof)
+    if r is .Err(e) { s.end_exchange(x, .Some(e.name)); return }
+    if s.net.exchanges[x].out.len() > 0 {
+        s.net.exchanges[x].step(.Given)
+        s.settle(op, .Ok(.Bytes(std.mem.take(mut s.net.exchanges[x].out))))
+    } else if s.net.exchanges[x].stand.done() {
+        s.settle(op, .Ok(.Null))
+        s.end_exchange(x, .None)
+    } else if eof { s.end_exchange(x, .Some("ReadFailed")) } else { s.receive(c, .None) }
+}
+
+struct Bad { name: str }
+/// The position after the line that starts at `at`, or none when it is not complete.
+fn line_end(b: [u8], at: u64) -> Option<u64> {
+    for i in at..b.len { if b[i] == '\n' { return .Some(i + 1) } }
+    .None
+}
+fn line_text(b: [u8], at: u64, end: u64) -> str {
+    let stop = end - 1
+    if stop > at && b[stop - 1] == '\r' { stop -= 1 }
+    // Header bytes are Latin-1.
+    let out = std.bytes.Bytes.new()
+    for i in at..stop {
+        let v = b[i]
+        if v < 128 { out.push_byte(v) } else { out.push_byte(0xc0 | (v >> 6)); out.push_byte(0x80 | (v & 63)) }
+    }
+    out.to_str() ?? ""
+}
+/// Parses the head once all of it is there: what JavaScript gets for the response, and how the body is framed.
+fn parse_head(mut x: Exchange) -> Option<(engine.Value, Frame)> fails { Bad } {
+    loop {
+        let at: u64 = 0
+        let lines: Vec<str> = []
+        loop {
+            let .Some(end) = line_end(x.input, at) else {
+                if x.input.len() > MAX_HEAD { fail Bad { name: "HttpHeadersOversize" } }
+                return .None
+            }
+            let l = line_text(x.input, at, end)
+            at = end
+            if l.is_empty() { break }
+            lines.push(l)
+        }
+        cut(mut x.input, at)
+        // A byte above 127 in the status line became a character of two bytes, and a cut inside one ends the program.
+        if lines.is_empty() || !lines[0].starts_with("HTTP/1.") || lines[0].len() < 12 || !lines[0].is_char_boundary(9) || !lines[0].is_char_boundary(12) { fail Bad { name: "HttpHeadersInvalid" } }
+        let status = std.num.parse_i64(lines[0][9..12]) ?? fail Bad { name: "HttpHeadersInvalid" }
+        // 100 Continue and its like come before the response.
+        if status >= 100 && status < 200 && status != 101 { continue }
+        x.keep = lines[0].starts_with("HTTP/1.1")
+        let headers: Vec<engine.Value> = []
+        let length: Option<u64> = .None
+        let chunked = false
+        for i in 1..lines.len() {
+            let l = lines[i]
+            let colon = l.find(":") ?? fail Bad { name: "HttpHeadersInvalid" }
+            let name = l[0..colon].clone()
+            let value = l[colon + 1..l.len()].trim().clone()
+            let v = lower(value)
+            match lower(name) {
+                "content-length" => { length = .Some(std.num.parse_u64(value) ?? fail Bad { name: "InvalidContentLength" }) }
+                "transfer-encoding" => { if v.contains("chunked") { chunked = true } }
+                "connection" => { if v.contains("close") { x.keep = false } else if v.contains("keep-alive") { x.keep = true } }
+                "content-encoding" => {
+                    x.coding = match v {
+                        "gzip" | "x-gzip" => .Gzip(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }))
+                        "deflate" => .Deflate([])
+                        "" | "identity" => .Plain
+                        _ => { fail Bad { name: "HttpContentEncodingUnsupported" } }
+                    }
+                }
+                _ => {}
+            }
+            headers.push(.List([.Text(name), .Text(value)]))
+        }
+        // An empty body still is one: it has the length 0, and the first read ends it.
+        let bodiless = x.head_only || status == 204 || status == 304
+        let frame: Frame = if bodiless { .Done } else if chunked { .ChunkSize } else if length is .Some(n) { .Length(n) } else { .ToClose }
+        let id = if bodiless { 0 } else { x.id }
+        let reason = if lines[0].len() > 13 && lines[0].is_char_boundary(13) { lines[0][13..lines[0].len()].clone() } else { "" }
+        return .Some((.Object([
+            engine.field("status", .Number(status.to_f64())), engine.field("statusText", .Text(reason)),
+            engine.field("headers", .List(move headers)), engine.field("bodyId", engine.number(id.to_u64())),
+        ]), frame))
+    }
+}
+/// Turns input into body bytes, until some are there or the input is used up.
+fn decode_body(mut x: Exchange, eof: bool) fails { Bad } {
+    let .Some(from) = x.stand.frame() else { return }
+    let f = decode_frames(mut x, from, eof)?
+    x.step(.Framed(f))
+}
+/// The same, from the frame `from`: the frame it stopped in.
+fn decode_frames(mut x: Exchange, from: Frame, eof: bool) -> Frame fails { Bad } {
+    let f = from
+    while x.out.is_empty() {
+        match f {
+            .Done => { return f }
+            .Length(left) => {
+                if left == 0 { finish_body(mut x)?; return .Done }
+                if x.input.is_empty() { return f }
+                let n = std.num.min(left, x.input.len())
+                put_body(mut x, n)?
+                f = .Length(left - n)
+            }
+            .Chunk(left) => {
+                if x.input.is_empty() { return f }
+                let n = std.num.min(left, x.input.len())
+                put_body(mut x, n)?
+                f = if n == left { .ChunkEnd } else { .Chunk(left - n) }
+            }
+            .ToClose => {
+                if x.input.is_empty() {
+                    if eof { finish_body(mut x)?; return .Done }
+                    return f
+                }
+                put_body(mut x, x.input.len())?
+            }
+            .ChunkSize | .ChunkEnd | .Trailer => {
+                let .Some(end) = line_end(x.input, 0) else {
+                    if x.input.len() > 65536 { fail Bad { name: "HttpChunkInvalid" } }
+                    return f
+                }
+                let l = line_text(x.input, 0, end)
+                cut(mut x.input, end)
+                if f == Frame.ChunkEnd { if !l.is_empty() { fail Bad { name: "HttpChunkInvalid" } }; f = .ChunkSize }
+                else if f == Frame.Trailer { if l.is_empty() { finish_body(mut x)?; return .Done } }
+                else {
+                    let n: u64 = 0
+                    let digits: u64 = 0
+                    for i in 0..l.len() {
+                        let .Some(h) = hex_value(l.byte(i)) else { break }
+                        if digits >= 15 { fail Bad { name: "HttpChunkInvalid" } }
+                        n = n * 16 + h.to_u64()
+                        digits += 1
+                    }
+                    if digits == 0 { fail Bad { name: "HttpChunkInvalid" } }
+                    f = if n == 0 { .Trailer } else { .Chunk(n) }
+                }
+            }
+        }
+    }
+    f
+}
+/// Removes the first `n` bytes.
+fn cut(mut b: Vec<u8>, n: u64) {
+    b.drop_front(n)
+}
+/// Takes `n` bytes of input as body.
+fn put_body(mut x: Exchange, n: u64) fails { Bad } {
+    let part: Vec<u8> = []
+    if n == x.input.len() { part = std.mem.take(mut x.input) } else { for i in 0..n { part.push(x.input[i]) }; cut(mut x.input, n) }
+    let bad = false
+    match move std.mem.replace(mut x.coding, Coding.Plain) {
+        .Gzip(given) => {
+            let d = move given
+            let at: u64 = 0
+            while at < part.len() && !bad {
+                let r = try d.push_bounded(part[at..part.len()], std.u64.MAX, mut x.out)
+                match r { .Ok(k) => { if k.0 == 0 { break }; at += k.0 }, .Err(_) => { bad = true } }
+            }
+            x.coding = .Gzip(move d)
+        }
+        .Deflate(given) => { let packed = move given; packed.append_copy(part); x.coding = .Deflate(move packed) }
+        .Plain => x.out.append_copy(part)
+    }
+    if bad { fail Bad { name: "ReadFailed" } }
+}
+fn finish_body(mut x: Exchange) fails { Bad } {
+    let bad = false
+    match move std.mem.replace(mut x.coding, Coding.Plain) {
+        .Gzip(given) => { let d = move given; if d.bytes_out() > 0 || d.members() > 0 { if (try d.finish(mut x.out)).is_err() { bad = true } } }
+        .Deflate(packed) => {
+            if packed.is_empty() { return }
+            let o = std.compress.deflate.Options { max_out: 1u64 << 32 }
+            let r = try std.compress.deflate.inflate_zlib(packed, o)
+            match move r { .Ok(b) => { x.out = move b }, .Err(_) => {
+                // Some servers send it without the zlib header.
+                let raw = try std.compress.deflate.inflate(packed, o)
+                match move raw { .Ok(b) => { x.out = move b }, .Err(_) => { bad = true } }
+            } }
+        }
+        .Plain => {}
+    }
+    if bad { fail Bad { name: "ReadFailed" } }
+}
+
+fn http_read(mut s: State, id: u32) -> engine.Reply needs { Sys, objc.BlockRuntime } fails { engine.JsError } {
+    // Rejecting with null tells JavaScript that the body was closed.
+    let .Some(x) = s.exchange_at(id) else {
+        let op = s.new_op()
+        s.settle(op, .Err(engine.JsError { message: "", name: "null" }))
+        return .Value(.Later(op))
+    }
+    if !(s.net.exchanges[x].stand is .Rest(_)) { fail engine.type_error("a read is already in progress") }
+    let op = s.new_op()
+    s.net.exchanges[x].step(.Read(op))
+    s.advance(x)
+    .Value(.Later(op))
+}
+fn http_close(mut s: State, id: u32) needs { Sys, objc.BlockRuntime } {
+    if s.exchange_at(id) is .Some(x) { s.end_exchange(x, .Some("Canceled")) }
+}

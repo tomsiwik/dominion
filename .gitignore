@@ -1,0 +1,31 @@
+# Packages and build output
+node_modules/
+dist/
+build/
+.output/
+.tanstack/
+.vite/
+/bin/
+*.app/
+*.dmg
+*.tgz
+*.tsbuildinfo
+
+# Dominion's own
+.dominion/
+.bundling/
+*.making/
+
+# Secrets and local settings: never committed
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.p12
+*.key
+.claude/settings.local.json
+
+# Machine
+.DS_Store
+*.log

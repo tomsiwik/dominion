@@ -1,0 +1,252 @@
+namespace quickjs
+
+/// Unary +, -, ++ and --.
+@inline(never)
+pub fn js_unary_arith_slow(mut cx: Rt, op: u8, a: Val) -> Val needs { Host } fails { Throw } {
+    let v = if a.is_f64() { a } else { js_to_numeric(mut cx, a)? }
+    if v.is_bigint() {
+        if op == OP_plus { fail cx.type_error("bigint argument with unary +") }
+        return js_bigint_unary(mut cx, op, v)
+    }
+    if op == OP_plus { return v }
+    if v.is_int() {
+        let i = v.as_int().to_i64()
+        if op == OP_neg { return if i == 0 { mk_f64(-0.0) } else { mk_i64(-i) } }
+        return mk_i64(if op == OP_inc { i + 1 } else { i - 1 })
+    }
+    let d = v.as_f64()
+    mk_num(if op == OP_neg { -d } else if op == OP_inc { d + 1.0 } else { d - 1.0 })
+}
+/// `op` is OP_post_inc or OP_post_dec: the old value as a number, and the new value.
+@inline(never)
+pub fn js_post_inc_slow(mut cx: Rt, op: u8, a: Val) -> (Val, Val) needs { Host } fails { Throw } {
+    let v = js_to_numeric(mut cx, a)?
+    let r = js_unary_arith_slow(mut cx, if op == OP_post_inc { OP_inc } else { OP_dec }, v)?
+    (v, r)
+}
+@inline(never)
+pub fn js_not_slow(mut cx: Rt, a: Val) -> Val needs { Host } fails { Throw } {
+    let v = js_to_numeric(mut cx, a)?
+    if v.is_bigint() { return js_bigint_unary(mut cx, OP_not, v) }
+    mk_int(~js_to_int32(mut cx, v)?)
+}
+
+/// `Array.isArray`: looks through proxies.
+pub fn js_is_array(mut cx: Rt, v: Val) -> bool fails { Throw } {
+    let x = js_resolve_proxy(mut cx, v)?
+    cx.class_of(x) == CL_ARRAY
+}
+
+/// `**` on numbers.
+pub fn js_pow(a: f64, b: f64) -> f64 {
+    if !std.f64.is_finite(b) && a.abs() == 1.0 { return 0.0 / 0.0 }
+    std.f64.pow(a, b)
+}
+/// The remainder of truncated division, exact, with the sign of `a`.
+pub fn js_fmod(a: f64, b: f64) -> f64 { a % b }
+
+/// OP_sub, OP_mul, OP_div, OP_mod and OP_pow.
+@inline(never)
+pub fn js_binary_arith_slow(mut cx: Rt, op: u8, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    let x = if a.is_number() { a } else { js_to_numeric(mut cx, a)? }
+    let y = if b.is_number() { b } else { js_to_numeric(mut cx, b)? }
+    if x.is_bigint() && y.is_bigint() { return js_bigint_binary(mut cx, op, x, y)? }
+    let d1 = js_to_float64(mut cx, x)?
+    let d2 = js_to_float64(mut cx, y)?
+    mk_num(match op {
+        OP_sub => d1 - d2,
+        OP_mul => d1 * d2,
+        OP_div => d1 / d2,
+        OP_mod => js_fmod(d1, d2),
+        _ => js_pow(d1, d2),
+    })
+}
+@inline(never)
+pub fn js_add_slow(mut cx: Rt, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    if a.is_number() && b.is_number() { return mk_num(a.num() + b.num()) }
+    let x = a
+    let y = b
+    if x.is_obj() || y.is_obj() {
+        x = js_to_primitive(mut cx, x, HINT_NONE)?
+        y = js_to_primitive(mut cx, y, HINT_NONE)?
+    }
+    if x.is_str() || y.is_str() { return js_concat_string(mut cx, x, y)? }
+    x = js_to_numeric(mut cx, x)?
+    y = js_to_numeric(mut cx, y)?
+    if x.is_bigint() && y.is_bigint() { return js_bigint_binary(mut cx, OP_add, x, y)? }
+    let d1 = js_to_float64(mut cx, x)?
+    let d2 = js_to_float64(mut cx, y)?
+    mk_num(d1 + d2)
+}
+/// OP_shl, OP_sar, OP_and, OP_or and OP_xor.
+@inline(never)
+@overflow(wrap)
+pub fn js_binary_logic_slow(mut cx: Rt, op: u8, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    let x = js_to_numeric(mut cx, a)?
+    let y = js_to_numeric(mut cx, b)?
+    if x.is_bigint() && y.is_bigint() { return js_bigint_binary(mut cx, op, x, y)? }
+    let i = js_to_int32(mut cx, x)?
+    let j = js_to_int32(mut cx, y)?
+    mk_int(match op {
+        OP_shl => i << (j & 31),
+        OP_sar => i >> (j & 31),
+        OP_and => i & j,
+        OP_or => i | j,
+        _ => i ^ j,
+    })
+}
+@inline(never)
+pub fn js_shr_slow(mut cx: Rt, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    let x = js_to_numeric(mut cx, a)?
+    let y = js_to_numeric(mut cx, b)?
+    if x.is_bigint() || y.is_bigint() { fail cx.type_error("bigint operands are forbidden for >>>") }
+    let i = js_to_uint32(mut cx, x)?
+    let j = js_to_uint32(mut cx, y)?
+    mk_u32(i >> (j & 31))
+}
+
+/// OP_lt, OP_lte, OP_gt and OP_gte.
+@inline(never)
+pub fn js_relational_slow(mut cx: Rt, op: u8, a: Val, b: Val) -> Val needs { Host } fails { Throw } {
+    let x = js_to_primitive(mut cx, a, HINT_NUMBER)?
+    let y = js_to_primitive(mut cx, b, HINT_NUMBER)?
+    if x.is_str() && y.is_str() {
+        let r = js_string_compare(mut cx, x, y)
+        return mk_bool(match op {
+            OP_lt => r < 0,
+            OP_lte => r <= 0,
+            OP_gt => r > 0,
+            _ => r >= 0,
+        })
+    }
+    if (x.is_bigint() && y.is_str()) || (x.is_str() && y.is_bigint()) {
+        if x.is_str() { x = js_string_to_big_int(mut cx, x)? }
+        if y.is_str() { y = js_string_to_big_int(mut cx, y)? }
+        if !x.is_bigint() || !y.is_bigint() { return FALSE }
+    } else {
+        x = js_to_numeric(mut cx, x)?
+        y = js_to_numeric(mut cx, y)?
+    }
+    if x.is_bigint() || y.is_bigint() { return mk_bool(js_compare_bigint(cx, op, x, y)) }
+    let d1 = x.num()
+    let d2 = y.num()
+    mk_bool(match op {
+        OP_lt => d1 < d2,
+        OP_lte => d1 <= d2,
+        OP_gt => d1 > d2,
+        _ => d1 >= d2,
+    })
+}
+
+/// `==`, or `!=` when `is_neq`.
+@inline(never)
+pub fn js_eq_slow(mut cx: Rt, a: Val, b: Val, is_neq: bool) -> Val needs { Host } fails { Throw } {
+    mk_bool(js_loose_eq(mut cx, a, b)? != is_neq)
+}
+fn js_loose_eq(mut cx: Rt, a: Val, b: Val) -> bool needs { Host } fails { Throw } {
+    let x = a
+    let y = b
+    while true {
+        let xn = x.is_number() || x.is_bigint()
+        let yn = y.is_number() || y.is_bigint()
+        if xn && yn {
+            if x.is_number() && y.is_number() { return x.num() == y.num() }
+            return js_compare_bigint(cx, OP_eq, x, y)
+        }
+        if x.is_nullish() && y.is_nullish() { return true }
+        if (x.is_str() && y.is_str()) || (x.is_obj() && y.is_obj()) || (x.is_bool() && y.is_bool()) || (x.is_symbol() && y.is_symbol()) {
+            return js_strict_eq(mut cx, x, y)
+        }
+        if (x.is_str() && yn) || (y.is_str() && xn) {
+            if x.is_bigint() || y.is_bigint() {
+                if x.is_str() { x = js_string_to_big_int(mut cx, x)? }
+                if y.is_str() { y = js_string_to_big_int(mut cx, y)? }
+                if !x.is_bigint() || !y.is_bigint() { return false }
+            } else {
+                x = js_to_numeric(mut cx, x)?
+                y = js_to_numeric(mut cx, y)?
+            }
+            return js_strict_eq(mut cx, x, y)
+        }
+        if x.is_bool() {
+            x = mk_int(if x == TRUE { 1 } else { 0 })
+            continue
+        }
+        if y.is_bool() {
+            y = mk_int(if y == TRUE { 1 } else { 0 })
+            continue
+        }
+        if (x.is_obj() && (yn || y.is_str() || y.is_symbol())) || (y.is_obj() && (xn || x.is_str() || x.is_symbol())) {
+            x = js_to_primitive(mut cx, x, HINT_NONE)?
+            y = js_to_primitive(mut cx, y, HINT_NONE)?
+            continue
+        }
+        return (js_is_htmldda(cx, x) && y.is_nullish()) || (js_is_htmldda(cx, y) && x.is_nullish())
+    }
+    false
+}
+
+pub const JS_EQ_STRICT: u8 = 0
+pub const JS_EQ_SAME_VALUE: u8 = 1
+pub const JS_EQ_SAME_VALUE_ZERO: u8 = 2
+
+pub fn js_strict_eq2(mut cx: Rt, a: Val, b: Val, mode: u8) -> bool {
+    if a.is_number() && b.is_number() {
+        let x = a.num()
+        let y = b.num()
+        if mode == JS_EQ_STRICT { return x == y }
+        if x != x || y != y { return x != x && y != y }
+        if mode == JS_EQ_SAME_VALUE_ZERO { return x == y }
+        return std.f64.to_bits(x) == std.f64.to_bits(y)
+    }
+    if a.is_str() && b.is_str() { return js_string_eq(mut cx, a, b) }
+    if a.is_bigint() && b.is_bigint() { return js_bigint_eq(cx, a, b) }
+    a == b
+}
+pub fn js_strict_eq(mut cx: Rt, a: Val, b: Val) -> bool { js_strict_eq2(mut cx, a, b, JS_EQ_STRICT) }
+pub fn js_same_value(mut cx: Rt, a: Val, b: Val) -> bool { js_strict_eq2(mut cx, a, b, JS_EQ_SAME_VALUE) }
+pub fn js_same_value_zero(mut cx: Rt, a: Val, b: Val) -> bool { js_strict_eq2(mut cx, a, b, JS_EQ_SAME_VALUE_ZERO) }
+
+/// `key in obj`
+pub fn js_operator_in(mut cx: Rt, key: Val, obj: Val) -> Val needs { Host } fails { Throw } {
+    if !obj.is_obj() { fail cx.type_error("invalid 'in' operand") }
+    let atom = js_value_to_atom(mut cx, key)?
+    mk_bool(js_has_property(mut cx, obj, atom)?)
+}
+/// `#name in obj`: `key` is a private symbol, or a method that has the brand.
+pub fn js_operator_private_in(mut cx: Rt, obj: Val, key: Val) -> Val needs { Host } fails { Throw } {
+    if !obj.is_obj() { fail cx.type_error("invalid 'in' operand") }
+    if key.is_obj() { return mk_bool(js_check_brand(mut cx, obj, key)?) }
+    let atom = js_value_to_atom(mut cx, key)?
+    mk_bool(find_own_property(cx, obj.payload(), atom) != NO_PROP)
+}
+pub fn js_has_unscopable(mut cx: Rt, obj: Val, atom: u32) -> bool needs { Host } fails { Throw } {
+    let arr = js_get_property(mut cx, obj, A_Symbol_unscopables)?
+    if !arr.is_obj() { return false }
+    let v = js_get_property(mut cx, arr, atom)?
+    js_to_bool(cx, v)
+}
+/// `v instanceof target`
+pub fn js_operator_instanceof(mut cx: Rt, v: Val, target: Val) -> Val needs { Host } fails { Throw } {
+    mk_bool(js_is_instance_of(mut cx, v, target)?)
+}
+/// The atom of `typeof v`.
+pub fn js_operator_typeof(cx: Rt, v: Val) -> u32 {
+    if v.is_bigint() { return A_bigint }
+    if v.is_number() { return A_number }
+    if v.is_undef() { return A_undefined }
+    if v.is_bool() { return A_boolean }
+    if v.is_str() { return A_string }
+    if v.is_obj() {
+        if js_is_htmldda(cx, v) { return A_undefined }
+        return if js_is_function(cx, v) { A_function } else { A_object }
+    }
+    if v.is_null() { return A_object }
+    if v.is_symbol() { return A_symbol }
+    A_unknown
+}
+/// `delete obj[key]`
+pub fn js_operator_delete(mut cx: Rt, obj: Val, key: Val) -> Val needs { Host } fails { Throw } {
+    let atom = js_value_to_atom(mut cx, key)?
+    mk_bool(js_delete_property(mut cx, obj, atom, PF_THROW_STRICT)?)
+}

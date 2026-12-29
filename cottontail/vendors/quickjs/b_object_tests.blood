@@ -1,0 +1,321 @@
+namespace quickjs
+
+/// Helpers in the test programs: `all` shows the own properties of an object, `tr` calls a function
+/// and returns its result or error as text.
+priv const PRELUDE: str = """
+var OP = Object.prototype;
+var str = null;
+var join = function(a) { var s = ""; var i = 0; while (i < a.length) { if (i > 0) { s += "," } s = s + str(a[i]); i++; } return s };
+str = function(v) { if (v === undefined) { return "undefined" } if (v === null) { return "null" } var t = OP.toString.call(v); if (t === "[object Array]") { return "[" + join(v) + "]" } if (t === "[object Object]") { return "{" + join(Object.keys(v)) + "}" } return "" + v };
+var desc = function(o, k) { var d = Object.getOwnPropertyDescriptor(o, k); if (d === undefined) { return "none" } var s = ""; if (Object.hasOwn(d, "value")) { s = "v:" + str(d.value) + " w:" + d.writable } else { s = "g:" + str(d.get === undefined) + " s:" + str(d.set === undefined) } return s + " e:" + d.enumerable + " c:" + d.configurable };
+var tr = function(f) { try { return str(f()) } catch (e) { return e.name + ": " + e.message } };
+var all = function(o) { var n = Object.getOwnPropertyNames(o); var s = ""; var i = 0; while (i < n.length) { s = s + n[i] + "(" + desc(o, n[i]) + ") "; i++; } return s };
+"""
+
+priv layer ObjTestHost: Host {
+    fn write(_s: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn random_seed() -> u64 { 1 }
+    fn extension(mut cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } {
+        fail cx.type_error("no such extension")
+    }
+    fn call(mut _cx: Rt, _id: u32, _this: Val, _args: Args) -> Val fails { Throw } { UNDEFINED }
+    fn module_name(_base: str, name: str) -> str fails { NoModule } { name.clone() }
+    fn module_source(_name: str) -> str fails { NoModule } { fail NoModule {} }
+    fn sleep_ns(_ns: u64) {}
+}
+
+/// Runs a program normally and with a collection at every safepoint, and compares the result with
+/// what QuickJS gives.
+priv fn same(src: str, want: str) {
+    for stress in [false, true] {
+        let cx = js_new_runtime()
+        let _ = js_new_context(mut cx)
+        cx.gc_stress = stress
+        provide { ObjTestHost } {
+            let r = try {
+                let v = js_eval(mut cx, "(function() {$PRELUDE$src\n})()", "<test>", EVAL_TYPE_GLOBAL)?
+                let s = js_to_string(mut cx, v)?
+                cx.text(s)
+            } catch {
+                Throw {} => {
+                    let e = cx.take_exc()
+                    let s = js_to_string(mut cx, e) ?? cx.empty()
+                    "error: ${cx.text(s)}"
+                }
+            }
+            if r != want { print_mismatch(src, r, want) }
+            assert r == want
+        }
+    }
+}
+fn print_mismatch(src: str, got: str, want: str) {
+    let _ = dbg("$src\n GOT $got\nWANT $want")
+}
+
+test "objects 1" {
+    same("return all({a: 1, b: null})",
+        "a(v:1 w:true e:true c:true) b(v:null w:true e:true c:true) ")
+}
+test "objects 2" {
+    same("return join(Object.getOwnPropertyNames(Object))",
+        "length,name,create,getPrototypeOf,setPrototypeOf,defineProperty,defineProperties,getOwnPropertyNames,getOwnPropertySymbols,groupBy,keys,values,entries,isExtensible,preventExtensions,getOwnPropertyDescriptor,getOwnPropertyDescriptors,is,assign,seal,freeze,isSealed,isFrozen,fromEntries,hasOwn,prototype")
+}
+test "objects 3" {
+    same("return join(Object.getOwnPropertyNames(OP))",
+        "toString,toLocaleString,valueOf,hasOwnProperty,isPrototypeOf,propertyIsEnumerable,__proto__,__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__,constructor")
+}
+test "objects 4" {
+    same("return join(Object.getOwnPropertyNames(Function.prototype))",
+        "length,name,caller,arguments,call,apply,bind,toString,fileName,lineNumber,columnNumber,constructor")
+}
+test "objects 5" {
+    same("return join(Object.getOwnPropertyNames(Error)) + \";\" + join(Object.getOwnPropertyNames(Error.prototype)) + \";\" + join(Object.getOwnPropertyNames(TypeError.prototype))",
+        "length,name,isError,prototype;toString,name,message,stack,constructor;name,message,constructor")
+}
+test "objects 6" {
+    same("return desc(Object, \"keys\") + desc(Object, \"prototype\") + desc(OP, \"constructor\") + desc(OP, \"toString\") + desc(OP, \"__proto__\")",
+        "v:function keys() {\n    [native code]\n} w:true e:false c:truev:{} w:false e:false c:falsev:function Object() {\n    [native code]\n} w:true e:false c:truev:function toString() {\n    [native code]\n} w:true e:false c:trueg:false s:false e:false c:true")
+}
+test "objects 7" {
+    same("return all(Object.keys) + Object.keys.name + Object.entries.length",
+        "length(v:1 w:false e:false c:true) name(v:keys w:false e:false c:true) keys1")
+}
+test "objects 8" {
+    same("return desc(Function.prototype, \"caller\") + desc(Function.prototype, \"name\") + desc(Function.prototype, \"length\") + desc(Function.prototype, \"fileName\")",
+        "g:false s:false e:false c:truev: w:false e:false c:truev:0 w:false e:false c:trueg:false s:true e:false c:true")
+}
+test "objects 9" {
+    same("return all(function(a, b) { return a })",
+        "length(v:2 w:false e:false c:true) name(v: w:false e:false c:true) prototype(v:{} w:true e:false c:false) ")
+}
+test "objects 10" {
+    same("return desc(Error.prototype, \"stack\") + desc(Error.prototype, \"name\") + desc(Error.prototype, \"message\") + desc(TypeError, \"prototype\") + TypeError.length + AggregateError.length + SuppressedError.length + TypeError.name",
+        "g:false s:false e:false c:truev:Error w:true e:false c:truev: w:true e:false c:truev:{} w:false e:false c:false123TypeError")
+}
+test "objects 11" {
+    same("return str(Object.getPrototypeOf(TypeError) === Error) + str(Object.getPrototypeOf(Error) === Function.prototype) + str(Object.getPrototypeOf(TypeError.prototype) === Error.prototype) + str(Object.getPrototypeOf(OP))",
+        "truetruetruenull")
+}
+test "objects 12" {
+    same("var o = {}; Object.defineProperty(o, \"x\", {value: 5}); return desc(o, \"x\") + tr(function() { return Object.defineProperty(o, \"x\", {value: 6}) }) + tr(function() { return Object.defineProperty(o, \"x\", {value: 5}) }) + tr(function() { return Object.defineProperty(o, \"x\", {enumerable: true}) }) + tr(function() { return Object.defineProperty(o, \"x\", {configurable: true}) }) + tr(function() { return Object.defineProperty(o, \"x\", {writable: true}) })",
+        "v:5 w:false e:false c:falseTypeError: property is not configurable{}TypeError: property is not configurableTypeError: property is not configurableTypeError: property is not configurable")
+}
+test "objects 13" {
+    same("var o = {}; Object.defineProperty(o, \"x\", {value: 5, writable: true}); Object.defineProperty(o, \"x\", {value: 7, writable: false}); return desc(o, \"x\") + tr(function() { return Object.defineProperty(o, \"x\", {get: function() { return 1 }}) })",
+        "v:7 w:false e:false c:falseTypeError: property is not configurable")
+}
+test "objects 14" {
+    same("var o = {n: 1}; var g = function() { return this.n + 1 }; Object.defineProperty(o, \"x\", {get: g, configurable: true}); return desc(o, \"x\") + o.x + tr(function() { o.x = 3; return o.x }) + str(Object.getOwnPropertyDescriptor(o, \"x\").get === g)",
+        "g:false s:true e:false c:true22true")
+}
+test "objects 15" {
+    same("var o = {n: 1}; Object.defineProperty(o, \"x\", {get: function() { return this.n }, set: function(v) { this.n = v * 2 }}); o.x = 21; return o.x + desc(o, \"x\") + tr(function() { return Object.defineProperty(o, \"x\", {get: undefined}) }) + tr(function() { return Object.defineProperty(o, \"x\", {value: 1}) })",
+        "42g:false s:false e:false c:falseTypeError: property is not configurableTypeError: property is not configurable")
+}
+test "objects 16" {
+    same("var o = {}; Object.defineProperty(o, \"x\", {get: function() { return 3 }, configurable: true, enumerable: true}); Object.defineProperty(o, \"x\", {value: 9}); var a = desc(o, \"x\"); Object.defineProperty(o, \"x\", {set: function(v) { return v }}); return a + desc(o, \"x\")",
+        "v:9 w:false e:true c:trueg:true s:false e:true c:true")
+}
+test "objects 17" {
+    same("return tr(function() { return Object.defineProperty({}, \"x\", {get: 1}) }) + tr(function() { return Object.defineProperty({}, \"x\", {set: 1}) }) + tr(function() { return Object.defineProperty({}, \"x\", {get: undefined, value: 1}) }) + tr(function() { return Object.defineProperty({}, \"x\", 3) }) + tr(function() { return Object.defineProperty(3, \"x\", {}) })",
+        "TypeError: invalid getterTypeError: invalid setterTypeError: cannot have setter/getter and value or writableTypeError: not an objectTypeError: not an object")
+}
+test "objects 18" {
+    same("var a = [1, 2, 3]; a.length = 1; a[3] = 7; return a.length + \":\" + str(a) + desc(a, \"length\") + desc(a, \"0\") + join(Object.getOwnPropertyNames(a))",
+        "4:[1,undefined,undefined,7]v:4 w:true e:false c:falsev:1 w:true e:true c:true0,3,length")
+}
+test "objects 19" {
+    same("var a = [1, 2, 3]; Object.defineProperty(a, \"1\", {value: 5, writable: false}); var s = desc(a, \"1\") + desc(a, \"0\"); return s + tr(function() { a.length = 0; return a.length }) + str(a) + a.length + tr(function() { return Object.defineProperty(a, \"1\", {value: 6}) })",
+        "v:5 w:false e:true c:truev:1 w:true e:true c:true0[]0[undefined,6]")
+}
+test "objects 20" {
+    same("var a = [1, 2, 3]; Object.defineProperty(a, \"1\", {configurable: false}); return tr(function() { a.length = 0; return 1 }) + a.length + str(a) + tr(function() { return Object.defineProperty(a, \"length\", {value: 0}) }) + a.length",
+        "12[1,2]TypeError: not configurable2")
+}
+test "objects 21" {
+    same("var a = [1, 2, 3]; Object.defineProperty(a, \"length\", {writable: false}); return desc(a, \"length\") + tr(function() { a[3] = 1; return a.length }) + tr(function() { a.length = 1; return a.length }) + tr(function() { return Object.defineProperty(a, \"5\", {value: 1}) }) + str(a) + tr(function() { return Object.defineProperty(a, \"length\", {value: 3}) })",
+        "v:3 w:false e:false c:false33TypeError: 'length' is read-only[1,2,3][1,2,3]")
+}
+test "objects 22" {
+    same("return tr(function() { var a = []; a.length = 0 - 1; return a }) + tr(function() { var a = []; a.length = 1.5; return a }) + tr(function() { var a = []; a.length = \"3\"; return a.length }) + tr(function() { return Object.defineProperty([], \"length\", {value: 0 - 1}) })",
+        "RangeError: invalid array lengthRangeError: invalid array length3RangeError: invalid array length")
+}
+test "objects 23" {
+    same("var a = []; a[4294967294] = 1; var n = a.length; a[4294967295] = 2; a.length = 2; return n + \":\" + a.length + join(Object.getOwnPropertyNames(a))",
+        "4294967295:2length,4294967295")
+}
+test "objects 24" {
+    same("var a = []; a[10] = 1; a[5] = 2; a[7] = 3; a.b = 1; a[2147483648] = 4; a.length = 6; return a.length + \":\" + join(Object.getOwnPropertyNames(a))",
+        "6:5,length,b")
+}
+test "objects 25" {
+    same("var o = {b: 1, a: 2}; o[5] = 1; o[1] = 1; o[\"01\"] = 1; o[4294967294] = 1; o[4294967295] = 1; return join(Object.keys(o)) + join(Object.values(o)) + str(Object.entries(o))",
+        "1,5,4294967294,b,a,01,42949672951,1,1,1,2,1,1[[1,1],[5,1],[4294967294,1],[b,1],[a,2],[01,1],[4294967295,1]]")
+}
+test "objects 26" {
+    same("var o = Object.freeze({a: 1, b: [1]}); return all(o) + tr(function() { return Object.defineProperty(o, \"c\", {value: 1}) }) + Object.isFrozen(o) + Object.isSealed(o) + Object.isExtensible(o) + Object.isFrozen([]) + Object.isFrozen(1)",
+        "a(v:1 w:false e:true c:false) b(v:[1] w:false e:true c:false) TypeError: object is not extensibletruetruefalsefalsetrue")
+}
+test "objects 27" {
+    same("var o = Object.seal({a: 1}); o.a = 2; return all(o) + Object.isFrozen(o) + Object.isSealed(o)",
+        "a(v:2 w:true e:true c:false) falsetrue")
+}
+test "objects 28" {
+    same("var a = Object.freeze([1, 2]); return all(a) + Object.isFrozen(a)",
+        "0(v:1 w:false e:true c:false) 1(v:2 w:false e:true c:false) length(v:2 w:false e:false c:false) true")
+}
+test "objects 29" {
+    same("var o = Object.preventExtensions({a: 1}); return Object.isExtensible(o) + tr(function() { return Object.setPrototypeOf(o, {}) }) + tr(function() { return Object.setPrototypeOf(o, OP) }) + tr(function() { return Object.defineProperty(o, \"z\", {value: 1}) }) + Object.isFrozen(o) + Object.isExtensible(3)",
+        "falseTypeError: object is not extensible{a}TypeError: object is not extensiblefalsefalse")
+}
+test "objects 30" {
+    same("return tr(function() { return Object.setPrototypeOf(OP, {}) }) + tr(function() { var a = {}; var b = Object.create(a); return Object.setPrototypeOf(a, b) }) + tr(function() { return Object.setPrototypeOf({}, 3) }) + tr(function() { return Object.setPrototypeOf(null, {}) }) + tr(function() { return Object.setPrototypeOf(1, null) })",
+        "TypeError: prototype is immutableTypeError: circular prototype chainTypeError: not an objectTypeError: not an object1")
+}
+test "objects 31" {
+    same("var p = {x: 1}; var o = Object.create(p, {y: {value: 2, enumerable: true}, z: {get: function() { return this.y }}}); return o.x + o.y + o.z + all(o) + p.isPrototypeOf(o) + OP.isPrototypeOf(o) + o.isPrototypeOf(p) + tr(function() { return Object.create(1) }) + tr(function() { return Object.create({}, null) })",
+        "5y(v:2 w:false e:true c:false) z(g:false s:true e:false c:false) truetruefalseTypeError: not a prototypeTypeError: cannot convert to object")
+}
+test "objects 32" {
+    same("var o = {}; Object.defineProperties(o, {a: {value: 1}, b: {get: function() { return 2 }}}); return all(o) + tr(function() { return Object.defineProperties(o, {c: 3}) }) + tr(function() { return Object.defineProperties(1, {}) })",
+        "a(v:1 w:false e:false c:false) b(g:false s:true e:false c:false) TypeError: not an objectTypeError: not an object")
+}
+test "objects 33" {
+    same("var p = Object.create({in1: 1}); p.own = 2; return p.hasOwnProperty(\"in1\") + \"\" + p.hasOwnProperty(\"own\") + Object.hasOwn(p, \"own\") + p.propertyIsEnumerable(\"own\") + p.propertyIsEnumerable(\"in1\") + Object.hasOwn([1], \"0\") + Object.hasOwn([1], \"length\") + Object.hasOwn([1], 1)",
+        "falsetruetruetruefalsetruetruefalse")
+}
+test "objects 34" {
+    same("var o = {}; o.__defineGetter__(\"a\", function() { return 4 }); o.__defineSetter__(\"a\", function(v) { this.q = v }); o.a = 8; return o.a + o.q + desc(o, \"a\") + (o.__lookupGetter__(\"a\") === undefined) + (o.__lookupSetter__(\"zz\") === undefined) + tr(function() { return o.__defineGetter__(\"a\", 1) })",
+        "12g:false s:false e:true c:truefalsetrueTypeError: not a function")
+}
+test "objects 35" {
+    same("var o = {}; o.__proto__ = {k: 5}; var a = o.k; o.__proto__ = 3; return a + o.k + tr(function() { return OP.__proto__ })",
+        "10null")
+}
+test "objects 36" {
+    same("return OP.toString.call(null) + OP.toString.call(undefined) + OP.toString.call([]) + OP.toString.call(function() { return 1 }) + OP.toString.call(new Error(\"x\")) + OP.toString.call({}) + ({}).toLocaleString()",
+        "[object Null][object Undefined][object Array][object Function][object Error][object Object][object Object]")
+}
+test "objects 37" {
+    same("return Object.is(0, 0 * (0 - 1)) + \"\" + Object.is(0 / 0, 0 / 0) + Object.is(\"a\", \"a\") + Object.is({}, {})",
+        "falsetruetruefalse")
+}
+test "objects 38" {
+    same("var d = Object.getOwnPropertyDescriptors({a: 1, get1: 2}); return str(d) + str(d.a) + d.a.value",
+        "{a,get1}{value,writable,enumerable,configurable}1")
+}
+test "objects 39" {
+    same("var f = function() { return 1 }; Object.defineProperty(f, \"length\", {value: 2.7}); Object.defineProperty(f, \"name\", {value: 3}); var g = f.bind(null, 1); return g.length + \"|\" + g.name + \"|\" + f.bind.length",
+        "1|bound |1")
+}
+test "objects 40" {
+    same("var e = new Error(\"m\", {cause: 5}); return all(e) + e.toString() + e.cause",
+        "message(v:m w:true e:false c:true) cause(v:5 w:true e:false c:true) Error: m5")
+}
+test "objects 41" {
+    same("var e = new TypeError(); return all(e) + e + e.name + (Object.getPrototypeOf(e) === TypeError.prototype)",
+        "TypeErrorTypeErrortrue")
+}
+test "objects 42" {
+    same("var e = Error(\"called\"); return e.message + desc(e, \"message\") + Error.isError(e) + Error.isError({}) + Error.isError(Error.prototype)",
+        "calledv:called w:true e:false c:truetruefalsefalse")
+}
+test "objects 43" {
+    same("var e = new SuppressedError(1, 2, \"m\"); return all(e) + e",
+        "message(v:m w:true e:false c:true) error(v:1 w:true e:false c:true) suppressed(v:2 w:true e:false c:true) SuppressedError: m")
+}
+test "objects 44" {
+    same("var e = new Error(\"x\"); e.name = \"\"; var a = e + \"|\"; e.message = \"\"; return a + e + \"|\" + Error.prototype.toString.call({}) + Error.prototype.toString.call({name: \"N\", message: 5}) + tr(function() { return Error.prototype.toString.call(1) })",
+        "x||ErrorN: 5TypeError: not an object")
+}
+test "objects 45" {
+    same("var e = new Error(\"x\"); return tr(function() { e.stack = 3; return 1 }) + tr(function() { e.stack = \"s\"; return e.stack }) + desc(e, \"stack\") + tr(function() { Error.prototype.stack = \"x\"; return 1 }) + tr(function() { return Error.prototype.stack })",
+        "TypeError: Error.prototype.stack setter expects a stringsv:s w:true e:true c:trueTypeError: Error.prototype.stack setter called on the home objectundefined")
+}
+test "objects 46" {
+    same("return tr(function() { return undefined.foo }) + tr(function() { return null[1] }) + tr(function() { var u; u.x = 1; return 1 }) + tr(function() { var u = null; u[{}] = 1; return 1 }) + tr(function() { var u; return u[{}] })",
+        "TypeError: cannot read property 'foo' of undefinedTypeError: cannot read property '1' of nullTypeError: cannot set property 'x' of undefinedTypeError: cannot set property '[object Object]' of nullTypeError: cannot read property of undefined")
+}
+test "objects 47" {
+    same("return tr(function() { return nope }) + tr(function() { var o = {}; return o.f() }) + tr(function() { return Object.keys(null) })",
+        "ReferenceError: 'nope' is not definedTypeError: not a functionTypeError: cannot convert to object")
+}
+test "objects 48" {
+    same("return str(new Object(1) === 1) + new Object(\"abc\").length + join(Object.getOwnPropertyNames(new Object(\"abc\"))) + desc(new Object(\"abc\"), \"1\") + desc(new Object(\"abc\"), \"length\") + desc(new Object(\"abc\"), \"3\")",
+        "false30,1,2,lengthv:b w:false e:true c:falsev:3 w:false e:false c:falsenone")
+}
+test "objects 49" {
+    same("var o = new Object(\"abc\"); return tr(function() { return Object.defineProperty(o, \"1\", {value: \"x\"}) }) + tr(function() { Object.defineProperty(o, \"1\", {value: \"b\"}); return 1 }) + tr(function() { Object.defineProperty(o, \"5\", {value: \"b\"}); return 2 }) + join(Object.getOwnPropertyNames(o))",
+        "TypeError: property is not configurable120,1,2,5,length")
+}
+test "objects 50" {
+    same("return \"abc\"[1] + \"abc\".length + \"abc\"[5] + (5).foo + true.x",
+        "b3undefinedundefinedundefined")
+}
+test "objects 51" {
+    same("var o = {}; var i = 0; while (i < 40) { o[\"k\" + i] = i; i++; } Object.defineProperty(o, \"k3\", {enumerable: false}); return join(Object.keys(o)) + Object.values(o).length",
+        "k0,k1,k2,k4,k5,k6,k7,k8,k9,k10,k11,k12,k13,k14,k15,k16,k17,k18,k19,k20,k21,k22,k23,k24,k25,k26,k27,k28,k29,k30,k31,k32,k33,k34,k35,k36,k37,k38,k3939")
+}
+test "objects 52" {
+    same("var o = {}; Object.defineProperty(o, \"g\", {get: function() { throw \"thrown\" }, enumerable: true}); var r = \"\"; try { Object.values(o) } catch (e) { r = e } return r + Object.getOwnPropertyNames(o).length",
+        "thrown1")
+}
+test "objects 53" {
+    same("var o = {a: 1, b: 2, c: 3}; Object.defineProperty(o, \"a\", {get: function() { Object.defineProperty(this, \"b\", {enumerable: false}); return 9 }}); return str(Object.entries(o))",
+        "[[a,9],[c,3]]")
+}
+test "objects 54" {
+    same("var k = {toString: function() { return \"key\" }}; var o = {}; o[k] = 1; return Object.keys(o)[0] + o[k] + Object.hasOwn(o, k) + tr(function() { return Object.hasOwn(o, {toString: function() { return {} }, valueOf: null}) })",
+        "key1trueTypeError: toPrimitive")
+}
+test "objects 55" {
+    same("var s = Object.assign({a: 1}, {b: 2, a: 3}); return str(s) + s.a + s.b",
+        "{a,b}32")
+}
+test "objects 56" {
+    same("var f = function(a, b, c) { return this.k + a + b + c }; var g = f.bind({k: \"k\"}, 1, 2); return g(3) + g.length + g.name + \";\" + all(g) + tr(function() { return OP.toString.bind.call(1) })",
+        "k1231bound f;length(v:1 w:false e:false c:true) name(v:bound f w:false e:false c:true) TypeError: not a function")
+}
+test "objects 57" {
+    same("var F = function(a, b) { this.s = a + b }; var G = F.bind(null, \"x\"); var o = new G(\"y\"); return o.s + (Object.getPrototypeOf(o) === F.prototype) + desc(G, \"prototype\")",
+        "xytruenone")
+}
+test "objects 58" {
+    same("var f = function(a, b) { return str(this) + a + b }; return f.call(\"t\", 1, 2) + f.apply(null, [3, 4]) + f.apply(null) + f.call() + tr(function() { return f.apply(null, 1) }) + f.apply(null, {length: 2, 0: 5, 1: 6}) + tr(function() { return f.call.call(1) })",
+        "t12[object global]34[object global]undefinedundefined[object global]undefinedundefinedTypeError: not a object[object global]56TypeError: not a function")
+}
+test "objects 59" {
+    same("var f = function() { return 1 }; return Object.keys.toString() + f.bind().name + f.toString.call(f.bind()) + tr(function() { return f.toString.call({}) })",
+        "function keys() {\n    [native code]\n}bound ffunction bound f() {\n    [native code]\n}TypeError: not a function")
+}
+test "objects 60" {
+    same("\"use strict\"; return tr(function() { undefinedVar = 1 }) + tr(function() { Object.freeze([1])[0] = 2 }) + tr(function() { Object.freeze({a: 1}).a = 2 }) + tr(function() { delete Object.freeze({a: 1}).a }) + tr(function() { \"abc\"[0] = \"x\" }) + tr(function() { \"abc\".length = 1 }) + tr(function() { (5).x = 1 }) + tr(function() { ({get a() { return 1 }}).a = 1 }) + tr(function() { NaN = 1 }) + tr(function() { Object.preventExtensions({}).x = 1 })",
+        "undefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefinedundefined")
+}
+test "objects 61" {
+    same("var args = function(a, b) { arguments[0] = 9; b = 8; Object.defineProperty(arguments, 1, {writable: false}); b = 5; delete arguments[0]; arguments[0] = 3; return [a, b, arguments[0], arguments[1], arguments.length] }; return str(args(1, 2, 3))",
+        "[9,5,3,8,3]")
+}
+test "objects 62" {
+    same("class A { constructor() { this.x = 1 } static #c = 1; #m() { return this.x } call() { return this.#m() } static bad() { A.prototype.call.call({}) } has(o) { return #m in o } static get(o) { return o.#c } } return new A().call() + tr(function() { return A.bad() }) + tr(function() { return A() }) + new A().has({}) + new A().has(new A()) + A.get(A) + tr(function() { return A.get({}) })",
+        "1TypeError: invalid brand on objectTypeError: class constructors must be invoked with 'new'falsetrue1TypeError: private class field '#c' does not exist")
+}
+test "objects 63" {
+    same("var f = Function(\"a\", \"b\", \"return a + b\"); return f(1, 2) + f.name + f.toString() + tr(function() { return Function(\"a\", \"}{\") }) + tr(function() { return Function(\"/*\", \"*/){\") }) + new Function().toString()",
+        "3anonymousfunction anonymous(a,b\n) {\nreturn a + b\n}SyntaxError: expecting ')'function anonymous(/*\n) {\n*/){\n}function anonymous(\n) {\n\n}")
+}
+test "objects 64" {
+    same("var f = function f1() { null.x }; var g = function g1(h) { return h() }; try { g(f) } catch (e) { return e.stack.split(\"\\n\").length + e.message }",
+        "5cannot read property 'x' of null")
+}
+test "objects 65" {
+    same("var o = { [Symbol.iterator]: 1, get [Symbol(\"s\")]() { return 1 } }; var p = Object.getOwnPropertySymbols(o); return p.length + Object.getOwnPropertyDescriptor(o, p[1]).get.name",
+        "2get [s]")
+}
+test "objects 66" {
+    same("var s; var ex = function ex(resolve) { resolve({get then() { s = new Error(\"x\").stack }}) }; new Promise(ex); return s.indexOf(\"at get then\") + s.replace(/\\(<.*|\\(t\\.js.*/g, \"\").replace(/\\s+/g, \" \").slice(0, 38)",
+        "4 at get then at ex at Promise (native)")
+}

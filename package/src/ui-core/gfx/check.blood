@@ -1,0 +1,20 @@
+/// Arithmetic on numbers a page chose. Pure.
+namespace ui_gfx
+
+/// A whole number that can be added to others without an overflow. 0 for NaN.
+pub fn whole(v: f64) -> i64 {
+    let most = 9007199254740991.0
+    if v != v { 0 } else if v < -most { -9007199254740991 } else if v > most { 9007199254740991 } else { v.to_i64() }
+}
+/// Whether `size` bytes or elements from `at` on lie within `all`.
+pub fn within(at: u64, size: u64, all: u64) -> bool { at <= all && size <= all - at }
+pub fn finite(v: f64) -> bool { v - v == 0.0 }
+pub fn or_zero(v: f64) -> f64 { if finite(v) { v } else { 0.0 } }
+/// The lower one of two, and `b` when `a` is NaN. As C's fmin.
+pub fn low(a: f64, b: f64) -> f64 { if a < b || b != b { a } else { b } }
+pub fn high(a: f64, b: f64) -> f64 { if a > b || b != b { a } else { b } }
+pub fn magnitude(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+/// The bits of an i32 as an unsigned number.
+pub fn bits(v: i32) -> u64 { v.to_u32().to_u64() }
+/// A negative number becomes a large one, that no range holds.
+pub fn size_of_whole(v: i64) -> u64 { v.to_u64() }

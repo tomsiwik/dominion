@@ -1,0 +1,239 @@
+namespace core
+
+const UPDATE_SEED: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+priv fn sixty_four(c: str) -> str { let s = ""; for _ in 0u64..64 { s.push(c) }; s }
+
+priv fn update_version(channel: str, authority: str) -> str {
+    let key = extractor.public_key(UPDATE_SEED) ?? ""
+    "{\"identifier\":\"dev.example.app\",\"channel\":\"$channel\",\"version\":\"1.0.0\",\"hash\":\"${sixty_four("a")}\",\"name\":\"Example\",\"baseUrl\":\"https://example.invalid/app\",\"updateAuthority\":\"$authority\",\"updatePublicKey\":\"$key\"}"
+}
+
+/// What the helper's check reports for a release of `version`, signed with `seed`.
+priv fn offer(version: str, channel: str, seed: str) -> str {
+    let doc = extractor.manifest_json(extractor.Manifest { identifier: "dev.example.app", channel: channel.clone(), version: version.clone(), hash: sixty_four("b"), platform: "macos", arch: "arm64"
+        file: "$channel-macos-arm64-Example.app.tar.zst", tar_sha256: sixty_four("c"), tar_size: 100, patches: [] })
+    let sig = extractor.sign(std.bytes.of_str(doc), seed) ?? ""
+    "{\"document\":${quoted(doc)},\"signature\":\"$sig\",\"ready\":false}"
+}
+
+priv fn update_world(offered: str) -> platform_fake.UpdatesState {
+    let s = platform_fake.UpdatesState { version: .Some(update_version("stable", "direct")) }
+    s.script.insert("result", [])
+    s.script.insert("check", [offered.clone()])
+    s.script.insert("prepare", ["{\"status\":\"downloading-full-bundle\",\"message\":\"m\",\"details\":{\"totalBytes\":5}}", "{\"prepared\":\"${sixty_four("b")}\"}"])
+    s.script.insert("apply", ["{\"armed\":true}", "..."])
+    s
+}
+
+priv fn ask(mut u: Updater, name: str, args: str) -> str needs { platform.Updates } {
+    try { updater(mut u, name, std.json.Cursor.new(args))? ?? "none" } catch { std.json.Bad { .. } => "bad" }
+}
+
+priv fn told(mut u: Updater, action: str) -> str needs { platform.Updates } { ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"$action\"}") }
+
+const CONFIGURE: str = "{\"schemaVersion\":1,\"exeDir\":\"/A.app/Contents/MacOS\",\"resourcesDir\":\"/A.app/Contents/Resources\"}"
+
+priv fn text(json: str, key: str, inner: str) -> str {
+    try { std.json.Cursor.new(json).field(key)?.str_or(inner, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+test "check, download and approved apply reach the helper" {
+    let st = std.sync.Mutex.new(update_world(offer("1.1.0", "stable", UPDATE_SEED)))
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        assert ask(mut u, "updaterGetState", "{}").contains("unavailable")
+        assert ask(mut u, "updaterConfigure", CONFIGURE) == "true"
+        assert told(mut u, "check").contains("\"accepted\":true")
+        let state = ask(mut u, "updaterGetState", "{}")
+        assert text(state, "updateInfo", "version") == "1.1.0"
+        assert state.contains("\"channelRoot\":\"/fake/dev.example.app/stable\"")
+        assert state.contains("\"updateAvailable\":true,\"updateReady\":false")
+        assert told(mut u, "download").contains("\"accepted\":true")
+        assert ask(mut u, "updaterGetState", "{}").contains("\"updateReady\":true")
+        let events = ask(mut u, "updaterGetEvents", "{\"afterSequence\":0,\"limit\":256}")
+        for s in ["checking", "update-available", "downloading-full-bundle", "download-complete"] { assert events.contains("\"status\":\"$s\"") }
+        assert events.contains("\"details\":{\"totalBytes\":5}")
+        assert told(mut u, "requestApply").contains("\"accepted\":true")
+        let waiting = ask(mut u, "updaterGetState", "{}")
+        assert waiting.contains("awaitingApproval")
+        assert waiting.contains("\"quitReady\":false")
+        let approval = text(waiting, "approval", "id")
+        let id = std.json.Cursor.new(waiting).str_or("operationId", "") ?? ""
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"approveApply\",\"operationId\":\"$id\",\"approvalId\":\"wrong\",\"approved\":true}").contains("InvalidApprovalId")
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"approveApply\",\"operationId\":\"$id\",\"approvalId\":\"$approval\",\"approved\":true}").contains("\"accepted\":true")
+        assert ask(mut u, "updaterGetState", "{}").contains("\"quitReady\":true")
+        assert told(mut u, "check").contains("UpdateAlreadyHandedOff")
+        assert ask(mut u, "updaterShutdown", "{}") == "null"
+        assert told(mut u, "check").contains("UpdaterStopped")
+    }
+    let end = st.into_inner()
+    assert end.started == ["result", "check", "prepare ${sixty_four("b")}", "apply ${sixty_four("b")}"]
+    // The helper that swaps must outlive the app.
+    assert end.cancelled == 0
+}
+
+test "a veto keeps the update and starts nothing" {
+    let st = std.sync.Mutex.new(update_world(offer("1.1.0", "stable", UPDATE_SEED)))
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+        let _ = told(mut u, "download")
+        let _ = told(mut u, "requestApply")
+        let s = ask(mut u, "updaterGetState", "{}")
+        let id = std.json.Cursor.new(s).str_or("operationId", "") ?? ""
+        let _ = ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"approveApply\",\"operationId\":\"$id\",\"approvalId\":\"${text(s, "approval", "id")}\",\"approved\":false}")
+        let after = ask(mut u, "updaterGetState", "{}")
+        assert after.contains("cancelled") && after.contains("\"updateReady\":true") && after.contains("\"approval\":null")
+    }
+    assert st.into_inner().started.len() == 3
+}
+
+test "refused releases never become available" {
+    let cases = [(offer("0.9.0", "stable", UPDATE_SEED), "not newer"), (offer("1.0.0", "stable", UPDATE_SEED), "not newer"), (offer("1.1.0", "canary", UPDATE_SEED), "another app or channel")
+        (offer("1.1.0", "stable", sixty_four("7")), "signature is not valid"), ("{\"document\":\"{}\"}", "signature is not valid"), ("not json", "unreadable"), ("!", "stopped early"), ("{\"error\":\"no network\"}", "no network")]
+    for c in cases {
+        let st = std.sync.Mutex.new(update_world(c.0))
+        provide { platform_fake.Updates(st) } {
+            let u = Updater {}
+            let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+            let _ = told(mut u, "check")
+            let s = ask(mut u, "updaterGetState", "{}")
+            assert text(s, "updateInfo", "error").contains(c.1)
+            assert s.contains("\"updateAvailable\":false,\"updateReady\":false")
+            let _ = told(mut u, "requestApply")
+            assert ask(mut u, "updaterGetState", "{}").contains("no update is ready")
+        }
+        assert st.into_inner().started == ["result", "check"]
+    }
+}
+
+test "dev builds, external updates and wrong settings do no work" {
+    for v in [update_version("dev", "direct"), update_version("stable", "external"), update_version("stable", "none")] {
+        let world = update_world(offer("1.1.0", "stable", UPDATE_SEED))
+        world.version = .Some(v.clone())
+        let st = std.sync.Mutex.new(move world)
+        provide { platform_fake.Updates(st) } {
+            let u = Updater {}
+            let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+            let _ = told(mut u, "check")
+            assert ask(mut u, "updaterGetEvents", "{}").contains("no-update")
+        }
+        assert st.into_inner().started == ["result"]
+    }
+    let st = std.sync.Mutex.new(platform_fake.UpdatesState {})
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        assert ask(mut u, "updaterConfigure", CONFIGURE).contains("can't be read")
+        assert ask(mut u, "updaterConfigure", "{\"schemaVersion\":1,\"resourcesDir\":\"relative\"}").contains("absolute")
+        assert told(mut u, "check").contains("UpdaterNotConfigured")
+    }
+    let _ = st.into_inner()
+}
+
+test "requests join, cancel, and page through events" {
+    let world = update_world("")
+    world.script.insert("check", ["..."])
+    let st = std.sync.Mutex.new(move world)
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+        let first = told(mut u, "check")
+        assert told(mut u, "check") == first
+        let id = std.json.Cursor.new(first).str_or("operationId", "") ?? ""
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"cancel\",\"operationId\":\"$id\"}").contains("\"accepted\":true")
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"cancel\",\"operationId\":\"$id\"}").contains("OperationAlreadyFinished")
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":2,\"action\":\"check\"}").contains("UnsupportedUpdaterSchema")
+        assert ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"explode\"}").contains("InvalidUpdaterRequest")
+        for _ in 0u64..300 { update_emit(mut u, "idle", "x", "") }
+        let page = ask(mut u, "updaterGetEvents", "{\"afterSequence\":0,\"limit\":10}")
+        assert page.contains("\"overflow\":true")
+        let next = std.json.Cursor.new(page).u64_or("nextSequence", 0) ?? 0
+        assert ask(mut u, "updaterGetEvents", "{\"afterSequence\":$next,\"limit\":10}").contains("\"overflow\":false")
+    }
+    assert st.into_inner().cancelled == 1
+}
+
+test "the last update's result is reported once, and only a true one" {
+    let base = "{\"schema_version\":1,\"phase\":\"launching\",\"message\":\"it broke\",\"identifier\":\"dev.example.app\",\"channel\":\"stable\",\"version\":\"1.0.0\""
+    let good = "$base,\"success\":true,\"hash\":\"${sixty_four("a")}\"}"
+    let lie = "$base,\"success\":true,\"hash\":\"${sixty_four("b")}\"}"
+    let failed = "$base,\"success\":false,\"hash\":\"${sixty_four("b")}\"}"
+    for c in [(good, "\"status\":\"complete\"", true), (lie, "\"status\"", false), (failed, "failed during launching: it broke", true)] {
+        let world = update_world("")
+        world.script.insert("result", [c.0.clone()])
+        let st = std.sync.Mutex.new(move world)
+        provide { platform_fake.Updates(st) } {
+            let u = Updater {}
+            let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+            assert ask(mut u, "updaterGetEvents", "{}").contains(c.1) == c.2
+        }
+        let _ = st.into_inner()
+    }
+}
+
+test "bundleInfo says where the app is, and nothing outside a bundle" {
+    let st = std.sync.Mutex.new(platform_fake.UpdatesState { version: .Some(update_version("stable", "direct")) })
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        assert ask(mut u, "bundleInfo", "{}").contains("unavailable")
+        st.with { mut s => s.resources = Option.Some("/A.app/Contents/Resources") }
+        let a = ask(mut u, "bundleInfo", "{}")
+        assert a.starts_with("{\"resources\":\"/A.app/Contents/Resources\",\"dataFolder\":\"/fake/dev.example.app/stable\",\"version\":{")
+        st.with { mut s => s.version = Option.Some("{\"identifier\":\"../../x\",\"channel\":\"stable\"}") }
+        assert ask(mut u, "bundleInfo", "{}").contains("damaged")
+    }
+    let _ = st.into_inner()
+}
+
+test "once the update is handed over to the helper, nothing that waited starts" {
+    let st = std.sync.Mutex.new(update_world(offer("1.1.0", "stable", UPDATE_SEED)))
+    provide { platform_fake.Updates(st) } {
+        let u = Updater {}
+        let _ = ask(mut u, "updaterConfigure", CONFIGURE)
+        let _ = told(mut u, "download")
+        let _ = told(mut u, "requestApply")
+        let s = ask(mut u, "updaterGetState", "{}")
+        let id = std.json.Cursor.new(s).str_or("operationId", "") ?? ""
+        // While the app decides, a check is taken and waits.
+        assert told(mut u, "check").contains("\"accepted\":true")
+        assert st.with { w => w.started.len() } == 3
+        let _ = ask(mut u, "updaterRequest", "{\"schemaVersion\":1,\"action\":\"approveApply\",\"operationId\":\"$id\",\"approvalId\":\"${text(s, "approval", "id")}\",\"approved\":true}")
+        let after = ask(mut u, "updaterGetState", "{}")
+        assert after.contains("\"quitReady\":true") && after.contains("\"approval\":null")
+        let _ = ask(mut u, "updaterGetEvents", "{}")
+    }
+    let end = st.into_inner()
+    // A second helper would work in the folder that the first one swaps.
+    assert end.started == ["result", "check", "prepare ${sixty_four("b")}", "apply ${sixty_four("b")}"]
+    assert end.cancelled == 0
+}
+
+priv fn course_word(c: Course) -> str {
+    match c { .Open => "open", .Asking(a) => "asking ${a.operation}", .Approved(a) => "approved ${a.operation}", .HandedOver => "handed over", .Stopped(over) => "stopped $over" }
+}
+
+priv fn course_turn(n: u64) -> CourseTurn {
+    match n { 0 => .Ask(UpdateApproval { operation: "new", id: "t", hash: "h" }), 1 => .Approve, 2 => .Finished("op"), 3 => .Finished("other"), 4 => .Armed, _ => .Stop }
+}
+
+priv fn course_row(c: Course) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in 0u64..6 { out.push(course_word(c.after(course_turn(n)))) }
+    out
+}
+
+test "the updater goes from one named state to the next, and nowhere else" {
+    let a = UpdateApproval { operation: "op", id: "t", hash: "h" }
+    // The turns: a question, a yes, the end of the operation `op`, the end of another, the helper is armed, shutdown.
+    assert course_row(.Open) == ["asking new", "open", "open", "open", "open", "stopped false"]
+    // One question at a time. Only its own operation's end takes it back, and only a yes leads on.
+    assert course_row(.Asking(a.clone())) == ["asking op", "approved op", "open", "asking op", "asking op", "stopped false"]
+    assert course_row(.Approved(a.clone())) == ["approved op", "approved op", "open", "approved op", "handed over", "stopped false"]
+    // Handed over stays handed over, also through a shutdown.
+    assert course_row(.HandedOver) == ["handed over", "handed over", "handed over", "handed over", "handed over", "stopped true"]
+    assert course_row(.Stopped(true)) == ["stopped true", "stopped true", "stopped true", "stopped true", "stopped true", "stopped true"]
+    assert course_row(.Stopped(false)) == ["stopped false", "stopped false", "stopped false", "stopped false", "stopped false", "stopped false"]
+    assert Course.HandedOver.handed_over() && Course.Stopped(true).handed_over() && !Course.Stopped(false).handed_over() && !Course.Approved(a.clone()).handed_over()
+    assert Course.Asking(a.clone()).approval() is .Some(_) && Course.Approved(a.clone()).approval() is .Some(_) && Course.HandedOver.approval() is .None
+}

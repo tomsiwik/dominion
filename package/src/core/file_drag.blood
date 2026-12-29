@@ -1,0 +1,162 @@
+/// Files dropped on a view wait in core until the app reads them.
+/// Ported from Electrobun (core/file_drag.zig, core/main.zig). Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md.
+namespace core
+
+pub struct DroppedFile { pub path: str, pub x: f64, pub y: f64, pub action: u32 }
+
+/// The files being dragged out of a view. A view has one such drag at a time.
+@derive(Copy, Eq)
+pub enum DragOut {
+    None,
+    /// The system drags them. The token, and the actions that were offered.
+    Dragging(u64, u32),
+    /// The drag is over, and the app has not let go of it yet. The token, the status, and the action taken when the status is 0.
+    Ended(u64, u32, u32),
+}
+
+/// What happens to a drag: it starts with a token and actions, ends with a status and an action, or the app lets go of it.
+@derive(Copy, Eq)
+pub enum DragTurn { Start(u64, u32), End(u64, u32, u32), Release(u64) }
+
+/// Every way from one state to the next. A pair that is not here, or that names another drag, changes nothing.
+pub fn DragOut.after(d: DragOut, t: DragTurn) -> DragOut {
+    match (d, t) {
+        (.None, .Start(token, offered)) => .Dragging(token, offered),
+        (.Dragging(token, offered), .End(of, code, action)) => if of == token { .Ended(token, code, action) } else { .Dragging(token, offered) },
+        // The app may let go while the system still drags. What the system says later finds no drag.
+        (.Dragging(token, offered), .Release(of)) => if of == token { .None } else { .Dragging(token, offered) },
+        (.Ended(token, code, action), .Release(of)) => if of == token { .None } else { .Ended(token, code, action) },
+        (same, _) => same,
+    }
+}
+
+/// 0 when there is none.
+pub fn DragOut.token(d: DragOut) -> u64 { match d { .None => 0, .Dragging(token, _) => token, .Ended(token, _, _) => token } }
+
+pub struct DragView {
+    pub view: u32
+    /// The registration for incoming files. 0 is none.
+    pub generation: u64 = 0
+    pub actions: u32 = 0
+    pub files: Vec<DroppedFile> = []
+    pub bytes: u64 = 0
+    pub out: DragOut = .None
+}
+
+pub struct FileDrags { pub list: Vec<DragView> = [], pub generation: u64 = 0x44000000, pub closed: bool = false }
+
+pub fn file_drag(mut st: FileDrags, name: str, args: std.json.Cursor) -> Option<str> needs { platform.FileDrag } fails { std.json.Bad } {
+    match name {
+        "electrobunSetFileDrop" | "electrobunReadFileDrop" | "electrobunDragFiles" | "electrobunDragFilesWithWake"
+        | "electrobunReadDragFiles" | "electrobunReleaseDragFiles" => {}
+        _ => return .None
+    }
+    let .Some(view) = narrow_id(args, "view")? else { return .Some(reply(6, name)) }
+    .Some(match name {
+        "electrobunSetFileDrop" => {
+            let actions = args.field("actions")?.as_u64()?
+            if actions > 3 { return .Some(failure(.InvalidArgument, "Invalid drop actions")) }
+            reply(set_file_drop(mut st, view, actions.to_u32()), name)
+        }
+        "electrobunReadFileDrop" => {
+            let .Some(i) = st.list.find_index({ v => v.view == view && v.generation != 0 }) else { return .Some(reply(6, name)) }
+            let .Some(f) = st.list[i].files.try_remove(0) else { return .Some(reply(8, name)) }
+            st.list[i].bytes = st.list[i].bytes - f.path.len()
+            let _ = tell_view(st.list[i])
+            "{\"path\":${quoted(f.path)},\"x\":${std.json.encode<f64>(f.x)},\"y\":${std.json.encode<f64>(f.y)},\"action\":${f.action}}"
+        }
+        "electrobunDragFiles" | "electrobunDragFilesWithWake" => {
+            let actions = args.field("actions")?.as_u64()?
+            let paths = strings(args.field("paths")?)?
+            if actions == 0 || actions > 3 || !valid_paths(paths) { return .Some(failure(.InvalidArgument, "Invalid files or actions")) }
+            if st.closed { return .Some(reply(9, name)) }
+            if !platform.FileDrag.has_view(view) { return .Some(reply(6, name)) }
+            let i = drag_entry(mut st, view)
+            if st.list[i].out != .None { return .Some(reply(8, name)) }
+            let token = next_drag_token(mut st, view)
+            let code = platform.FileDrag.start(view, paths, actions.to_u32(), token)
+            if code != 0 { return .Some(reply(code, name)) }
+            st.list[i].out = st.list[i].out.after(.Start(token, actions.to_u32()))
+            "{\"token\":\"$token\"}"
+        }
+        _ => {
+            let token = token_arg(args)?
+            let .Some(i) = st.list.find_index({ v => v.view == view && token != 0 && v.out.token() == token }) else { return .Some(reply(6, name)) }
+            if name == "electrobunReleaseDragFiles" { st.list[i].out = st.list[i].out.after(.Release(token)); return .Some("null") }
+            match st.list[i].out { .Ended(_, 0, action) => "{\"action\":$action}", .Ended(_, code, _) => reply(code, name), _ => reply(8, name) }
+        }
+    })
+}
+
+priv fn drag_entry(mut st: FileDrags, view: u32) -> u64 {
+    if st.list.find_index({ v => v.view == view }) is .Some(i) { return i }
+    st.list.push(DragView { view })
+    st.list.len() - 1
+}
+
+/// Never the same twice. The view is in the low half.
+priv fn next_drag_token(mut st: FileDrags, view: u32) -> u64 {
+    st.generation = st.generation + 1
+    st.generation * 4294967296 + view.to_u64()
+}
+
+/// Tells the view how much more core can take.
+priv fn tell_view(v: DragView) -> u32 needs { platform.FileDrag } {
+    platform.FileDrag.accept(v.view, v.generation, v.actions, MAX_PATHS - v.files.len(), MAX_PATH_BYTES - v.bytes)
+}
+
+/// Files of the old registration are dropped. When the new one fails, the old one stays.
+priv fn set_file_drop(mut st: FileDrags, view: u32, actions: u32) -> u32 needs { platform.FileDrag } {
+    if st.closed { return 9 }
+    if !platform.FileDrag.has_view(view) { return 6 }
+    let found = st.list.find_index({ v => v.view == view && v.generation != 0 })
+    if actions == 0 && found is .None { return 0 }
+    let generation = if actions == 0 { 0 } else { next_drag_token(mut st, view) }
+    let code = platform.FileDrag.accept(view, generation, actions, MAX_PATHS, MAX_PATH_BYTES)
+    if code != 0 { return code }
+    let i = drag_entry(mut st, view)
+    st.list[i].generation = generation
+    st.list[i].actions = actions
+    st.list[i].files = []
+    st.list[i].bytes = 0
+    0
+}
+
+/// The app is woken for the first file only, and reads until nothing is left.
+pub fn drag_event(mut st: FileDrags, kind: str, e: std.json.Cursor) -> Seen needs { platform.FileDrag } fails { std.json.Bad } {
+    if kind == "file-drag" {
+        let token = token_arg(e)?
+        let code = e.field("status")?.as_u64()?
+        let action = e.u64_or("action", 0)?
+        let .Some(i) = st.list.find_index({ v => token != 0 && v.out.token() == token }) else { return .Drop }
+        // It ends once.
+        let .Dragging(_, offered) = st.list[i].out else { return .Drop }
+        let taken = (action == 1 || action == 2) && action & offered.to_u64() != 0
+        let status: u32 = match code { 0 => if taken { 0 } else { 4 }, 1 => 1, 2 => 2, 3 => 3, 6 => 6, 9 => 9, _ => 4 }
+        st.list[i].out = st.list[i].out.after(.End(token, status, if status == 0 { action.to_u32() } else { 0 }))
+        return .Deliver("{\"type\":\"drag-files-ready\",\"token\":\"$token\"}")
+    }
+    let generation = e.field("generation")?.as_str()?
+    let path = e.field("path")?.as_str()?
+    let x = e.field("x")?.as_f64()?
+    let y = e.field("y")?.as_f64()?
+    let offered = e.field("action")?.as_u64()?
+    let .Some(i) = st.list.find_index({ v => v.generation != 0 && "${v.generation}" == generation }) else { return .Drop }
+    let both = st.list[i].actions.to_u64() & offered
+    let action: u32 = if both == 1 || both == 3 { 1 } else if both == 2 { 2 } else { 0 }
+    let room = MAX_PATH_BYTES - st.list[i].bytes
+    let accepted = action != 0 && st.list[i].files.len() < MAX_PATHS && path.len() <= room && valid_path(path) && std.f64.is_finite(x) && std.f64.is_finite(y)
+    if accepted {
+        st.list[i].files.push(DroppedFile { path: path.clone(), x, y, action })
+        st.list[i].bytes = st.list[i].bytes + path.len()
+    }
+    let _ = tell_view(st.list[i])
+    if accepted && st.list[i].files.len() == 1 { .Deliver("{\"type\":\"file-drop-ready\",\"id\":${st.list[i].view}}") } else { .Drop }
+}
+
+pub fn stop_drags(mut st: FileDrags) needs { platform.FileDrag } {
+    for v in st.list { if v.generation != 0 { let _ = platform.FileDrag.accept(v.view, 0, 0, 0, 0) } }
+    st.list = []
+    st.closed = true
+}

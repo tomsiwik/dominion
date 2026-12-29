@@ -1,0 +1,745 @@
+namespace quickjs
+
+const STRING_ID: u32 = MOD_STRING << 16
+
+fn js_string_constructor(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = cx.empty()
+    if args.n > 0 {
+        let a = cx.arg(args, 0)
+        if this.is_undef() && a.is_symbol() {
+            let d = cx.atom_str(a.payload())
+            v = js_concat_string3(mut cx, "Symbol(", d, ")")?
+        } else {
+            v = js_to_string(mut cx, a)?
+        }
+    }
+    if this.is_undef() { return v }
+    let obj = js_create_from_constructor(mut cx, this, CL_STRING)?
+    js_set_object_data(mut cx, obj, v)?
+    add_property(mut cx, obj.payload(), A_length, 0, mk_u32(cx.str_len(v)))
+    obj
+}
+fn js_this_string_value(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let v = this_data(cx, this, CL_STRING)
+    if !v.is_str() { fail cx.type_error("not a string") }
+    v
+}
+fn js_string_from_char_code(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if args.n == 1 && cx.arg(args, 0).is_int() { return cx.str_char(cx.arg(args, 0).as_int().to_u32() & 0xffff) }
+    let b = StrBuf {}
+    for i in 0..args.n { b.put16(js_to_int32(mut cx, cx.arg(args, i))?.to_u32() & 0xffff) }
+    b.end(mut cx)
+}
+fn js_string_from_code_point(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    for i in 0..args.n {
+        let d = js_to_float64(mut cx, cx.arg(args, i))?
+        if !(d >= 0.0 && d <= 1114111.0) || d.trunc() != d { fail cx.range_error("invalid code point") }
+        b.putc(d.to_u32())
+    }
+    b.end(mut cx)
+}
+fn js_string_raw(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let b = StrBuf {}
+    let cooked = js_to_object(mut cx, cx.arg(args, 0))?
+    let raw = js_to_object(mut cx, js_get_property(mut cx, cooked, A_raw)?)?
+    let n = js_get_length64(mut cx, raw)?
+    let m = cx.mark()
+    let i: i64 = 0
+    while i < n {
+        let v = js_get_property_int64(mut cx, raw, i)?
+        b.put_val(mut cx, v)?
+        if i < n - 1 && i + 1 < args.n.to_i64() { b.put_val(mut cx, cx.arg(args, (i + 1).to_u32()))? }
+        cx.release(m)
+        js_poll_strbuf(mut cx, b)?
+        i += 1
+    }
+    b.end(mut cx)
+}
+/// The code points from argument 0 up to argument 1; for test262.
+pub fn js_string_code_point_range(mut cx: Rt, _this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let start = js_to_uint32(mut cx, cx.arg(args, 0))?
+    let end = js_to_uint32(mut cx, cx.arg(args, 1))?
+    if end > 0x110000 { end = 0x110000 }
+    let b = StrBuf {}
+    for i in start..(if start > end { start } else { end }) { b.putc(i) }
+    b.end(mut cx)
+}
+fn js_string_char_code_at(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let i = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    if i < 0 || i.to_u32() >= cx.str_len(v) { return mk_f64(std.f64.NAN) }
+    mk_u32(cx.sv(v).at(i.to_u64()))
+}
+/// charAt, or `at` with magic number 1.
+fn js_string_char_at(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let is_at = args.magic != 0
+    let v = js_to_string_check_object(mut cx, this)?
+    let i = js_to_int32_sat(mut cx, cx.arg(args, 0))?.to_i64()
+    let n = cx.str_len(v).to_i64()
+    if i < 0 && is_at { i += n }
+    if i < 0 || i >= n { return if is_at { UNDEFINED } else { cx.empty() } }
+    cx.str_char(cx.sv(v).at(i.to_u64()))
+}
+fn js_string_code_point_at(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let i = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    if i < 0 || i.to_u32() >= cx.str_len(v) { return UNDEFINED }
+    let at = i.to_u64()
+    mk_u32(cx.sv(v).getc(mut at))
+}
+fn js_string_concat(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let r = js_to_string_check_object(mut cx, this)?
+    if args.n == 1 { return js_concat_string(mut cx, r, cx.arg(args, 0))? }
+    let b = StrBuf {}
+    b.put_str(mut cx, r)
+    for i in 0..args.n {
+        b.put_val(mut cx, cx.arg(args, i))?
+        js_poll_strbuf(mut cx, b)?
+    }
+    b.end(mut cx)
+}
+
+/// Whether the `len` units at `x1` in `a` and at `x2` in `b` are equal. They must be in range.
+fn string_same(a: SV, b: SV, x1: u64, x2: u64, len: u64) -> bool {
+    for i in 0..len { if a.at(x1 + i) != b.at(x2 + i) { return false } }
+    true
+}
+/// The first position of unit `c` from `from` on.
+pub fn string_indexof_char(s: SV, c: u32, from: u64) -> Option<u64> {
+    if s.wide {
+        for i in from..s.len() { if s.at(i) == c { return .Some(i) } }
+    } else if c < 256 {
+        let x = c.to_u8()
+        for i in from..s.b.len() { if s.b[i] == x { return .Some(i) } }
+    }
+    .None
+}
+/// The first position of `t` in `s` from `from` on; `from` is at most the length of `s`.
+pub fn string_indexof(s: SV, t: SV, from: u64) -> Option<u64> {
+    let n = t.len()
+    if n == 0 { return .Some(from) }
+    let c = t.at(0)
+    let i = from
+    while i + n <= s.len() {
+        let .Some(j) = string_indexof_char(s, c, i) else { return .None }
+        if j + n > s.len() { return .None }
+        if string_same(s, t, j + 1, 1, n - 1) { return .Some(j) }
+        i = j + 1
+    }
+    .None
+}
+/// The index after the unit, or with `unicode` the code point, at `index`.
+pub fn string_advance_index(s: SV, index: i64, unicode: bool) -> i64 {
+    if !unicode || index >= s.len().to_i64() || !s.wide { return index + 1 }
+    let i = index.to_u64()
+    let _ = s.getc(mut i)
+    i.to_i64()
+}
+/// The position of the first unpaired surrogate.
+fn js_string_find_invalid_codepoint(s: SV) -> Option<u64> {
+    if !s.wide { return .None }
+    let i: u64 = 0
+    while i < s.len() {
+        let at = i
+        let c = s.getc(mut i)
+        if c >= 0xd800 && c < 0xe000 { return .Some(at) }
+    }
+    .None
+}
+fn js_string_is_well_formed(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    mk_bool(js_string_find_invalid_codepoint(cx.sv(v)).is_none())
+}
+fn js_string_to_well_formed(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    if js_string_find_invalid_codepoint(cx.sv(v)).is_none() { return v }
+    let b = StrBuf {}
+    let s = cx.sv(v)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.getc(mut i)
+        b.putc(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+    }
+    b.end(mut cx)
+}
+/// indexOf, or lastIndexOf with magic number 1.
+fn js_string_index_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let t = js_to_string(mut cx, cx.arg(args, 0))?
+    let len = cx.str_len(v).to_i64()
+    let t_len = cx.str_len(t).to_i64()
+    if args.magic == 0 {
+        let pos: i32 = 0
+        if args.n > 1 { pos = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len.to_i32(), 0)? }
+        return match string_indexof(cx.sv(v), cx.sv(t), pos.to_u64()) { .Some(i) => mk_u32(i.to_u32()), .None => mk_int(-1) }
+    }
+    let pos = len - t_len
+    if args.n > 1 {
+        let d = js_to_float64(mut cx, cx.arg(args, 1))?
+        if d <= 0.0 { pos = 0 } else if d < pos.to_f64() { pos = d.to_i64() }
+    }
+    if len < t_len { return mk_int(-1) }
+    let a = cx.sv(v)
+    let b = cx.sv(t)
+    while pos >= 0 {
+        if string_same(a, b, pos.to_u64(), 0, t_len.to_u64()) { return mk_i64(pos) }
+        pos -= 1
+    }
+    mk_int(-1)
+}
+/// includes; startsWith with magic number 1, endsWith with 2.
+fn js_string_includes(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    if js_is_regexp(mut cx, cx.arg(args, 0))? { fail cx.type_error("regexp not supported") }
+    let t = js_to_string(mut cx, cx.arg(args, 0))?
+    let len = cx.str_len(v).to_i32()
+    let t_len = cx.str_len(t).to_i32()
+    let pos: i32 = if args.magic == 2 { len } else { 0 }
+    if args.n > 1 && !cx.arg(args, 1).is_undef() { pos = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len, 0)? }
+    if args.magic == 0 { return mk_bool(string_indexof(cx.sv(v), cx.sv(t), pos.to_u64()).is_some()) }
+    if args.magic == 2 { pos -= t_len }
+    if pos < 0 || pos > len - t_len { return FALSE }
+    mk_bool(string_same(cx.sv(v), cx.sv(t), pos.to_u64(), 0, t_len.to_u64()))
+}
+fn check_regexp_g_flag(mut cx: Rt, regexp: Val) needs { Host } fails { Throw } {
+    if !js_is_regexp(mut cx, regexp)? { return }
+    let flags = js_get_property(mut cx, regexp, A_flags)?
+    if flags.is_nullish() { fail cx.type_error("cannot convert to object") }
+    let f = js_to_string(mut cx, flags)?
+    if string_indexof_char(cx.sv(f), 'g', 0).is_none() { fail cx.type_error("regexp must have the 'g' flag") }
+}
+/// match, matchAll and search: `atom` is the symbol of the method to call.
+fn js_string_match(mut cx: Rt, this: Val, args: Args, atom: u32) -> Val needs { Host } fails { Throw } {
+    let regexp = cx.arg(args, 0)
+    if this.is_nullish() { fail cx.type_error("cannot convert to object") }
+    if regexp.is_obj() {
+        let matcher = js_get_property(mut cx, regexp, atom)?
+        if atom == A_Symbol_matchAll { check_regexp_g_flag(mut cx, regexp)? }
+        if !matcher.is_nullish() { return js_call(mut cx, matcher, regexp, [this])? }
+    }
+    let s = js_to_string(mut cx, this)?
+    let ctor = cx.realms[cx.realm].regexp_ctor
+    let rx = UNDEFINED
+    if atom == A_Symbol_matchAll {
+        let g = cx.str("g")
+        rx = js_call_constructor(mut cx, ctor, [regexp, g])?
+    } else {
+        rx = js_call_constructor(mut cx, ctor, [regexp])?
+    }
+    js_invoke(mut cx, rx, atom, [s])?
+}
+
+/// A capture that did not take part, in `js_string_get_substitution`.
+pub const NO_CAPTURE: u32 = 0xffff_ffff
+
+/// Appends the replacement `rep` with its `$` patterns filled in. The match is at `position` in
+/// `sp`. With `captures` (start and end of the match and of each capture), `matched` and
+/// `captures_val` are not used. Else `matched` is a string and `captures_val` undefined or an array.
+pub fn js_string_get_substitution(mut cx: Rt, mut b: StrBuf, matched: Val, sp: Val, position: u32, captures_val: Val,
+    named_captures: Val, rep: Val, captures: [u32]) needs { Host } fails { Throw } {
+    if !rep.is_str() { fail cx.type_error("not a string") }
+    let _ = cx.flat(rep)
+    let captures_len: u32 = 0
+    let matched_len: u32 = 0
+    if captures.len() > 0 {
+        captures_len = (captures.len() / 2).to_u32()
+        matched_len = captures[1] - captures[0]
+    } else {
+        if !captures_val.is_undef() { captures_len = js_get_length32(mut cx, captures_val)? }
+        matched_len = js_get_length32(mut cx, matched)?
+    }
+    let start = position.to_u64()
+    let end = start + matched_len.to_u64()
+    let s_len = cx.str_len(sp).to_u64()
+    let len = cx.str_len(rep).to_u64()
+    let i: u64 = 0
+    while true {
+        let .Some(j0) = string_indexof_char(cx.sv(rep), '$', i) else { break }
+        if j0 + 1 >= len { break }
+        b.put_sv(cx.sv(rep), i, j0)
+        let c = cx.sv(rep).at(j0 + 1)
+        let j = j0 + 2
+        let done = true
+        if c == '$' {
+            b.put16('$')
+        } else if c == '&' {
+            if captures.len() > 0 { b.put_sv(cx.sv(sp), start, end) } else { b.put_val(mut cx, matched)? }
+        } else if c == '`' {
+            b.put_sv(cx.sv(sp), 0, if start < s_len { start } else { s_len })
+        } else if c == '\'' {
+            b.put_sv(cx.sv(sp), end, s_len)
+        } else if c >= '0' && c <= '9' {
+            let k = c - '0'
+            if j < len {
+                let c1 = cx.sv(rep).at(j)
+                if c1 >= '0' && c1 <= '9' {
+                    let k1 = k * 10 + c1 - '0'
+                    if k1 >= 1 && k1 < captures_len {
+                        k = k1
+                        j += 1
+                    }
+                }
+            }
+            if k < 1 || k >= captures_len {
+                done = false
+            } else if captures.len() > 0 {
+                let from = captures[2 * k]
+                let to = captures[2 * k + 1]
+                if from != NO_CAPTURE && to != NO_CAPTURE { b.put_sv(cx.sv(sp), from.to_u64(), to.to_u64()) }
+            } else {
+                let v = js_get_property_int64(mut cx, captures_val, k.to_i64())?
+                if !v.is_undef() { b.put_val(mut cx, v)? }
+            }
+        } else if c == '<' && !named_captures.is_undef() {
+            if string_indexof_char(cx.sv(rep), '>', j) is .Some(k) {
+                let name = js_sub_string(mut cx, rep, j.to_u32(), k.to_u32())
+                let v = js_get_property_value(mut cx, named_captures, name)?
+                if !v.is_undef() { b.put_val(mut cx, v)? }
+                j = k + 1
+            } else {
+                done = false
+            }
+        } else {
+            done = false
+        }
+        if !done { b.put_sv(cx.sv(rep), j0, j) }
+        i = j
+        js_poll_strbuf(mut cx, b)?
+    }
+    b.put_sv(cx.sv(rep), i, len)
+}
+/// replace, or replaceAll with magic number 1.
+fn js_string_replace(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let search = cx.arg(args, 0)
+    let replace = cx.arg(args, 1)
+    let is_all = args.magic != 0
+    if this.is_nullish() { fail cx.type_error("cannot convert to object") }
+    if search.is_obj() {
+        if is_all { check_regexp_g_flag(mut cx, search)? }
+        let replacer = js_get_property(mut cx, search, A_Symbol_replace)?
+        if !replacer.is_nullish() { return js_call(mut cx, replacer, search, [this, replace])? }
+    }
+    let b = StrBuf {}
+    let str = js_to_string(mut cx, this)?
+    let t = js_to_string(mut cx, search)?
+    let functional = js_is_function(cx, replace)
+    let rep = if functional { UNDEFINED } else { js_to_string(mut cx, replace)? }
+    let n = cx.str_len(str).to_u64()
+    let t_len = cx.str_len(t).to_u64()
+    let last: u64 = 0
+    let is_first = true
+    let m = cx.mark()
+    while true {
+        let pos: u64 = 0
+        if t_len == 0 {
+            if !is_first {
+                if last >= n { break }
+                pos = last + 1
+            }
+        } else if string_indexof(cx.sv(str), cx.sv(t), last) is .Some(p) {
+            pos = p
+        } else {
+            if is_first { return str }
+            break
+        }
+        b.put_sv(cx.sv(str), last, pos)
+        if functional {
+            let r = js_call(mut cx, replace, UNDEFINED, [t, mk_u32(pos.to_u32()), str])?
+            b.put_val(mut cx, r)?
+        } else {
+            js_string_get_substitution(mut cx, mut b, t, str, pos.to_u32(), UNDEFINED, UNDEFINED, rep, [])?
+        }
+        cx.release(m)
+        last = pos + t_len
+        is_first = false
+        js_poll_strbuf(mut cx, b)?
+        if !is_all { break }
+    }
+    b.put_sv(cx.sv(str), last, n)
+    js_poll_strbuf(mut cx, b)?
+    b.end(mut cx)
+}
+fn js_string_split(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let separator = cx.arg(args, 0)
+    let limit = cx.arg(args, 1)
+    if this.is_nullish() { fail cx.type_error("cannot convert to object") }
+    if separator.is_obj() {
+        let splitter = js_get_property(mut cx, separator, A_Symbol_split)?
+        if !splitter.is_nullish() { return js_call(mut cx, splitter, separator, [this, limit])? }
+    }
+    let str = js_to_string(mut cx, this)?
+    let out: Vec<Val> = []
+    let lim: u32 = 0xffff_ffff
+    if !limit.is_undef() { lim = js_to_uint32(mut cx, limit)? }
+    let sep = js_to_string(mut cx, separator)?
+    let s = cx.str_len(str).to_u64()
+    let r = cx.str_len(sep).to_u64()
+    if lim == 0 { return js_new_array(mut cx) }
+    let p: u64 = 0
+    if !separator.is_undef() {
+        if s == 0 && r == 0 { return js_new_array(mut cx) }
+        let m = cx.mark()
+        // An empty separator matches after every unit but the last.
+        while s > 0 {
+            let q = if r == 0 { p + 1 } else { p }
+            if q + r > s || (r == 0 && q >= s) { break }
+            let .Some(e) = string_indexof(cx.sv(str), cx.sv(sep), q) else { break }
+            let part = js_sub_string(mut cx, str, p.to_u32(), e.to_u32())
+            // Kept until the end: polling can collect.
+            cx.release(m)
+            m += 1
+            out.push(cx.keep(part))
+            js_poll_native(mut cx, out.len() * 16)?
+            if out.len() == lim.to_u64() { return js_create_array(mut cx, move out) }
+            p = e + r
+        }
+    }
+    let tail = js_sub_string(mut cx, str, p.to_u32(), s.to_u32())
+    out.push(tail)
+    js_create_array(mut cx, move out)
+}
+fn js_string_substring(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let n = cx.str_len(v).to_i32()
+    let a = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, n, 0)?
+    let b = n
+    if !cx.arg(args, 1).is_undef() { b = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, n, 0)? }
+    js_sub_string(mut cx, v, (if a < b { a } else { b }).to_u32(), (if a < b { b } else { a }).to_u32())
+}
+fn js_string_substr(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let len = cx.str_len(v).to_i32()
+    let a = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, len, len)?
+    let n = len - a
+    if !cx.arg(args, 1).is_undef() { n = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len - a, 0)? }
+    js_sub_string(mut cx, v, a.to_u32(), (a + n).to_u32())
+}
+fn js_string_slice(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let len = cx.str_len(v).to_i32()
+    let start = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, len, len)?
+    let end = len
+    if !cx.arg(args, 1).is_undef() { end = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len, len)? }
+    js_sub_string(mut cx, v, start.to_u32(), (if end > start { end } else { start }).to_u32())
+}
+/// padStart, or padEnd with magic number 1.
+fn js_string_pad(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let n = js_to_int32_sat(mut cx, cx.arg(args, 0))?
+    let len = cx.str_len(v)
+    if n <= len.to_i32() { return v }
+    let fill = UNDEFINED
+    if args.n > 1 && !cx.arg(args, 1).is_undef() {
+        fill = js_to_string(mut cx, cx.arg(args, 1))?
+        if cx.str_len(fill) == 0 { return v }
+    }
+    if n.to_u64() > STR_MAX_LEN { fail cx.range_error("invalid string length") }
+    let b = StrBuf {}
+    let left = (n.to_u32() - len).to_u64()
+    js_poll_native(mut cx, n.to_u64())?
+    if args.magic != 0 { b.put_str(mut cx, v) }
+    if fill.is_undef() {
+        b.fill(' ', left)
+    } else if cx.str_len(fill) == 1 {
+        b.fill(cx.sv(fill).at(0), left)
+    } else {
+        let f_len = cx.sv(fill).len()
+        while left > 0 {
+            let chunk = if left < f_len { left } else { f_len }
+            b.put_sv(cx.sv(fill), 0, chunk)
+            left -= chunk
+            js_poll_units(mut cx, mut b)?
+        }
+    }
+    if args.magic == 0 { b.put_str(mut cx, v) }
+    b.end(mut cx)
+}
+fn js_string_repeat(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let (n, sat) = js_to_int64_sat_f(mut cx, cx.arg(args, 0))?
+    if n < 0 || sat == JS_TO_INT64_SAT_INF { fail cx.range_error("invalid repeat count") }
+    let len = cx.str_len(v)
+    if len == 0 || n == 1 { return v }
+    if n > 2147483647 || n * len.to_i64() > STR_MAX_LEN.to_i64() { fail cx.range_error("string too long") }
+    js_poll_native(mut cx, n.to_u64() * cx.sv(v).b.len())?
+    let b = StrBuf {}
+    if len == 1 {
+        b.fill(cx.sv(v).at(0), n.to_u64())
+    } else {
+        for _ in 0..n {
+            b.put_sv(cx.sv(v), 0, len.to_u64())
+            js_poll_units(mut cx, mut b)?
+        }
+    }
+    b.end(mut cx)
+}
+/// The magic number has bit 0 for trimming the start and bit 1 for the end.
+fn js_string_trim(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let s = cx.sv(v)
+    let a: u64 = 0
+    let b = s.len()
+    if (args.magic & 1) != 0 { while a < b && lre_is_space(s.at(a)) { a += 1 } }
+    if (args.magic & 2) != 0 { while b > a && lre_is_space(s.at(b - 1)) { b -= 1 } }
+    js_sub_string(mut cx, v, a.to_u32(), b.to_u32())
+}
+
+/// The code point before `*i`, which moves back to it; 0 at the start.
+fn string_prevc(s: SV, mut i: u64) -> u32 {
+    if i == 0 { return 0 }
+    i -= 1
+    let c = s.at(i)
+    if quickjs.unicode.is_lo_surrogate(c) && i > 0 && quickjs.unicode.is_hi_surrogate(s.at(i - 1)) {
+        i -= 1
+        return quickjs.unicode.from_surrogate(s.at(i), c)
+    }
+    c
+}
+/// Whether the sigma at `sigma_pos` ends a word.
+pub fn test_final_sigma(s: SV, sigma_pos: u64) -> bool {
+    let k = sigma_pos
+    let c = string_prevc(s, mut k)
+    while quickjs.unicode.lre_is_case_ignorable(c) { c = string_prevc(s, mut k) }
+    if !quickjs.unicode.lre_is_cased(c) { return false }
+    k = sigma_pos + 1
+    while k < s.len() {
+        c = s.getc(mut k)
+        if !quickjs.unicode.lre_is_case_ignorable(c) { return !quickjs.unicode.lre_is_cased(c) }
+    }
+    true
+}
+/// Bit 0 of the magic number is set for lower case. Bit 1 marks the locale variants, which are the
+/// same without Intl.
+pub fn js_string_to_lower_case(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let lower = (args.magic & 1) != 0
+    let n = cx.sv(v).len()
+    if n == 0 { return v }
+    let b = StrBuf {}
+    let res: [u32; 3] = [0; 3]
+    let i: u64 = 0
+    while i < n {
+        js_poll_units(mut cx, mut b)?
+        let c = cx.sv(v).getc(mut i)
+        if c < 128 {
+            let flip = if lower { c >= 'A' && c <= 'Z' } else { c >= 'a' && c <= 'z' }
+            b.put16(if flip { c ^ 32 } else { c })
+        } else if c == 0x3a3 && lower && test_final_sigma(cx.sv(v), i - 1) {
+            b.put16(0x3c2)
+        } else {
+            let l = quickjs.unicode.lre_case_conv(mut res, c, if lower { 1 } else { 0 })
+            for j in 0..l { b.putc(res[j]) }
+        }
+    }
+    b.end(mut cx)
+}
+/// The code points of a value converted to a string.
+pub fn js_to_utf32_string(mut cx: Rt, v: Val) -> Vec<u32> needs { Host } fails { Throw } {
+    let x = js_to_string(mut cx, v)?
+    js_poll_native(mut cx, cx.str_len(x).to_u64() * 4)?
+    let s = cx.sv(x)
+    let out = Vec.with_capacity<u32>(s.len())
+    let i: u64 = 0
+    while i < s.len() { out.push(s.getc(mut i)) }
+    out
+}
+pub fn js_new_utf32_string(mut cx: Rt, buf: [u32]) -> Val {
+    let b = StrBuf {}
+    for c in buf { b.putc(c) }
+    b.end(mut cx)
+}
+fn js_string_normalize1(mut cx: Rt, v: Val, n_type: u32) -> Vec<u32> needs { Host } fails { Throw } {
+    let buf = js_to_utf32_string(mut cx, v)?
+    // At most as many bytes as the decomposed text needs, next to `buf`.
+    let size = buf.len() * 4
+    for c in buf { size += if c < 0x80 { 4 } else if c < 0xf900 || (n_type >> 1) == 0 { 16 } else { 72 } }
+    js_poll_native(mut cx, size)?
+    quickjs.unicode.unicode_normalize(buf, n_type)
+}
+fn js_string_normalize(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let v = js_to_string_check_object(mut cx, this)?
+    let n_type = quickjs.unicode.UNICODE_NFC
+    if !cx.arg(args, 0).is_undef() {
+        let f = js_to_string(mut cx, cx.arg(args, 0))?
+        n_type = match cx.text(f) {
+            "NFC" => quickjs.unicode.UNICODE_NFC,
+            "NFD" => quickjs.unicode.UNICODE_NFD,
+            "NFKC" => quickjs.unicode.UNICODE_NFKC,
+            "NFKD" => quickjs.unicode.UNICODE_NFKD,
+            _ => { fail cx.range_error("bad normalization form") },
+        }
+    }
+    let r = js_string_normalize1(mut cx, v, n_type)?
+    js_new_utf32_string(mut cx, r)
+}
+fn js_utf32_compare(a: [u32], b: [u32]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i] != b[i] { return a[i].to_i32() - b[i].to_i32() } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+fn js_string_locale_compare(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let a = js_to_string_check_object(mut cx, this)?
+    let b = js_to_string(mut cx, cx.arg(args, 0))?
+    let x = js_string_normalize1(mut cx, a, quickjs.unicode.UNICODE_NFC)?
+    let y = js_string_normalize1(mut cx, b, quickjs.unicode.UNICODE_NFC)?
+    mk_int(js_utf32_compare(x, y))
+}
+fn js_string_iterator_next(mut cx: Rt, this: Val, _args: Args) -> Val needs { Host } fails { Throw } {
+    if cx.class_of(this) != CL_STRING_ITERATOR { fail cx.invalid_class(CL_STRING_ITERATOR) }
+    let o = this.payload()
+    let v = cx.objs[o].vals[0]
+    if v.is_undef() || cx.objs[o].a >= cx.str_len(v) {
+        cx.objs[o].vals[0] = UNDEFINED
+        cx.iter_done = ITER_DONE
+        return UNDEFINED
+    }
+    let start = cx.objs[o].a
+    let i = start.to_u64()
+    let c = cx.sv(v).getc(mut i)
+    cx.objs[o].a = i.to_u32()
+    cx.iter_done = ITER_VALUE
+    if c <= 0xffff { cx.str_char(c) } else { js_sub_string(mut cx, v, start, i.to_u32()) }
+}
+/// The magic number is an index in `HTML_TAGS`.
+fn js_string_create_html(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let str = js_to_string_check_object(mut cx, this)?
+    let b = StrBuf {}
+    b.put16('<')
+    b.put(HTML_TAGS[args.magic.to_u64()])
+    let attr = HTML_ATTRS[args.magic.to_u64()]
+    if attr.len() > 0 {
+        b.put16(' ')
+        b.put(attr)
+        b.put("=\"")
+        let value = js_to_string_check_object(mut cx, cx.arg(args, 0))?
+        let s = cx.sv(value)
+        for i in 0..s.len() { if s.at(i) == '"' { b.put("&quot;") } else { b.put16(s.at(i)) } }
+        b.put16('"')
+    }
+    b.put16('>')
+    b.put_str(mut cx, str)
+    b.put("</")
+    b.put(HTML_TAGS[args.magic.to_u64()])
+    b.put16('>')
+    b.end(mut cx)
+}
+
+priv const JS_STRING_FUNCS: [Def; 3] = [
+    Def { name: "fromCharCode", id: STRING_ID + 1, len: 1 },
+    Def { name: "fromCodePoint", id: STRING_ID + 2, len: 1 },
+    Def { name: "raw", id: STRING_ID + 3, len: 1 },
+]
+
+priv const JS_STRING_PROTO_FUNCS: [Def; 50] = [
+    Def { name: "length", kind: DEF_NUM, flags: PF_CONFIGURABLE },
+    Def { name: "at", id: STRING_ID + 4, len: 1, magic: 1 },
+    Def { name: "charCodeAt", id: STRING_ID + 5, len: 1 },
+    Def { name: "charAt", id: STRING_ID + 6, len: 1 },
+    Def { name: "concat", id: STRING_ID + 7, len: 1 },
+    Def { name: "codePointAt", id: STRING_ID + 8, len: 1 },
+    Def { name: "isWellFormed", id: STRING_ID + 9 },
+    Def { name: "toWellFormed", id: STRING_ID + 10 },
+    Def { name: "indexOf", id: STRING_ID + 11, len: 1 },
+    Def { name: "lastIndexOf", id: STRING_ID + 12, len: 1, magic: 1 },
+    Def { name: "includes", id: STRING_ID + 13, len: 1 },
+    Def { name: "endsWith", id: STRING_ID + 14, len: 1, magic: 2 },
+    Def { name: "startsWith", id: STRING_ID + 15, len: 1, magic: 1 },
+    Def { name: "match", id: STRING_ID + 16, len: 1 },
+    Def { name: "matchAll", id: STRING_ID + 17, len: 1 },
+    Def { name: "search", id: STRING_ID + 18, len: 1 },
+    Def { name: "split", id: STRING_ID + 19, len: 2 },
+    Def { name: "substring", id: STRING_ID + 20, len: 2 },
+    Def { name: "substr", id: STRING_ID + 21, len: 2 },
+    Def { name: "slice", id: STRING_ID + 22, len: 2 },
+    Def { name: "repeat", id: STRING_ID + 23, len: 1 },
+    Def { name: "replace", id: STRING_ID + 24, len: 2 },
+    Def { name: "replaceAll", id: STRING_ID + 25, len: 2, magic: 1 },
+    Def { name: "padEnd", id: STRING_ID + 26, len: 1, magic: 1 },
+    Def { name: "padStart", id: STRING_ID + 27, len: 1 },
+    Def { name: "trim", id: STRING_ID + 28, magic: 3 },
+    Def { name: "trimEnd", id: STRING_ID + 29, magic: 2 },
+    Def { name: "trimRight", kind: DEF_ALIAS, s: "trimEnd" },
+    Def { name: "trimStart", id: STRING_ID + 30, magic: 1 },
+    Def { name: "trimLeft", kind: DEF_ALIAS, s: "trimStart" },
+    Def { name: "toString", id: STRING_ID + 31 },
+    Def { name: "valueOf", id: STRING_ID + 32 },
+    Def { name: "toLowerCase", id: STRING_ID + 33, magic: 1 },
+    Def { name: "toUpperCase", id: STRING_ID + 34 },
+    Def { name: "toLocaleLowerCase", id: STRING_ID + 35, magic: 3 },
+    Def { name: "toLocaleUpperCase", id: STRING_ID + 36, magic: 2 },
+    Def { name: "[Symbol.iterator]", id: STRING_ID + 99, magic: 5 },
+    Def { name: "anchor", id: STRING_ID + 37, len: 1 },
+    Def { name: "big", id: STRING_ID + 38, magic: 1 },
+    Def { name: "blink", id: STRING_ID + 39, magic: 2 },
+    Def { name: "bold", id: STRING_ID + 40, magic: 3 },
+    Def { name: "fixed", id: STRING_ID + 41, magic: 4 },
+    Def { name: "fontcolor", id: STRING_ID + 42, len: 1, magic: 5 },
+    Def { name: "fontsize", id: STRING_ID + 43, len: 1, magic: 6 },
+    Def { name: "italics", id: STRING_ID + 44, magic: 7 },
+    Def { name: "link", id: STRING_ID + 45, len: 1, magic: 8 },
+    Def { name: "small", id: STRING_ID + 46, magic: 9 },
+    Def { name: "strike", id: STRING_ID + 47, magic: 10 },
+    Def { name: "sub", id: STRING_ID + 48, magic: 11 },
+    Def { name: "sup", id: STRING_ID + 49, magic: 12 },
+]
+
+priv const JS_STRING_PROTO_NORMALIZE: [Def; 2] = [
+    Def { name: "normalize", id: STRING_ID + 50 },
+    Def { name: "localeCompare", id: STRING_ID + 51, len: 1 },
+]
+priv const JS_STRING_ITERATOR_PROTO_FUNCS: [Def; 2] = [
+    Def { name: "next", id: STRING_ID + 52, cf: CF_ITERATOR_NEXT },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_STR, flags: PF_CONFIGURABLE, s: "String Iterator" },
+]
+
+/// Functions of String and its iterator.
+pub fn b_string_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    match i {
+        0 => js_string_constructor(mut cx, this, args)?,
+        1 => js_string_from_char_code(mut cx, this, args)?,
+        2 => js_string_from_code_point(mut cx, this, args)?,
+        3 => js_string_raw(mut cx, this, args)?,
+        4 | 6 => js_string_char_at(mut cx, this, args)?,
+        5 => js_string_char_code_at(mut cx, this, args)?,
+        7 => js_string_concat(mut cx, this, args)?,
+        8 => js_string_code_point_at(mut cx, this, args)?,
+        9 => js_string_is_well_formed(mut cx, this, args)?,
+        10 => js_string_to_well_formed(mut cx, this, args)?,
+        11 | 12 => js_string_index_of(mut cx, this, args)?,
+        13 | 14 | 15 => js_string_includes(mut cx, this, args)?,
+        16 => js_string_match(mut cx, this, args, A_Symbol_match)?,
+        17 => js_string_match(mut cx, this, args, A_Symbol_matchAll)?,
+        18 => js_string_match(mut cx, this, args, A_Symbol_search)?,
+        19 => js_string_split(mut cx, this, args)?,
+        20 => js_string_substring(mut cx, this, args)?,
+        21 => js_string_substr(mut cx, this, args)?,
+        22 => js_string_slice(mut cx, this, args)?,
+        23 => js_string_repeat(mut cx, this, args)?,
+        24 | 25 => js_string_replace(mut cx, this, args)?,
+        26 | 27 => js_string_pad(mut cx, this, args)?,
+        28 | 29 | 30 => js_string_trim(mut cx, this, args)?,
+        31 | 32 => js_this_string_value(mut cx, this)?,
+        33 | 34 | 35 | 36 => js_string_to_lower_case(mut cx, this, args)?,
+        37 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 => js_string_create_html(mut cx, this, args)?,
+        50 => js_string_normalize(mut cx, this, args)?,
+        51 => js_string_locale_compare(mut cx, this, args)?,
+        52 => js_string_iterator_next(mut cx, this, args)?,
+        99 => js_create_array_iterator(mut cx, this, args)?,
+        _ => { fail cx.internal_error("unknown native function") },
+    }
+}
+
+priv const HTML_TAGS: [str; 13] = ["a", "big", "blink", "b", "tt", "font", "font", "i", "a", "small", "strike", "sub", "sup"]
+priv const HTML_ATTRS: [str; 13] = ["name", "", "", "", "", "color", "size", "", "href", "", "", "", ""]
+
+/// String and the prototype of string iterators.
+pub fn b_string_init(mut cx: Rt) {
+    let _ = js_new_cconstructor(mut cx, CL_STRING, "String", STRING_ID, 1, CF_CTOR_OR_FUNC, 0, UNDEFINED,
+        JS_STRING_FUNCS, JS_STRING_PROTO_FUNCS, NEW_CTOR_PROTO_CLASS)
+    js_set_property_function_list(mut cx, cx.class_proto(CL_STRING), JS_STRING_PROTO_NORMALIZE)
+    cx.objs[cx.class_proto(CL_STRING).payload()].vals = [cx.empty()]
+    let p = js_new_object_proto(mut cx, cx.class_proto(CL_ITERATOR))
+    js_set_property_function_list(mut cx, p, JS_STRING_ITERATOR_PROTO_FUNCS)
+    cx.realms[cx.realm].class_proto[CL_STRING_ITERATOR] = p
+}

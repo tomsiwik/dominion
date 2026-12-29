@@ -1,0 +1,59 @@
+namespace platform_fake
+
+pub struct TrayItem {
+    pub id: u32
+    pub look: platform.TrayLook
+    pub menu: Vec<platform.MenuItem> = []
+    pub attached: bool = false
+    pub middle: bool = false
+    pub tooltip: str = ""
+    pub pixels: u64 = 0
+    pub scale: u32 = 0
+    pub menu_id: u64 = 0
+    pub pressed: Option<platform.Pixels> = .None
+    pub popups: Vec<str> = []
+}
+
+pub struct TrayState {
+    pub items: Vec<TrayItem> = []
+    pub refuse_create: bool = false
+    /// The answer of the u32 functions.
+    pub status: u32 = 0
+    pub bounds: Option<platform.Rect> = .None
+}
+
+priv fn item(mut s: TrayState, id: u32, f: |mut TrayItem| -> ()) -> u32 {
+    if s.status != 0 { return s.status }
+    for i in 0..s.items.len() { if s.items[i].id == id { f(mut s.items[i]); return 0 } }
+    6
+}
+
+pub layer Tray(st: view std.sync.Mutex<TrayState>): platform.Tray {
+    fn create(id: u32, look: platform.TrayLook) -> bool {
+        st.with { mut s =>
+            if !s.refuse_create { s.items.push(TrayItem { id, look: look.clone() }) }
+            !s.refuse_create
+        }
+    }
+    fn remove(id: u32) {
+        st.with { mut s =>
+            let kept: Vec<TrayItem> = []
+            for t in s.items { if t.id != id { kept.push(t.clone()) } }
+            s.items = kept
+        }
+    }
+    fn set_title(id: u32, title: str) { st.with { mut s => let _ = item(mut s, id, { mut t => t.look.title = title.clone() }) } }
+    fn set_image(id: u32, path: str) { st.with { mut s => let _ = item(mut s, id, { mut t => t.look.image = path.clone(); t.pixels = 0 }) } }
+    fn set_pixels(id: u32, rgba: [u8], _width: u32, _height: u32, scale: u32, _template: bool) -> u32 {
+        st.with { mut s => item(mut s, id, { mut t => t.pixels = rgba.len; t.scale = scale }) }
+    }
+    fn set_menu(id: u32, items: Vec<platform.MenuItem>, menu: u64) -> u32 { st.with { mut s => item(mut s, id, { mut t => t.menu = items.clone(); t.menu_id = menu }) } }
+    fn set_pressed(id: u32, image: Option<platform.Pixels>) -> u32 { st.with { mut s => item(mut s, id, { mut t => t.pressed = image.clone() }) } }
+    fn configure(id: u32, attached: bool, middle: bool) -> u32 {
+        st.with { mut s => item(mut s, id, { mut t => t.attached = attached; t.middle = middle }) }
+    }
+    fn set_tooltip(id: u32, text: str) -> u32 { st.with { mut s => item(mut s, id, { mut t => t.tooltip = text.clone() }) } }
+    fn popup(id: u32, position: u32, x: f64, y: f64) { st.with { mut s => let _ = item(mut s, id, { mut t => t.popups.push("$position $x $y") }) } }
+    fn bounds(_id: u32) -> Option<platform.Rect> { st.with { s => s.bounds } }
+    fn screen_frame(_id: u32) -> platform.Rect { st.with { s => s.bounds ?? platform.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } } }
+}

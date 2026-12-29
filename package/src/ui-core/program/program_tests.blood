@@ -1,0 +1,39 @@
+/// The parts of the macOS layer that need no window. Nothing here is shown.
+namespace ui_program
+
+test "this process isn't a release, and has an age and a path" {
+    provide { Sys, platform_mac.Rt } {
+        let (kind, path) = release()
+        assert kind == .No
+        assert path.starts_with("/")
+        let a = age_us()
+        assert a > 0 && a < 600000000
+        assert age_us() >= a
+    }
+}
+
+test "menus have what the app asked for" {
+    provide { Sys, platform_mac.Rt, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys, Look } {
+        let _ = platform_mac.WindowSys.shared(platform_mac.WindowSys.app_class())
+        let menu = popup_of([ui_host.PopupItem { label: "a", checked: true }, ui_host.PopupItem { separator: true }, ui_host.PopupItem { label: "b", enabled: false }])
+        assert Look.count(menu) == 3
+        let last = Look.item(menu, 2)
+        assert platform_mac.Rt.utf8(Look.title(last)) == .Some("b")
+        assert Sys.tag(last) == 2 && !Look.enabled(last)
+        assert Look.enabled(Look.item(menu, 0)) && Look.state(Look.item(menu, 0)) == 1
+        assert Look.separator(Look.item(menu, 1))
+        // What AppKit does when the user picks one.
+        keep_number(target(), c"dm_ui_index", -1.0)
+        Look.pick(menu, 0)
+        assert number_of(target(), c"dm_ui_index") == 0.0
+    }
+}
+extern service Look {
+    @objc("numberOfItems") fn count(m: platform_mac.Id) -> i64
+    @objc("itemAtIndex:") fn item(m: platform_mac.Id, i: i64) -> platform_mac.Id
+    @objc("title") fn title(i: platform_mac.Id) -> platform_mac.Id
+    @objc("isEnabled") fn enabled(i: platform_mac.Id) -> bool
+    @objc("isSeparatorItem") fn separator(i: platform_mac.Id) -> bool
+    @objc("state") fn state(i: platform_mac.Id) -> i64
+    @objc("performActionForItemAtIndex:") fn pick(m: platform_mac.Id, i: i64)
+}

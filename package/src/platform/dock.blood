@@ -1,0 +1,11 @@
+namespace platform
+
+pub service Dock {
+    /// An empty list removes the menu.
+    fn set_menu(items: Vec<MenuItem>)
+    fn set_badge(text: str)
+    /// 0 to 1, or -1 to remove the bar and restore what the tile showed before.
+    fn set_progress(value: f64)
+    fn set_visible(on: bool)
+    fn visible() -> bool
+}

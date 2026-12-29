@@ -1,0 +1,117 @@
+/// Ported from Electrobun (native/macos/notifications.h). Copyright Blackboard Technologies Inc., MIT license; see
+/// NOTICE.md.
+namespace core
+
+const MAX_WAITING_NOTES: u64 = 1024
+const MAX_NOTIFICATION: u64 = 65536
+
+/// Whether the user is being asked to allow notifications.
+@derive(Copy, Eq)
+pub enum Permit {
+    /// Nobody is asked. The next notification asks.
+    Idle,
+    /// The question is out, and notifications wait for the answer.
+    Asking,
+    /// The app is quitting. Nothing is shown, asked or told.
+    Stopped,
+}
+
+@derive(Copy, Eq)
+pub enum PermitTurn { Ask, Answered, Stop }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Permit.after(p: Permit, t: PermitTurn) -> Permit {
+    match (p, t) {
+        (.Idle, .Ask) => .Asking,
+        (.Asking, .Answered) => .Idle,
+        (_, .Stop) => .Stopped,
+        (same, _) => same,
+    }
+}
+
+pub struct Notifications {
+    pub on: bool = false
+    /// Whether the app wants to know when the user dismisses one.
+    pub closes: bool = false
+    pub permit: Permit = .Idle
+    /// Waiting for the user to allow notifications.
+    pub pending: Vec<platform.Notification> = []
+    pub last_id: u64 = 0
+}
+
+pub fn notifications(mut st: Notifications, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Notifications } fails { std.json.Bad } {
+    match name {
+        // Bit 0 is the options, bit 1 the clicks.
+        "notificationCapabilities" => .Some(if platform.Notifications.kind() == 0 { "0" } else { "3" })
+        "setNotificationCloseHandler" => { st.closes = args.field("enabled")?.as_bool()?; .Some("true") }
+        // Also one that still waits for the user's permission. `notification-closed` is only for the user's own dismissal.
+        "closeNotification" => {
+            let id = args.field("id")?.as_str()?
+            st.pending.retain({ n => n.id != id })
+            if !id.is_empty() && platform.Notifications.kind() != 0 { platform.Notifications.remove(id) }
+            .Some("null")
+        }
+        "setNotificationHandler" => { st.on = args.field("enabled")?.as_bool()?; .Some("true") }
+        "showNotification" => {
+            st.last_id = st.last_id + 1
+            let _ = submit_notification(mut st, platform.Notification {
+                id: "dominion-${st.last_id}", title: args.str_or("title", "")?, body: args.str_or("body", "")?,
+                subtitle: args.str_or("subtitle", "")?, sound: !args.bool_or("silent", false)?, metadata: "{\"id\":\"dominion-${st.last_id}\"}",
+            })
+            .Some("null")
+        }
+        "showNotificationWithOptions" => {
+            let id = args.field("id")?.as_str()?
+            let title = args.field("title")?.as_str()?
+            if id.is_empty() || id.len() > 256 || args.raw()?.len > MAX_NOTIFICATION { return .Some("false") }
+            let data = match args.opt_field("data")? { .Some(d) => ",\"data\":${std.text.from_utf8_lossy(d.raw()?)}", .None => "" }
+            .Some(true_or_false(submit_notification(mut st, platform.Notification {
+                id: id.clone(), title, body: args.str_or("body", "")?, subtitle: args.str_or("subtitle", "")?,
+                sound: !args.bool_or("silent", false)?, when_focused: args.bool_or("showWhenFocused", true)?,
+                metadata: "{\"id\":${quoted(id)}$data}", tells_close: st.closes,
+            })))
+        }
+        _ => .None
+    }
+}
+
+/// Asks the user once at a time. Without an answer yet, notifications wait.
+priv fn submit_notification(mut st: Notifications, n: platform.Notification) -> bool needs { platform.Notifications } {
+    if st.permit == .Stopped { return false }
+    let kind = platform.Notifications.kind()
+    if kind == 0 { return false }
+    if kind == 1 { platform.Notifications.deliver(n); return true }
+    if st.pending.len() >= MAX_WAITING_NOTES { return false }
+    st.pending.push(n.clone())
+    if st.permit == .Idle { platform.Notifications.ask() }
+    st.permit = st.permit.after(.Ask)
+    true
+}
+
+pub fn notification_event(mut st: Notifications, kind: str, e: std.json.Cursor) -> Seen needs { platform.Notifications } fails { std.json.Bad } {
+    if st.permit == .Stopped { return .Drop }
+    if kind == "notification-allowed" {
+        let granted = e.field("granted")?.as_bool()?
+        st.permit = st.permit.after(.Answered)
+        // A refusal is final for these. Nothing may go around it.
+        if granted { for n in st.pending { platform.Notifications.deliver(n) } }
+        st.pending = []
+        return .Drop
+    }
+    let action = e.field("action")?.as_str()?
+    let closed = action == "com.apple.UNNotificationDismissActionIdentifier"
+    if !(if closed { st.closes } else { st.on }) { return .Drop }
+    let text = e.field("metadata")?.as_str()?
+    if text.len() > MAX_NOTIFICATION { return .Drop }
+    // Another version of the app may have written it.
+    let found = try {
+        let m = std.json.Cursor.new(text)
+        let id = m.field("id")?.as_str()?
+        let data = match m.opt_field("data")? { .Some(d) => ",\"data\":${std.text.from_utf8_lossy(d.raw()?)}", .None => "" }
+        Option<str>.Some("\"id\":${quoted(id)}$data")
+    } catch { std.json.Bad { .. } => Option<str>.None }
+    let .Some(fields) = found else { return .Drop }
+    if closed { return .Deliver("{\"type\":\"notification-closed\",$fields}") }
+    let shown = if action == "com.apple.UNNotificationDefaultActionIdentifier" { "default" } else { action.clone() }
+    .Deliver("{\"type\":\"notification-clicked\",$fields,\"actionIdentifier\":${quoted(shown)}}")
+}

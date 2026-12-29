@@ -1,0 +1,78 @@
+namespace quickjs
+
+// The output of the C engine for the same program.
+priv const DISPOSABLE_SCRIPT: str = r#"function show(v){ if(v instanceof Error) return v.name+':'+v.message+(v.errors?'['+show(v.errors)+']':'')+('suppressed' in v?'{'+show(v.error)+','+show(v.suppressed)+'}':''); if(typeof v=='object'&&v){ var s='{'; for(var k in v) s+=k+':'+show(v[k])+','; return s+'}' } return typeof v+' '+String(v) }
+function g(f){ try{ print(show(f())) }catch(e){ print(show(e)) } }
+var n=0; function T(p,l){ l=l||++n; return p.then(v=>print(l,'ok',show(v)),e=>print(l,'err',show(e))) }
+var s=new DisposableStack; print(s.disposed, String(s)); var D=(n,e)=>({[Symbol.dispose](){print('d',n);if(e)throw e}}), AD=(n,e)=>({async [Symbol.asyncDispose](){print('ad',n);if(e)throw e}});
+g(()=>s.use(D(1))&&1); g(()=>s.use(null)); g(()=>s.use(5)); g(()=>s.use({})); g(()=>s.adopt(3,x=>print('ad',x))); g(()=>s.adopt(1)); g(()=>s.defer(()=>print('df'))); g(()=>s.defer(2));
+var m=s.move(); print(s.disposed,m.disposed); g(()=>s.use(null)); g(()=>s.move()); g(()=>s.dispose()); g(()=>m.dispose()); g(()=>m.dispose()); print(m.disposed);
+s=new DisposableStack; s.use(D(1,'e1'));s.use(D(2));s.use(D(3,'e3'));s.use(D(4,'e4')); g(()=>s.dispose()); g(()=>DisposableStack()); g(()=>DisposableStack.prototype.dispose.call({})); g(()=>DisposableStack.prototype.disposed);
+g(()=>{ using a=D('a','ea'), b=D('b'), c=null; throw 'body' }); g(()=>{ using a={} }); g(()=>{ using a=5 });
+var q=new AsyncDisposableStack; q.use(AD(1,'x1')); q.use(D(2,'x2')); q.use(null); q.adopt(4,async v=>print('v',v)); q.defer(()=>print('dq')); T(q.disposeAsync(),'q'); print(q.disposed); T(q.disposeAsync(),'q2');
+T(AsyncDisposableStack.prototype.disposeAsync.call({}),'bad'); q=new AsyncDisposableStack; T(q.disposeAsync(),'empty'); q=new AsyncDisposableStack; g(()=>q.use({})); g(()=>q.use(3)); q.use(D('sync')); q.defer(()=>{throw 1}); T(q.disposeAsync(),'one');
+T((async()=>{ await using a=AD('A','eA'), b=D('B','eB'), c=null; print('body') })(),'au');
+(async()=>{ var A=Object.getPrototypeOf(Object.getPrototypeOf((async function*(){}).prototype)); print(typeof A[Symbol.asyncDispose]); await T(A[Symbol.asyncDispose].call({return(){print('ret');return 5}}),'i1'); await T(A[Symbol.asyncDispose].call({}),'i2'); await T(A[Symbol.asyncDispose].call({return(){throw 1}}),'i3'); await T(A[Symbol.asyncDispose].call({return:3}),'i4') })();
+g(()=>{ var e=new SuppressedError(1,2,'m'); return e }); print(Object.getOwnPropertyNames(DisposableStack.prototype)+'', DisposableStack.prototype[Symbol.dispose]===DisposableStack.prototype.dispose);
+print(Object.getOwnPropertyNames(Promise)+'', Object.getOwnPropertyNames(Promise.prototype)+'');"#
+priv const DISPOSABLE_OUT: str = r#"false [object DisposableStack]
+number 1
+object null
+TypeError:not an object
+TypeError:property is not a function
+number 3
+TypeError:not a function
+undefined undefined
+TypeError:not a function
+true false
+ReferenceError:DisposableStack has been disposed
+ReferenceError:DisposableStack has been disposed
+undefined undefined
+df
+ad 3
+d 1
+undefined undefined
+undefined undefined
+true
+d 4
+d 3
+d 2
+d 1
+SuppressedError:{string e1,SuppressedError:{string e3,string e4}}
+TypeError:Constructor requires 'new'
+TypeError:DisposableStack object expected
+TypeError:DisposableStack object expected
+d b
+d a
+SuppressedError:{string ea,string body}
+TypeError:value is not disposable
+TypeError:not an object
+dq
+true
+TypeError:property is not a function
+TypeError:not an object
+body
+function
+ret
+SuppressedError:m{number 1,number 2}
+adopt,defer,dispose,move,use,disposed,constructor true
+length,name,resolve,reject,all,allSettled,allKeyed,allSettledKeyed,any,try,race,withResolvers,prototype then,catch,finally,constructor
+v 4
+q2 ok undefined undefined
+bad err TypeError:AsyncDisposableStack object expected
+empty ok undefined undefined
+d sync
+d B
+ad A
+i1 ok undefined undefined
+au err SuppressedError:{string eA,string eB}
+i2 ok undefined undefined
+d 2
+one err number 1
+ad 1
+i3 err number 1
+i4 err TypeError:not a function
+q err SuppressedError:{string x1,string x2}"#
+test "disposable stacks and using" {
+    for stress in [false, true] { assert run_script([DISPOSABLE_SCRIPT], stress).trim() == DISPOSABLE_OUT }
+}

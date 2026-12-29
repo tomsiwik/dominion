@@ -1,0 +1,1 @@
+Workspace { members: ["src/platform", "src/core", "src/native/macos", "src/native/fake", "vendors/objc", "src/extractor", "src/ui-core/macos", "src/ui-core/view", "src/cli", "src/ui-core/gfx", "src/ui-core/bridge", "src/ui-core/js", "src/ui-core/js/tests", "src/ui-core/host", "src/ui-core/program", "src/ui-core/wgpu"] }

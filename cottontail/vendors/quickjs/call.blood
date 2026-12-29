@@ -1,0 +1,447 @@
+namespace quickjs
+
+/// Room kept free above every frame, for native calls.
+pub const STACK_SLACK: u32 = 64
+
+/// Makes sure `n` more values fit on the VM stack.
+@inline(always)
+pub fn Rt.need_stack(mut cx: Rt, n: u32) fails { Throw } {
+    if (cx.sp + n + STACK_SLACK).to_u64() > cx.stack.len() { stack_grow(mut cx, n)? }
+}
+@inline(never)
+fn stack_grow(mut cx: Rt, n: u32) fails { Throw } {
+    if cx.sp + n > cx.max_stack { fail cx.internal_error("stack overflow") }
+    let want = (cx.sp + n + STACK_SLACK).to_u64() * 2
+    while cx.stack.len() < want { cx.stack.push(UNDEFINED) }
+}
+@inline(always)
+pub fn Rt.push(mut cx: Rt, v: Val) {
+    cx.stack[cx.sp] = v
+    cx.sp += 1
+}
+
+/// Calls `f` with `this` and `args` (JS_Call).
+pub fn js_call(mut cx: Rt, f: Val, this: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let n = args.len().to_u32()
+    cx.need_stack(n)?
+    let sp = cx.sp
+    let pc = cx.pc
+    for i in 0..n { cx.stack[sp + i] = args[i] }
+    cx.sp = sp + n
+    let r = if cx.class_of(f) == CL_BYTECODE_FUNCTION { try js_call_bytecode(mut cx, f, this, n) } else { try js_call_at(mut cx, f, this, UNDEFINED, n) }
+    cx.sp = sp
+    cx.pc = pc
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+/// The same for a bytecode function, with the `n` arguments on top of the stack.
+@inline(always)
+fn js_call_bytecode(mut cx: Rt, f: Val, this: Val, n: u32) -> Val needs { Host } fails { Throw } {
+    js_enter(mut cx, f, this, UNDEFINED, n, FR_ENTRY)?
+    js_exec_from(mut cx, cx.frames.len(), false)?
+}
+/// Calls `f` with the `n` values on top of the VM stack as arguments, and takes them off or not:
+/// `cx.sp` is the caller's to restore. `nt` is new.target when constructing; `this` is then the
+/// new object, or undefined.
+pub fn js_call_at(mut cx: Rt, f1: Val, this1: Val, nt: Val, n1: u32) -> Val needs { Host } fails { Throw } {
+    let f = f1
+    let this = this1
+    let n = n1
+    let class = cx.class_of(f)
+    while class == CL_BOUND_FUNCTION && nt.is_undef() {
+        n = js_push_bound_args(mut cx, f, n)?
+        this = cx.objs[f.payload()].vals[1]
+        f = cx.objs[f.payload()].vals[0]
+        class = cx.class_of(f)
+    }
+    match class {
+        CL_BYTECODE_FUNCTION => {
+            js_enter(mut cx, f, this, nt, n, if nt.is_undef() || this.is_undef() { FR_ENTRY } else { FR_ENTRY | FR_CTOR })?
+            js_exec(mut cx, false)?
+        },
+        CL_C_FUNCTION | CL_C_FUNCTION_DATA => js_call_native(mut cx, f, this, nt, n, false)?,
+        CL_GENERATOR_FUNCTION => js_generator_function_call(mut cx, f, this, n)?,
+        CL_ASYNC_FUNCTION => js_async_function_call_at(mut cx, f, this, n)?,
+        CL_ASYNC_GENERATOR_FUNCTION => js_async_generator_function_call(mut cx, f, this, n)?,
+        CL_ASYNC_FUNCTION_RESOLVE | CL_ASYNC_FUNCTION_REJECT => {
+            let v = if n > 0 { cx.stack[cx.sp - n] } else { UNDEFINED }
+            js_async_function_resolve_call(mut cx, f, v)?
+        },
+        CL_PROXY => {
+            let args = stack_args(cx, n)
+            js_proxy_call(mut cx, f, if nt.is_undef() { this } else { nt }, args, !nt.is_undef())?
+        },
+        CL_PROMISE_RESOLVE_FUNCTION | CL_PROMISE_REJECT_FUNCTION => {
+            let v = if n > 0 { cx.stack[cx.sp - n] } else { UNDEFINED }
+            js_promise_resolve_func_call(mut cx, f, this, [v])?
+        },
+        _ => { fail cx.type_error("not a function") },
+    }
+}
+fn stack_args(cx: Rt, n: u32) -> Vec<Val> {
+    let v = Vec.with_capacity<Val>(n.to_u64())
+    for i in cx.sp - n..cx.sp { v.push(cx.stack[i]) }
+    v
+}
+/// Puts the bound arguments of `f` before the `n` arguments on top of the stack. Returns the new count.
+fn js_push_bound_args(mut cx: Rt, f: Val, n: u32) -> u32 fails { Throw } {
+    let m = cx.objs[f.payload()].vals.len().to_u32() - 2
+    if m == 0 { return n }
+    cx.need_stack(m)?
+    let base = cx.sp - n
+    let i = n
+    while i > 0 {
+        i -= 1
+        cx.stack[base + m + i] = cx.stack[base + i]
+    }
+    for k in 0..m { cx.stack[base + k] = cx.objs[f.payload()].vals[k + 2] }
+    cx.sp += m
+    n + m
+}
+
+/// Calls from bytecode. The `n` arguments are on top of the stack; the result replaces everything
+/// from stack slot `base` up. A bytecode function gets its frame and runs when the interpreter loop
+/// goes on; anything else has run on return. With `FR_TAIL` in `flags` the running frame returns the
+/// result: a value other than UNINIT is then what the loop returns to native code.
+@inline(never)
+fn js_begin_call(mut cx: Rt, f1: Val, this1: Val, n1: u32, base: u32, flags: u16) -> Val needs { Host } fails { Throw } {
+    // All that the caller still needs is on its stack.
+    cx.tmp.truncate(cx.frames[cx.frames.len() - 1].tmp.to_u64())
+    let f = f1
+    let this = this1
+    let n = n1
+    while cx.class_of(f) == CL_BOUND_FUNCTION {
+        n = js_push_bound_args(mut cx, f, n)?
+        this = cx.objs[f.payload()].vals[1]
+        f = cx.objs[f.payload()].vals[0]
+    }
+    if cx.class_of(f) == CL_BYTECODE_FUNCTION {
+        js_begin_bytecode(mut cx, f, this, UNDEFINED, n, base, flags)?
+        return UNINIT
+    }
+    let r = if is_host_function(cx, f) { js_call_host(mut cx, f, this, UNDEFINED, n, base, (flags & FR_TAIL) != 0)? } else { js_call_at(mut cx, f, this, UNDEFINED, n)? }
+    if (flags & FR_TAIL) != 0 { return js_end_call(mut cx, r) }
+    cx.stack[base] = r
+    cx.sp = base + 1
+    UNINIT
+}
+@inline(always)
+fn js_begin_bytecode(mut cx: Rt, f: Val, this: Val, nt: Val, n: u32, base: u32, flags: u16) fails { Throw } {
+    let top = cx.frames.len() - 1
+    js_enter(mut cx, f, this, nt, n, flags)?
+    cx.frames[top].sp = base
+    // js_run looks at it before the function runs.
+    if cx.ticks > 0 { cx.ticks -= 1 }
+}
+/// The same for `new f(...)` with new.target `nt`.
+@inline(never)
+fn js_begin_construct(mut cx: Rt, f1: Val, nt1: Val, n1: u32, base: u32) needs { Host } fails { Throw } {
+    // All that the caller still needs is on its stack.
+    cx.tmp.truncate(cx.frames[cx.frames.len() - 1].tmp.to_u64())
+    let _ = cx.keep(f1)
+    let f = f1
+    let nt = nt1
+    let n = n1
+    if !f.is_obj() { fail cx.type_error("not a function") }
+    if !js_is_constructor(cx, f) { fail cx.not_a_constructor(f) }
+    while cx.class_of(f) == CL_BOUND_FUNCTION {
+        n = js_push_bound_args(mut cx, f, n)?
+        let target = cx.objs[f.payload()].vals[0]
+        if f == nt { nt = target }
+        f = target
+    }
+    if cx.class_of(f) == CL_BYTECODE_FUNCTION {
+        if cx.funcs[cx.objs[f.payload()].a].derived_ctor {
+            js_begin_bytecode(mut cx, f, UNDEFINED, nt, n, base, 0)?
+        } else {
+            let o = js_create_from_constructor(mut cx, nt, CL_OBJECT)?
+            js_begin_bytecode(mut cx, f, o, nt, n, base, FR_CTOR)?
+        }
+        return
+    }
+    let r = if is_host_function(cx, f) { js_call_host(mut cx, f, UNDEFINED, nt, n, base, false)? } else { js_call_at(mut cx, f, UNDEFINED, nt, n)? }
+    cx.stack[base] = r
+    cx.sp = base + 1
+}
+/// Returns `r1` from the running bytecode frame, and from the frames that called in tail position.
+/// UNINIT: the caller goes on with the result on its stack. Else: what `js_run` returns.
+fn js_end_call(mut cx: Rt, r1: Val) -> Val {
+    let r = r1
+    while true {
+        let top = cx.frames.len() - 1
+        let flags = cx.frames[top].flags
+        if (flags & FR_CTOR) != 0 && !r.is_obj() { r = cx.frames[top].this }
+        cx.tmp.truncate(cx.frames[top].tmp.to_u64())
+        cx.realm = cx.frames[top].realm
+        cx.frames.truncate(top)
+        if (flags & FR_ENTRY) != 0 { return r }
+        if (flags & FR_TAIL) == 0 {
+            let sp = cx.frames[top - 1].sp
+            cx.pc = cx.frames[top - 1].pc
+            cx.stack[sp] = r
+            cx.sp = sp + 1
+            return UNINIT
+        }
+    }
+    UNINIT
+}
+
+/// With `raw`, an iterator's `next` leaves "done" in `cx.iter_done` instead of making an object.
+fn js_call_native(mut cx: Rt, f: Val, this: Val, nt: Val, n: u32, raw: bool) -> Val needs { Host } fails { Throw } {
+    let nat = cx.nats[cx.objs[f.payload()].a]
+    let top = cx.frames.len()
+    if top > 0 { cx.frames[top - 1].pc = cx.pc }
+    if cx.depth >= cx.max_depth { fail cx.internal_error("stack overflow") }
+    cx.need_stack(16)?
+    let tmp = cx.tmp.len().to_u32()
+    let this2 = this
+    if nat.kind == CF_CTOR || nat.kind == CF_CTOR_OR_FUNC || !nt.is_undef() { this2 = nt }
+    let realm = cx.realm
+    cx.frames.push(Frame { func: f, this: this2, nt, ap: cx.sp - n, sp: cx.sp, argc: n, tmp, realm, flags: if raw { FR_NATIVE | FR_HIDDEN } else { FR_NATIVE } })
+    // A function with data runs in the realm of its caller.
+    if cx.objs[f.payload()].class == CL_C_FUNCTION { cx.realm = nat.realm }
+    if nat.kind == CF_CTOR && nt.is_undef() {
+        let e = cx.type_error("must be called with new")
+        cx.frames.truncate(top)
+        cx.realm = realm
+        fail e
+    }
+    cx.depth += 1
+    let r = try native_dispatch(mut cx, nat.id, this2, Args { base: cx.sp - n, n, nt, magic: nat.magic, func: f })
+    if nat.kind == CF_ITERATOR_NEXT && !raw && cx.iter_done != ITER_RESULT && r is .Ok(v) {
+        r = .Ok(js_create_iterator_result(mut cx, v, cx.iter_done == ITER_DONE))
+    }
+    cx.depth -= 1
+    cx.frames.truncate(top)
+    cx.realm = realm
+    cx.tmp.truncate(tmp.to_u64())
+    match r {
+        .Ok(v) => v,
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+/// Calls an iterator's `next` that is a `CF_ITERATOR_NEXT` function; "done" is in `cx.iter_done`.
+pub fn js_call_iterator_next(mut cx: Rt, f: Val, this: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let n = args.len().to_u32()
+    cx.need_stack(n)?
+    let sp = cx.sp
+    let pc = cx.pc
+    for i in 0..n { cx.stack[sp + i] = args[i] }
+    cx.sp = sp + n
+    let r = try js_call_native(mut cx, f, this, UNDEFINED, n, true)
+    cx.sp = sp
+    cx.pc = pc
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+
+/// `new f(...args)` with new.target `nt`.
+pub fn js_call_constructor2(mut cx: Rt, f: Val, nt: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let n = args.len().to_u32()
+    cx.need_stack(n)?
+    let sp = cx.sp
+    let pc = cx.pc
+    for i in 0..n { cx.stack[sp + i] = args[i] }
+    cx.sp = sp + n
+    let r = try js_construct_at(mut cx, f, nt, n)
+    cx.sp = sp
+    cx.pc = pc
+    match r {
+        .Ok(v) => cx.keep(v),
+        .Err(_) => { fail Throw {} },
+    }
+}
+pub fn js_call_constructor(mut cx: Rt, f: Val, args: [Val]) -> Val needs { Host } fails { Throw } {
+    js_call_constructor2(mut cx, f, f, args)?
+}
+/// Constructs with the `n` values on top of the VM stack as arguments (JS_CallConstructorInternal).
+pub fn js_construct_at(mut cx: Rt, f1: Val, nt1: Val, n1: u32) -> Val needs { Host } fails { Throw } {
+    let f = f1
+    let nt = nt1
+    let n = n1
+    if !f.is_obj() { fail cx.type_error("not a function") }
+    if !js_is_constructor(cx, f) { fail cx.not_a_constructor(f) }
+    while cx.class_of(f) == CL_BOUND_FUNCTION {
+        n = js_push_bound_args(mut cx, f, n)?
+        let target = cx.objs[f.payload()].vals[0]
+        if f == nt { nt = target }
+        f = target
+    }
+    let this = UNDEFINED
+    if cx.class_of(f) == CL_BYTECODE_FUNCTION && !cx.funcs[cx.objs[f.payload()].a].derived_ctor {
+        this = js_create_from_constructor(mut cx, nt, CL_OBJECT)?
+    }
+    js_call_at(mut cx, f, this, nt, n)?
+}
+/// Calls method `atom` of `this`.
+pub fn js_invoke(mut cx: Rt, this: Val, atom: u32, args: [Val]) -> Val needs { Host } fails { Throw } {
+    let f = js_get_property(mut cx, this, atom)?
+    js_call(mut cx, f, this, args)?
+}
+/// The realm a function was made in.
+pub fn js_get_function_realm(mut cx: Rt, f: Val) -> u32 fails { Throw } {
+    let v = f
+    while v.is_obj() {
+        let o = v.payload()
+        let c = cx.objs[o].class
+        if c == CL_C_FUNCTION { return cx.nats[cx.objs[o].a].realm }
+        if js_class_has_bytecode(c) { return cx.funcs[cx.objs[o].a].realm }
+        if c == CL_PROXY {
+            if cx.objs[o].vals.len() < 2 || !cx.objs[o].vals[1].is_obj() { fail cx.type_error("revoked proxy") }
+        } else if c != CL_BOUND_FUNCTION { return cx.realm }
+        v = cx.objs[o].vals[0]
+    }
+    cx.realm
+}
+/// A new object of `class` whose prototype is `ctor.prototype`, or the class's prototype in the
+/// constructor's realm. `ctor` may be undefined.
+pub fn js_create_from_constructor(mut cx: Rt, ctor: Val, class: u16) -> Val needs { Host } fails { Throw } {
+    let proto = cx.class_proto(class)
+    if !ctor.is_undef() {
+        proto = js_get_property(mut cx, ctor, A_prototype)?
+        if !proto.is_obj() {
+            let r = js_get_function_realm(mut cx, ctor)?
+            proto = if cx.realms[r].class_proto.len() > class.to_u64() { cx.realms[r].class_proto[class] } else { NULL }
+        }
+    }
+    js_new_object_proto_class(mut cx, proto.obj(), class)
+}
+/// A native function with data values: `cx.func_data(args, i)` reads them (JS_NewCFunctionData).
+pub fn js_new_cfunction_data(mut cx: Rt, id: u32, len: u8, magic: i32, data: [Val]) -> Val {
+    let f = js_new_unnamed_function(mut cx, CL_C_FUNCTION_DATA, len.to_u32())
+    let nat = cx.new_nat(NatInfo { id, realm: cx.realm, magic, len })
+    let o = f.payload()
+    cx.objs[o].a = nat
+    for v in data { cx.objs[o].vals.push(v) }
+    f
+}
+/// A function object of a native `class`, with an empty name.
+fn js_new_unnamed_function(mut cx: Rt, class: u16, len: u32) -> Val {
+    let h = cx.new_obj(cx.realms[cx.realm].function_shape, class)
+    cx.objs[h].flags |= class_flags(class)
+    set_prop_value(mut cx, h, 0, mk_u32(len))
+    set_prop_value(mut cx, h, 1, cx.empty())
+    mk_obj(h)
+}
+@inline(always)
+pub fn Rt.func_data(cx: Rt, args: Args, i: u32) -> Val { cx.objs[args.func.payload()].vals[i] }
+
+/// Pushes a frame for bytecode function `f`, whose `n` arguments are on top of the VM stack.
+@inline(always)
+fn js_enter(mut cx: Rt, f: Val, this: Val, nt: Val, n: u32, flags: u16) fails { Throw } {
+    let fb = cx.objs[f.payload()].a
+    let argc = cx.funcs[fb].arg_count
+    let vars = cx.funcs[fb].var_count
+    let top = cx.frames.len()
+    if top > 0 { cx.frames[top - 1].pc = cx.pc }
+    if top >= cx.max_frames.to_u64() { fail cx.internal_error("stack overflow") }
+    cx.need_stack(argc + vars + cx.funcs[fb].stack_size)?
+    let ap = cx.sp - n
+    let bp = ap + (if n > argc { n } else { argc })
+    let op = bp + vars
+    let i = cx.sp
+    while i < op {
+        cx.stack[i] = UNDEFINED
+        i += 1
+    }
+    cx.sp = op
+    let tmp = cx.tmp.len()
+    let captured = cx.funcs[fb].captured.len()
+    if captured > 0 {
+        for k in 0..captured {
+            let x = cx.funcs[fb].captured[k]
+            let at = if x < argc { ap + x } else { bp + x - argc }
+            let r = cx.new_vref(cx.stack[at])
+            cx.stack[at] = mk_cell(CELL_VREF, r)
+        }
+        cx.tmp.truncate(tmp)
+    }
+    let pc = cx.funcs[fb].code
+    let realm = cx.realm
+    cx.frames.push(Frame { func: f, this, nt, fb, pc, ap, bp, op, sp: op, argc: n, tmp: tmp.to_u32(), realm, flags })
+    cx.realm = cx.funcs[fb].realm
+    cx.pc = pc
+}
+
+/// Runs the top frame, which has `FR_ENTRY`, until it returns. `throwing`: it starts by handling
+/// the exception in `cx.exc`.
+pub fn js_exec(mut cx: Rt, throwing: bool) -> Val needs { Host } fails { Throw } {
+    js_exec_from(mut cx, cx.frames.len(), throwing)?
+}
+/// The same for the frames from number `entry` (counted from 1) up; `entry` has `FR_ENTRY`.
+fn js_exec_from(mut cx: Rt, entry: u64, throwing: bool) -> Val needs { Host } fails { Throw } {
+    // Zero is never left in it: each decrement is followed by a test.
+    if cx.gc_stress { cx.ticks = 1 }
+    if cx.depth >= cx.max_depth {
+        cx.realm = cx.frames[entry - 1].realm
+        cx.frames.truncate(entry - 1)
+        fail cx.internal_error("stack overflow")
+    }
+    cx.depth += 1
+    let pending = throwing
+    if !pending {
+        // Function entry, as in `js_begin_bytecode`: callbacks of native code count too.
+        cx.ticks -= 1
+        if cx.ticks == 0 || cx.alloc > cx.gc_threshold { pending = (try js_safepoint(mut cx)).is_err() }
+    }
+    while true {
+        if pending && !js_unwind(mut cx, entry) {
+            cx.depth -= 1
+            fail Throw {}
+        }
+        let r = try js_run(mut cx)
+        if r is .Ok(v) {
+            cx.depth -= 1
+            return v
+        }
+        if cx.ext.embed.leaving != 0 {
+            js_detach(mut cx, entry)
+            cx.depth -= 1
+            fail Throw {}
+        }
+        pending = true
+    }
+    UNDEFINED
+}
+
+/// Finds the handler for `cx.exc` in the frames from `entry` up. True: the top frame resumes
+/// there. False: the frames are gone and the exception goes to the caller of `js_exec`.
+fn js_unwind(mut cx: Rt, entry: u64) -> bool needs { Host } {
+    while true {
+        let top = cx.frames.len()
+        cx.frames[top - 1].pc = cx.pc
+        if is_backtrace_needed(cx, cx.exc) { build_backtrace(mut cx, cx.exc, 0) }
+        let f = cx.frames[top - 1]
+        let i = cx.sp
+        while i > f.op && !cx.exc_uncatchable {
+            i -= 1
+            let v = cx.stack[i]
+            if v.cell_kind() != CELL_CATCH { continue }
+            if v.payload() != 0 {
+                cx.stack[i] = cx.exc
+                cx.exc = UNINIT
+                cx.sp = i + 1
+                cx.pc = cx.funcs[f.fb].code + v.payload()
+                cx.frames[top - 1].pc = cx.pc
+                return true
+            }
+            // An iterator: its object and next method are below. Close it.
+            i -= 1
+            cx.sp = i
+            if !cx.stack[i - 1].is_undef() { js_iterator_close_pending(mut cx, cx.stack[i - 1]) }
+        }
+        cx.realm = f.realm
+        cx.tmp.truncate(f.tmp.to_u64())
+        cx.frames.truncate(top - 1)
+        if top <= entry { return false }
+        cx.sp = cx.frames[top - 2].sp
+        cx.pc = cx.frames[top - 2].pc
+    }
+    false
+}

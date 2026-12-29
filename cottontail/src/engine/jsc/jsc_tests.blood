@@ -1,0 +1,63 @@
+namespace engine
+
+/// Answers natives 1 (gives a value), 2 (keeps what it gets as text), 3 (stops), 4 (fails).
+layer Fake(seen: view std.sync.Mutex<Vec<str>>): Host {
+    fn now_ms() -> f64 { 0.0 }
+    fn now_ns() -> u64 { 0 }
+    fn wall_ns() -> i64 { 0 }
+    fn tz_offset(_ms: f64) -> i32 { 0 }
+    fn time_zone() -> str { "UTC" }
+    fn random_seed() -> u64 { 1 }
+    fn sleep_ns(_ns: u64) {}
+    fn native(id: u32, move args: Vec<Value>) -> Reply fails { JsError } {
+        match id {
+            1 => .Value(.Object([
+                field("list", .List([number(1), .Null, .Bool(true), Value.Text("a\0é😀")])),
+                field("inner", .Object([field("KEY", text("v")), field("bytes", .Bytes([1, 2, 3]))])),
+                field("last", text("end")),
+            ]))
+            2 => { seen.with { mut s => s.push(arg(args, 0).to_text()) }; .Value(.Undefined) }
+            3 => .Stop
+            _ => { fail JsError { message: "no", code: "E_NO" } }
+        }
+    }
+    fn resolve(_base: str, name: str) -> str fails { JsError } { if name == "gone" { fail coded("ERR_MODULE_NOT_FOUND", "gone") }; name.clone() }
+    fn load(name: str) -> str fails { JsError } {
+        match name {
+            "test:setup" => "import { native } from \"cottontail:internal\";\nglobalThis.native = native;\nexport const ready = 1;"
+            "/data.json" => "{\"n\": 7}"
+            "/live.js" => "export let n = 1; export const more = () => { n++; };"
+            _ => { fail coded("ENOENT", name) }
+        }
+    }
+    fn meta(name: str) -> Meta { Meta { url: "file://$name", filename: name.clone(), dirname: "/" } }
+}
+/// What `source` passed to `native.say`, joined, then the error it ended with.
+fn said(source: str) -> str needs { Sys } {
+    let seen = std.sync.Mutex.new(Vec.new<str>())
+    let e = Engine.new([Native { name: "give", id: 1, len: 0 }, Native { name: "say", id: 2, len: 1 }, Native { name: "stop", id: 3, len: 0 }, Native { name: "fail", id: 4, len: 0 }])
+    let last = provide { Fake(seen) } {
+        let r = try e.run("test:setup", false)
+        assert r.is_ok()
+        match try e.run_text("/main.js", source) {
+            .Err(t) => "!${t.text}"
+            .Ok(_) => match e.rejection() { .Some(t) => "?${t.text}", .None => "" }
+        }
+    }
+    e.close()
+    let list = std.sync.Mutex.into_inner(move seen)
+    list.push(last.clone())
+    std.text.join(list, "|")
+}
+
+test "values, modules and errors cross" {
+    provide { Sys } {
+        assert said("const v = native.give(); native.say(JSON.stringify(v)); native.say(v.inner.bytes instanceof Uint8Array)") == "{\"list\":[1,null,true,\"a\\u0000é😀\"],\"inner\":{\"KEY\":\"v\",\"bytes\":{\"0\":1,\"1\":2,\"2\":3}},\"last\":\"end\"}|true|"
+        assert said("import d from '/data.json'; import { n, more } from '/live.js'; more(); native.say(d.n + n); native.say(import.meta.main); native.say((await import('/live.js')).n)") == "9|true|2|"
+        assert said("try { native.fail() } catch (e) { native.say(e.message + e.code) } await import('gone').catch(e => native.say(e.code))") == "noE_NO|ERR_MODULE_NOT_FOUND|"
+        assert said("let x = ;").starts_with("!SyntaxError")
+        assert said("import 'gone'").starts_with("!Error: gone")
+        assert said("Promise.reject(new Error('lost'))").starts_with("?Error: lost")
+        assert said("try { native.say('a'); native.stop() } catch { native.say('b') } finally { native.say('c') }").starts_with("a|!Error: JavaScript has stopped")
+    }
+}

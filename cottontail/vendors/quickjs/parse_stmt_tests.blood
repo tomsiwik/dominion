@@ -1,0 +1,83 @@
+namespace quickjs
+
+/// Compiles `src` and gives the opcode names of its functions, inner functions first, or the
+/// error message.
+priv fn ops(src: str, flags: u32) -> str needs { Host } {
+    let cx = js_new_runtime()
+    let _ = js_new_context(mut cx)
+    let first = cx.funcs.len()
+    let r = try js_eval(mut cx, src, "t.js", flags | EVAL_COMPILE_ONLY)
+    if r.is_err() {
+        let e = cx.take_exc()
+        return get_prop_string(mut cx, e.payload(), A_message) ?? "?"
+    }
+    let out = ""
+    for f in first..cx.funcs.len() {
+        if out != "" { out.push(" / ") }
+        let pc = cx.funcs[f].code
+        let end = pc + cx.funcs[f].code_len
+        while pc < end {
+            if pc > cx.funcs[f].code { out.push(" ") }
+            let op = cx.code[pc]
+            out.push(OPI_NAME[op])
+            pc += OPI_SIZE[op].to_u32()
+        }
+    }
+    out
+}
+
+test "statements" {
+    let table: [(str, str); 9] = [
+        ("if (a) b; else c", "undefined put_loc0 get_var if_false8 get_var put_loc0 goto8 get_var put_loc0 get_loc0 return"),
+        ("for (var i = 0; i < 3; i++) f(i)", "undefined put_loc0 push_0 put_var get_var push_3 lt if_false8 get_var get_var call1 put_loc0 get_var post_inc put_var drop goto8 get_loc0 return"),
+        ("for (let k in o) { continue }", "undefined put_loc0 set_loc_uninitialized get_var for_in_start goto8 put_loc1 for_in_next if_false8 drop drop get_loc0 return"),
+        ("for (const x of l) break", "undefined put_loc0 set_loc_uninitialized get_var for_of_start goto8 put_loc1 goto8 for_of_next if_false8 drop iterator_close get_loc0 return"),
+        ("a: { try { break a } finally { f() } }", "catch undefined put_loc0 drop undefined gosub drop goto8 gosub throw get_loc0 put_loc1 undefined put_loc0 get_var call0 put_loc0 get_loc1 put_loc0 ret get_loc0 return"),
+        ("switch (a) { case 1: f(); break; default: g() }", "undefined put_loc0 get_var dup push_1 strict_eq if_false8 get_var call0 put_loc0 goto8 get_var call0 put_loc0 drop get_loc0 return"),
+        ("function* g(a, b = 1) { yield a; return b }", "set_loc_uninitialized set_loc_uninitialized get_arg0 put_loc0 get_arg1 dup is_undefined if_false8 drop push_1 set_arg put_loc1 initial_yield get_arg0 yield if_false8 return_async drop get_arg1 return_async / fclosure8 put_var_ref0 get_loc0 return"),
+        ("class A extends B { #x = 1; static y() { return #x in this } }", "special_object put_loc1 push_this put_loc0 goto8 get_loc0 get_var_ref_check push_1 define_private_field return_undef / push_this put_loc0 get_loc0 get_var_ref0 private_in return / set_loc_uninitialized init_ctor put_loc_check_init get_var_ref_check dup if_false8 get_loc_check swap call_method drop get_loc_checkthis return / set_loc_uninitialized get_var set_loc_uninitialized_ref set_loc_uninitialized_ref push_const8 define_class private_symbol put_loc_ref swap fclosure8 define_method swap fclosure8 set_home_object put_loc_ref drop set_loc1 close_loc close_loc put_var_init get_loc0 return"),
+        ("do { let z = 1 } while (z)", "undefined put_loc0 set_loc_uninitialized push_1 put_loc1 get_var if_true8 get_loc0 return"),
+    ]
+    provide { Host.Null } {
+        for t in table { std.testing.assert_eq(t.0, ops(t.0, EVAL_TYPE_GLOBAL), t.1) }
+    }
+}
+
+test "syntax errors of statements" {
+    let table: [(str, str); 16] = [
+        ("return 1", "return not in a function"), ("break", "break must be inside loop or switch"), ("continue", "continue must be inside loop"), ("a: a: 1", "duplicate label name"), ("let a; let a", "invalid redefinition of lexical identifier"),
+        ("const c", "missing initializer for const variable"), ("for (let a, b of c);", "expected 'of' or 'in' in for control expression"), ("if (1) let\n[a] = 1", "lexical declarations can't appear in single-statement context"), ("try {}", "expecting catch or finally"),
+        ("switch (1) { default: default: }", "duplicate default"), ("class A { constructor(){} constructor(){} }", "property constructor appears more than once"),
+        ("class A { #a; #a }", "private class field is already defined"), ("function f(a) { 'use strict'; with (a) {} }", "invalid keyword: with"),
+        ("function f(a = 1) { 'use strict' }", "\"use strict\" not allowed in function with default or destructuring parameter"), ("'use strict'; function f(a, a) {}", "duplicate argument names not allowed in this context"), ("while (1", "expecting ')'"),
+    ]
+    provide { Host.Null } {
+        for t in table { std.testing.assert_eq(t.0, ops(t.0, EVAL_TYPE_GLOBAL), t.1) }
+    }
+}
+
+test "syntax errors of modules" {
+    let table: [(str, str); 9] = [
+        ("export { a as b, c as b }; var a, c", "duplicate exported name 'b'"), ("import a, { a } from 'x'", "duplicate import binding"), ("export { a }", "exported variable 'a' does not exist"),
+        ("import { default } from 'x'", "could not load module filename 'x'"), ("export { 'a' }", "string export name only allowed with 'from' clause"), ("import * as eval from 'x'", "invalid import binding"),
+        ("import { 'a' } from 'x'", "expecting 'as'"), ("export 1", "invalid export syntax"), ("import x from 'y' with { type: 'json', type: 'json' }", "duplicate with key"),
+    ]
+    provide { Host.Null } {
+        for t in table { std.testing.assert_eq(t.0, ops(t.0, EVAL_TYPE_MODULE), t.1) }
+    }
+}
+
+test "nesting too deep is an error, not a trap" {
+    let src = std.text.repeat("{", 100000)
+    let f = std.text.repeat("function f(){", 100000)
+    provide { Host.Null } {
+        std.testing.assert_eq("depth", ops(src, EVAL_TYPE_GLOBAL), "stack overflow")
+        std.testing.assert_eq("depth", ops(f, EVAL_TYPE_GLOBAL), "stack overflow")
+    }
+}
+
+test "a long chain of else if" {
+    let src = std.text.repeat("if (a) b; else ", 2000)
+    src.push("c")
+    provide { Host.Null } { assert ops(src, EVAL_TYPE_GLOBAL).ends_with("get_loc0 return") }
+}

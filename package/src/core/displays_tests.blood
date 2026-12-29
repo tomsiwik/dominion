@@ -1,0 +1,88 @@
+/// Geometry cases after Electrobun's display_geometry.zig (MIT).
+namespace core
+
+priv fn r(x: f64, y: f64, width: f64, height: f64) -> platform.Rect { platform.Rect { x, y, width, height } }
+priv fn mon(bounds: platform.Rect, scaleFactor: f64, isPrimary: bool) -> platform.Display { platform.Display { bounds, scaleFactor, isPrimary } }
+
+priv fn ask_displays(mut st: Displays, name: str, args: str) -> str needs { platform.Displays } {
+    try { displays(mut st, name, std.json.Cursor.new(args))? ?? "nobody" } catch { std.json.Bad { .. } => "bad" }
+}
+
+test "points and backing pixels convert both ways" {
+    let d = mon(r(-1280.0, -360.0, 1280.0, 1024.0), 1.25, false)
+    let logical = r(-1277.0, -359.0, 101.0, 300.0)
+    assert to_physical(d, logical) == .Some(r(3.75, 1.25, 126.25, 375.0))
+    assert to_logical(d, r(3.75, 1.25, 126.25, 375.0)) == .Some(logical)
+    assert to_physical(d, d.bounds) == .Some(r(0.0, 0.0, 1600.0, 1280.0))
+}
+
+test "the best display has the most overlap, then the least distance, then comes first" {
+    let seam = [mon(r(0.0, 0.0, 1440.0, 900.0), 2.0, true), mon(r(1440.0, 0.0, 1920.0, 1080.0), 1.0, false)]
+    assert best_display(seam, r(1400.0, 100.0, 100.0, 60.0)) == .Some(1)
+    assert best_display(seam, r(1390.0, 100.0, 100.0, 60.0)) == .Some(0)
+    let apart = [mon(r(-50.0, -50.0, 44.0, 42.0), 1.0, true), mon(r(109.0, -2000.0, 4000.0, 3000.0), 1.5, false)]
+    assert best_display(apart, r(0.0, 0.0, 100.0, 40.0)) == .Some(1)
+    assert best_display(apart, r(-6.0, -8.0, 20.0, 20.0)) == .Some(0)
+    let b = r(-100.0, -100.0, 100.0, 100.0)
+    assert best_display([mon(b, 1.0, false), mon(b, 2.0, true)], b) == .Some(1)
+    assert best_display([mon(b, 1.0, false), mon(b, 2.0, false)], b) == .Some(0)
+}
+
+test "geometry refuses what it cannot answer" {
+    let good = mon(r(0.0, 0.0, 1440.0, 900.0), 2.0, true)
+    assert best_display([], good.bounds) is .None
+    for bad in [0.0f64, -1.0, 0.0 / 0.0, 1.0 / 0.0] {
+        let broken = mon(good.bounds, bad, true)
+        assert best_display([broken, good], good.bounds) == .Some(1)
+        assert to_physical(broken, good.bounds) is .None
+        assert to_logical(broken, good.bounds) is .None
+        assert best_display([good], r(0.0, 0.0, bad, 10.0)) is .None
+    }
+    assert to_physical(good, r(1.7e308, 0.0, 10.0, 10.0)) is .None
+}
+
+test "displays, the mouse and capture answer as Electrobun does" {
+    let d = std.sync.Mutex.new(platform_fake.DisplayState { buttons: 3 })
+    provide { platform_fake.Displays(d) } {
+        let c = Displays {}
+        let one = "{\"id\":1,\"bounds\":{\"x\":0.0,\"y\":0.0,\"width\":1440.0,\"height\":900.0},\"workArea\":{\"x\":0.0,\"y\":25.0,\"width\":1440.0,\"height\":875.0},\"scaleFactor\":2.0,\"isPrimary\":true}"
+        assert ask_displays(mut c, "getAllDisplays", "{}") == "[$one]"
+        assert ask_displays(mut c, "getPrimaryDisplay", "{}") == one
+        assert ask_displays(mut c, "electrobunCopyDisplayJSON", "{\"primaryOnly\":true}") == one
+        assert ask_displays(mut c, "electrobunCopyDisplayJSON", "{}") == "[$one]"
+        assert ask_displays(mut c, "getCursorScreenPoint", "{}") == "{\"x\":12.0,\"y\":34.0}"
+        assert ask_displays(mut c, "getMouseButtons", "{}") == "3"
+        let area = "{\"x\":1,\"y\":2,\"width\":3,\"height\":4}"
+        assert ask_displays(mut c, "electrobunBestDisplay", "{\"displays\":[$one],\"rect\":$area}") == "0"
+        assert ask_displays(mut c, "electrobunBestDisplay", "{\"displays\":[],\"rect\":$area}").contains("unavailable")
+        assert ask_displays(mut c, "electrobunBestDisplay", "{\"displays\":[],\"rect\":{}}").contains("invalid_argument")
+        assert ask_displays(mut c, "electrobunLogicalToPhysical", "{\"display\":$one,\"rect\":$area}") == "{\"x\":2.0,\"y\":4.0,\"width\":6.0,\"height\":8.0}"
+        assert ask_displays(mut c, "electrobunPhysicalToLogical", "{\"display\":$one,\"rect\":$area}") == "{\"x\":0.5,\"y\":1.0,\"width\":1.5,\"height\":2.0}"
+        assert ask_displays(mut c, "electrobunPhysicalToLogical", "{\"display\":$one,\"rect\":{}}").contains("invalid_argument")
+
+        let e = ""
+        let shot = displays_bytes(mut e, "captureScreenRegion", std.json.Cursor.new("{\"x\":0,\"y\":0,\"width\":2,\"height\":2}")) ?? .None
+        assert shot == .Some([0, 0, 7, 255, 1, 0, 7, 255, 0, 1, 7, 255, 1, 1, 7, 255])
+        assert e.is_empty()
+        assert (displays_bytes(mut e, "captureScreenRegion", std.json.Cursor.new("{\"width\":2.5,\"height\":2}")) ?? .None) == .Some([])
+        assert e == "Invalid screen region"
+        d.with { mut s => s.may_capture = false }
+        assert (displays_bytes(mut e, "captureScreenRegion", std.json.Cursor.new("{\"width\":2,\"height\":2}")) ?? .None) == .Some([])
+        assert e == "Screen capture failed or was denied"
+        assert (displays_bytes(mut e, "other", std.json.Cursor.new("{}")) ?? .Some([])) is .None
+
+        // Only a change reaches JavaScript, and only while it listens.
+        let changed = "{\"type\":\"displayChange\"}"
+        assert displays_event(mut c, changed) is .Drop
+        assert ask_displays(mut c, "electrobunSetDisplayChangeHandler", "{\"enabled\":true}") == "null"
+        assert d.with { s => s.watched }
+        assert displays_event(mut c, changed) is .Drop
+        d.with { mut s => s.all[0].scaleFactor = 1.0 }
+        assert displays_event(mut c, changed) is .Deliver(_)
+        assert displays_event(mut c, changed) is .Drop
+        assert displays_event(mut c, "{\"type\":\"x\"}") is .NotMine
+        assert ask_displays(mut c, "electrobunSetDisplayChangeHandler", "{\"enabled\":false}") == "null"
+        assert d.with { s => !s.watched }
+    }
+    let _ = d.into_inner()
+}

@@ -1,0 +1,110 @@
+/// What a press holds until the button is up, without a window.
+namespace ui_view.tests
+
+/// A press, move or release (1, 2, 3) of `button` at x, y: the messages and how many of them end in a click.
+priv fn ui_view.Page.mouse(mut p: ui_view.Page, kind: i32, x: f64, y: f64, button: f64) -> (Vec<str>, u64) needs { ui_view.Native } {
+    let sends = p.on_input(kind, [x, y, button, if kind == 3i32 { 0.0 } else { 1.0 }, 0.0, 1.0], "")
+    let (heard, clicks): (Vec<str>, u64) = ([], 0)
+    for s in sends {
+        heard.push(s.json.clone())
+        if s.act is .Click(_) { clicks += 1 }
+        let press = false
+        let _ = p.on_act(s.act.clone(), mut press)
+    }
+    (heard, clicks)
+}
+
+const TALL: str = "[[\"c\",1,\"view\",{\"y\":{\"disp\":\"block\",\"h\":300,\"oy\":\"scroll\"}}],[\"c\",2,\"view\",{\"y\":{\"disp\":\"block\",\"h\":100}}],[\"c\",3,\"text\",{\"t\":\"some words here\"}],[\"c\",4,\"view\",{\"y\":{\"disp\":\"block\",\"h\":900}}],[\"k\",2,[3]],[\"k\",1,[2,4]],[\"r\",1]]"
+
+priv fn word(p: ui_view.Press) -> str { match p { .Up => "up", .Down(id) => "down $id", .Selecting(id, unit, _) => "selecting $id $unit", .Bar(g) => "bar ${g.node}" } }
+
+/// Where each state goes: up, down on 2, selecting in 2, on the bar of 9.
+priv fn after(e: ui_view.Pressed) -> str {
+    let out = ""
+    for s in [ui_view.Press.Up, ui_view.Press.Down(2), ui_view.Press.Selecting(2, 1, ui_view.Pick {}), ui_view.Press.Bar(ui_view.Grab { node: 9, up: true, from: 1.0 })] { out = "$out${word(s.after(e))}, " }
+    out
+}
+
+test "a press goes from one named state to the next, and nowhere else" {
+    let text = ui_view.Pick {}
+    assert after(.On(3)) == "down 3, down 3, down 3, bar 9, "
+    assert after(.OnBar(ui_view.Grab { node: 7, up: false, from: 0.0 })) == "bar 7, bar 7, bar 7, bar 9, "
+    // Only a press that is down on an element takes hold of text, and only one that holds text can lose it.
+    assert after(.Took(2, text)) == "up, selecting 2 2, selecting 2 2, bar 9, "
+    assert after(.Lost) == "up, down 2, down 2, bar 9, "
+    assert after(.Released) == "up, up, up, up, "
+}
+
+test "a click needs both ends of a press, and a drag on text selects" {
+    provide { ui_view.Fake } {
+        let p = page(TALL)?
+        assert p.mouse(1i32, 5.0, 5.0, 0.0).0.len() == 1
+        assert p.mouse(3i32, 5.0, 5.0, 0.0).1 == 1
+        // Nothing is down any more, so a release alone is no click.
+        assert p.mouse(3i32, 5.0, 5.0, 0.0).1 == 0
+        // Down on the text and along it: what is between is selected, and the release still clicks.
+        let _ = p.mouse(1i32, 1.0, 5.0, 0.0)
+        assert p.pick is .Some(_) && p.picked().is_empty()
+        let _ = p.mouse(2i32, 40.0, 5.0, 0.0)
+        assert !p.picked().is_empty()
+        assert p.mouse(3i32, 40.0, 5.0, 0.0).1 == 1
+        let was = p.picked()
+        // The button is up: the pointer moves, and the selection stays.
+        let _ = p.mouse(2i32, 80.0, 5.0, 0.0)
+        assert p.picked() == was
+    }
+}
+
+test "a press that began on a scroll bar holds the bar until the release, and is never a click" {
+    provide { ui_view.Fake } {
+        let p = page(TALL)?
+        p.ink.hot = .Some((p.t.root.to_u64(), true))
+        let down = p.mouse(1i32, 397.0, 250.0, 0.0)
+        assert down.0.len() == 1 && down.0[0].contains("pointerdown") && p.press is .Bar(_)
+        // Another button goes down on the page meanwhile.
+        let _ = p.mouse(1i32, 5.0, 5.0, 2.0)
+        assert p.press is .Bar(_)
+        assert p.mouse(3i32, 5.0, 5.0, 2.0).1 == 0
+        assert p.mouse(3i32, 5.0, 5.0, 0.0).1 == 0
+    }
+}
+
+test "an image's picture goes from one named state to the next, and nowhere else" {
+    for l in [ui_view.Load.None, ui_view.Load.Asked, ui_view.Load.There, ui_view.Load.Failed] { assert l.after(.Wanted) is .Asked && l.after(.Cleared) is .None }
+    assert ui_view.Load.Asked.after(.Came) is .There && ui_view.Load.Asked.after(.Missed) is .Failed
+    // An answer that nobody waits for changes nothing.
+    assert ui_view.Load.None.after(.Came) is .None && ui_view.Load.None.after(.Missed) is .None
+    assert ui_view.Load.There.after(.Came) is .There && ui_view.Load.There.after(.Missed) is .There
+    assert ui_view.Load.Failed.after(.Came) is .Failed && ui_view.Load.Failed.after(.Missed) is .Failed
+}
+
+/// What the page hears of an image event: 10 it is there, 11 it is not, for node 2 and that source.
+priv fn ui_view.Page.image(mut p: ui_view.Page, kind: i32, src: str, w: f64) -> u64 needs { ui_view.Native } { p.on_input(kind, [2.0, w, w], src).len() }
+
+test "an image's size and its load event are for the source it has now, once" {
+    provide { ui_view.Fake } {
+        let p = page("[[\"c\",1,\"view\",{\"y\":{\"disp\":\"block\"}}],[\"c\",2,\"image\",{\"y\":{\"disp\":\"block\"},\"src\":\"a.png\"}],[\"k\",1,[2]],[\"r\",1]]")?
+        let n = (p.t.slot(2) ?? 0u32).to_u64()
+        ops(mut p, "[[\"p\",2,{\"y\":{\"disp\":\"block\"},\"src\":\"b.png\"}]]")
+        // b is there first. Then a comes, which nobody shows any more.
+        assert p.image(10i32, "b.png", 20.0) == 1 && p.t.nodes[n].nat_w == 20.0
+        assert p.image(10i32, "a.png", 90.0) == 0 && p.t.nodes[n].nat_w == 20.0
+        assert p.image(11i32, "a.png", 0.0) == 0
+        // The same picture asked for twice comes twice, and counts once.
+        assert p.image(10i32, "b.png", 20.0) == 0
+        ops(mut p, "[[\"p\",2,{\"y\":{\"disp\":\"block\"},\"src\":\"c.png\"}]]")
+        assert p.image(11i32, "c.png", 0.0) == 1 && p.image(10i32, "c.png", 5.0) == 0 && p.t.nodes[n].nat_w == 0.0
+    }
+}
+
+priv fn owed(o: ui_view.Owed) -> str { match o { .Nothing => "nothing", .Paint => "paint", .Layout => "layout" } }
+/// Where each state goes: nothing, paint, layout.
+priv fn owes(e: ui_view.Owing) -> str { "${owed(ui_view.Owed.Nothing.after(e))}, ${owed(ui_view.Owed.Paint.after(e))}, ${owed(ui_view.Owed.Layout.after(e))}" }
+
+test "what a page owes the screen goes from one named state to the next, and nowhere else" {
+    assert owes(.Look) == "paint, paint, layout"
+    assert owes(.Move) == "layout, layout, layout"
+    // Only a layout that was owed is done, and it leaves the painting. Showing the page doesn't lay it out.
+    assert owes(.Laid) == "nothing, paint, paint"
+    assert owes(.Shown) == "nothing, nothing, layout"
+}

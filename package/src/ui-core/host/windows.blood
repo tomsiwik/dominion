@@ -1,0 +1,126 @@
+/// The native windows behind the app's, and what they and the system report.
+namespace ui_host
+
+/// Opens the windows the app asked for, and puts pages into them. True when something in the app heard of it.
+fn Core.open_windows(mut c: Core) -> bool needs { Os } {
+    let told = false
+    for i in 0..c.wins.len() {
+        let id = c.wins[i].id
+        let n = c.native(id)
+        if !c.wins[i].life.opened() {
+            c.wins[i].life = c.wins[i].life.after(.Open)
+            told = true
+            let framed = c.wins[i].frame
+            let at = c.wins[i].origin ?? platform.Point {}
+            // Titled, closable, minimizable and resizable. Without a frame the content is also under the title bar.
+            let made = platform.Windows.create(n, platform.WindowSpec {
+                rect: platform.Rect { x: at.x, y: at.y, width: c.wins[i].w, height: c.wins[i].h }
+                style: if framed { 15 } else { 32783 }
+                title_bar_style: if framed { "default" } else { "hidden" }
+                ask_before_close: true
+            })
+            if !made { std.sys.Stdio.eprintln("dominion: the system made no window for $id"); continue }
+            platform.Windows.set_title(n, c.wins[i].title)
+            let min = c.wins[i].min
+            if min.x > 0.0 || min.y > 0.0 { platform.Windows.set_limits(n, min, platform.Point {}) }
+            if c.wins[i].on_top { platform.Windows.set_flag(n, .AlwaysOnTop, true) }
+            Desk.dress(n, id, framed, c.wins[i].origin)
+            Desk.background(n, c.wins[i].background)
+            c.event("window:created", id, "{}")
+            let size = platform.Windows.content(n)
+            c.sized(i, size.x, size.y, Desk.scale(n))
+            // It appears with its content.
+            c.mount(i)
+            if c.wins[i].visible { c.appear(i) }
+        } else if c.wins[i].life is .Apart(_) { c.mount(i); told = true }
+        // A hidden window reports its first frame too, since its app may wait for it before showing the window.
+        if c.wins[i].life is .Drawn {
+            c.wins[i].life = c.wins[i].life.after(.Present)
+            told = true
+            if c.trace { c.trace_line("first-frame:$id") }
+            c.event("window:first-frame", id, "{}")
+        }
+    }
+    told
+}
+
+priv fn Core.mount(mut c: Core, i: u64) needs { Os } {
+    if !(c.wins[i].life is .Apart(_)) { return }
+    let id = c.wins[i].id
+    c.wins[i].life = c.wins[i].life.after(.Mount)
+    if Desk.mount(c.native(id), id) && ui_view.attach(id) { let _ = c.show_pages() }
+}
+
+/// Shows a window, once without taking the keyboard when it was asked to be quiet.
+pub fn Core.appear(mut c: Core, i: u64) needs { platform.Windows } {
+    platform.Windows.show(c.native(c.wins[i].id), !c.wins[i].quiet)
+    c.wins[i].quiet = false
+}
+
+priv fn Core.sized(mut c: Core, i: u64, w: f64, h: f64, scale: f64) needs { Os } {
+    if c.wins[i].w == w && c.wins[i].h == h && c.wins[i].scale == scale { return }
+    c.wins[i].w = w
+    c.wins[i].h = h
+    c.wins[i].scale = scale
+    c.event("window:resize", c.wins[i].id, "{${c.wins[i].measures()}}")
+}
+
+/// Whether an event is about one of the app's windows. The others are for everyone in the program.
+pub fn Core.owns(c: Core, json: str) -> bool {
+    let e = std.json.Cursor.new(json)
+    let kind = e.str_or("type", "") ?? ""
+    let n = e.u64_or("id", 0) ?? 0
+    kind.starts_with("window") && c.wins.any({ w => c.native(w.id).to_u64() == n })
+}
+
+/// Handles something the system reported.
+fn Core.on_system(mut c: Core, json: str) needs { Os } {
+    try { c.system_event(std.json.Cursor.new(json))? } catch { std.json.Bad { .. } => std.sys.Stdio.eprintln("dominion: bad event: $json") }
+}
+
+priv fn Core.system_event(mut c: Core, e: std.json.Cursor) needs { Os } fails { std.json.Bad } {
+    let kind = e.field("type")?.as_str()?
+    match kind {
+        "appearance" => {
+            let dark = platform.SystemAppearance.read().style == .Some("Dark")
+            if dark == c.dark { return }
+            c.dark = dark
+            c.event("theme", 0, "{\"dark\":$dark}")
+            for w in c.wins { let _ = ui_js.send(w.id, "{\"k\":\"ev\",\"n\":\"theme\",\"w\":0,\"d\":{\"dark\":$dark}}") }
+            return
+        }
+        "activate" => { c.event("app:activate", 0, "{\"hasVisibleWindows\":${c.wins.any { w => w.visible }}}"); return }
+        // Command-Q. The electron package answers with app.quit unless the app prevents it.
+        "quitRequested" => {
+            c.event("app:before-quit", 0, "{}")
+            if !ui_js.listens(0) { c.exit = .Some(0) }
+            return
+        }
+        "notification-allowed" => {
+            let granted = e.bool_or("granted", false)?
+            while c.asked.try_remove(0) is .Some(n) { if granted { platform.Notifications.deliver(n) } }
+            return
+        }
+        _ => {}
+    }
+    if !kind.starts_with("window") { return }
+    let n = e.field("id")?.as_u64()?
+    let .Some(i) = c.wins.find_index({ w => c.native(w.id).to_u64() == n }) else { return }
+    let id = c.wins[i].id
+    match kind {
+        "windowShouldClose" => c.close(id, false)
+        // Native code closed it.
+        "windowClose" => c.close(id, true)
+        "windowMove" => c.event("window:move", id, "{\"x\":${e.field("x")?.as_f64()?},\"y\":${e.field("y")?.as_f64()?}}")
+        "windowResize" => c.sized(i, e.field("width")?.as_f64()?, e.field("height")?.as_f64()?, Desk.scale(n.to_u32()))
+        "windowScale" => c.sized(i, c.wins[i].w, c.wins[i].h, Desk.scale(n.to_u32()))
+        "windowFocus" | "windowBlur" => {
+            let focused = kind == "windowFocus"
+            if c.wins[i].focused != focused {
+                c.wins[i].focused = focused
+                c.event(if focused { "window:focus" } else { "window:blur" }, id, "{}")
+            }
+        }
+        _ => {}
+    }
+}

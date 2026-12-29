@@ -1,0 +1,101 @@
+namespace platform_mac
+
+pub extern service AppTestSys {
+    @objc("terminate:") fn terminate(app: Id, sender: Option<Id>)
+    @objc("delegate") fn delegate(app: Id) -> Id
+    @objc("application:openURLs:") fn open_urls(d: Id, app: Id, urls: Id)
+    @objc_class("NSURL") fn url_class() -> Class
+    @objc("URLWithString:") fn url(c: Class, s: Id) -> Id
+    @objc_class("NSNotificationCenter") fn center_class() -> Class
+    @objc("defaultCenter") fn center(c: Class) -> Id
+    @objc("postNotificationName:object:") fn notify(c: Id, name: Id, from: Option<Id>)
+}
+
+test "displays: the primary one starts at the top left, and changes are reported while watched" {
+    provide { Rt, DisplaySys, AppSys, AppTestSys, Events, Displays } {
+        let _ = AppSys.shared(AppSys.app_class())
+        let all = platform.Displays.all()
+        assert all.len() > 0
+        assert all[0].bounds.x == 0.0 && all[0].bounds.y == 0.0 && all[0].bounds.width > 0.0
+        assert all[0].isPrimary && all[0].scaleFactor >= 1.0
+        assert all[0].workArea.height <= all[0].bounds.height && all[0].workArea.y >= 0.0
+        let c = platform.Displays.cursor()
+        assert c.x == whole(c.x) && c.y == whole(c.y)
+        assert platform.Displays.mouse_buttons() < 256
+        let changed = nsstring("NSApplicationDidChangeScreenParametersNotification")
+        let center = AppTestSys.center(AppTestSys.center_class())
+        AppTestSys.notify(center, changed, .None)
+        assert platform.Events.next() is .None
+        platform.Displays.watch(true)
+        platform.Displays.watch(true)
+        AppTestSys.notify(center, changed, .None)
+        assert platform.Events.next() == .Some("{\"type\":\"displayChange\"}")
+        assert platform.Events.next() is .None
+        platform.Displays.watch(false)
+        AppTestSys.notify(center, changed, .None)
+        assert platform.Events.next() is .None
+    }
+}
+
+pub extern service PixelTestSys {
+    fn fill_color(c: Id, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn fill(c: Id, move r: objc.CgRect) = "CGContextFillRect"
+}
+
+/// The screen itself is not captured: that needs the user's permission.
+test "captured pixels are RGBA from the top, and opaque" {
+    provide { Rt, DisplaySys, PixelTestSys } {
+        let space = DisplaySys.color_space(nsstring("kCGColorSpaceSRGB")) ?? nsstring("")
+        let c = DisplaySys.bitmap(.None, 2, 2, 8, 8, space, 16385) ?? space
+        // Quartz counts from the bottom: red is the top row, blue the bottom right.
+        PixelTestSys.fill_color(c, 1.0, 0.0, 0.0, 1.0)
+        PixelTestSys.fill(c, objc.CgRect.new(0.0, 1.0, 2.0, 1.0))
+        PixelTestSys.fill_color(c, 0.0, 0.0, 1.0, 1.0)
+        PixelTestSys.fill(c, objc.CgRect.new(1.0, 0.0, 1.0, 1.0))
+        let image = DisplaySys.image_of(c) ?? space
+        assert pixels(image, 2, 2) == .Some([255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255])
+        assert pixels(image, 1, 2) is .None
+        DisplaySys.release(image)
+        DisplaySys.release(c)
+        DisplaySys.release(space)
+    }
+}
+
+test "the application asks core about quitting, and passes on URLs and reopening" {
+    let program: Vec<str> = ["/usr/bin/true"]
+    provide { Rt, AppSys, AppTestSys, Events, std.sys.Clock.Live, std.sys.Random.Live, App(program) } {
+        let app = app_start()
+        AppTestSys.terminate(app, .None)
+        assert platform.Events.next() == .Some("{\"type\":\"quitRequested\"}")
+        let urls = Rt.new_of(Rt.array_class())
+        for u in ["app://a?x=1", "file:///tmp/b"] { Rt.array_add(urls, AppTestSys.url(AppTestSys.url_class(), nsstring(u))) }
+        AppTestSys.open_urls(AppTestSys.delegate(app), app, urls)
+        Rt.release(urls)
+        assert platform.Events.next() == .Some("{\"type\":\"launchURL\",\"url\":\"app://a?x=1\"}")
+        assert platform.Events.next() == .Some("{\"type\":\"launchURL\",\"url\":\"file:///tmp/b\"}")
+        assert platform.App.working_directory().starts_with("/")
+        assert platform.App.random16().len() == 16 && platform.App.random16() != platform.App.random16()
+        // An event ends the wait: this would take 5 seconds otherwise.
+        let start = platform.App.now_ms()
+        platform.App.tick(0)
+        wake()
+        platform.App.tick(5000)
+        assert platform.App.now_ms() - start < 4000
+        platform.App.tick(30)
+        assert platform.App.now_ms() - start >= 30
+    }
+}
+
+test "a program starts after the one before it has ended, with its arguments as given" {
+    provide { Rt, AppSys, std.sys.Clock.Live, std.sys.SystemFs } {
+        let path = "/tmp/dm-relaunch-test-${AppSys.own_pid()} \"$$HOME\""
+        // No process has this number.
+        assert start_after(99999999, ["/usr/bin/touch", path.clone()])
+        for _ in 0..100 { if !(std.sys.Fs.exists(path) ?? false) { std.sys.Clock.sleep(std.time.millis(20)) } }
+        assert std.sys.Fs.exists(path) ?? false
+        // This process is still running, so the file stays until the test has ended.
+        assert start_after(AppSys.own_pid(), ["/bin/rm", path.clone()])
+        std.sys.Clock.sleep(std.time.millis(300))
+        assert std.sys.Fs.exists(path) ?? false
+    }
+}

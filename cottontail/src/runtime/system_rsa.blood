@@ -1,0 +1,39 @@
+namespace cottontail
+
+// The RSA private operation of macOS's Security framework, without padding. The key exists only in memory: nothing here
+// touches a keychain. Paddings are in crypto.js; keys without their primes, and public keys, use mod_pow.
+
+/// `x` to the private power of `key`, an RSAPrivateKey in DER whose modulus is `n`. None: macOS does
+/// not take this key, such as one whose first prime is shorter than the second.
+fn system_rsa(n: Vec<u8>, key: Vec<u8>, x: Vec<u8>) -> Option<Vec<u8>> needs { Sys } fails { engine.JsError } {
+    let size = (n.len() + 3) / 4
+    if x.len() > n.len() || !less(digits_of(x, size), digits_of(n, size)) { fail engine.coded("OperationError", "NonCanonical") }
+    let input = Vec.filled<u8>(n.len() - x.len(), 0)
+    input.append_copy(x)
+    let attributes = Sys.cf_dictionary(0, 2, Sys.dlsym(-2, z("kCFTypeDictionaryKeyCallBacks")), Sys.dlsym(-2, z("kCFTypeDictionaryValueCallBacks")))
+    Sys.cf_set(attributes, constant("kSecAttrKeyType"), constant("kSecAttrKeyTypeRSA"))
+    Sys.cf_set(attributes, constant("kSecAttrKeyClass"), constant("kSecAttrKeyClassPrivate"))
+    let der = Sys.cf_data(0, key, key.len().to_i64())
+    let secret = Sys.sec_key(der, attributes, 0)
+    Sys.cf_release(der)
+    Sys.cf_release(attributes)
+    if secret == 0 { return .None }
+    let from = Sys.cf_data(0, input, input.len().to_i64())
+    let result = Sys.sec_decrypt(secret, constant("kSecKeyAlgorithmRSAEncryptionRaw"), from, 0)
+    Sys.cf_release(from)
+    Sys.cf_release(secret)
+    if result == 0 { fail engine.coded("OperationError", "RSA operation failed") }
+    let count = Sys.cf_length(result).to_u64()
+    let got = Vec.filled<u8>(count, 0)
+    if count > 0 { let _ = Sys.copy_out(mut got, Sys.cf_bytes(result), count) }
+    Sys.cf_release(result)
+    if got.len() > n.len() { fail engine.coded("OperationError", "RSA operation failed") }
+    let out = Vec.filled<u8>(n.len() - got.len(), 0)
+    out.append_copy(got)
+    .Some(out)
+}
+/// The same for any key: what macOS does not take, our own constant-time arithmetic does with the exponent `d`.
+fn rsa_private(n: Vec<u8>, key: Vec<u8>, d: Vec<u8>, x: Vec<u8>) -> Vec<u8> needs { Sys } fails { engine.JsError } {
+    if !key.is_empty() { if system_rsa(n, key, x)? is .Some(out) { return out } }
+    mod_pow(n, d, x, true)?
+}

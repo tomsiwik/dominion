@@ -1,0 +1,53 @@
+namespace ui_gfx
+
+priv fn near(a: f32, b: f64) -> bool { magnitude(a.to_f64() - b) < 0.004 }
+priv fn still(v: f64) -> (f64, f64) { (1.0, 0.0) }
+priv fn dot(w: u64, h: u64, x: u64, y: u64) -> Vec<f32> {
+    let px = Vec.filled<f32>(w * h * 4, 0.0)
+    for k in 0..4 { px[(y * w + x) * 4 + k] = 1.0 }
+    px
+}
+
+test "color filters follow CSS, also on half transparent pixels" {
+    let px: Vec<f32> = [0.5, 0.0, 0.0, 0.5]
+    filter(mut px, 1, 1, "invert,1") { v => still(v) }
+    assert near(px[0], 0.0) && near(px[1], 0.5) && near(px[3], 0.5)
+    filter(mut px, 1, 1, "opacity,0.5;brightness,0.5") { v => still(v) }
+    assert near(px[1], 0.125) && near(px[3], 0.25)
+    let red: Vec<f32> = [1.0, 0.0, 0.0, 1.0]
+    filter(mut red, 1, 1, "grayscale,1") { v => still(v) }
+    assert near(red[0], 0.2126) && near(red[1], 0.2126) && near(red[2], 0.2126)
+    let other: Vec<f32> = [0.2, 0.4, 0.6, 1.0]
+    filter(mut other, 1, 1, "hue-rotate,0;saturate,1;sepia,0;contrast,1;nonsense,3;;blur,x") { v => still(v) }
+    assert near(other[0], 0.2) && near(other[1], 0.4) && near(other[2], 0.6)
+}
+
+test "a blur keeps what there is, spreads evenly and has the right width" {
+    for sigma in [0.7f64, 1.5, 3.0, 4.0, 7.0] {
+        let px = dot(101, 101, 50, 50)
+        filter(mut px, 101, 101, "blur,$sigma") { v => still(v) }
+        let sum = 0.0
+        let spread = 0.0
+        for y in 0..101 { for x in 0..101 {
+            let v = px[(y * 101 + x) * 4 + 3].to_f64()
+            sum += v
+            spread += v * (x.to_f64() - 50.0) * (x.to_f64() - 50.0)
+            assert px[(y * 101 + x) * 4].to_f64() == v
+        } }
+        assert magnitude(sum - 1.0) < 0.01
+        assert magnitude(spread - sigma * sigma) < sigma * sigma * 0.12
+        assert magnitude(px[(50 * 101 + 45) * 4 + 3].to_f64() - px[(50 * 101 + 55) * 4 + 3].to_f64()) < 0.0001
+        assert magnitude(px[(45 * 101 + 50) * 4 + 3].to_f64() - px[(55 * 101 + 50) * 4 + 3].to_f64()) < 0.0001
+    }
+}
+
+test "a drop shadow lies below, moved and colored" {
+    let px = dot(8, 8, 2, 2)
+    filter(mut px, 8, 8, "drop-shadow,3,1,0,1,0,0,0.5") { v => still(v) }
+    let at = (3 * 8 + 5) * 4
+    assert near(px[at], 0.5) && near(px[at + 1], 0.0) && near(px[at + 3], 0.5)
+    assert near(px[(2 * 8 + 2) * 4 + 1], 1.0)
+    let far = dot(8, 8, 2, 2)
+    filter(mut far, 8, 8, "drop-shadow,1e300,0,5,1,0,0,1") { v => still(v) }
+    assert near(far[(2 * 8 + 2) * 4], 1.0)
+}

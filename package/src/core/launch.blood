@@ -1,0 +1,140 @@
+/// Opened URLs and files, and second launches, waiting for JavaScript. After Electrobun's launch.zig (MIT).
+namespace core
+
+pub const MAX_LAUNCHES: u64 = 128
+const MAX_LAUNCH_BYTES: u64 = 2097152
+const MAX_LAUNCH_INPUT: u64 = 262144
+const MAX_LAUNCH_EVENT: u64 = 1048576
+
+struct Launch { json: str, url: Option<str> }
+
+priv fn Launch.size(l: Launch) -> u64 { l.json.len() + (match l.url { .Some(u) => u.len() + 1, .None => 0 }) }
+
+/// Who takes the launches. It is one value, and only `after` says what follows what.
+@derive(Copy, Eq)
+pub enum Reader {
+    /// Nobody yet. Launches wait.
+    Nobody,
+    /// Each URL goes out as `openURL`. Second launches wait.
+    Urls,
+    /// JavaScript reads the queue when it gets `launch`. First: `launch` was sent, and comes again only after the queue
+    /// has been empty. Second: the older handler for URLs is set too, and takes over when this reader goes.
+    Queue(bool, bool),
+    /// The program ends.
+    Closed,
+}
+
+@derive(Copy, Eq)
+pub enum Turn { Wake(bool), Urls(bool), Told, Emptied, Close }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Reader.after(r: Reader, t: Turn) -> Reader {
+    match (r, t) {
+        (.Closed, _) => .Closed,
+        (_, .Close) => .Closed,
+        (.Nobody, .Wake(true)) => .Queue(false, false),
+        (.Urls, .Wake(true)) => .Queue(false, true),
+        (.Queue(_, false), .Wake(false)) => .Nobody,
+        (.Queue(_, true), .Wake(false)) => .Urls,
+        (.Nobody, .Urls(true)) => .Urls,
+        (.Urls, .Urls(false)) => .Nobody,
+        (.Queue(told, _), .Urls(on)) => .Queue(told, on),
+        (.Queue(false, urls), .Told) => .Queue(true, urls),
+        (.Queue(true, urls), .Emptied) => .Queue(false, urls),
+        (same, _) => same,
+    }
+}
+
+pub struct Launches {
+    priv waiting: Vec<Launch> = []
+    priv used: u64 = 0
+    priv reader: Reader = .Nobody
+}
+
+priv fn launch_text_ok(s: str) -> bool {
+    for i in 0..s.len { if s.byte(i) == 0 { return false } }
+    true
+}
+
+priv fn take_launch(mut q: Launches, i: u64) -> Launch {
+    let l = q.waiting.remove(i) ?? Launch { json: "null", url: .None }
+    q.used -= l.size()
+    if q.waiting.len() == 0 { q.reader = q.reader.after(.Emptied) }
+    l
+}
+
+priv fn dispatch_launches(mut q: Launches) needs { platform.Events } {
+    match q.reader {
+        .Queue(false, _) => { if q.waiting.len() > 0 { q.reader = q.reader.after(.Told); platform.Events.push("{\"type\":\"launch\"}") } }
+        .Urls => {
+            let i: u64 = 0
+            while i < q.waiting.len() {
+                if q.waiting[i].url is .None { i += 1; continue }
+                if take_launch(mut q, i).url is .Some(u) { platform.Events.push("{\"type\":\"openURL\",\"url\":${quoted(u)}}") }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// None when it was accepted.
+priv fn push_launch(mut q: Launches, json: str, url: Option<str>) -> Option<Status> needs { platform.Events } {
+    if q.reader == .Closed { return .Some(.Closed) }
+    // A URL that goes straight out needs no room. Second launches that nobody reads must not keep it back.
+    if q.reader == .Urls { if url is .Some(u) { platform.Events.push("{\"type\":\"openURL\",\"url\":${quoted(u)}}"); return .None } }
+    if q.waiting.len() == MAX_LAUNCHES { return .Some(.WouldBlock) }
+    let l = Launch { json: json.clone(), url: url.clone() }
+    if json.len() > MAX_LAUNCH_EVENT { return .Some(.InvalidArgument) }
+    if l.size() > MAX_LAUNCH_BYTES - q.used { return .Some(.WouldBlock) }
+    q.used += l.size()
+    q.waiting.push(l)
+    dispatch_launches(mut q)
+    .None
+}
+
+pub fn launch_url(mut q: Launches, url: str) -> Option<Status> needs { platform.Events } {
+    if url.is_empty() || url.len() > MAX_LAUNCH_INPUT || !launch_text_ok(url) { return .Some(.InvalidArgument) }
+    let start = if url.len() >= 5 && url.is_char_boundary(5) { std.text.ascii_lower_str(url[0..5].clone()) } else { "" }
+    let file = start == "file:"
+    push_launch(mut q, "{\"kind\":\"${if file { "file" } else { "url" }}\",\"url\":${quoted(url)}}", .Some(url.clone()))
+}
+
+pub fn launch_second(mut q: Launches, argv: Vec<str>, cwd: str) -> Option<Status> needs { platform.Events } {
+    let size = cwd.len()
+    for a in argv { size += a.len() }
+    if argv.len() > 4096 || size > MAX_LAUNCH_INPUT || !launch_text_ok(cwd) || argv.any({ a => !launch_text_ok(a) }) { return .Some(.InvalidArgument) }
+    push_launch(mut q, "{\"kind\":\"second-instance\",\"argv\":${std.json.encode(argv)},\"cwd\":${quoted(cwd)}}", .None)
+}
+
+pub fn close_launches(mut q: Launches) { q = Launches { reader: q.reader.after(.Close) } }
+
+pub fn launches(mut q: Launches, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Events } fails { std.json.Bad } {
+    match name {
+        "electrobunSetLaunchWakeHandler" => {
+            if q.reader == .Closed { return .Some(failure(.Closed, "Launch queue closed")) }
+            q.reader = q.reader.after(.Wake(args.field("enabled")?.as_bool()?))
+            dispatch_launches(mut q)
+            .Some("null")
+        }
+        "electrobunReadLaunchEvent" => {
+            if q.reader == .Closed { return .Some(failure(.Closed, "Launch queue closed")) }
+            if q.waiting.len() == 0 { return .Some(failure(.WouldBlock, "No launch event")) }
+            let l = take_launch(mut q, 0)
+            .Some(l.json.clone())
+        }
+        "setURLOpenHandler" => {
+            if q.reader == .Closed { return .Some(failure(.Closed, "Launch queue closed")) }
+            q.reader = q.reader.after(.Urls(args.field("enabled")?.as_bool()?))
+            dispatch_launches(mut q)
+            .Some("null")
+        }
+        _ => .None
+    }
+}
+
+pub fn launches_event(mut q: Launches, json: str) -> Seen needs { platform.Events } {
+    if event_type(json) != "launchURL" { return .NotMine }
+    // The system has no way to hear that a URL was refused.
+    let _ = launch_url(mut q, try { std.json.Cursor.new(json).str_or("url", "")? } catch { std.json.Bad { .. } => "" })
+    .Drop
+}

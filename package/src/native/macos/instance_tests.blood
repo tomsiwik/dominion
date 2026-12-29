@@ -1,0 +1,39 @@
+namespace platform_mac
+
+test "a second launch reaches the process that has the name, and gets its answer" {
+    let program: Vec<str> = ["/usr/bin/true"]
+    provide { Rt, AppSys, InstanceSys, InstanceUser, Events, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, App(program), Instance } {
+        let name = "dmtest-${AppSys.own_pid()}"
+        let dir = "/tmp/eb-${InstanceUser.uid()}-$name"
+        assert platform.Instance.elect(name, [1]) == .Primary
+        // The lock holds, in this process too.
+        assert !(serve(dir)?)
+        let frame: Vec<u8> = Vec.filled(4000, 7)
+        let fd = send_frame(dir, frame, std.sys.Clock.now() + 1000000000)?
+        for _ in 0..100 { if Rt.array_count(arrived()) == 0 { platform.App.tick(50) } }
+        assert platform.Events.next() == .Some("{\"type\":\"instance\"}")
+        let Option.Some(one) = platform.Instance.next() else { assert false; return }
+        assert one.1 == frame
+        assert platform.Instance.next() is .None
+        platform.Instance.answer(one.0 + 1, 3)
+        platform.Instance.answer(one.0, 8)
+        assert read_answer(move fd, std.sys.Clock.now() + 1000000000) == .Some(8)
+
+        // A process that never reads doesn't hold the other one up.
+        let stuck = try { std.sys.Net.close(send_frame(dir, Vec.filled(1000000, 7), std.sys.Clock.now() + 200000000)?)?; false } catch { std.sys.IoError { kind: .TimedOut, .. } => true, _ => false }
+        assert stuck
+        // Again on the same socket, this time without an answer.
+        let fd = send_frame(dir, [1, 2], std.sys.Clock.now() + 1000000000)?
+        assert read_answer(move fd, std.sys.Clock.now() + 50000000) is .None
+        platform.Instance.stop()
+        assert !(std.sys.Fs.exists("$dir/open")?)
+        assert platform.Instance.elect(name, [1]) == .Primary
+        platform.Instance.stop()
+        while platform.Events.next() is .Some(_) {}
+        // A directory that others may enter is refused.
+        std.sys.Fs.create_dir_mode("$dir-open", 511)?
+        assert platform.Instance.elect("$name-open", [1]) == .Failed
+        std.sys.Fs.remove_tree("$dir-open")?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

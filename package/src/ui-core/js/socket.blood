@@ -1,0 +1,187 @@
+/// The WebSocket side of net.blood.
+namespace ui_js
+
+@c_fn("dm_net_socket") pub fn dm_net_socket(js: Ctx, f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Sys.pool_push()
+        let v = socket(root(), Args { js, n, at: args, e }, Jsc.data(f))
+        Sys.pool_pop(pool)
+        v
+    } }
+}
+priv fn socket(r: Root, a: Args, home: u64) -> Val needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let js = a.js
+    let .Some(on) = a.function(2) else { return a.refuse("socket takes a URL, protocols and a function") }
+    let wrong = "Only ws and wss URLs can be opened"
+    let text = match a.get(0) { .Some(v) => text_of(js, v) ?? "", .None => "" }
+    let .Some(at) = parse(text) else { return a.refuse(wrong) }
+    let url = url_of(at)
+    if origin_of(url, "ws wss").is_none() { return a.refuse(wrong) }
+    if bad_host(url) is .Some(why) { return a.refuse(why) }
+    if url.user { return a.refuse("The URL contains a user name or password") }
+    if bad_port(url) { return a.refuse("This port is blocked") }
+    let protocols: Vec<str> = []
+    if a.get(1) is .Some(list) { if Jsc.is_array(js, list) {
+        let e: u64 = 0
+        let n = match get(js, list, "length") { .Some(v) => number_of(js, v).to_u32(), .None => 0u32 }
+        for i in 0..n {
+            let p = match Jsc.nth(js, list, i, mut e) { .Some(v) => text_of(js, v) ?? "", .None => "" }
+            if !is_token(p) || protocols.contains(p) { return a.refuse("A protocol is invalid or listed twice") }
+            protocols.push(p)
+        }
+    } }
+    let ask = Ask { url: text, method: "GET", redirect: "error", blind: false, headers: [] }
+    let id = make(r, js, home, on, at, move url, move ask, .None, .Some(move protocols))
+    let out = Jsc.object(js, 0, 0)
+    add_function(r, js, out, "send", 3, id)
+    add_function(r, js, out, "close", 4, id)
+    out
+}
+/// Opens the socket. On the queue.
+fn dial(r: Root, mut q: Request) needs { Net, Global, platform_mac.Rt } {
+    let m = Net.request(Net.request_class(), q.at)
+    Net.use_cookies(m, false)
+    if q.page { put_header(m, "Origin", ORIGIN) }
+    let names = std.text.join(q.protocols ?? [], ", ")
+    if !names.is_empty() { put_header(m, "Sec-WebSocket-Protocol", names) }
+    let t = Net.socket_task(r.session, m)
+    Net.message_size(t, 268435456)
+    start_task(mut q, t)
+}
+
+@c_fn("dm_net_open") pub fn dm_net_open(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, t: platform_mac.Id, protocol: Option<platform_mac.Id>) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = root()
+        let .Some(q) = request_of(r, t) else { return }
+        let id = q.id
+        q.stage = q.stage.after(.Opened)
+        emit(r, mut q, "{\"t\":\"open\",\"protocol\":${quoted(read(protocol) ?? "")}}", .None, false)
+        put_back(r, move q)
+        listen(r, id, t)
+    } }
+}
+/// Asks for the next message. The handler runs anywhere, so it goes to the queue.
+priv fn listen(r: Root, id: u64, t: platform_mac.Id) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let b = Net.received() { m, error => {
+        if m is .Some(m) { if error.is_none() {
+            let _ = platform_mac.Rt.retain(m)
+            let _ = platform_mac.Rt.retain(t)
+            let next = Net.later() { => { arrived(r, id, t, m); platform_mac.Rt.release(m); platform_mac.Rt.release(t) } }
+            Net.enqueue(r.queue, next)
+            objc.once_block_release(move next)
+        } }
+    } }
+    Net.receive(t, b)
+    objc.once_block_release(move b)
+}
+priv fn arrived(r: Root, id: u64, t: platform_mac.Id, m: platform_mac.Id) needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let .Some(q) = take(r, id) else { return }
+    if Net.message_type(m) == 1 { emit(r, mut q, "{\"t\":\"message\",\"text\":${quoted(read(Net.text_in(m)) ?? "")}}", .None, false) } else {
+        emit(r, mut q, "{\"t\":\"message\"}", .Some(Net.data_in(m) ?? Net.data(Net.data_class(), 0, 0)), false)
+    }
+    put_back(r, move q)
+    listen(r, id, t)
+}
+@c_fn("dm_net_close") pub fn dm_net_close(_self: platform_mac.Id, _cmd: platform_mac.Sel, _s: platform_mac.Id, t: platform_mac.Id, code: i64, reason: Option<platform_mac.Id>) {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let r = root()
+        let .Some(q) = request_of(r, t) else { return }
+        let id = q.id
+        if reason is .Some(d) {
+            let n = Net.length(d)
+            let b: Vec<u8> = Vec.filled(n + 1, 0)
+            Net.read_into(d, mut b.view_of_mut(), n)
+            b.truncate(n)
+            q.reason = std.text.from_utf8(b) catch { _ => "" }
+        }
+        put_back(r, move q)
+        // Behind the message handlers that are queued already.
+        let b = Net.later() { => {
+            if take(r, id) is .Some(q) {
+                emit(r, mut q, "{\"t\":\"close\",\"code\":${if code == 0 { 1005 } else { code }},\"reason\":${quoted(q.reason)},\"clean\":true}", .None, true)
+                put_back(r, move q)
+            }
+        } }
+        Net.enqueue(r.queue, b)
+        objc.once_block_release(move b)
+    } }
+}
+/// The socket's task has ended without a close that was reported.
+fn socket_over(r: Root, id: u64, failed: bool) needs { Net, NetEntries, Sys, Wake, platform_mac.Rt, std.Unsafe } {
+    let .Some(q) = take(r, id) else { return }
+    // Clean only when JavaScript closed a socket that was open, and the task ended well.
+    let code = match q.stage { .Closing(code, true) => if failed { 1006 } else { code }, _ => 1006 }
+    let clean = code != 1006
+    if !(q.stage is .Closing(_, _)) {
+        note("[ctx ${number_of_home(q.home)}] WebSocket ${q.url.whole}: ${q.why}")
+        emit(r, mut q, "{\"t\":\"error\"}", .None, false)
+    }
+    emit(r, mut q, "{\"t\":\"close\",\"code\":$code,\"reason\":\"\",\"clean\":$clean}", .None, true)
+    put_back(r, move q)
+}
+
+@c_fn("dm_net_send") pub fn dm_net_send(js: Ctx, f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Sys.pool_push()
+        let v = socket_send(root(), Args { js, n, at: args, e }, Jsc.data(f))
+        Sys.pool_pop(pool)
+        v
+    } }
+}
+priv fn socket_send(r: Root, a: Args, id: u64) -> Val needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let m = match data_of(a.js, a.get(0)) {
+        .Some(d) => Net.message_data(Net.alloc(Net.message_class()), d)
+        .None => {
+            let text = match a.get(0) { .Some(v) => text_of(a.js, v), .None => Option<str>.None }
+            let .Some(s) = text else { return a.refuse("send takes a string or an ArrayBuffer") }
+            Net.message_text(Net.alloc(Net.message_class()), platform_mac.nsstring(s))
+        }
+    }
+    let b = Net.later() { => {
+        if take(r, id) is .Some(q) {
+            if !(q.stage is .Closing(_, _)) { if q.task is .Some(t) {
+                let done = Net.sent() { _ => {} }
+                Net.send(t, m, done)
+                objc.once_block_release(move done)
+            } }
+            put_back(r, move q)
+        }
+        platform_mac.Rt.release(m)
+    } }
+    Net.enqueue(r.queue, b)
+    objc.once_block_release(move b)
+    Jsc.undefined(a.js)
+}
+@c_fn("dm_net_shut") pub fn dm_net_shut(js: Ctx, f: Val, _this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<Val>>, e: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Js, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let pool = Sys.pool_push()
+        let v = socket_close(root(), Args { js, n, at: args, e }, Jsc.data(f))
+        Sys.pool_pop(pool)
+        v
+    } }
+}
+priv fn socket_close(r: Root, a: Args, id: u64) -> Val needs { Js, objc.BlockSys, objc.BlockRuntime, std.Unsafe } {
+    let js = a.js
+    let code = match a.get(0) { .Some(v) => if Jsc.is_undefined(js, v) { 1000.0 } else { number_of(js, v) }, .None => 1000.0 }
+    let reason = match a.get(1) { .Some(v) => if Jsc.is_undefined(js, v) { Option<str>.None } else { text_of(js, v) }, .None => Option<str>.None }
+    if code != 1000.0 && !(code >= 3000.0 && code <= 4999.0) { return a.refuse("The code must be 1000 or from 3000 to 4999") }
+    if reason is .Some(s) { if s.len() > 123 { return a.refuse("The reason is longer than 123 bytes") } }
+    let data = match reason {
+        .Some(s) => { let b = std.bytes.of_str(s); Option<platform_mac.Id>.Some(platform_mac.Rt.retain(Net.data_from(Net.data_class(), b.view_of(), b.len()))) }
+        .None => Option<platform_mac.Id>.None
+    }
+    let b = Net.later() { => {
+        if take(r, id) is .Some(q) {
+            let next = q.stage.after(.Close(code.to_i64()))
+            if next != q.stage {
+                q.stage = next
+                if q.task is .Some(t) { Net.close(t, code.to_i64(), data) }
+            }
+            put_back(r, move q)
+        }
+        if data is .Some(d) { platform_mac.Rt.release(d) }
+    } }
+    Net.enqueue(r.queue, b)
+    objc.once_block_release(move b)
+    Jsc.undefined(js)
+}

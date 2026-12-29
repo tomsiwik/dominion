@@ -1,0 +1,432 @@
+namespace quickjs.unicode
+
+/// No script, category or property has the name.
+pub struct NotFoundName {}
+
+/// The position in `names` of the entry that has `name` as one of its comma-separated names.
+fn unicode_find_name(names: [str], name: str) -> u32 fails { NotFoundName } {
+    if name.len() == 0 { fail NotFoundName {} }
+    for i in 0..names.len() {
+        let at: u64 = 0
+        let t: view str = names[i]
+        while at <= t.len() {
+            let end = at
+            while end < t.len() && t.byte(end) != ',' { end += 1 }
+            if end - at == name.len() && t[at..end] == name { return i.to_u32() }
+            at = end + 1
+        }
+    }
+    fail NotFoundName {}
+}
+
+/// Adds the characters of a script to `cr`, which is empty.
+pub fn unicode_script(mut cr: CharRange, name: str, is_ext: bool) fails { NotFoundName } {
+    let script = unicode_find_name(UNICODE_SCRIPT_NAMES, name)?
+    let is_common = script == UNICODE_SCRIPT_Common || script == UNICODE_SCRIPT_Inherited
+    let cr1 = CharRange {}
+    let p: u64 = 0
+    let c: u32 = 0
+    while p < UNICODE_SCRIPT_TABLE.len() {
+        let b = UNICODE_SCRIPT_TABLE[p].to_u32()
+        p += 1
+        let n = b & 0x7f
+        if n >= 112 {
+            n = (((n - 112) << 16) | (UNICODE_SCRIPT_TABLE[p].to_u32() << 8) | UNICODE_SCRIPT_TABLE[p + 1].to_u32()) + 96 + 4096
+            p += 2
+        } else if n >= 96 {
+            n = (((n - 96) << 8) | UNICODE_SCRIPT_TABLE[p].to_u32()) + 96
+            p += 1
+        }
+        let c1 = c + n + 1
+        if (b >> 7) != 0 {
+            let v = UNICODE_SCRIPT_TABLE[p].to_u32()
+            p += 1
+            if v == script || script == UNICODE_SCRIPT_Unknown { cr_add_interval(mut cr1, c, c1) }
+        }
+        c = c1
+    }
+    // Unknown is all the characters outside scripts.
+    if script == UNICODE_SCRIPT_Unknown { cr_invert(mut cr1) }
+    if !is_ext {
+        cr.points = move cr1.points
+        return
+    }
+    // The script extensions.
+    let cr2 = CharRange {}
+    p = 0
+    c = 0
+    while p < UNICODE_SCRIPT_EXT_TABLE.len() {
+        let n = UNICODE_SCRIPT_EXT_TABLE[p].to_u32()
+        p += 1
+        if n >= 192 {
+            n = (((n - 192) << 16) | (UNICODE_SCRIPT_EXT_TABLE[p].to_u32() << 8) | UNICODE_SCRIPT_EXT_TABLE[p + 1].to_u32()) + 128 + 16384
+            p += 2
+        } else if n >= 128 {
+            n = (((n - 128) << 8) | UNICODE_SCRIPT_EXT_TABLE[p].to_u32()) + 128
+            p += 1
+        }
+        let c1 = c + n + 1
+        let v_len = UNICODE_SCRIPT_EXT_TABLE[p].to_u64()
+        p += 1
+        if is_common {
+            if v_len != 0 { cr_add_interval(mut cr2, c, c1) }
+        } else {
+            for i in 0..v_len {
+                if UNICODE_SCRIPT_EXT_TABLE[p + i].to_u32() == script {
+                    cr_add_interval(mut cr2, c, c1)
+                    break
+                }
+            }
+        }
+        p += v_len
+        c = c1
+    }
+    if is_common {
+        // Remove all the characters with script extensions.
+        cr_invert(mut cr2)
+        cr_op(mut cr, cr1.points, cr2.points, CR_OP_INTER)
+    } else {
+        cr_op(mut cr, cr1.points, cr2.points, CR_OP_UNION)
+    }
+}
+
+const M_Cn: u32 = 1 << UNICODE_GC_Cn
+const M_Lu: u32 = 1 << UNICODE_GC_Lu
+const M_Ll: u32 = 1 << UNICODE_GC_Ll
+const M_Lt: u32 = 1 << UNICODE_GC_Lt
+const M_Lm: u32 = 1 << UNICODE_GC_Lm
+const M_Lo: u32 = 1 << UNICODE_GC_Lo
+const M_Mn: u32 = 1 << UNICODE_GC_Mn
+const M_Mc: u32 = 1 << UNICODE_GC_Mc
+const M_Me: u32 = 1 << UNICODE_GC_Me
+const M_Nd: u32 = 1 << UNICODE_GC_Nd
+const M_Nl: u32 = 1 << UNICODE_GC_Nl
+const M_No: u32 = 1 << UNICODE_GC_No
+const M_Sm: u32 = 1 << UNICODE_GC_Sm
+const M_Sc: u32 = 1 << UNICODE_GC_Sc
+const M_Sk: u32 = 1 << UNICODE_GC_Sk
+const M_So: u32 = 1 << UNICODE_GC_So
+const M_Pc: u32 = 1 << UNICODE_GC_Pc
+const M_Pd: u32 = 1 << UNICODE_GC_Pd
+const M_Ps: u32 = 1 << UNICODE_GC_Ps
+const M_Pe: u32 = 1 << UNICODE_GC_Pe
+const M_Pi: u32 = 1 << UNICODE_GC_Pi
+const M_Pf: u32 = 1 << UNICODE_GC_Pf
+const M_Po: u32 = 1 << UNICODE_GC_Po
+const M_Zs: u32 = 1 << UNICODE_GC_Zs
+const M_Zl: u32 = 1 << UNICODE_GC_Zl
+const M_Zp: u32 = 1 << UNICODE_GC_Zp
+const M_Cc: u32 = 1 << UNICODE_GC_Cc
+const M_Cf: u32 = 1 << UNICODE_GC_Cf
+const M_Cs: u32 = 1 << UNICODE_GC_Cs
+const M_Co: u32 = 1 << UNICODE_GC_Co
+
+fn unicode_general_category1(mut cr: CharRange, gc_mask: u32) {
+    let p: u64 = 0
+    let c: u32 = 0
+    // Initial byte: bits 0..4: category number (31: run of alternating Lu and Ll), bits 5..7: range
+    // length (add 1), 7: read an extra byte:
+    // 00..7F: range length (add 7 + 1)
+    // 80..BF: 6 bits plus an extra byte (add 7 + 128)
+    // C0..FF: 6 bits plus 2 extra bytes (add 7 + 128 + 16384)
+    while p < UNICODE_GC_TABLE.len() {
+        let b = UNICODE_GC_TABLE[p].to_u32()
+        p += 1
+        let n = b >> 5
+        let v = b & 0x1f
+        if n == 7 {
+            n = UNICODE_GC_TABLE[p].to_u32()
+            p += 1
+            if n < 128 {
+                n += 7
+            } else if n < 192 {
+                n = (((n - 128) << 8) | UNICODE_GC_TABLE[p].to_u32()) + 7 + 128
+                p += 1
+            } else {
+                n = (((n - 192) << 16) | (UNICODE_GC_TABLE[p].to_u32() << 8) | UNICODE_GC_TABLE[p + 1].to_u32()) + 7 + 128 + 16384
+                p += 2
+            }
+        }
+        let c0 = c
+        c += n + 1
+        if v == 31 {
+            let m = gc_mask & (M_Lu | M_Ll)
+            if m == (M_Lu | M_Ll) {
+                cr_add_interval(mut cr, c0, c)
+            } else if m != 0 {
+                if m == M_Ll { c0 += 1 }
+                while c0 < c {
+                    cr_add_interval(mut cr, c0, c0 + 1)
+                    c0 += 2
+                }
+            }
+        } else if ((gc_mask >> v) & 1) != 0 {
+            cr_add_interval(mut cr, c0, c)
+        }
+    }
+}
+
+fn unicode_prop1(mut cr: CharRange, prop: u32) {
+    let p = UNICODE_PROP_AT[prop]
+    let end = UNICODE_PROP_AT[prop + 1]
+    let c: u32 = 0
+    let bit = false
+    // The encoding is described in lre_is_in_table.
+    while p < end {
+        let c0 = c
+        let b = UNICODE_PROP_DATA[p].to_u32()
+        p += 1
+        if b < 64 {
+            c += (b >> 3) + 1
+            if bit { cr_add_interval(mut cr, c0, c) }
+            bit = !bit
+            c0 = c
+            c += (b & 7) + 1
+        } else if b >= 0x80 {
+            c += b - 0x80 + 1
+        } else if b < 0x60 {
+            c += (((b - 0x40) << 8) | UNICODE_PROP_DATA[p].to_u32()) + 1
+            p += 1
+        } else {
+            c += (((b - 0x60) << 16) | (UNICODE_PROP_DATA[p].to_u32() << 8) | UNICODE_PROP_DATA[p + 1].to_u32()) + 1
+            p += 2
+        }
+        if bit { cr_add_interval(mut cr, c0, c) }
+        bit = !bit
+    }
+}
+
+const POP_GC: u32 = 0
+const POP_PROP: u32 = 1
+const POP_CASE: u32 = 2
+const POP_UNION: u32 = 3
+const POP_INTER: u32 = 4
+const POP_XOR: u32 = 5
+const POP_INVERT: u32 = 6
+
+/// Runs a small stack program that builds a set: `POP_GC`, `POP_PROP` and `POP_CASE` push one and
+/// have an argument.
+fn unicode_prop_ops(mut cr: CharRange, ops: [u32]) {
+    let stack: Vec<CharRange> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i]
+        i += 1
+        if op <= POP_CASE {
+            let a = ops[i]
+            i += 1
+            let r = CharRange {}
+            if op == POP_GC {
+                unicode_general_category1(mut r, a)
+            } else if op == POP_PROP {
+                unicode_prop1(mut r, a)
+            } else {
+                unicode_case1(mut r, a)
+            }
+            stack.push(move r)
+        } else if op == POP_INVERT {
+            cr_invert(mut stack[stack.len() - 1])
+        } else {
+            let n = stack.len()
+            let r = CharRange {}
+            cr_op(mut r, stack[n - 2].points, stack[n - 1].points, op - POP_UNION + CR_OP_UNION)
+            stack.truncate(n - 1)
+            stack[n - 2] = move r
+        }
+    }
+    if stack.try_pop() is .Some(r) { cr.points = r.points.clone() }
+}
+
+const UNICODE_GC_MASK_TABLE: [u32; 8] = [
+    M_Lu | M_Ll | M_Lt,
+    M_Lu | M_Ll | M_Lt | M_Lm | M_Lo,
+    M_Mn | M_Mc | M_Me,
+    M_Nd | M_Nl | M_No,
+    M_Sm | M_Sc | M_Sk | M_So,
+    M_Pc | M_Pd | M_Ps | M_Pe | M_Pi | M_Pf | M_Po,
+    M_Zs | M_Zl | M_Zp,
+    M_Cc | M_Cf | M_Cs | M_Co | M_Cn,
+]
+
+/// Adds the characters of a general category to `cr`, which is empty.
+pub fn unicode_general_category(mut cr: CharRange, name: str) fails { NotFoundName } {
+    let i = unicode_find_name(UNICODE_GC_NAMES, name)?
+    let mask = if i <= UNICODE_GC_Co { 1u32 << i } else { UNICODE_GC_MASK_TABLE[i - UNICODE_GC_LC] }
+    unicode_general_category1(mut cr, mask)
+}
+
+const M_L_NL: u32 = M_Lu | M_Ll | M_Lt | M_Lm | M_Lo | M_Nl
+
+/// Adds the characters that have a binary property to `cr`, which is empty.
+pub fn unicode_prop(mut cr: CharRange, name: str) fails { NotFoundName } {
+    let prop = unicode_find_name(UNICODE_PROP_NAMES, name)? + UNICODE_PROP_ASCII_Hex_Digit
+    match prop {
+        UNICODE_PROP_ASCII => cr_add_interval(mut cr, 0, 0x80),
+        UNICODE_PROP_Any => cr_add_interval(mut cr, 0, 0x110000),
+        UNICODE_PROP_Assigned => unicode_prop_ops(mut cr, [POP_GC, M_Cn, POP_INVERT]),
+        UNICODE_PROP_Math => unicode_prop_ops(mut cr, [POP_GC, M_Sm, POP_PROP, UNICODE_PROP_Other_Math, POP_UNION]),
+        UNICODE_PROP_Lowercase => unicode_prop_ops(mut cr, [POP_GC, M_Ll, POP_PROP, UNICODE_PROP_Other_Lowercase, POP_UNION]),
+        UNICODE_PROP_Uppercase => unicode_prop_ops(mut cr, [POP_GC, M_Lu, POP_PROP, UNICODE_PROP_Other_Uppercase, POP_UNION]),
+        UNICODE_PROP_Cased => unicode_prop_ops(mut cr, [POP_GC, M_Lu | M_Ll | M_Lt,
+            POP_PROP, UNICODE_PROP_Other_Uppercase, POP_UNION,
+            POP_PROP, UNICODE_PROP_Other_Lowercase, POP_UNION]),
+        UNICODE_PROP_Alphabetic => unicode_prop_ops(mut cr, [POP_GC, M_L_NL,
+            POP_PROP, UNICODE_PROP_Other_Uppercase, POP_UNION,
+            POP_PROP, UNICODE_PROP_Other_Lowercase, POP_UNION,
+            POP_PROP, UNICODE_PROP_Other_Alphabetic, POP_UNION]),
+        UNICODE_PROP_Grapheme_Base => unicode_prop_ops(mut cr, [
+            POP_GC, M_Cc | M_Cf | M_Cs | M_Co | M_Cn | M_Zl | M_Zp | M_Me | M_Mn,
+            POP_PROP, UNICODE_PROP_Other_Grapheme_Extend, POP_UNION, POP_INVERT]),
+        UNICODE_PROP_Grapheme_Extend => unicode_prop_ops(mut cr, [POP_GC, M_Me | M_Mn,
+            POP_PROP, UNICODE_PROP_Other_Grapheme_Extend, POP_UNION]),
+        UNICODE_PROP_XID_Start => unicode_prop_ops(mut cr, [POP_GC, M_L_NL,
+            POP_PROP, UNICODE_PROP_Other_ID_Start, POP_UNION,
+            POP_PROP, UNICODE_PROP_Pattern_Syntax,
+            POP_PROP, UNICODE_PROP_Pattern_White_Space, POP_UNION,
+            POP_PROP, UNICODE_PROP_XID_Start1, POP_UNION, POP_INVERT, POP_INTER]),
+        UNICODE_PROP_XID_Continue => unicode_prop_ops(mut cr, [POP_GC, M_L_NL | M_Mn | M_Mc | M_Nd | M_Pc,
+            POP_PROP, UNICODE_PROP_Other_ID_Start, POP_UNION,
+            POP_PROP, UNICODE_PROP_Other_ID_Continue, POP_UNION,
+            POP_PROP, UNICODE_PROP_Pattern_Syntax,
+            POP_PROP, UNICODE_PROP_Pattern_White_Space, POP_UNION,
+            POP_PROP, UNICODE_PROP_XID_Continue1, POP_UNION, POP_INVERT, POP_INTER]),
+        UNICODE_PROP_Changes_When_Uppercased => unicode_case1(mut cr, CASE_U),
+        UNICODE_PROP_Changes_When_Lowercased => unicode_case1(mut cr, CASE_L),
+        UNICODE_PROP_Changes_When_Casemapped => unicode_case1(mut cr, CASE_U | CASE_L | CASE_F),
+        UNICODE_PROP_Changes_When_Titlecased => unicode_prop_ops(mut cr, [POP_CASE, CASE_U,
+            POP_PROP, UNICODE_PROP_Changes_When_Titlecased1, POP_XOR]),
+        UNICODE_PROP_Changes_When_Casefolded => unicode_prop_ops(mut cr, [POP_CASE, CASE_F,
+            POP_PROP, UNICODE_PROP_Changes_When_Casefolded1, POP_XOR]),
+        UNICODE_PROP_Changes_When_NFKC_Casefolded => unicode_prop_ops(mut cr, [POP_CASE, CASE_F,
+            POP_PROP, UNICODE_PROP_Changes_When_NFKC_Casefolded1, POP_XOR]),
+        UNICODE_PROP_ID_Continue => unicode_prop_ops(mut cr, [POP_PROP, UNICODE_PROP_ID_Start,
+            POP_PROP, UNICODE_PROP_ID_Continue1, POP_XOR]),
+        _ => {
+            if prop >= UNICODE_PROP_TABLE_COUNT { fail NotFoundName {} }
+            unicode_prop1(mut cr, prop)
+        },
+    }
+}
+
+fn put_seq(mut out: Vec<u32>, seq: [u32]) {
+    out.push(seq.len().to_u32())
+    for c in seq { out.push(c) }
+}
+
+fn unicode_sequence_prop1(prop: u32, mut out: Vec<u32>) {
+    let cr = CharRange {}
+    match prop {
+        UNICODE_SEQUENCE_PROP_Basic_Emoji => {
+            unicode_prop1(mut cr, UNICODE_PROP_Basic_Emoji1)
+            for c in cr_members(cr) { put_seq(mut out, [c]) }
+            cr.points.clear()
+            unicode_prop1(mut cr, UNICODE_PROP_Basic_Emoji2)
+            for c in cr_members(cr) { put_seq(mut out, [c, 0xfe0f]) }
+        },
+        UNICODE_SEQUENCE_PROP_RGI_Emoji_Modifier_Sequence => {
+            unicode_prop1(mut cr, UNICODE_PROP_Emoji_Modifier_Base)
+            for c in cr_members(cr) {
+                for j in 0u32..5 { put_seq(mut out, [c, 0x1f3fb + j]) }
+            }
+        },
+        UNICODE_SEQUENCE_PROP_RGI_Emoji_Flag_Sequence => {
+            unicode_prop1(mut cr, UNICODE_PROP_RGI_Emoji_Flag_Sequence)
+            for c in cr_members(cr) { put_seq(mut out, [0x1f1e6 + c / 26, 0x1f1e6 + c % 26]) }
+        },
+        UNICODE_SEQUENCE_PROP_RGI_Emoji_ZWJ_Sequence => zwj_sequences(mut out),
+        UNICODE_SEQUENCE_PROP_RGI_Emoji_Tag_Sequence => {
+            let i: u64 = 0
+            while i < UNICODE_RGI_EMOJI_TAG_SEQUENCE.len() {
+                let seq: Vec<u32> = [0x1f3f4]
+                while UNICODE_RGI_EMOJI_TAG_SEQUENCE[i] != 0 {
+                    seq.push(0xe0000 + UNICODE_RGI_EMOJI_TAG_SEQUENCE[i].to_u32())
+                    i += 1
+                }
+                i += 1
+                seq.push(0xe007f)
+                put_seq(mut out, seq)
+            }
+        },
+        UNICODE_SEQUENCE_PROP_Emoji_Keycap_Sequence => {
+            unicode_prop1(mut cr, UNICODE_PROP_Emoji_Keycap_Sequence)
+            for c in cr_members(cr) { put_seq(mut out, [c, 0xfe0f, 0x20e3]) }
+        },
+        _ => {
+            // RGI_Emoji: all the others.
+            for i in UNICODE_SEQUENCE_PROP_Basic_Emoji..UNICODE_SEQUENCE_PROP_RGI_Emoji { unicode_sequence_prop1(i, mut out) }
+        },
+    }
+}
+
+fn cr_members(cr: CharRange) -> Vec<u32> {
+    let r: Vec<u32> = []
+    let i: u64 = 0
+    while i < cr.points.len() {
+        for c in cr.points[i]..cr.points[i + 1] { r.push(c) }
+        i += 2
+    }
+    r
+}
+
+fn zwj_code(i: u64) -> u32 {
+    UNICODE_RGI_EMOJI_ZWJ_SEQUENCE[i].to_u32() | (UNICODE_RGI_EMOJI_ZWJ_SEQUENCE[i + 1].to_u32() << 8)
+}
+fn zwj_sequences(mut out: Vec<u32>) {
+    let i: u64 = 0
+    while i < UNICODE_RGI_EMOJI_ZWJ_SEQUENCE.len() {
+        let len = UNICODE_RGI_EMOJI_ZWJ_SEQUENCE[i].to_u64()
+        i += 1
+        let seq: Vec<u32> = []
+        let mods: u32 = 0
+        let mod_pos: Vec<u64> = []
+        let hc_pos: Option<u64> = .None
+        for j in 0..len {
+            let code = zwj_code(i)
+            i += 2
+            let mod1 = (code >> 13) & 3
+            let k = code & 0x1fff
+            let c = if k < 0x1000 { k + 0x2000 } else { 0x1f000 + (k - 0x1000) }
+            if c == 0x1f9b0 { hc_pos = .Some(seq.len()) }
+            seq.push(c)
+            if mod1 != 0 {
+                mods = mod1
+                mod_pos.push(seq.len())
+                // Filled later.
+                seq.push(0)
+            }
+            if (code >> 15) != 0 { seq.push(0xfe0f) }
+            if j + 1 < len { seq.push(0x200d) }
+        }
+        // All the variants.
+        let n_mod: u32 = match mods {
+            1 => 5,
+            2 => 25,
+            3 => 20,
+            _ => 1,
+        }
+        let n_hc: u32 = if hc_pos.is_some() { 4 } else { 1 }
+        for hc in 0..n_hc {
+            for m in 0..n_mod {
+                if hc_pos is .Some(p) { seq[p] = 0x1f9b0 + hc }
+                if mods == 1 {
+                    seq[mod_pos[0]] = 0x1f3fb + m
+                } else if mods != 0 {
+                    let i0 = m / 5
+                    let i1 = m % 5
+                    // Avoid identical values.
+                    if mods == 3 && i0 >= i1 { i0 += 1 }
+                    seq[mod_pos[0]] = 0x1f3fb + i0
+                    seq[mod_pos[1]] = 0x1f3fb + i1
+                }
+                put_seq(mut out, seq)
+            }
+        }
+    }
+}
+
+/// Appends the strings of a sequence property to `out`: for each one its length, then its code
+/// points.
+pub fn unicode_sequence_prop(mut out: Vec<u32>, name: str) fails { NotFoundName } {
+    let i = unicode_find_name(UNICODE_SEQUENCE_PROP_NAMES, name)?
+    unicode_sequence_prop1(i, mut out)
+}

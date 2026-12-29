@@ -1,0 +1,148 @@
+/// PNG and JPEG with ImageIO, after Electrobun's native/macos/native_image.h. Copyright Blackboard Technologies Inc., MIT
+/// license; see NOTICE.md. Core has already checked the file's structure.
+namespace platform_mac
+
+const MOST_ENCODED: u64 = 33554432
+
+pub extern service ImageSys {
+    fn dlsym(handle: i64, name: std.ffi.CStr) -> Option<std.ffi.Ptr<Id>> = "dlsym"
+    fn cf_release(o: Id) = "CFRelease"
+    fn source(d: Id, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateWithData"
+    fn source_status(s: Id) -> i32 = "CGImageSourceGetStatus"
+    fn frame_status(s: Id, i: u64) -> i32 = "CGImageSourceGetStatusAtIndex"
+    fn properties(s: Id, i: u64, options: Option<Id>) -> Option<Id> = "CGImageSourceCopyPropertiesAtIndex"
+    fn frame(s: Id, i: u64, options: Option<Id>) -> Option<Id> = "CGImageSourceCreateImageAtIndex"
+    fn thumbnail(s: Id, i: u64, options: Id) -> Option<Id> = "CGImageSourceCreateThumbnailAtIndex"
+    fn destination(d: Id, kind: Id, count: u64, options: Option<Id>) -> Option<Id> = "CGImageDestinationCreateWithData"
+    fn add_image(d: Id, image: Id, options: Option<Id>) = "CGImageDestinationAddImage"
+    fn finalize(d: Id) -> bool = "CGImageDestinationFinalize"
+    fn space(name: Id) -> Id = "CGColorSpaceCreateWithName"
+    fn space_name(s: Id) -> Option<Id> = "CGColorSpaceGetName"
+    fn image_space(i: Id) -> Option<Id> = "CGImageGetColorSpace"
+    fn provider(d: Id) -> Option<Id> = "CGDataProviderCreateWithCFData"
+    fn provider_of(i: Id) -> Option<Id> = "CGImageGetDataProvider"
+    fn provider_data(p: Id) -> Option<Id> = "CGDataProviderCopyData"
+    fn image(w: u64, h: u64, bits: u64, pixel: u64, row: u64, space: Id, info: u32, p: Id, @ptr decode: Option<[f64]>, smooth: bool, intent: i32) -> Option<Id> = "CGImageCreate"
+    fn width(i: Id) -> u64 = "CGImageGetWidth"
+    fn height(i: Id) -> u64 = "CGImageGetHeight"
+    fn bits(i: Id) -> u64 = "CGImageGetBitsPerComponent"
+    fn pixel_bits(i: Id) -> u64 = "CGImageGetBitsPerPixel"
+    fn row_bytes(i: Id) -> u64 = "CGImageGetBytesPerRow"
+    fn info(i: Id) -> u32 = "CGImageGetBitmapInfo"
+    fn bitmap(@ptr mut data: [u8], w: u64, h: u64, bits: u64, row: u64, space: Id, info: u32) -> Option<Id> = "CGBitmapContextCreate"
+    fn set_blend(c: Id, mode: i32) = "CGContextSetBlendMode"
+    fn draw(c: Id, move r: objc.CgRect, i: Id) = "CGContextDrawImage"
+}
+
+/// A string constant of a framework, or `missing` where the system lacks it.
+fn framework_string(name: std.ffi.CStr, missing: str) -> Id needs { Rt, ImageSys, std.Unsafe } {
+    match ImageSys.dlsym(-2, name) { .Some(p) => p.read(), .None => nsstring(missing) }
+}
+
+priv fn image_size_fits(w: u64, h: u64) -> bool { w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 16777216 }
+
+/// A CGImage of straight RGBA in sRGB, with its own copy of the pixels. To be released with cf_release.
+pub fn pixels_image(rgba: [u8], width: u32, height: u32) -> Option<Id> needs { Rt, DeskSys, ImageSys, std.Unsafe } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if !image_size_fits(w, h) || rgba.len != w * h * 4 { return .None }
+    let .Some(p) = ImageSys.provider(data_of(rgba)) else { return .None }
+    let space = ImageSys.space(framework_string(c"kCGColorSpaceSRGB", "kCGColorSpaceSRGB"))
+    // Big endian, alpha last and not multiplied in.
+    let i = ImageSys.image(w, h, 8, 32, w * 4, space, 16384 | 3, p, .None, false, 0)
+    ImageSys.cf_release(space)
+    ImageSys.cf_release(p)
+    i
+}
+
+priv fn pixels_of(i: Id) -> platform.Decoded needs { Rt, DeskSys, ImageSys, std.Unsafe } {
+    let w = ImageSys.width(i)
+    let h = ImageSys.height(i)
+    if !image_size_fits(w, h) { return platform.Decoded { status: 4 } }
+    let srgb = framework_string(c"kCGColorSpaceSRGB", "kCGColorSpaceSRGB")
+    // A PNG with straight alpha keeps the colors of clear pixels only when nothing draws it.
+    let info = ImageSys.info(i)
+    let named = match ImageSys.image_space(i) { .Some(s) => match ImageSys.space_name(s) { .Some(n) => DeskSys.same(n, srgb), .None => false }, .None => false }
+    if named && ImageSys.bits(i) == 8 && ImageSys.pixel_bits(i) == 32 && ImageSys.row_bytes(i) == w * 4 && info & 31 == 3 && info & 28672 != 8192 {
+        if ImageSys.provider_of(i) is .Some(p) {
+            if ImageSys.provider_data(p) is .Some(d) {
+                let out = bytes_of(d)
+                ImageSys.cf_release(d)
+                if out.len() == w * h * 4 { return platform.Decoded { rgba: out, width: w.to_u32(), height: h.to_u32() } }
+            }
+        }
+    }
+    let space = ImageSys.space(srgb)
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let drawn = match ImageSys.bitmap(mut out.view_of_mut(), w, h, 8, w * 4, space, 16384 | 1) {
+        .Some(c) => {
+            // Copy, not over.
+            ImageSys.set_blend(c, 17)
+            ImageSys.draw(c, objc.CgRect.new(0.0, 0.0, w.to_f64(), h.to_f64()), i)
+            ImageSys.cf_release(c)
+            true
+        }
+        .None => false
+    }
+    ImageSys.cf_release(space)
+    if !drawn { return platform.Decoded { status: 4 } }
+    let n = 0u64
+    while n < out.len() {
+        let a = out[n + 3].to_u32()
+        if a != 0 && a != 255 { for k in n..n + 3 { out[k] = std.num.min((out[k].to_u32() * 255 + a / 2) / a, 255).to_u8() } }
+        n = n + 4
+    }
+    platform.Decoded { rgba: out, width: w.to_u32(), height: h.to_u32() }
+}
+
+priv fn image_number(d: Id, key: std.ffi.CStr, name: str) -> u64 needs { Rt, DeskSys, ImageSys, std.Unsafe } {
+    match DeskSys.dict_get(d, framework_string(key, name)) { .Some(n) => DeskSys.as_whole(n), .None => 0 }
+}
+
+pub layer Images: platform.Images needs { Rt, DeskSys, ImageSys, std.Unsafe } {
+    fn decode(data: [u8], max_edge: u32) -> platform.Decoded {
+        let bad = platform.Decoded { status: 4 }
+        let .Some(s) = ImageSys.source(data_of(data), .None) else { return bad }
+        defer ImageSys.cf_release(s)
+        // 0 is complete.
+        if ImageSys.source_status(s) != 0 { return bad }
+        let .Some(about) = ImageSys.properties(s, 0, .None) else { return bad }
+        let w = image_number(about, c"kCGImagePropertyPixelWidth", "PixelWidth")
+        let h = image_number(about, c"kCGImagePropertyPixelHeight", "PixelHeight")
+        let turn = image_number(about, c"kCGImagePropertyOrientation", "Orientation")
+        ImageSys.cf_release(about)
+        if !image_size_fits(w, h) || turn > 8 { return bad }
+        let edge = std.num.max(w, h)
+        let target = if max_edge == 0 { edge } else { std.num.min(max_edge.to_u64(), edge) }
+        let i = if target < edge || turn > 1 {
+            let o = DeskSys.dictionary(DeskSys.dictionary_class())
+            DeskSys.dict_set(o, DeskSys.whole(DeskSys.number_class(), target), framework_string(c"kCGImageSourceThumbnailMaxPixelSize", ""))
+            DeskSys.dict_set(o, DeskSys.truth(DeskSys.number_class(), true), framework_string(c"kCGImageSourceCreateThumbnailFromImageAlways", ""))
+            DeskSys.dict_set(o, DeskSys.truth(DeskSys.number_class(), true), framework_string(c"kCGImageSourceCreateThumbnailWithTransform", ""))
+            ImageSys.thumbnail(s, 0, o)
+        } else { ImageSys.frame(s, 0, .None) }
+        let .Some(frame) = i else { return bad }
+        let whole = ImageSys.frame_status(s, 0) == 0 && std.num.max(ImageSys.width(frame), ImageSys.height(frame)) <= target
+        let out = if whole { pixels_of(frame) } else { bad }
+        ImageSys.cf_release(frame)
+        out
+    }
+    fn encode(rgba: [u8], width: u32, height: u32, format: u32, quality: u32) -> platform.Encoded {
+        let bad = platform.Encoded { status: 4 }
+        let out = DeskSys.autorelease(Rt.new_of(DeskSys.data_class()))
+        let .Some(d) = ImageSys.destination(out, nsstring(if format == 2 { "public.png" } else { "public.jpeg" }), 1, .None) else { return bad }
+        defer ImageSys.cf_release(d)
+        let .Some(i) = pixels_image(rgba, width, height) else { return bad }
+        let options: Option<Id> = if format == 3 {
+            let o = DeskSys.dictionary(DeskSys.dictionary_class())
+            DeskSys.dict_set(o, DeskSys.double(DeskSys.number_class(), quality.to_f64() / 100.0), framework_string(c"kCGImageDestinationLossyCompressionQuality", ""))
+            .Some(o)
+        } else { .None }
+        ImageSys.add_image(d, i, options)
+        let ok = ImageSys.finalize(d)
+        ImageSys.cf_release(i)
+        let n = DeskSys.data_length(out)
+        if !ok || n == 0 || n > MOST_ENCODED { return bad }
+        platform.Encoded { data: bytes_of(out) }
+    }
+}

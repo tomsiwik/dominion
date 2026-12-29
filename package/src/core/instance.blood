@@ -1,0 +1,152 @@
+/// One process per app and profile. A second launch hands its arguments to the first. After Electrobun's
+/// single_instance.zig (MIT), with the same frame.
+namespace core
+
+const MAX_ARGS: u64 = 4096
+const MAX_FRAME_TEXT: u64 = 262144
+const RECEIPTS: u64 = 512
+const RETENTION_MS: u64 = 30000
+
+struct Receipt { id: Vec<u8>, expires: u64 }
+
+/// Whether this process owns the app's one instance.
+@derive(Copy, Eq)
+pub enum Claim {
+    /// Nobody asked, or another process owns it, or this one gave it back. It may ask.
+    Free,
+    /// This process owns it, and second launches reach it.
+    Primary,
+    /// The app is quitting. It owns nothing and may not ask again.
+    Quitting,
+}
+
+@derive(Copy, Eq)
+pub enum ClaimTurn { Won, Release, Quit }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Claim.after(c: Claim, t: ClaimTurn) -> Claim {
+    match (c, t) {
+        (.Free, .Won) => .Primary,
+        (.Primary, .Release) => .Free,
+        (_, .Quit) => .Quitting,
+        (same, _) => same,
+    }
+}
+
+pub struct Instances {
+    priv claim: Claim = .Free
+    /// Launches already accepted, so one that asks twice counts once.
+    priv receipts: Vec<Receipt> = []
+}
+
+struct SecondLaunch { id: Vec<u8>, argv: Vec<str>, cwd: str }
+
+priv fn push_field(mut b: std.bytes.Bytes, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+
+pub fn encode_launch(id: Vec<u8>, argv: Vec<str>, cwd: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("EBI1")
+    b.push_bytes(id)
+    b.push_u32_le(argv.len().to_u32())
+    push_field(mut b, cwd)
+    for a in argv { push_field(mut b, a) }
+    b.into_vec()
+}
+
+priv fn next_field(frame: [u8], mut at: u64, mut left: u64) -> Option<str> {
+    if frame.len() - at < 4 { return .None }
+    let n = std.bytes.load_u32_le(frame, at).to_u64()
+    if n > left || n > frame.len() - at - 4 { return .None }
+    let s = try { std.text.from_utf8_slice(frame[at + 4..at + 4 + n])? } catch { std.Malformed { .. } => return .None }
+    if !launch_text_ok(s) { return .None }
+    at += 4 + n
+    left -= n
+    .Some(s)
+}
+
+priv fn decode_launch(frame: Vec<u8>) -> Option<SecondLaunch> {
+    if frame.len() < 24 || !frame.view_of()[0..4].eq(b"EBI1") { return .None }
+    let n = std.bytes.load_u32_le(frame, 20).to_u64()
+    if n > MAX_ARGS { return .None }
+    let at: u64 = 24
+    let left = MAX_FRAME_TEXT
+    let Option.Some(cwd) = next_field(frame, mut at, mut left) else { return .None }
+    let argv: Vec<str> = []
+    for _ in 0..n {
+        let Option.Some(a) = next_field(frame, mut at, mut left) else { return .None }
+        argv.push(a.clone())
+    }
+    if at != frame.len() { return .None }
+    .Some(SecondLaunch { id: frame.slice(4, 20), argv, cwd: cwd.clone() })
+}
+
+/// The status number to answer another process with.
+pub fn receive_launch(mut st: Instances, mut q: Launches, frame: Vec<u8>, now: u64) -> u32 needs { platform.Events } {
+    let Option.Some(l) = decode_launch(frame) else { return Status.InvalidArgument.code() }
+    st.receipts.retain { r => r.expires > now }
+    if st.receipts.any({ r => r.id == l.id }) { return 0 }
+    if st.receipts.len() == RECEIPTS { return Status.WouldBlock.code() }
+    match launch_second(mut q, l.argv, l.cwd) {
+        .Some(s) => s.code()
+        .None => { st.receipts.push(Receipt { id: l.id.clone(), expires: now + RETENTION_MS }); 0 }
+    }
+}
+
+/// A name for the app, channel and profile that says nothing about them.
+priv fn instance_name(parts: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("electrobun-instance-v1")
+    for p in parts { push_field(mut b, p) }
+    let name = ""
+    std.enc.push_hex_in(mut name, std.crypto.sha256(b.view_of()), 32, .Lower)
+    name
+}
+
+priv fn claim(mut st: Instances, args: std.json.Cursor) -> str needs { platform.App, platform.Instance } fails { std.json.Bad } {
+    let parts: Vec<str> = [args.field("identifier")?.as_str()?, args.field("channel")?.as_str()?, args.str_or("profile", "")?]
+    let argv: Vec<str> = args.field("argv")?.decode()?
+    let cwd = match args.opt_str("cwd")? { .Some(c) => c.clone(), .None => platform.App.working_directory() }
+    let size = cwd.len()
+    for a in argv { size += a.len() }
+    if parts[0].is_empty() || parts.any({ p => p.len() > 4096 || !launch_text_ok(p) }) || argv.len() > MAX_ARGS || size > MAX_FRAME_TEXT
+        || argv.any({ a => !launch_text_ok(a) }) || !cwd.starts_with("/") || !launch_text_ok(cwd) { return failure(.InvalidArgument, "Invalid instance") }
+    if st.claim == .Quitting { return failure(.Closed, "The app is quitting") }
+    if st.claim == .Primary { return failure(.InvalidArgument, "This process already owns an instance") }
+    match platform.Instance.elect(instance_name(parts), encode_launch(platform.App.random16(), argv, cwd)) {
+        .Primary => { st.claim = st.claim.after(.Won); "true" }
+        .Secondary { answer } => match answer {
+            .Some(0) => "false"
+            .Some(1) => failure(.Unavailable, "The running app is not available")
+            .Some(2) => failure(.Denied, "The running app belongs to another user")
+            .Some(5) => failure(.InvalidArgument, "The running app refused the arguments")
+            .Some(8) => failure(.WouldBlock, "The running app is busy")
+            .Some(9) => failure(.Closed, "The running app is quitting")
+            .Some(_) => failure(.Failed, "The running app could not take the arguments")
+            .None => failure(.WouldBlock, "The running app did not answer")
+        }
+        .Failed => failure(.Failed, "Could not claim the instance")
+    }
+}
+
+pub fn stop_instance(mut st: Instances, terminal: bool) needs { platform.Instance } {
+    if st.claim == .Primary { platform.Instance.stop() }
+    st.claim = st.claim.after(if terminal { .Quit } else { .Release })
+}
+
+/// electrobunClaimInstance answers whether this process is the first one.
+pub fn instances(mut st: Instances, name: str, args: std.json.Cursor) -> Option<str> needs { platform.App, platform.Instance } fails { std.json.Bad } {
+    match name {
+        "electrobunClaimInstance" => .Some(claim(mut st, args)?)
+        "electrobunReleaseInstance" => { stop_instance(mut st, false); .Some("null") }
+        _ => .None
+    }
+}
+
+pub fn instances_event(mut st: Instances, mut q: Launches, json: str) -> Seen needs { platform.App, platform.Events, platform.Instance } {
+    if event_type(json) != "instance" { return .NotMine }
+    while platform.Instance.next() is .Some(one) {
+        let status = if st.claim == .Primary { receive_launch(mut st, mut q, one.1, platform.App.now_ms()) } else { Status.Closed.code() }
+        platform.Instance.answer(one.0, status)
+    }
+    .Drop
+}

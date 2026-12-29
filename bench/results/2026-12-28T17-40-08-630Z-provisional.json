@@ -1,0 +1,293 @@
+{
+ "startedAt": "2026-12-28T17:40:08.630Z",
+ "provisional": true,
+ "maxLoad": 60.32373046875,
+ "loadLimit": 4,
+ "runs": 1,
+ "quick": true,
+ "measuredSteps": [
+  "create1k",
+  "replace1k",
+  "update10th",
+  "select",
+  "swap",
+  "remove",
+  "append1k",
+  "clear1k",
+  "create10k",
+  "clear10k"
+ ],
+ "machine": {
+  "cpu": "Apple M5 Pro",
+  "cores": 18,
+  "memoryGB": 48,
+  "macos": "27.3.1 (26C91)",
+  "node": "v26.12.1",
+  "power": "AC Power",
+  "lowPowerMode": false,
+  "loadBefore": [
+   50.27880859375,
+   46.16943359375,
+   52.6826171875
+  ],
+  "loadAfter": [
+   60.00732421875,
+   48.95458984375,
+   53.5068359375
+  ]
+ },
+ "versions": {
+  "electron": "45.8.2",
+  "react": "19.3.1"
+ },
+ "sizes": [
+  {
+   "side": "electron",
+   "app": "hello",
+   "bytes": 264048022,
+   "zipped": null
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "bytes": 264050473,
+   "zipped": null
+  }
+ ],
+ "discarded": 0,
+ "results": [
+  {
+   "side": "electron",
+   "app": "hello",
+   "kind": "open",
+   "load": 57.14306640625,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479612844.7,
+    "startTime": 168,
+    "paintTime": 110.29999999701977,
+    "presentationTime": 168,
+    "visible": true
+   },
+   "firstFrameMs": 507.130859375,
+   "firstPaintMs": 449.430908203125,
+   "displayHz": 120,
+   "tookFocus": false,
+   "memory": {
+    "footprint": 91542064,
+    "rss": 308117504,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 40437320,
+      "rss": 130269184
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 20350104,
+      "rss": 78757888
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7422792,
+      "rss": 40140800
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 23331848,
+      "rss": 58949632
+     }
+    ]
+   },
+   "idle": {
+    "cpuPercent": 0.030119612064683186,
+    "wakeupsPerS": 1.8783180188445963
+   }
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "kind": "open",
+   "load": 60.32373046875,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479624434.1,
+    "startTime": 124,
+    "paintTime": 97.20000000298023,
+    "presentationTime": 124,
+    "visible": true
+   },
+   "firstFrameMs": 475.30419921875,
+   "firstPaintMs": 448.504150390625,
+   "displayHz": 120,
+   "tookFocus": false
+  },
+  {
+   "side": "electron",
+   "app": "rows",
+   "kind": "ops",
+   "load": 60.32373046875,
+   "discarded": null,
+   "window": {
+    "y": 120,
+    "w": 1000,
+    "x": 200,
+    "h": 800
+   },
+   "first": {
+    "name": "first-frame",
+    "at": 1798479625368.1,
+    "startTime": 116,
+    "paintTime": 84.30000001192093,
+    "presentationTime": 116,
+    "visible": true
+   },
+   "firstFrameMs": 499.592041015625,
+   "firstPaintMs": 467.89208984375,
+   "displayHz": 120,
+   "tookFocus": false,
+   "steps": [
+    {
+     "name": "step",
+     "step": "create1k",
+     "click": "#run",
+     "ms": 17,
+     "fromHandlerMs": 16.700000002980232,
+     "presentedMs": 32,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "replace1k",
+     "click": "#run",
+     "ms": 18.100000008940697,
+     "fromHandlerMs": 17.799999997019768,
+     "presentedMs": 40,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "update10th",
+     "click": "#update",
+     "ms": 4.799999997019768,
+     "fromHandlerMs": 4.399999991059303,
+     "presentedMs": 24,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "select",
+     "click": ".row:nth-child(2) .label .link",
+     "ms": 2.2000000029802322,
+     "fromHandlerMs": 0.9000000059604645,
+     "presentedMs": 16,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "swap",
+     "click": "#swaprows",
+     "ms": 14.300000011920929,
+     "fromHandlerMs": 14,
+     "presentedMs": 24,
+     "rows": 1000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "remove",
+     "click": ".row:nth-child(3) .del .link",
+     "ms": 5.299999997019768,
+     "fromHandlerMs": 4,
+     "presentedMs": 24,
+     "rows": 999,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "append1k",
+     "click": "#add",
+     "ms": 21,
+     "fromHandlerMs": 20.700000002980232,
+     "presentedMs": 32,
+     "rows": 2000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "clear1k",
+     "click": "#clear",
+     "ms": 3.5,
+     "fromHandlerMs": 3.1000000089406967,
+     "presentedMs": 24,
+     "rows": 0,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "create10k",
+     "click": "#runlots",
+     "ms": 463.5,
+     "fromHandlerMs": 463.09999999403954,
+     "presentedMs": 480,
+     "rows": 10000,
+     "visible": true
+    },
+    {
+     "name": "step",
+     "step": "clear10k",
+     "click": "#clear",
+     "ms": 32.099999994039536,
+     "fromHandlerMs": 31.599999994039536,
+     "presentedMs": 48,
+     "rows": 0,
+     "visible": true
+    }
+   ],
+   "memoryAfter": {
+    "footprint": 501732272,
+    "rss": 623525888,
+    "processes": [
+     {
+      "name": "Electron",
+      "footprint": 40994472,
+      "rss": 150503424
+     },
+     {
+      "name": "Electron Helper (Renderer)",
+      "footprint": 267371984,
+      "rss": 347684864
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 7324488,
+      "rss": 46219264
+     },
+     {
+      "name": "Electron Helper",
+      "footprint": 186041328,
+      "rss": 79118336
+     }
+    ]
+   }
+  }
+ ]
+}

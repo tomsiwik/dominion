@@ -1,0 +1,187 @@
+/// Where updates of this app are kept, and whether the running app is an installed one.
+// The checks follow Electrobun (package/src/core/secrets.zig, updater_protocol.zig, launcher/uninstall.zig, extractor/main.zig), MIT License.
+namespace platform_mac
+
+/// ~/Library/Application Support/IDENTIFIER/CHANNEL
+pub fn channel_root(home: str, identifier: str, channel: str) -> str { "$home/Library/Application Support/$identifier/$channel" }
+
+priv fn small_json(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? return .None
+    .Some(std.text.from_utf8_slice(raw) ?? return .None)
+}
+
+/// The identifier and channel of the app at `exe`, but only when the installer's record in the update folder names this very bundle.
+pub fn installed_identity(exe: str, home: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let folder = std.path.parent(exe) ?? return .None
+    let contents = std.path.parent(folder) ?? return .None
+    let bundle = std.path.parent(contents) ?? return .None
+    if !folder.ends_with("/Contents/MacOS") || !bundle.ends_with(".app") || !home.starts_with("/") { return .None }
+    let .Some(version) = small_json("$contents/Resources/version.json") else { return .None }
+    try {
+        let v = std.json.Cursor.new(version)
+        let id = v.field("identifier")?.as_str()?
+        let channel = v.field("channel")?.as_str()?
+        if channel == "dev" || !plain_folder(id) || !plain_folder(channel) { return .None }
+        let .Some(record) = small_json("${channel_root(home, id, channel)}/.electrobun-uninstall.json") else { return .None }
+        // The whole file must be JSON, so a record that is cut off counts for nothing.
+        let text = std.json.Cursor.new(record)
+        let .Some(r) = text.next_doc()? else { return .None }
+        if !text.at_end() { return .None }
+        let same = r.field("schema_version")?.as_u64()? == 1 && r.field("identifier")?.as_str()? == id && r.field("channel")?.as_str()? == channel
+            && r.field("app_bundle_path")?.as_str()? == bundle && r.str_or("install_root_name", channel)? == channel
+        if same { Option.Some((id, channel)) } else { Option.None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Records the running app as the installed one when the record is missing or names another place, as after a move. Called once at the
+/// start of a bundled app. Whatever goes wrong is only a warning, and the next start tries again.
+pub fn record_launch() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let exe = std.sys.Process.self_path() ?? return
+    // A development build never has a record.
+    if app_at(exe) is .None { return }
+    if !record_app(exe, std.sys.Env.var("HOME") ?? "") { std.sys.Stdio.eprintln("dominion: could not record where this app is installed") }
+}
+
+struct AppAt { bundle: str, identifier: str, name: str, channel: str, version: str }
+
+/// The bundle around the program `exe`. None for a development build, and when its version.json is not in order.
+priv fn app_at(exe: str) -> Option<AppAt> needs { std.sys.Fs } {
+    if !exe.starts_with("/") || !exe.contains(".app/Contents/MacOS/") { return .None }
+    let folder = std.path.parent(exe) ?? return .None
+    if !folder.ends_with(".app/Contents/MacOS") { return .None }
+    let bundle = folder[0..folder.len() - 15].clone()
+    let text = small_json("$bundle/Contents/Resources/version.json") ?? return .None
+    try {
+        let whole = std.json.Cursor.new(text)
+        let .Some(v) = whole.next_doc()? else { return .None }
+        let it = AppAt { bundle, identifier: v.field("identifier")?.as_str()?, name: v.field("name")?.as_str()?, channel: v.field("channel")?.as_str()?, version: v.field("version")?.as_str()? }
+        if it.channel == "dev" || it.version == "" || it.name == "" || !plain_folder(it.identifier) || !plain_folder(it.channel) { return .None }
+        .Some(it)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// True when the record names the bundle of the program `exe`, or does now.
+// As Electrobun's launcher: a started copy takes the record over, and a record that already names this path stays as it is.
+pub fn record_app(exe: str, home: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Some(it) = app_at(exe) else { return false }
+    let root = channel_root(home, it.identifier, it.channel)
+    if !home.starts_with("/") || root.starts_with("${it.bundle}/") { return false }
+    let file = "$root/.electrobun-uninstall.json"
+    if small_json(file) is .Some(old) { if recorded_path(old) == it.bundle { return true } }
+    // Every folder on the way must be a folder itself, so a link can't lead the record elsewhere.
+    for f in [home.clone(), "$home/Library", "$home/Library/Application Support", "$home/Library/Application Support/${it.identifier}", root.clone()] { if !own_folder(f) { return false } }
+    let raw = std.sys.Random.bytes(16) ?? return false
+    if raw.len() != 16 { return false }
+    let nonce = std.enc.hex_str(raw)
+    let next = "$file.$nonce"
+    let wrote = new_private(next, extractor.record_text(it.identifier, it.name, it.channel, it.version, it.bundle, nonce)) && (try std.sys.Fs.rename(next, file)) is .Ok(_)
+    if !wrote { let _ = try std.sys.Fs.remove(next) }
+    wrote
+}
+
+priv fn recorded_path(record: str) -> str {
+    try {
+        let text = std.json.Cursor.new(record)
+        match text.next_doc()? { .Some(r) => r.str_or("app_bundle_path", "")?, .None => "" }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn own_folder(path: str) -> bool needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.create_dir_mode(path, 448)
+    try { std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn plain_folder(name: str) -> bool {
+    if name.len() == 0 || name.len() > 155 || name.starts_with(".") { return false }
+    for i in 0u64..name.len() { let b = name.byte(i); if b < 33 || b == 47 || b == 92 || b >= 127 { return false } }
+    true
+}
+
+/// The helper program that does the running piece of update work, and what it said.
+pub struct UpdateWork { priv task: Option<Id> = .None, priv output: Option<Id> = .None, priv heard: Vec<u8> = [], priv closed: bool = false }
+
+/// Update work runs in the bundle's helper program, so it never holds up the app, and a swap can outlive it.
+pub layer Updates(st: view std.sync.Mutex<UpdateWork>): platform.Updates needs { Rt, TaskSys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    fn resources() -> Option<str> {
+        let me = std.sys.Process.self_path() ?? return .None
+        let folder = std.path.parent(me) ?? return .None
+        if !folder.ends_with(".app/Contents/MacOS") { return .None }
+        .Some("${folder[0..folder.len() - 6]}/Resources")
+    }
+    fn version(resources: str) -> Option<str> { small_json("$resources/version.json") }
+    fn root(identifier: str, channel: str) -> str { channel_root(std.sys.Env.var("HOME") ?? "", identifier, channel) }
+    fn start(action: str, resources: str, hash: str) -> bool {
+        forget_work(st)
+        let program = helper_path() ?? return false
+        let c = std.json.Cursor.new(small_json("$resources/version.json") ?? return false)
+        let id = c.str_or("identifier", "") ?? return false
+        let channel = c.str_or("channel", "") ?? return false
+        if !plain_folder(id) || !plain_folder(channel) { return false }
+        let vars: Vec<(str, str)> = []
+        for name in ["HOME", "TMPDIR", "USER", "LANG"] { if std.sys.Env.var(name) is .Some(v) { vars.push((name.clone(), v)) } }
+        start_work(st, helper_task(program, [action.clone(), resources.clone(), channel_root(std.sys.Env.var("HOME") ?? "", id, channel), hash.clone(), "${std.sys.Process.pid()}"], vars))
+    }
+    fn next() -> platform.Work {
+        let now = st.with { s => (s.task, s.output, s.closed) }
+        let .Some(task) = now.0 else { return platform.Work.Ended { ok: false } }
+        let .Some(output) = now.1 else { return platform.Work.Ended { ok: false } }
+        if !now.2 {
+            let part = Vec.filled<u8>(65536, 0)
+            loop {
+                match try std.os.Libc.read(TaskSys.descriptor(output), mut part) {
+                    .Ok(n) => {
+                        if n <= 0 { st.with { mut s => s.closed = true }; break }
+                        st.with { mut s => s.heard.push_bytes(part.slice(0, n.to_u64())) }
+                    }
+                    .Err(e) => { if e.code != std.os.EAGAIN && e.code != 4 { st.with { mut s => s.closed = true } }; break }
+                }
+            }
+        }
+        let line: Option<str> = st.with { mut s =>
+            let end = s.heard.view_of().find_byte(0, s.heard.len(), 10)
+            if end >= s.heard.len() { Option.None } else {
+                let text = std.text.from_utf8_lossy(s.heard.slice(0, end))
+                s.heard = s.heard.slice(end + 1, s.heard.len())
+                Option.Some(text)
+            }
+        }
+        if line is .Some(l) { return platform.Work.Line(l) }
+        let closed = st.with { s => s.closed }
+        if !closed || TaskSys.running(task) { return platform.Work.Pending }
+        let ok = TaskSys.end_reason(task) == 1 && TaskSys.end_status(task) == 0
+        forget_work(st)
+        platform.Work.Ended { ok }
+    }
+    /// Core never cancels a helper that already waits for the app to quit.
+    fn cancel() {
+        let task = st.with { s => s.task }
+        if task is .Some(t) { if TaskSys.running(t) { let _ = try std.sys.Process.kill(TaskSys.process(t).to_u64(), 9) } }
+        forget_work(st)
+    }
+    fn new_id() -> str { random_id() }
+    fn now_ms() -> i64 { std.time.wall_ns() / 1000000 }
+}
+
+/// Starts `t` as the running piece of work, and takes it over.
+priv fn start_work(st: view std.sync.Mutex<UpdateWork>, t: Id) -> bool needs { Rt, TaskSys, std.os.Libc } {
+    let pipe = Rt.new_of(TaskSys.pipe_class())
+    TaskSys.set_output(t, pipe)
+    let output = Rt.retain(TaskSys.reading(pipe))
+    Rt.release(pipe)
+    if !TaskSys.launch(t, .None) { Rt.release(output); Rt.release(t); return false }
+    let _ = try std.os.fcntl_nonblocking(TaskSys.descriptor(output), true)
+    st.with { mut s => s.task = .Some(t); s.output = .Some(output); s.heard = []; s.closed = false }
+    true
+}
+
+priv fn forget_work(st: view std.sync.Mutex<UpdateWork>) needs { Rt } {
+    let old = st.with { mut s =>
+        let both = (s.task, s.output)
+        s.task = .None
+        s.output = .None
+        s.heard = []
+        both
+    }
+    if old.0 is .Some(t) { Rt.release(t) }
+    if old.1 is .Some(o) { Rt.release(o) }
+}

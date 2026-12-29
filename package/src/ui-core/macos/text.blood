@@ -1,0 +1,408 @@
+/// CoreText for layout and painting. Main thread only.
+namespace ui_mac
+
+pub extern service Ct {
+    @objc_class("NSFont") fn font_class() -> platform_mac.Class
+    @objc("systemFontOfSize:") fn system(c: platform_mac.Class, size: f64) -> platform_mac.Id
+    fn retain(o: platform_mac.Id) -> platform_mac.Id = "CFRetain"
+    fn release(o: platform_mac.Id) = "CFRelease"
+    fn descriptor(attributes: platform_mac.Id) -> platform_mac.Id = "CTFontDescriptorCreateWithAttributes"
+    fn matching(d: platform_mac.Id, mandatory: platform_mac.Id) -> Option<platform_mac.Id> = "CTFontDescriptorCreateMatchingFontDescriptors"
+    fn attribute(d: platform_mac.Id, name: platform_mac.Id) -> Option<platform_mac.Id> = "CTFontDescriptorCopyAttribute"
+    fn from_descriptor(d: platform_mac.Id, size: f64, matrix: u64) -> platform_mac.Id = "CTFontCreateWithFontDescriptor"
+    fn axes(f: platform_mac.Id) -> Option<platform_mac.Id> = "CTFontCopyVariationAxes"
+    fn with_attributes(f: platform_mac.Id, size: f64, matrix: u64, d: platform_mac.Id) -> platform_mac.Id = "CTFontCreateCopyWithAttributes"
+    fn slanted(f: platform_mac.Id, size: f64, matrix: Affine, d: u64) -> platform_mac.Id = "CTFontCreateCopyWithAttributes"
+    fn with_traits(f: platform_mac.Id, size: f64, matrix: u64, value: u32, mask: u32) -> Option<platform_mac.Id> = "CTFontCreateCopyWithSymbolicTraits"
+    fn traits(f: platform_mac.Id) -> u32 = "CTFontGetSymbolicTraits"
+    fn glyphs(f: platform_mac.Id, @ptr chars: [u16], @ptr mut out: [u16], n: i64) -> bool = "CTFontGetGlyphsForCharacters"
+    fn advances(f: platform_mac.Id, orientation: u32, @ptr glyphs: [u16], @ptr mut out: [f64], n: i64) -> f64 = "CTFontGetAdvancesForGlyphs"
+    fn ascent(f: platform_mac.Id) -> f64 = "CTFontGetAscent"
+    fn descent(f: platform_mac.Id) -> f64 = "CTFontGetDescent"
+    fn leading(f: platform_mac.Id) -> f64 = "CTFontGetLeading"
+    fn x_height(f: platform_mac.Id) -> f64 = "CTFontGetXHeight"
+    fn cap_height(f: platform_mac.Id) -> f64 = "CTFontGetCapHeight"
+    fn attributed(alloc: u64, s: platform_mac.Id, attributes: platform_mac.Id) -> platform_mac.Id = "CFAttributedStringCreate"
+    fn line(s: platform_mac.Id) -> platform_mac.Id = "CTLineCreateWithAttributedString"
+    fn bounds(l: platform_mac.Id, ascent: u64, descent: u64, leading: u64) -> f64 = "CTLineGetTypographicBounds"
+    fn offset(l: platform_mac.Id, unit: i64, second: u64) -> f64 = "CTLineGetOffsetForStringIndex"
+    fn runs(l: platform_mac.Id) -> platform_mac.Id = "CTLineGetGlyphRuns"
+    fn glyph_count(run: platform_mac.Id) -> i64 = "CTRunGetGlyphCount"
+    /// An x and a y for every glyph.
+    fn positions(run: platform_mac.Id, move range: Span, @ptr mut out: [f64]) = "CTRunGetPositions"
+}
+
+/// CFRange. An empty one means everything.
+@derive(Copy) @repr(C) pub struct Span { pub at: i64, pub len: i64 }
+/// CGAffineTransform
+@derive(Copy) @repr(C) pub struct Affine { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub tx: f64, pub ty: f64 }
+
+/// Fonts by id - 1, and the widths of words, which repeat across nodes and layouts. Behind std.hot, so that callbacks reach it too.
+/// `ids` and `words` are boxes of their own: every use of a box copies what is in it, and a Map is large.
+pub struct Fonts { priv all: Vec<platform_mac.Id>, priv ids: u64, priv words: u64, priv steps: Vec<Steps>, priv places: Vec<u8>, priv names: Vec<platform_mac.Id>, priv lines: u64 }
+pub fn Fonts.new() -> u64 { std.hot.box_new<Fonts>(Fonts { all: [], ids: std.hot.box_new<Map<str, u32>>(Map.new()), words: std.hot.box_new<Map<u64, f64>>(Map.new()), steps: [], places: step_places(), names: [], lines: 0 }) }
+/// How many lines CoreText has made to measure words.
+pub fn lines_made(fonts: u64) -> u64 { std.hot.with_box<Fonts, u64>(fonts) { f => f.lines } }
+
+/// What a font's words have shown: how far each letter moves the next one, with the pair's kerning, and how wide it is at the end.
+/// CoreText takes microseconds for a line, and most new words only have pairs that others had. A font in which a pair ever differs,
+/// because its letters depend on more than their neighbor, is not used this way.
+struct Steps {
+    /// 64 places for each first letter: by the second letter, and at END the letter's width at the end. NaN where unknown.
+    steps: Vec<f32> = []
+    words: u32 = 0
+    mixed: bool = false
+}
+const END: u64 = 63
+/// Words that a font must have shown without a difference.
+const ENOUGH: u32 = 48
+
+/// The place of an ASCII letter, digit or space in Steps, 255 for others.
+fn step_places() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(256, 255u8)
+    for i in 0u8..26 { out[(97 + i).to_u64()] = i; out[(65 + i).to_u64()] = 26 + i }
+    for i in 0u8..10 { out[(48 + i).to_u64()] = 52 + i }
+    out[32] = 62u8
+    out
+}
+/// Whether the width of `s` is the sum of its steps: ASCII letters, digits and spaces, without what fonts often draw as one glyph
+/// and without digits beside letters, where some turn an x into a multiplication sign.
+fn sums_up(places: [u8], s: [u8]) -> bool {
+    for i in 0..s.len() {
+        let c = s[i]
+        if places[c.to_u64()] == 255u8 { return false }
+        if i + 1 < s.len() {
+            let d = s[i + 1]
+            if c == 'f' && (d == 'b' || d == 'f' || d == 'h' || d == 'i' || d == 'j' || d == 'k' || d == 'l' || d == 't') || c == 't' && d == 't' || c == 'T' && d == 'h' { return false }
+            let digit = c >= '0' && c <= '9'
+            if c != ' ' && d != ' ' && digit != (d >= '0' && d <= '9') { return false }
+        }
+    }
+    true
+}
+/// The width of `s` when all its steps are known. Those of text that doesn't sum up never are.
+fn Steps.sum(t: view Steps, places: [u8], s: [u8]) -> Option<f64> {
+    if t.mixed || t.words < ENOUGH { return .None }
+    let w = 0.0
+    let a = places[s[0].to_u64()].to_u64()
+    if a == 255 { return .None }
+    for i in 1..s.len() {
+        let b = places[s[i].to_u64()].to_u64()
+        if b == 255 { return .None }
+        w += t.steps[a * 64 + b].to_f64()
+        a = b
+    }
+    w += t.steps[a * 64 + END].to_f64()
+    if w == w { .Some(w) } else { .None }
+}
+/// Learns from a line of text that sums up: `at` has an x and a y for every glyph.
+fn Steps.learn(mut t: Steps, places: [u8], s: [u8], at: [f64], width: f64) {
+    if t.steps.is_empty() { t.steps = Vec.filled(4096, std.f64.NAN.to_f32()) }
+    for i in 0..s.len() {
+        let last = i + 1 == s.len()
+        let k = places[s[i].to_u64()].to_u64() * 64 + (if last { END } else { places[s[i + 1].to_u64()].to_u64() })
+        let step = (if last { width } else { at[i * 2 + 2] }) - at[i * 2]
+        let had = t.steps[k].to_f64()
+        if had != had { t.steps[k] = step.to_f32() } else if std.f64.abs(had - step) > 0.0005 { t.mixed = true; t.steps = []; return }
+    }
+    t.words += 1
+}
+
+fn font_at(fonts: u64, id: u32) -> Option<platform_mac.Id> {
+    std.hot.with_box<Fonts, Option<platform_mac.Id>>(fonts) { f => if id == 0u32 || id.to_u64() > f.all.len() { Option.None } else { Option.Some(f.all[id.to_u64() - 1]) } }
+}
+
+const ITALIC: u32 = 1
+
+/// Chromium knows no ui-serif, ui-sans-serif, ui-monospace or ui-rounded: they fall through to the next family.
+priv fn generic(name: str) -> Option<str> {
+    match name {
+        "serif" => .Some("Times")
+        "sans-serif" => .Some("Helvetica")
+        "monospace" => .Some("Menlo")
+        "cursive" => .Some("Apple Chancery")
+        "fantasy" => .Some("Papyrus")
+        "system-ui" | "-apple-system" | "blinkmacsystemfont" => .Some(".system")
+        "math" => .Some("STIX Two Math")
+        _ => .None
+    }
+}
+
+/// CSS weights to CoreText's -1..1, at the hundreds. In between it is linear.
+priv fn ct_weight(w: f64) -> f64 {
+    let at: [f64; 11] = [-0.8, -0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62, 0.62]
+    let i = std.f64.min(std.f64.max(w / 100.0, 0.0), 9.99)
+    let k = i.to_u64()
+    at[k] + (at[k + 1] - at[k]) * (i - k.to_f64())
+}
+
+/// Sets the exact weight of a variable font, as Chromium does. AppKit's semibold is 590, not 600. Takes f and returns one to release.
+priv fn weighted(f: platform_mac.Id, size: f64, weight: f64) -> platform_mac.Id needs { Ns, Ct, std.Unsafe } {
+    let .Some(axes) = Ct.axes(f) else { return f }
+    let out = f
+    for i in 0..Ns.count(axes) {
+        let a = Ns.nth(axes, i)
+        let id = match Ns.at(a, constant(c"kCTFontVariationAxisIdentifierKey")) { .Some(n) => Ns.as_uint(n), .None => 0u32 }
+        if id != 0x77676874u32 { continue }
+        let lo = match Ns.at(a, constant(c"kCTFontVariationAxisMinimumValueKey")) { .Some(n) => Ns.as_double(n), .None => 0.0 }
+        let hi = match Ns.at(a, constant(c"kCTFontVariationAxisMaximumValueKey")) { .Some(n) => Ns.as_double(n), .None => 0.0 }
+        let axis = ns_dict()
+        Ns.put(axis, ns_num(std.f64.min(std.f64.max(weight, lo), hi)), Ns.uint(Ns.number_class(), id))
+        let all = ns_dict()
+        Ns.put(all, axis, constant(c"kCTFontVariationAttribute"))
+        out = changed(out, size, all)
+    }
+    Ct.release(axes)
+    out
+}
+/// Takes f and returns one to release.
+priv fn changed(f: platform_mac.Id, size: f64, attributes: platform_mac.Id) -> platform_mac.Id needs { Ct } {
+    let d = Ct.descriptor(attributes)
+    let g = Ct.with_attributes(f, size, 0, d)
+    Ct.release(d)
+    Ct.release(f)
+    g
+}
+
+priv fn system_font(size: f64, weight: f64) -> platform_mac.Id needs { Ns, Ct, std.Unsafe } { weighted(Ct.retain(Ct.system(Ct.font_class(), size)), size, weight) }
+
+/// The face of an installed or registered family nearest to weight and slant, by the CSS matching rules. None when there is no such family.
+priv fn family_font(family: str, size: f64, weight: f64, italic: bool, stretch: f64) -> Option<platform_mac.Id> needs { Ns, Ct, std.Unsafe } {
+    let key = constant(c"kCTFontFamilyNameAttribute")
+    let ask = ns_dict()
+    Ns.put(ask, ns_str(family), key)
+    let want = Ct.descriptor(ask)
+    let all = Ct.matching(want, Ns.set_of(Ns.set_class(), key))
+    Ct.release(want)
+    let .Some(all) = all else { return .None }
+    let best = std.f64.INFINITY
+    let pick: Option<platform_mac.Id> = .None
+    for i in 0..Ns.count(all) {
+        let d = Ns.nth(all, i)
+        let .Some(t) = Ct.attribute(d, constant(c"kCTFontTraitsAttribute")) else { continue }
+        let w = trait_of(t, c"kCTFontWeightTrait")
+        let width = trait_of(t, c"kCTFontWidthTrait")
+        let symbolic = match Ns.at(t, constant(c"kCTFontSymbolicTrait")) { .Some(n) => Ns.as_uint(n), .None => 0u32 }
+        let it = trait_of(t, c"kCTFontSlantTrait") > 0.01 || symbolic & ITALIC != 0u32
+        Ct.release(t)
+        let target = ct_weight(weight)
+        let far = std.f64.abs(w - target)
+        // Up to 500 prefers lighter faces, above it heavier ones.
+        if if weight > 500.0 { w < target - 0.02 } else { w > target + 0.02 && !(weight >= 400.0 && w <= ct_weight(500.0) + 0.02) } { far = far + 1.0 }
+        let cost = std.f64.abs(width - (stretch - 100.0) / 100.0) * 100.0 + (if it != italic { 10.0 } else { 0.0 }) + far
+        if cost < best { best = cost; pick = .Some(d) }
+    }
+    let out: Option<platform_mac.Id> = match pick { .Some(d) => Option.Some(weighted(Ct.from_descriptor(d, size, 0), size, weight)), .None => Option.None }
+    Ct.release(all)
+    out
+}
+priv fn trait_of(t: platform_mac.Id, name: std.ffi.CStr) -> f64 needs { Ns, std.Unsafe } { match Ns.at(t, constant(name)) { .Some(n) => Ns.as_double(n), .None => 0.0 } }
+
+priv fn tag_of(s: str) -> u32 {
+    let t: u32 = 0
+    for i in 0..4 { t = t << 8 | (if i < s.len() { s.byte(i).to_u32() } else { 32u32 }) }
+    t
+}
+
+/// `spec` holds the families in order, then a line "|" and features and axes as "tnum=1" or "@wght=350", all separated by newlines.
+priv fn make_font(spec: str, size: f64, weight: f64, italic: bool, stretch: f64) -> platform_mac.Id needs { Ns, Ct, std.Unsafe } {
+    let found: Option<platform_mac.Id> = .None
+    let settings = false
+    let features = ns_array()
+    let axes = ns_dict()
+    for line in spec.split("\n") {
+        if line == "|" { settings = true; continue }
+        if settings {
+            let kv = line.split("=")
+            if kv.len() != 2 { continue }
+            let v = std.num.parse_f64(kv[1]) ?? 0.0
+            if line.starts_with("@") { Ns.put(axes, ns_num(v), Ns.uint(Ns.number_class(), tag_of(kv[0][1..kv[0].len()]))) } else {
+                let one = ns_dict()
+                Ns.put(one, ns_str(kv[0]), constant(c"kCTFontOpenTypeFeatureTag"))
+                Ns.put(one, Ns.int(Ns.number_class(), v.to_i32()), constant(c"kCTFontOpenTypeFeatureValue"))
+                Ns.add(features, one)
+            }
+            continue
+        }
+        if found is .Some(_) || line.is_empty() { continue }
+        let name = if line.starts_with("~") { generic(line[1..line.len()]) } else { Option.Some(line.clone()) }
+        let .Some(name) = name else { continue }
+        found = if name == ".system" { Option.Some(system_font(size, weight)) } else { family_font(name, size, weight, italic, stretch) }
+    }
+    let f = found ?? family_font("Times", size, weight, italic, stretch) ?? system_font(size, weight)
+    if italic && Ct.traits(f) & ITALIC == 0u32 {
+        let g = Ct.with_traits(f, size, 0, ITALIC, ITALIC) ?? Ct.slanted(f, size, Affine { a: 1.0, b: 0.0, c: std.f64.tan(14.0 * std.f64.PI / 180.0), d: 1.0, tx: 0.0, ty: 0.0 }, 0)
+        Ct.release(f)
+        f = g
+    }
+    if Ns.count(features) > 0 || Ns.count(axes) > 0 {
+        let a = ns_dict()
+        if Ns.count(features) > 0 { Ns.put(a, features, constant(c"kCTFontFeatureSettingsAttribute")) }
+        if Ns.count(axes) > 0 { Ns.put(a, axes, constant(c"kCTFontVariationAttribute")) }
+        f = changed(f, size, a)
+    }
+    f
+}
+
+/// A CTLine to release. Letter spacing turns ligatures off, as in browsers.
+fn ct_line(fonts: u64, font: platform_mac.Id, s: [u8], ls: f64, color: Option<platform_mac.Id>) -> platform_mac.Id needs { Ns, Ct, std.Unsafe } {
+    let a = ns_dict()
+    // Looking the names up takes longer than the rest of a short line.
+    if std.hot.with_box<Fonts, bool>(fonts, { f => f.names.is_empty() }) {
+        let names = [constant(c"kCTFontAttributeName"), constant(c"kCTKernAttributeName"), constant(c"kCTLigatureAttributeName"), constant(c"kCTForegroundColorAttributeName")]
+        std.hot.with_box_mut<Fonts, ()>(fonts) { mut f => { for n in names { f.names.push(n) } } }
+    }
+    let (n_font, n_kern, n_ligature, n_color) = std.hot.with_box<Fonts, (platform_mac.Id, platform_mac.Id, platform_mac.Id, platform_mac.Id)>(fonts) { f => (f.names[0], f.names[1], f.names[2], f.names[3]) }
+    Ns.put(a, font, n_font)
+    if ls != 0.0 {
+        Ns.put(a, ns_num(ls), n_kern)
+        Ns.put(a, Ns.int(Ns.number_class(), 0), n_ligature)
+    }
+    if color is .Some(c) { Ns.put(a, c, n_color) }
+    let text = Ct.attributed(0, ns_text(s), a)
+    let line = Ct.line(text)
+    Ct.release(text)
+    line
+}
+
+/// The width of `s`, kept for the next time.
+fn text_width(fonts: u64, font: u32, ls: f64, s: [u8]) -> f64 needs { Ns, Ct, std.Unsafe } {
+    if s.len() == 0 { return 0.0 }
+    if font == 0u32 { return 0.0 }
+    let at = font.to_u64() - 1
+    // Before the lookup, which takes longer than the sum.
+    if ls == 0.0 {
+        let sum = std.hot.with_box<Fonts, Option<f64>>(fonts) { f => { if at >= f.steps.len() { return Option<f64>.None }; let t: view Steps = f.steps[at]; t.sum(f.places.view_of(), s) } }
+        if sum is .Some(w) { return w }
+    }
+    let h: u64 = (0xcbf29ce484222325u64 ^ font.to_u64() ^ std.f64.to_bits(ls)).wrapping_mul(0x9e3779b97f4a7c15u64)
+    for x in s { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3u64) }
+    let words = std.hot.with_box<Fonts, u64>(fonts) { f => f.words }
+    let known = std.hot.with_box<Map<u64, f64>, Option<f64>>(words) { m => m.lookup(h) }
+    if known is .Some(w) { return w }
+    let .Some(f) = font_at(fonts, font) else { return 0.0 }
+    let pool = Ns.pool_push()
+    let line = ct_line(fonts, f, s, ls, .None)
+    let w = Ct.bounds(line, 0, 0, 0)
+    let places: Vec<f64> = []
+    if ls == 0.0 && std.hot.with_box<Fonts, bool>(fonts, { f => sums_up(f.places.view_of(), s) }) {
+        let runs = Ct.runs(line)
+        if Ns.count(runs) == 1 && Ct.glyph_count(Ns.nth(runs, 0)) == s.len().to_i64() {
+            places = Vec.filled(s.len() * 2, 0.0)
+            Ct.positions(Ns.nth(runs, 0), Span { at: 0, len: 0 }, mut places.view_of_mut())
+        }
+    }
+    Ct.release(line)
+    Ns.pool_pop(pool)
+    std.hot.with_box_mut<Fonts, ()>(fonts) { mut f => {
+        f.lines += 1
+        if !places.is_empty() {
+            while f.steps.len() <= at { f.steps.push(Steps {}) }
+            if !f.steps[at].mixed { f.steps[at].learn(f.places.view_of(), s, places.view_of(), w) }
+        }
+    } }
+    std.hot.with_box_mut<Map<u64, f64>, ()>(words) { mut m => { if m.len() > 49152 { m = Map.new() }; m.insert(h, w) } }
+    w
+}
+
+/// `fonts` is what Fonts.new returned.
+pub layer MacText(fonts: u64): ui_view.Text needs { Ns, Ct, TextView, std.Unsafe } {
+    fn font(spec: [u8], size: f64, weight: f64, italic: u32, stretch: f64, mut out: [f64]) -> u32 {
+        if out.len() < 7 { return 0u32 }
+        let pool = Ns.pool_push()
+        let text = std.text.from_utf8_lossy(spec)
+        let key = "$text\n$size $weight $italic $stretch"
+        let ids = std.hot.with_box<Fonts, u64>(fonts) { f => f.ids }
+        let id = std.hot.with_box<Map<str, u32>, u32>(ids) { m => m.lookup(key) ?? 0u32 }
+        if id == 0u32 {
+            let f = make_font(text, size, weight, italic != 0u32, stretch)
+            id = std.hot.with_box_mut<Fonts, u32>(fonts) { mut s => { s.all.push(f); s.all.len().to_u32() } }
+            std.hot.with_box_mut<Map<str, u32>, ()>(ids) { mut m => { m.insert(key.clone(), id) } }
+        }
+        if font_at(fonts, id) is .Some(f) {
+            let g: [u16; 2] = [0u16, 0u16]
+            let adv: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let _ = Ct.glyphs(f, [48u16, 32u16], mut g, 2)
+            let _ = Ct.advances(f, 0u32, g, mut adv, 2)
+            out[0] = Ct.ascent(f); out[1] = Ct.descent(f); out[2] = Ct.leading(f)
+            out[3] = Ct.x_height(f); out[4] = Ct.cap_height(f); out[5] = adv[0]; out[6] = adv[2]
+        }
+        Ns.pool_pop(pool)
+        id
+    }
+    fn width(font: u32, ls: f64, s: [u8]) -> f64 { text_width(fonts, font, ls, s) }
+    /// The x of every byte boundary of `s` that starts a character, for carets and for breaking inside words. Others get -1. Needs n + 1 places.
+    fn stops(font: u32, ls: f64, s: [u8], mut out: [f64]) -> u32 {
+        let n = s.len()
+        let .Some(f) = font_at(fonts, font) else { return 0u32 }
+        if out.len() < n + 1 { return 0u32 }
+        let pool = Ns.pool_push()
+        let line = ct_line(fonts, f, s, ls, .None)
+        let text = ns_text(s)
+        for i in 0..=n { out[i] = -1.0 }
+        let byte: u64 = 0
+        let u: u64 = 0
+        while u < Ns.length(text) && byte <= n {
+            out[byte] = Ct.offset(line, u.to_i64(), 0)
+            let r = Ns.cluster(text, u)
+            // UTF-16 to UTF-8: half of a pair counts 2, so that a pair makes 4.
+            for i in r.at..r.at + r.len {
+                let c = Ns.unit(text, i)
+                byte = byte + (if c < 0x80u16 { 1 } else if c < 0x800u16 || c >= 0xd800u16 && c < 0xe000u16 { 2 } else { 3 })
+            }
+            u = r.at + r.len
+        }
+        out[n] = Ct.bounds(line, 0, 0, 0)
+        Ct.release(line)
+        Ns.pool_pop(pool)
+        1u32
+    }
+    /// How high text is that breaks as in a text area. An end of line at the end starts another line, as in the view.
+    fn text_height(font: u32, lh: f64, ls: f64, width: f64, text: [u8]) -> f64 {
+        let .Some(f) = font_at(fonts, font) else { return lh }
+        if text.len() == 0 || width <= 0.0 { return lh }
+        let pool = Ns.pool_push()
+        let p = Ns.autorelease(TextView.init(Ns.alloc(TextView.style_class())))
+        TextView.min_line(p, lh)
+        TextView.max_line(p, lh)
+        let a = ns_dict()
+        Ns.put(a, f, constant(c"NSFontAttributeName"))
+        Ns.put(a, p, constant(c"NSParagraphStyleAttributeName"))
+        Ns.put(a, ns_num(ls), constant(c"NSKernAttributeName"))
+        let s = ns_text(text)
+        let all = Ns.autorelease(TextView.init_text(Ns.alloc(TextView.storage_class()), s, a))
+        let m = Ns.autorelease(TextView.init(Ns.alloc(TextView.layout_class())))
+        let c = Ns.autorelease(TextView.init_size(Ns.alloc(TextView.container_class()), objc.CgSize.new(width, 10000000.0)))
+        TextView.padding(c, 0.0)
+        TextView.add_container(m, c)
+        TextView.add_layout(all, m)
+        TextView.ensure(m, c)
+        let n = Ns.length(s)
+        let last = if n == 0 { 0u16 } else { Ns.unit(s, n - 1) }
+        let open = last >= 10u16 && last <= 13u16 || last == 0x85u16 || last == 0x2028u16 || last == 0x2029u16
+        let used = TextView.used(m, c)
+        let extra = TextView.extra(m)
+        let h = used.origin.y + used.size.height + (if open && (extra.size.width <= 0.0 || extra.size.height <= 0.0) { lh } else { 0.0 })
+        Ns.pool_pop(pool)
+        h
+    }
+}
+
+/// AppKit's text system.
+pub extern service TextView {
+    @objc("init") fn init(o: platform_mac.Id) -> platform_mac.Id
+    @objc_class("NSMutableParagraphStyle") fn style_class() -> platform_mac.Class
+    @objc_class("NSTextStorage") fn storage_class() -> platform_mac.Class
+    @objc_class("NSLayoutManager") fn layout_class() -> platform_mac.Class
+    @objc_class("NSTextContainer") fn container_class() -> platform_mac.Class
+    @objc("setMinimumLineHeight:") fn min_line(p: platform_mac.Id, h: f64)
+    @objc("setMaximumLineHeight:") fn max_line(p: platform_mac.Id, h: f64)
+    @objc("initWithString:attributes:") fn init_text(o: platform_mac.Id, s: platform_mac.Id, attributes: platform_mac.Id) -> platform_mac.Id
+    @objc("initWithSize:") fn init_size(o: platform_mac.Id, move size: objc.CgSize) -> platform_mac.Id
+    @objc("setLineFragmentPadding:") fn padding(c: platform_mac.Id, w: f64)
+    @objc("addTextContainer:") fn add_container(m: platform_mac.Id, c: platform_mac.Id)
+    @objc("addLayoutManager:") fn add_layout(s: platform_mac.Id, m: platform_mac.Id)
+    @objc("ensureLayoutForTextContainer:") fn ensure(m: platform_mac.Id, c: platform_mac.Id)
+    @objc("usedRectForTextContainer:") fn used(m: platform_mac.Id, c: platform_mac.Id) -> objc.CgRect
+    @objc("extraLineFragmentRect") fn extra(m: platform_mac.Id) -> objc.CgRect
+}

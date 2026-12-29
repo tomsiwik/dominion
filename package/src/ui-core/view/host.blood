@@ -1,0 +1,90 @@
+namespace ui_view
+
+// What a page asks of the system. mac_*.blood has it for macOS, fake.blood in memory.
+
+/// Fonts and the sizes of text.
+pub service Text {
+    fn font(spec: [u8], size: f64, weight: f64, italic: u32, stretch: f64, mut out: [f64]) -> u32
+    fn width(font: u32, ls: f64, s: [u8]) -> f64
+    fn stops(font: u32, ls: f64, s: [u8], mut out: [f64]) -> u32
+    /// The height of text in a text area of this width.
+    fn text_height(font: u32, lh: f64, ls: f64, width: f64, text: [u8]) -> f64
+}
+
+/// Finds shapes of SVG in a drawing program.
+pub service Shapes {
+    /// The topmost shape of a program at x, y with id 0, or the box of the shape with that id. Returns the id, or 0.
+    fn shape(prog: [f64], text: [u8], id: u64, x: f64, y: f64, mut out: [f64]) -> u64
+}
+
+/// A page's layers and the view they are in.
+pub service Screen {
+    fn open(win: u64, scale: f64, held: u64)
+    fn zoom(win: u64, zoom: f64)
+    fn held(win: u64) -> u64
+    fn close(win: u64)
+    fn attach(win: u64) -> i32
+    fn commit(win: u64, w: f64, h: f64, cmds: [f64], text: [u8])
+    fn png(win: u64, path: [u8]) -> i32
+    fn context()
+    fn raf(win: u64)
+    /// The color of selected text's background, which is another one while the window isn't in front.
+    fn tint(win: u64, dark: u32) -> u32
+    /// 1 when scroll bars are always there and take space, 0 when they lie over the content.
+    fn classic() -> u32
+    /// Seconds, on CoreAnimation's clock.
+    fn clock() -> f64
+    fn cursor(name: [u8])
+}
+
+/// Pictures, from the app's directory or data: URLs.
+pub service Images {
+    fn root(dir: [u8])
+    fn load(win: u64, node: u64, src: [u8])
+    fn image_size(src: [u8], mut w: f64, mut h: f64) -> i32
+}
+
+/// What the user did, oldest first.
+pub service Input {
+    fn event(mut win: u64, mut n: [f64], mut text: u64) -> i32
+    fn event_text(mut out: [u8])
+}
+
+/// The clipboard.
+pub service Board {
+    fn copy(text: [u8])
+    /// Reads the clipboard's text: 0 when there is a window and it isn't the one with the keyboard, 2 when the text is marked as concealed, else 1.
+    fn board_read(win: u64, mut size: u64) -> i32
+    /// Gives out what board_read or field_picked found, once.
+    fn board_text(mut out: [u8])
+    fn conceal_board()
+    fn own_board()
+}
+
+/// The text field that has the focus.
+pub service Field {
+    fn field(win: u64, n: [f64], text: [u8]) -> i32
+    /// The length of what is selected in the field, 0 for a password.
+    fn field_picked(win: u64) -> u64
+    /// Puts text in place of what is selected in the field of this node. how: 1 for a paste, 2 for a cut.
+    fn insert(win: u64, node: u64, text: [u8], how: u32)
+    fn blur(win: u64)
+    fn press(win: u64)
+    fn select(win: u64, from: u64, to: u64)
+}
+
+/// Test automation. Events stay in this app.
+pub service Probe {
+    fn mouse(win: u64, kind: u32, x: f64, y: f64, dx: f64, dy: f64, button: u32, clicks: u32, mods: u32) -> i32
+    /// Writes what a screen reader gets to a file, or with press 1 presses the element of that name.
+    fn access(win: u64, what: [u8], press: u32) -> i32
+    fn key(win: u64, name: [u8], mods: u32) -> i32
+}
+
+/// The pages of the main process have ids from here; ui_host counts its windows from 1.
+pub const FIRST_PAGE: u64 = 1 << 40
+/// Whether input for `win` has to wait. The two share one queue, and both hear everything in its order: ui_host gets nothing
+/// while the oldest input is a page's.
+pub fn held_back(win: u64, asking: bool) -> bool { win >= FIRST_PAGE && !asking }
+
+pub bundle Native = { Text, Shapes, Screen, Images, Input, Board, Field, Probe }

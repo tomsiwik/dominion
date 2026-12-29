@@ -1,0 +1,27 @@
+/// Everything, with the programs, which join package/ and cottontail/. Both folders also work on their own.
+Workspace {
+    members: [
+        "package/src/platform"
+        "package/src/core"
+        "package/src/native/macos"
+        "package/src/native/fake"
+        "package/vendors/objc"
+        "package/src/extractor"
+        "package/src/ui-core/macos"
+        "package/src/ui-core/view"
+        "package/src/cli"
+        "package/src/ui-core/gfx"
+        "package/src/ui-core/bridge"
+        "package/src/ui-core/js"
+        "package/src/ui-core/js/tests"
+        "package/src/ui-core/host"
+        "package/src/ui-core/program"
+        "package/src/ui-core/wgpu"
+        "package/src/launcher"
+        "cottontail/vendors/quickjs"
+        "cottontail/src/engine"
+        "cottontail/src/runtime"
+        "bench/probe"
+    ]
+    toolchain: "0.0.25"
+}

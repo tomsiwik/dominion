@@ -1,0 +1,1170 @@
+namespace quickjs
+
+pub const NF_TYPED_ARRAY_JOIN: u32 = M_TYPED | 42
+
+// ArrayBuffer (1..12), typed arrays (20..60) and DataView (70..75) are one module.
+
+const TYPED_ARRAY_BASE_FUNCS: [Def; 3] = [
+    Def { name: "from", len: 1, id: M_TYPED | 20 },
+    Def { name: "of", id: M_TYPED | 21 },
+    Def { name: "[Symbol.species]", kind: DEF_GETSET, id: M_TYPED | 4 },
+]
+const TYPED_ARRAY_BASE_PROTO_FUNCS: [Def; 36] = [
+    Def { name: "length", kind: DEF_GETSET, id: M_TYPED | 22 },
+    Def { name: "at", len: 1, id: M_TYPED | 23 },
+    Def { name: "with", len: 2, id: M_TYPED | 24 },
+    Def { name: "buffer", kind: DEF_GETSET, id: M_TYPED | 25 },
+    Def { name: "byteLength", kind: DEF_GETSET, id: M_TYPED | 26 },
+    Def { name: "byteOffset", kind: DEF_GETSET, id: M_TYPED | 27 },
+    Def { name: "set", len: 1, id: M_TYPED | 28 },
+    Def { name: "values", id: M_TYPED | 29, magic: 1 },
+    Def { name: "[Symbol.iterator]", kind: DEF_ALIAS, s: "values" },
+    Def { name: "keys", id: M_TYPED | 29 },
+    Def { name: "entries", id: M_TYPED | 29, magic: 2 },
+    Def { name: "[Symbol.toStringTag]", kind: DEF_GETSET, id: M_TYPED | 30 },
+    Def { name: "copyWithin", len: 2, id: M_TYPED | 31 },
+    Def { name: "every", len: 1, id: M_TYPED | 32, magic: 8 },
+    Def { name: "some", len: 1, id: M_TYPED | 32, magic: 9 },
+    Def { name: "forEach", len: 1, id: M_TYPED | 32, magic: 10 },
+    Def { name: "map", len: 1, id: M_TYPED | 32, magic: 11 },
+    Def { name: "filter", len: 1, id: M_TYPED | 32, magic: 12 },
+    Def { name: "reduce", len: 1, id: M_TYPED | 33, magic: 8 },
+    Def { name: "reduceRight", len: 1, id: M_TYPED | 33, magic: 9 },
+    Def { name: "fill", len: 1, id: M_TYPED | 34 },
+    Def { name: "find", len: 1, id: M_TYPED | 35 },
+    Def { name: "findIndex", len: 1, id: M_TYPED | 35, magic: 1 },
+    Def { name: "findLast", len: 1, id: M_TYPED | 35, magic: 2 },
+    Def { name: "findLastIndex", len: 1, id: M_TYPED | 35, magic: 3 },
+    Def { name: "reverse", id: M_TYPED | 36 },
+    Def { name: "toReversed", id: M_TYPED | 37 },
+    Def { name: "slice", len: 2, id: M_TYPED | 38 },
+    Def { name: "subarray", len: 2, id: M_TYPED | 39 },
+    Def { name: "sort", len: 1, id: M_TYPED | 40 },
+    Def { name: "toSorted", len: 1, id: M_TYPED | 41 },
+    Def { name: "join", len: 1, id: M_TYPED | 42 },
+    Def { name: "toLocaleString", id: M_TYPED | 42, magic: 1 },
+    Def { name: "indexOf", len: 1, id: M_TYPED | 43 },
+    Def { name: "lastIndexOf", len: 1, id: M_TYPED | 43, magic: 1 },
+    Def { name: "includes", len: 1, id: M_TYPED | 43, magic: -1 },
+]
+const UINT8ARRAY_PROTO_FUNCS: [Def; 5] = [
+    Def { name: "BYTES_PER_ELEMENT", kind: DEF_NUM, num: 1.0, flags: 0 },
+    Def { name: "toBase64", id: M_TYPED | 44 },
+    Def { name: "toHex", id: M_TYPED | 45 },
+    Def { name: "setFromBase64", len: 1, id: M_TYPED | 46 },
+    Def { name: "setFromHex", len: 1, id: M_TYPED | 47 },
+]
+const UINT8ARRAY_FUNCS: [Def; 3] = [
+    Def { name: "BYTES_PER_ELEMENT", kind: DEF_NUM, num: 1.0, flags: 0 },
+    Def { name: "fromBase64", len: 1, id: M_TYPED | 48 },
+    Def { name: "fromHex", len: 1, id: M_TYPED | 49 },
+]
+const TYPED_ARRAY_NAMES: [str; 12] = ["Uint8ClampedArray", "Int8Array", "Uint8Array", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "BigInt64Array", "BigUint64Array", "Float16Array", "Float32Array", "Float64Array"]
+
+pub fn b_typed_array_init(mut cx: Rt) {
+    array_buffer_init(mut cx)
+    let base = js_new_cconstructor(mut cx, NO_CLASS, "TypedArray", M_TYPED | 50, 0, CF_CTOR_OR_FUNC, 0, UNDEFINED, TYPED_ARRAY_BASE_FUNCS, TYPED_ARRAY_BASE_PROTO_FUNCS, NEW_CTOR_NO_GLOBAL)
+    // The same function object as Array.prototype.toString.
+    let to_string = js_get_builtin(mut cx, cx.class_proto(CL_ARRAY), A_toString)
+    let base_proto = js_get_builtin(mut cx, base, A_prototype)
+    js_init_property(mut cx, base_proto, A_toString, to_string, PF_WRITABLE | PF_CONFIGURABLE)
+    for class in CL_UINT8C_ARRAY..CL_DATAVIEW {
+        let name = TYPED_ARRAY_NAMES[class - CL_UINT8C_ARRAY]
+        if class == CL_UINT8_ARRAY {
+            let _ = js_new_cconstructor(mut cx, class, name, M_TYPED | 51, 3, CF_CTOR, class.to_i32(), base, UINT8ARRAY_FUNCS, UINT8ARRAY_PROTO_FUNCS, 0)
+        } else {
+            let size = (1u32 << typed_array_size_log2(class).to_u32()).to_f64()
+            let defs: [Def; 1] = [Def { name: "BYTES_PER_ELEMENT", kind: DEF_NUM, num: size, flags: 0 }]
+            let _ = js_new_cconstructor(mut cx, class, name, M_TYPED | 51, 3, CF_CTOR, class.to_i32(), base, defs, defs, 0)
+        }
+    }
+    dataview_init(mut cx)
+}
+pub fn b_typed_array_call(mut cx: Rt, i: u32, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    if i < 20 { return array_buffer_call(mut cx, i, this, args)? }
+    if i >= 70 { return dataview_call(mut cx, i, this, args)? }
+    match i {
+        20 => js_typed_array_from(mut cx, this, args)?,
+        21 => js_typed_array_of(mut cx, this, args)?,
+        22 => js_typed_array_get_length(mut cx, this)?,
+        23 => js_typed_array_at(mut cx, this, args)?,
+        24 => js_typed_array_with(mut cx, this, args)?,
+        25 => js_typed_array_get_buffer(mut cx, this)?,
+        26 => js_typed_array_get_byte_length(mut cx, this)?,
+        27 => js_typed_array_get_byte_offset(mut cx, this)?,
+        28 => js_typed_array_set_internal(mut cx, this, cx.arg(args, 0), cx.arg(args, 1))?,
+        29 => js_create_typed_array_iterator(mut cx, this, args)?,
+        30 => js_typed_array_get_to_string_tag(mut cx, this),
+        31 => js_typed_array_copy_within(mut cx, this, args)?,
+        32 => js_array_every(mut cx, this, args)?,
+        33 => js_array_reduce(mut cx, this, args)?,
+        34 => js_typed_array_fill(mut cx, this, args)?,
+        35 => js_typed_array_find(mut cx, this, args)?,
+        36 => js_typed_array_reverse(mut cx, this)?,
+        37 => js_typed_array_to_reversed(mut cx, this)?,
+        38 => js_typed_array_slice(mut cx, this, args)?,
+        39 => js_typed_array_subarray(mut cx, this, args)?,
+        40 => js_typed_array_sort(mut cx, this, cx.arg(args, 0))?,
+        41 => js_typed_array_to_sorted(mut cx, this, cx.arg(args, 0))?,
+        42 => js_typed_array_join(mut cx, this, args)?,
+        43 => js_typed_array_index_of(mut cx, this, args)?,
+        44 => js_uint8array_to_base64(mut cx, this, args)?,
+        45 => js_uint8array_to_hex(mut cx, this)?,
+        46 => js_uint8array_set_from_base64(mut cx, this, args)?,
+        47 => js_uint8array_set_from_hex(mut cx, this, args)?,
+        48 => js_uint8array_from_base64(mut cx, args)?,
+        49 => js_uint8array_from_hex(mut cx, args)?,
+        50 => { fail cx.type_error("cannot be called") },
+        _ => js_typed_array_constructor(mut cx, this, args_vec(cx, args), args.magic.to_u16())?,
+    }
+}
+fn args_vec(cx: Rt, args: Args) -> Vec<Val> {
+    let v: Vec<Val> = []
+    for i in 0..args.n { v.push(cx.arg(args, i)) }
+    v
+}
+fn arg_of(args: [Val], i: u64) -> Val { if i < args.len { args[i] } else { UNDEFINED } }
+
+/// The handle of a typed array.
+fn get_typed_array(mut cx: Rt, v: Val) -> u32 fails { Throw } {
+    if !is_typed_array_class(cx.class_of(v)) { fail cx.type_error("not a TypedArray") }
+    v.obj()
+}
+/// The buffer of typed array `o` is immutable, even when `o` is out of bounds.
+fn typed_array_is_immutable(cx: Rt, o: u32) -> bool { cx.ext.buf.bufs[view_abuf(cx, o)].immutable }
+/// The typed array is detached, or out of the bounds of its resizable buffer.
+pub fn typed_array_is_oob(cx: Rt, o: u32) -> bool {
+    let b = view_abuf(cx, o)
+    if cx.ext.buf.bufs[b].detached { return true }
+    let len = abuf_len(cx, b)
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    if v.offset.to_u64() > len { return true }
+    if v.track_rab { return false }
+    if len < v.offset.to_u64() + v.length.to_u64() { return true }
+    v.offset.to_u64() + (js_typed_array_count(cx, o).to_u64() << v.shift.to_u64()) > len
+}
+/// The number of elements. Any call into JavaScript can change it.
+pub fn js_typed_array_get_length_unsafe(mut cx: Rt, obj: Val) -> u32 fails { Throw } {
+    let o = get_typed_array(mut cx, obj)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    js_typed_array_count(cx, o)
+}
+fn validate_typed_array2(mut cx: Rt, o: u32, is_write: bool) fails { Throw } {
+    if is_write && typed_array_is_immutable(cx, o) { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+}
+fn validate_typed_array(mut cx: Rt, this: Val) -> u32 fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    validate_typed_array2(mut cx, o, false)?
+    o
+}
+/// The element count as an int.
+fn ta_len(cx: Rt, o: u32) -> i32 { js_typed_array_count(cx, o).to_i32() }
+/// Byte position in the buffer of the first element.
+fn ta_base(cx: Rt, o: u32) -> u64 { cx.ext.buf.views[view_of(cx, o)].offset.to_u64() }
+
+fn js_typed_array_get_length(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    mk_int(ta_len(cx, o))
+}
+fn js_typed_array_get_buffer(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    cx.keep(mk_obj(cx.objs[o].b))
+}
+fn js_typed_array_get_byte_length(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { return mk_int(0) }
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    if !v.track_rab { return mk_u32(v.length) }
+    mk_u32(js_typed_array_count(cx, o) << v.shift.to_u32())
+}
+fn js_typed_array_get_byte_offset(mut cx: Rt, this: Val) -> Val fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { return mk_int(0) }
+    mk_u32(cx.ext.buf.views[view_of(cx, o)].offset)
+}
+/// The buffer object of a typed array, the byte offset, the byte length and the element size.
+pub fn js_get_typed_array_buffer(mut cx: Rt, obj: Val) -> (Val, u64, u64, u64) fails { Throw } {
+    let o = get_typed_array(mut cx, obj)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let v = cx.ext.buf.views[view_of(cx, o)]
+    (cx.keep(mk_obj(cx.objs[o].b)), v.offset.to_u64(), js_typed_array_count(cx, o).to_u64() << v.shift.to_u64(), 1u64 << v.shift.to_u64())
+}
+fn js_typed_array_get_to_string_tag(mut cx: Rt, this: Val) -> Val {
+    let class = cx.class_of(this)
+    if !is_typed_array_class(class) { return UNDEFINED }
+    cx.atom_str(js_class_name(class))
+}
+
+fn js_typed_array_set_internal(mut cx: Rt, dst: Val, src: Val, off: Val) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, dst)?
+    if typed_array_is_immutable(cx, o) { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    let offset = js_to_int64_sat(mut cx, off)?
+    if offset < 0 { fail cx.range_error("invalid array length") }
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let dst_len = ta_len(cx, o).to_i64()
+    let src_obj = js_to_object(mut cx, src)?
+    let s = src_obj.obj()
+    let src_len: i64 = 0
+    let class = cx.objs[o].class
+    let src_class = cx.objs[s].class
+    if is_typed_array_class(src_class) {
+        if typed_array_is_oob(cx, s) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+        src_len = ta_len(cx, s).to_i64()
+        if offset > dst_len - src_len { fail cx.range_error("invalid array length") }
+        if src_class == class {
+            let shift = typed_array_size_log2(class).to_u64()
+            buffer_copy(mut cx, view_abuf(cx, o), ta_base(cx, o) + (offset.to_u64() << shift), view_abuf(cx, s), ta_base(cx, s), src_len.to_u64() << shift)
+            return UNDEFINED
+        }
+        if js_typed_array_is_bigint(src_class) != js_typed_array_is_bigint(class) {
+            fail cx.type_error("Cannot mix BigInt and other types, use explicit conversions")
+        }
+    } else {
+        // This can change `dst`; the range check uses the old length.
+        src_len = js_get_length64(mut cx, src_obj)?
+        if offset > dst_len - src_len { fail cx.range_error("invalid array length") }
+    }
+    let m = cx.mark()
+    for i in 0..src_len {
+        let v = js_get_property_uint32(mut cx, src_obj, i.to_u32())?
+        let _ = js_set_property_uint32(mut cx, dst, (offset + i).to_u32(), v)?
+        cx.release(m)
+    }
+    UNDEFINED
+}
+
+fn js_typed_array_at(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    let len = ta_len(cx, o).to_i64()
+    let a0 = cx.arg(args, 0)
+    let idx = js_to_int64_sat(mut cx, a0)?
+    if idx < 0 { idx += len }
+    if idx < 0 || idx >= len { return UNDEFINED }
+    js_get_property_int64(mut cx, this, idx)?
+}
+fn js_typed_array_with(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_detached_array_buffer(mut cx) }
+    let len = ta_len(cx, o).to_i64()
+    let a0 = cx.arg(args, 0)
+    let idx = js_to_int64_sat(mut cx, a0)?
+    if idx < 0 { idx += len }
+    let a1 = cx.arg(args, 1)
+    let class = cx.objs[o].class
+    let val = if js_typed_array_is_bigint(class) { js_to_big_int(mut cx, a1)? } else { js_to_number(mut cx, a1)? }
+    let _ = cx.keep(val)
+    if typed_array_is_oob(cx, o) || idx < 0 || idx >= ta_len(cx, o).to_i64() { fail cx.range_error("invalid array index") }
+    // `this` may have been resized, so `len` may be more than its length.
+    let arr = js_typed_array_constructor_ta(mut cx, UNDEFINED, this, class, len.to_u32())?
+    let _ = js_set_property_int64(mut cx, arr, idx, val)?
+    arr
+}
+fn js_create_typed_array_iterator(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let _ = validate_typed_array(mut cx, this)?
+    js_create_array_iterator(mut cx, this, args)?
+}
+
+pub fn js_typed_array_create(mut cx: Rt, ctor: Val, args: [Val], require_mutable: bool) -> Val needs { Host } fails { Throw } {
+    let ret = js_call_constructor(mut cx, ctor, args)?
+    let new_len = js_typed_array_get_length_unsafe(mut cx, ret)?
+    if require_mutable && typed_array_is_immutable(cx, ret.obj()) { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    if args.len == 1 {
+        let len = js_to_length(mut cx, args[0])?
+        if new_len.to_i64() < len { fail cx.type_error("TypedArray length is too small") }
+    }
+    ret
+}
+/// A typed array like `args[0]`, from its species constructor called with the other arguments.
+pub fn js_typed_array_species_create(mut cx: Rt, _this: Val, args: [Val], require_mutable: bool) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, args[0])?
+    let ctor = js_species_constructor(mut cx, args[0], UNDEFINED)?
+    if ctor.is_undef() { return js_typed_array_constructor(mut cx, UNDEFINED, args[1..args.len], cx.objs[o].class)? }
+    js_typed_array_create(mut cx, ctor, args[1..args.len], require_mutable)?
+}
+
+fn js_typed_array_from(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let items = cx.arg(args, 0)
+    let mapfn = cx.arg(args, 1)
+    let mapping = !mapfn.is_undef()
+    if mapping { check_function(mut cx, mapfn)? }
+    let this_arg = cx.arg(args, 2)
+    let iter = js_get_property(mut cx, items, A_Symbol_iterator)?
+    let arr = UNDEFINED
+    let len: i64 = 0
+    if !iter.is_nullish() {
+        if !js_is_function(cx, iter) { fail cx.type_error("value is not iterable") }
+        let r = js_array_from_iterator(mut cx, items, iter)?
+        arr = r.0
+        len = r.1.to_i64()
+    } else {
+        arr = js_to_object(mut cx, items)?
+        len = js_get_length64(mut cx, arr)?
+    }
+    let r = js_typed_array_create(mut cx, this, [mk_i64(len)], true)?
+    let m = cx.mark()
+    for k in 0..len {
+        let v = js_get_property_int64(mut cx, arr, k)?
+        if mapping { v = js_call(mut cx, mapfn, this_arg, [v, mk_i64(k)])? }
+        let _ = js_set_property_int64(mut cx, r, k, v)?
+        cx.release(m)
+    }
+    r
+}
+fn js_typed_array_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let obj = js_typed_array_create(mut cx, this, [mk_u32(args.n)], true)?
+    for i in 0..args.n {
+        let v = cx.arg(args, i)
+        let _ = js_set_property_uint32(mut cx, obj, i, v)?
+    }
+    obj
+}
+
+fn js_typed_array_copy_within(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    validate_typed_array2(mut cx, o, true)?
+    let len = ta_len(cx, o)
+    let to = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, len, len)?
+    let from = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len, len)?
+    let final = len
+    let a2 = cx.arg(args, 2)
+    if !a2.is_undef() { final = js_to_int32_clamp(mut cx, a2, 0, len, len)? }
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    // The conversions may have resized the buffer.
+    let space = ta_len(cx, o) - std.num.max(to, from)
+    let count = std.num.min(std.num.min(final - from, len - to), space)
+    if count > 0 {
+        let shift = typed_array_size_log2(cx.objs[o].class).to_u64()
+        let b = view_abuf(cx, o)
+        let base = ta_base(cx, o)
+        buffer_copy(mut cx, b, base + (to.to_u64() << shift), b, base + (from.to_u64() << shift), count.to_u64() << shift)
+    }
+    this
+}
+
+fn js_typed_array_fill(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    validate_typed_array2(mut cx, o, true)?
+    let len = ta_len(cx, o)
+    let x = js_typed_array_convert(mut cx, cx.objs[o].class, cx.arg(args, 0))?
+    let k = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len, len)?
+    let final = len
+    let a2 = cx.arg(args, 2)
+    if !a2.is_undef() { final = js_to_int32_clamp(mut cx, a2, 0, len, len)? }
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    // The conversions may have resized the buffer.
+    final = std.num.min(final, ta_len(cx, o))
+    let shift = typed_array_size_log2(cx.objs[o].class)
+    let b = view_abuf(cx, o)
+    let at = ta_base(cx, o) + (k.to_u64() << shift.to_u64())
+    let own = cx.ext.buf.bufs[b].shm == 0
+    while k < final {
+        if own { buffer_store_own(mut cx, shift, b, at, x) } else { buffer_store(mut cx, shift, b, at, x) }
+        at += 1u64 << shift.to_u64()
+        k += 1
+    }
+    this
+}
+
+fn js_typed_array_find(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let mode = args.magic
+    let len = js_typed_array_get_length_unsafe(mut cx, this)?.to_i32()
+    let func = cx.arg(args, 0)
+    check_function(mut cx, func)?
+    let this_arg = cx.arg(args, 1)
+    let last = mode == ARRAY_FIND_LAST || mode == ARRAY_FIND_LAST_INDEX
+    let want_index = mode == ARRAY_FIND_INDEX || mode == ARRAY_FIND_LAST_INDEX
+    let m = cx.mark()
+    for i in 0..len {
+        let k = mk_int(if last { len - 1 - i } else { i })
+        let val = js_get_property_value(mut cx, this, k)?
+        let res = js_call(mut cx, func, this_arg, [val, k, this])?
+        if js_to_bool(cx, res) { return if want_index { k } else { val } }
+        cx.release(m)
+    }
+    if want_index { mk_int(-1) } else { UNDEFINED }
+}
+
+const SPECIAL_LAST_INDEX_OF: i32 = 1
+const SPECIAL_INCLUDES: i32 = -1
+
+/// Position of an element among `n` from byte `base`, scanned from `k`, or -1.
+fn scan_elements(cx: Rt, shift: u8, b: u32, base: u64, k: i32, n: i32, backwards: bool, x: Search) -> i32 needs { Host } {
+    if shift == 0 && !backwards && cx.ext.buf.bufs[b].shm == 0 {
+        let from = base + k.to_u64()
+        let to = base + n.to_u64()
+        let r = std.bytes.find_byte(cx.ext.buf.bufs[b].data, from, to, x.bits.to_u8())
+        return if r >= to { -1 } else { (r - base).to_i32() }
+    }
+    let i = k
+    while i >= 0 && i < n {
+        let e = buffer_load_raw(cx, shift, b, base + (i.to_u64() << shift.to_u64())) & x.mask
+        if if x.nan { e > x.bits } else { e == x.bits } { return i }
+        i += if backwards { -1 } else { 1 }
+    }
+    -1
+}
+/// What `scan_elements` looks for: `element & mask == bits`, or `> bits` for NaN.
+@derive(Copy)
+struct Search {
+    bits: u64
+    mask: u64 = std.u64.MAX
+    nan: bool = false
+}
+/// How to find `v` in elements of type `class`; none when it cannot be there.
+fn element_search(mut cx: Rt, class: u16, v: Val, special: i32) -> Option<Search> needs { Host } fails { Throw } {
+    let shift = typed_array_size_log2(class)
+    if v.is_bigint() {
+        if !js_typed_array_is_bigint(class) { return .None }
+        let limbs = big_limbs(cx, v)
+        if class == CL_BIG_INT64_ARRAY {
+            if limbs.len() > 2 { return .None }
+        } else {
+            if js_bigint_is_neg(cx, v) { return .None }
+            if limbs.len() > 3 || (limbs.len() == 3 && limbs[2] != 0) { return .None }
+        }
+        return .Some(Search { bits: js_to_big_int64(mut cx, v)?.to_u64() })
+    }
+    if !v.is_number() || js_typed_array_is_bigint(class) { return .None }
+    let d = v.num()
+    if class >= CL_FLOAT16_ARRAY {
+        let width = 8u64 << shift.to_u64()
+        let mask = (1u64 << (width - 1)) - 1
+        if d != d {
+            // indexOf does not find NaN, includes does.
+            if special != SPECIAL_INCLUDES { return .None }
+            let inf: u64 = if shift == 1 { 0x7c00 } else if shift == 2 { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 }
+            return .Some(Search { bits: inf, mask, nan: true })
+        }
+        if d == 0.0 { return .Some(Search { bits: 0, mask }) }
+        if shift == 1 {
+            let h = tofp16(d)
+            return if fromfp16(h) == d { .Some(Search { bits: h.to_u64() }) } else { .None }
+        }
+        if shift == 2 {
+            let f = d.to_f32()
+            return if f.to_f64() == d { .Some(Search { bits: std.f32.to_bits(f).to_u64() }) } else { .None }
+        }
+        return .Some(Search { bits: std.f64.to_bits(d) })
+    }
+    if !(d >= -2147483648.0 && d <= 4294967295.0) || d.trunc() != d { return .None }
+    let x = d.to_i64()
+    let lo: i64 = 0
+    let hi: i64 = (1i64 << (8i64 << shift.to_i64())) - 1
+    if class == CL_INT8_ARRAY || class == CL_INT16_ARRAY || class == CL_INT32_ARRAY {
+        hi = hi >> 1
+        lo = -hi - 1
+    }
+    if x < lo || x > hi { return .None }
+    .Some(Search { bits: x.to_u64() & ((1u64 << (8u64 << shift.to_u64())) - 1) })
+}
+
+/// indexOf, lastIndexOf and includes.
+fn js_typed_array_index_of(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let r = typed_array_index_of(mut cx, this, args)?
+    if args.magic == SPECIAL_INCLUDES { mk_bool(r >= 0) } else { mk_int(r) }
+}
+fn typed_array_index_of(mut cx: Rt, this: Val, args: Args) -> i32 needs { Host } fails { Throw } {
+    let special = args.magic
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let len = ta_len(cx, o)
+    if len == 0 { return -1 }
+    let k: i32 = 0
+    if special == SPECIAL_LAST_INDEX_OF {
+        k = len - 1
+        if args.n > 1 {
+            k = js_to_int64_clamp(mut cx, cx.arg(args, 1), -1, len.to_i64() - 1, len.to_i64())?.to_i32()
+            if k < 0 { return -1 }
+        }
+    } else if args.n > 1 {
+        k = js_to_int32_clamp(mut cx, cx.arg(args, 1), 0, len, len)?
+    }
+    let v = cx.arg(args, 0)
+    // includes finds undefined past the end of an array that has shrunk.
+    let now = ta_len(cx, o)
+    if len > now && special == SPECIAL_INCLUDES && v.is_undef() && k < len { return 0 }
+    len = std.num.min(len, now)
+    if len == 0 { return -1 }
+    k = std.num.min(k, if special == SPECIAL_LAST_INDEX_OF { len - 1 } else { len })
+    let class = cx.objs[o].class
+    let .Some(x) = element_search(mut cx, class, v, special)? else { return -1 }
+    scan_elements(cx, typed_array_size_log2(class), view_abuf(cx, o), ta_base(cx, o), k, len, special == SPECIAL_LAST_INDEX_OF, x)
+}
+
+/// Magic 1: toLocaleString. Magic 2: the same with Intl, which passes locales and options on.
+fn js_typed_array_join(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let len = ta_len(cx, o)
+    let old_len = len
+    let new_len = len
+    let sep = cx.str(",")
+    let a0 = cx.arg(args, 0)
+    if args.magic == 0 && !a0.is_undef() {
+        sep = js_to_string(mut cx, a0)?
+        // The conversion can detach or resize the buffer.
+        new_len = ta_len(cx, o)
+        len = std.num.min(len, new_len)
+    }
+    let b = StrBuf {}
+    let m = cx.mark()
+    for i in 0..len {
+        if i > 0 { b.put_str(mut cx, sep) }
+        let el = js_get_property_uint32(mut cx, this, i.to_u32())?
+        // Undefined when the array was detached.
+        if !el.is_nullish() {
+            if args.magic == 1 { el = js_to_locale_string(mut cx, el, [])? }
+            if args.magic == 2 { el = js_to_locale_string(mut cx, el, [cx.arg(args, 0), cx.arg(args, 1)])? }
+            b.put_val(mut cx, el)?
+        }
+        cx.release(m)
+        if (i & 1023) == 1023 { js_poll_strbuf(mut cx, b)? }
+    }
+    // More separators if the array has shrunk.
+    for _ in std.num.max(1, new_len)..old_len {
+        b.put_str(mut cx, sep)
+        b.check(mut cx)?
+    }
+    b.check(mut cx)?
+    b.end(mut cx)
+}
+
+fn js_typed_array_reverse(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    validate_typed_array2(mut cx, o, true)?
+    let len = js_typed_array_count(cx, o).to_u64()
+    if len > 0 {
+        let shift = typed_array_size_log2(cx.objs[o].class)
+        let b = view_abuf(cx, o)
+        let p1 = ta_base(cx, o)
+        let p2 = p1 + ((len - 1) << shift.to_u64())
+        while p1 < p2 {
+            let v = buffer_load_raw(cx, shift, b, p1)
+            let w = buffer_load_raw(cx, shift, b, p2)
+            buffer_store(mut cx, shift, b, p1, w)
+            buffer_store(mut cx, shift, b, p2, v)
+            p1 += 1u64 << shift.to_u64()
+            p2 -= 1u64 << shift.to_u64()
+        }
+    }
+    this
+}
+fn js_typed_array_to_reversed(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    let arr = js_typed_array_constructor_ta(mut cx, UNDEFINED, this, cx.objs[o].class, js_typed_array_count(cx, o))?
+    js_typed_array_reverse(mut cx, arr)?
+}
+
+/// Copies bytes one by one from the start when the ranges overlap.
+fn slice_memcpy(mut cx: Rt, dst: u32, dst_at: u64, src: u32, src_at: u64, n: u64) needs { Host } {
+    if dst != src || dst_at + n <= src_at || dst_at >= src_at + n {
+        buffer_copy(mut cx, dst, dst_at, src, src_at, n)
+        return
+    }
+    if cx.ext.buf.bufs[dst].shm == 0 {
+        for i in 0..n { cx.ext.buf.bufs[dst].data[dst_at + i] = cx.ext.buf.bufs[dst].data[src_at + i] }
+        return
+    }
+    for i in 0..n {
+        let x = buffer_load_raw(cx, 0, src, src_at + i)
+        buffer_store(mut cx, 0, dst, dst_at + i, x)
+    }
+}
+fn js_typed_array_slice(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let len = ta_len(cx, o)
+    let start = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, len, len)?
+    let final = len
+    let a1 = cx.arg(args, 1)
+    if !a1.is_undef() { final = js_to_int32_clamp(mut cx, a1, 0, len, len)? }
+    let count = std.num.max(final - start, 0)
+    let arr = js_typed_array_species_create(mut cx, UNDEFINED, [this, mk_int(count)], true)?
+    if count > 0 {
+        let _ = validate_typed_array(mut cx, this)?
+        let r = validate_typed_array(mut cx, arr)?
+        count = std.num.min(count, std.num.max(0, ta_len(cx, o) - start))
+        if cx.objs[o].class == cx.objs[r].class {
+            let shift = typed_array_size_log2(cx.objs[o].class).to_u64()
+            slice_memcpy(mut cx, view_abuf(cx, r), ta_base(cx, r), view_abuf(cx, o), ta_base(cx, o) + (start.to_u64() << shift), count.to_u64() << shift)
+        } else {
+            let m = cx.mark()
+            for n in 0..count {
+                let v = js_get_property_value(mut cx, this, mk_int(start + n))?
+                let _ = js_set_property_value(mut cx, arr, mk_int(n), v, PF_THROW)?
+                cx.release(m)
+            }
+        }
+    }
+    arr
+}
+fn js_typed_array_subarray(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    let len = ta_len(cx, o)
+    let start = js_to_int32_clamp(mut cx, cx.arg(args, 0), 0, len, len)?
+    let shift = typed_array_size_log2(cx.objs[o].class).to_u32()
+    // The byte offset is read even if the array is detached.
+    let offset = cx.ext.buf.views[view_of(cx, o)].offset + (start.to_u32() << shift)
+    let final = len
+    let is_auto = false
+    let a1 = cx.arg(args, 1)
+    if a1.is_undef() {
+        is_auto = cx.ext.buf.views[view_of(cx, o)].track_rab
+    } else {
+        final = js_to_int32_clamp(mut cx, a1, 0, len, len)?
+    }
+    let count = std.num.max(final - start, 0)
+    let buffer = js_typed_array_get_buffer(mut cx, this)?
+    let a: [Val; 4] = [this, buffer, mk_u32(offset), mk_int(count)]
+    let n: u64 = if is_auto { 3 } else { 4 }
+    js_typed_array_species_create(mut cx, UNDEFINED, a[0..n], false)?
+}
+
+/// Maps the bits of an element to a key that sorts as the element does, and back. NaN has no key.
+fn sort_key(class: u16, x: u64) -> u64 {
+    match class {
+        CL_INT16_ARRAY => x ^ 0x8000,
+        CL_INT32_ARRAY => x ^ 0x8000_0000,
+        CL_BIG_INT64_ARRAY => x ^ (1u64 << 63),
+        CL_FLOAT16_ARRAY => float_key(x, 1u64 << 15),
+        CL_FLOAT32_ARRAY => float_key(x, 1u64 << 31),
+        CL_FLOAT64_ARRAY => float_key(x, 1u64 << 63),
+        _ => x,
+    }
+}
+fn sort_unkey(class: u16, k: u64) -> u64 {
+    match class {
+        CL_FLOAT16_ARRAY => float_unkey(k, 1u64 << 15),
+        CL_FLOAT32_ARRAY => float_unkey(k, 1u64 << 31),
+        CL_FLOAT64_ARRAY => float_unkey(k, 1u64 << 63),
+        _ => sort_key(class, k),
+    }
+}
+fn float_key(x: u64, sign: u64) -> u64 { if (x & sign) != 0 { (sign - 1) - (x & (sign - 1)) } else { x | sign } }
+fn float_unkey(k: u64, sign: u64) -> u64 { if (k & sign) != 0 { k & (sign - 1) } else { sign | ((sign - 1) - k) } }
+fn is_nan_bits(class: u16, x: u64) -> bool {
+    match class {
+        CL_FLOAT16_ARRAY => (x & 0x7fff) > 0x7c00,
+        CL_FLOAT32_ARRAY => (x & 0x7fff_ffff) > 0x7f80_0000,
+        CL_FLOAT64_ARRAY => (x & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000,
+        _ => false,
+    }
+}
+/// Sorts `len` elements from byte `at` in numeric order, with -0 before 0 and NaN last.
+fn sort_elements(mut cx: Rt, class: u16, b: u32, at: u64, len: u64) needs { Host } {
+    let shift = typed_array_size_log2(class)
+    if shift == 0 {
+        let bytes = buffer_bytes(cx, b, at, len)
+        let flip: u64 = if class == CL_INT8_ARRAY { 0x80 } else { 0 }
+        let counts = Vec.filled<u32>(256, 0)
+        for i in 0..len { counts[bytes[i].to_u64() ^ flip] += 1 }
+        let p: u64 = 0
+        for k in 0u64..256 {
+            for _ in 0..counts[k] {
+                bytes[p] = (k ^ flip).to_u8()
+                p += 1
+            }
+        }
+        buffer_put(mut cx, b, at, bytes)
+        return
+    }
+    let keys: Vec<u64> = []
+    keys.reserve(len)
+    let nans: Vec<u64> = []
+    for i in 0..len {
+        let x = buffer_load_raw(cx, shift, b, at + (i << shift.to_u64()))
+        if is_nan_bits(class, x) { nans.push(x) } else { keys.push(sort_key(class, x)) }
+    }
+    keys.sort_unstable()
+    let p = at
+    for k in keys {
+        buffer_store(mut cx, shift, b, p, sort_unkey(class, k))
+        p += 1u64 << shift.to_u64()
+    }
+    for x in nans {
+        buffer_store(mut cx, shift, b, p, x)
+        p += 1u64 << shift.to_u64()
+    }
+}
+
+/// The value of an element from its bits.
+fn element_value(mut cx: Rt, class: u16, x: u64) -> Val {
+    match class {
+        CL_INT8_ARRAY => mk_int(x.to_i8().to_i32()),
+        CL_UINT8_ARRAY | CL_UINT8C_ARRAY | CL_UINT16_ARRAY | CL_UINT32_ARRAY => mk_u32(x.to_u32()),
+        CL_INT16_ARRAY => mk_int(x.to_i16().to_i32()),
+        CL_INT32_ARRAY => mk_int(x.to_i32()),
+        CL_BIG_INT64_ARRAY => js_new_big_int64(mut cx, x.to_i64()),
+        CL_BIG_UINT64_ARRAY => js_new_big_uint64(mut cx, x),
+        CL_FLOAT16_ARRAY => mk_f64(fromfp16(x.to_u16())),
+        CL_FLOAT32_ARRAY => mk_f64(std.f32.from_bits(x.to_u32()).to_f64()),
+        _ => mk_f64(std.f64.from_bits(x)),
+    }
+}
+fn js_typed_array_sort(mut cx: Rt, this: Val, cmp: Val) -> Val needs { Host } fails { Throw } {
+    if !cmp.is_undef() { check_function(mut cx, cmp)? }
+    let o = get_typed_array(mut cx, this)?
+    validate_typed_array2(mut cx, o, true)?
+    let len = js_typed_array_count(cx, o).to_u64()
+    if len <= 1 { return this }
+    let class = cx.objs[o].class
+    let shift = typed_array_size_log2(class)
+    if cmp.is_undef() {
+        js_poll_native(mut cx, if shift == 0 { 0 } else { len * 8 })?
+        sort_elements(mut cx, class, view_abuf(cx, o), ta_base(cx, o), len)
+        return this
+    }
+    js_poll_native(mut cx, len * 28)?
+    // The comparison function may change the array, so it sees a copy.
+    let vals: Vec<u64> = []
+    let order: Vec<u32> = []
+    let base = cx.mark()
+    for i in 0..len {
+        let x = buffer_load_raw(cx, shift, view_abuf(cx, o), ta_base(cx, o) + (i << shift.to_u64()))
+        vals.push(x)
+        order.push(i.to_u32())
+        let v = element_value(mut cx, class, x)
+        cx.release(base + i)
+        let _ = cx.keep(v)
+    }
+    for _ in 0..len { cx.tmp.push(UNDEFINED) }
+    rqsort(mut cx, ArraySort { base, n: len, method: cmp }, mut order)?
+    let b = view_abuf(cx, o)
+    let at = ta_base(cx, o)
+    for i in 0..std.num.min(len, js_typed_array_count(cx, o).to_u64()) {
+        buffer_store(mut cx, shift, b, at + (i << shift.to_u64()), vals[order[i]])
+    }
+    cx.release(base)
+    this
+}
+fn js_typed_array_to_sorted(mut cx: Rt, this: Val, cmp: Val) -> Val needs { Host } fails { Throw } {
+    let o = get_typed_array(mut cx, this)?
+    let arr = js_typed_array_constructor_ta(mut cx, UNDEFINED, this, cx.objs[o].class, js_typed_array_count(cx, o))?
+    js_typed_array_sort(mut cx, arr, cmp)?
+}
+
+const B64_LAST_LOOSE: u8 = 0
+const B64_LAST_STRICT: u8 = 1
+const B64_LAST_STOP_BEFORE_PARTIAL: u8 = 2
+
+const B64_ENC: [u8; 65] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+const B64_WS: u32 = 64
+/// Value of a base64 character; 64 for white space, 65 for others.
+const B64_DEC: [u8; 256] = [65, 65, 65, 65, 65, 65, 65, 65, 65, 64, 64, 65, 64, 64, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 64, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 62, 65, 65, 65, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 65, 65, 65, 65, 65, 65, 65, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 65, 65, 65, 65, 65, 65, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65, 65]
+
+fn b64_char(v: u32, url: bool) -> u8 {
+    let c = B64_ENC[v & 63]
+    if url && c == '+' { '-' } else if url && c == '/' { '_' } else { c }
+}
+fn b64_value(c: u8, url: bool) -> u32 {
+    if url {
+        if c == '-' { return 62 }
+        if c == '_' { return 63 }
+        if c == '+' || c == '/' { return 65 }
+    }
+    B64_DEC[c].to_u32()
+}
+fn b64_encode(src: [u8], url: bool, omit_padding: bool) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.reserve_u8(4 * ((src.len + 2) / 3))
+    let i: u64 = 0
+    while i + 3 <= src.len {
+        let v = (src[i].to_u32() << 16) | (src[i + 1].to_u32() << 8) | src[i + 2].to_u32()
+        d.push(b64_char(v >> 18, url))
+        d.push(b64_char(v >> 12, url))
+        d.push(b64_char(v >> 6, url))
+        d.push(b64_char(v, url))
+        i += 3
+    }
+    let rem = src.len - i
+    if rem == 0 { return d }
+    let v = src[i].to_u32() << 16
+    if rem == 2 { v |= src[i + 1].to_u32() << 8 }
+    d.push(b64_char(v >> 18, url))
+    d.push(b64_char(v >> 12, url))
+    if rem == 2 { d.push(b64_char(v >> 6, url)) }
+    if !omit_padding { for _ in rem..3 { d.push('=') } }
+    d
+}
+
+/// Result of decoding base64 or hex text.
+struct Decoded {
+    /// The bytes written, also before an error.
+    data: Vec<u8> = []
+    /// Number of input characters used.
+    read: u64 = 0
+    err: bool = false
+}
+fn b64_skip_ws(src: [u8], at: u64, url: bool) -> u64 {
+    let i = at
+    while i < src.len && b64_value(src[i], url) == B64_WS { i += 1 }
+    i
+}
+/// Decodes at most `max_len` bytes. `last_chunk`: `B64_LAST_*`.
+fn from_base64(src: [u8], max_len: u64, url: bool, last_chunk: u8) -> Decoded {
+    let r = Decoded {}
+    if max_len == 0 { return r }
+    let acc: u32 = 0
+    let seen: u32 = 0
+    let index: u64 = 0
+    loop {
+        if seen == 0 {
+            // Whole groups of 4 valid characters.
+            while index + 4 <= src.len && r.data.len() + 3 <= max_len {
+                let v0 = b64_value(src[index], url)
+                let v1 = b64_value(src[index + 1], url)
+                let v2 = b64_value(src[index + 2], url)
+                let v3 = b64_value(src[index + 3], url)
+                if (v0 | v1 | v2 | v3) >= 64 { break }
+                push_triple(mut r.data, (v0 << 18) | (v1 << 12) | (v2 << 6) | v3)
+                index += 4
+            }
+            r.read = index
+            if r.data.len() >= max_len { return r }
+        }
+        index = b64_skip_ws(src, index, url)
+        if index == src.len {
+            if seen > 0 {
+                if last_chunk == B64_LAST_STOP_BEFORE_PARTIAL { return r }
+                if last_chunk == B64_LAST_STRICT || seen == 1 {
+                    r.err = true
+                    return r
+                }
+                break
+            }
+            r.read = src.len
+            return r
+        }
+        let ch = src[index]
+        index += 1
+        if ch == '=' {
+            if seen < 2 {
+                r.err = true
+                return r
+            }
+            index = b64_skip_ws(src, index, url)
+            if seen == 2 {
+                if index == src.len && last_chunk == B64_LAST_STOP_BEFORE_PARTIAL { return r }
+                if index == src.len || src[index] != '=' {
+                    r.err = true
+                    return r
+                }
+                index = b64_skip_ws(src, index + 1, url)
+            }
+            // Only white space may follow the padding.
+            let extra = acc & (if seen == 2 { 0xf } else { 0x3 })
+            if index != src.len || (last_chunk == B64_LAST_STRICT && extra != 0) {
+                r.err = true
+                return r
+            }
+            break
+        }
+        let v = b64_value(ch, url)
+        if v >= 64 {
+            r.err = true
+            return r
+        }
+        let remaining = max_len - r.data.len()
+        if (remaining == 1 && seen == 2) || (remaining == 2 && seen == 3) { return r }
+        acc = (acc << 6) | v
+        seen += 1
+        if seen == 4 {
+            push_triple(mut r.data, acc)
+            acc = 0
+            seen = 0
+            r.read = index
+            if r.data.len() >= max_len { return r }
+        }
+    }
+    if seen == 2 {
+        r.data.push((acc >> 4).to_u8())
+    } else if seen == 3 {
+        r.data.push((acc >> 10).to_u8())
+        r.data.push((acc >> 2).to_u8())
+    }
+    r.read = src.len
+    r
+}
+fn push_triple(mut d: Vec<u8>, v: u32) {
+    d.push((v >> 16).to_u8())
+    d.push((v >> 8).to_u8())
+    d.push(v.to_u8())
+}
+
+fn u8a_hex_encode(src: [u8]) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.reserve_u8(src.len * 2)
+    for i in 0..src.len {
+        d.push(BIG_DIGITS[src[i] >> 4])
+        d.push(BIG_DIGITS[src[i] & 15])
+    }
+    d
+}
+/// Value of a hexadecimal digit, or 16.
+fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    16
+}
+fn u8a_hex_decode(src: [u8], max_len: u64) -> Decoded {
+    let r = Decoded {}
+    if (src.len & 1) != 0 {
+        r.err = true
+        return r
+    }
+    while r.read < src.len && r.data.len() < max_len {
+        let hi = hex_value(src[r.read])
+        let lo = hex_value(src[r.read + 1])
+        if hi > 15 || lo > 15 {
+            r.err = true
+            return r
+        }
+        r.data.push((hi << 4) | lo)
+        r.read += 2
+    }
+    r
+}
+
+fn js_new_uint8array(mut cx: Rt, buffer: Val) -> Val {
+    let obj = js_new_object_class(mut cx, CL_UINT8_ARRAY)
+    let len = abuf_len(cx, abuf_of(cx, buffer.obj()))
+    typed_array_init(mut cx, obj.obj(), buffer.obj(), 0, len, false)
+    obj
+}
+/// A new Uint8Array with a copy of `buf`.
+pub fn js_new_uint8_array_copy2(mut cx: Rt, buf: [u8], is_immutable: bool) -> Val fails { Throw } {
+    let buffer = js_new_array_buffer_copy(mut cx, buf)?
+    if is_immutable { let _ = js_set_immutable_array_buffer(mut cx, buffer, true) }
+    js_new_uint8array(mut cx, buffer)
+}
+/// A new Uint8Array whose memory is `data`.
+fn uint8_array_from_vec(mut cx: Rt, move data: Vec<u8>) -> Val fails { Throw } {
+    let buffer = js_array_buffer_constructor3(mut cx, move data, CL_ARRAY_BUFFER)?
+    js_new_uint8array(mut cx, buffer)
+}
+/// The class number after `CL_UINT8C_ARRAY`, or -1.
+pub fn js_get_typed_array_type(cx: Rt, v: Val) -> i32 {
+    let class = cx.class_of(v)
+    if is_typed_array_class(class) { (class - CL_UINT8C_ARRAY).to_i32() } else { -1 }
+}
+
+fn check_uint8array(mut cx: Rt, this: Val, is_write: bool) -> u32 fails { Throw } {
+    if cx.class_of(this) != CL_UINT8_ARRAY { fail cx.type_error("not a Uint8Array") }
+    if is_write && typed_array_is_immutable(cx, this.obj()) { fail js_throw_type_error_immutable_array_buffer(mut cx) }
+    this.obj()
+}
+/// Buffer index, start and length in bytes.
+fn get_uint8array_bytes(mut cx: Rt, o: u32) -> (u32, u64, u64) fails { Throw } {
+    if typed_array_is_oob(cx, o) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    (view_abuf(cx, o), ta_base(cx, o), js_typed_array_count(cx, o).to_u64())
+}
+fn check_options_object(mut cx: Rt, options: Val) fails { Throw } {
+    if !options.is_undef() && !options.is_obj() { fail cx.type_error("options must be an object") }
+}
+/// The alphabet is "base64url".
+fn parse_alphabet_option(mut cx: Rt, options: Val) -> bool needs { Host } fails { Throw } {
+    if options.is_undef() { return false }
+    let val = js_get_property(mut cx, options, A_alphabet)?
+    if val.is_undef() { return false }
+    if !val.is_str() { fail cx.type_error("expected string for alphabet") }
+    let s = cx.text(val)
+    if s == "base64" { return false }
+    if s == "base64url" { return true }
+    fail cx.type_error("invalid alphabet")
+}
+fn parse_last_chunk_option(mut cx: Rt, options: Val) -> u8 needs { Host } fails { Throw } {
+    if options.is_undef() { return B64_LAST_LOOSE }
+    let val = js_get_property(mut cx, options, A_lastChunkHandling)?
+    if val.is_undef() { return B64_LAST_LOOSE }
+    if !val.is_str() { fail cx.type_error("expected string for lastChunkHandling") }
+    let s = cx.text(val)
+    if s == "loose" { return B64_LAST_LOOSE }
+    if s == "strict" { return B64_LAST_STRICT }
+    if s == "stop-before-partial" { return B64_LAST_STOP_BEFORE_PARTIAL }
+    fail cx.type_error("invalid lastChunkHandling option")
+}
+
+fn js_uint8array_to_base64(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = check_uint8array(mut cx, this, false)?
+    let options = cx.arg(args, 0)
+    check_options_object(mut cx, options)?
+    let url = parse_alphabet_option(mut cx, options)?
+    let omit_padding = false
+    if !options.is_undef() {
+        let v = js_get_property(mut cx, options, A_omitPadding)?
+        omit_padding = js_to_bool(cx, v)
+    }
+    let (b, at, len) = get_uint8array_bytes(mut cx, o)?
+    let out_len = 4 * ((len + 2) / 3)
+    if out_len > STR_MAX_LEN { fail cx.range_error("output too large") }
+    js_buffer_check_memory(mut cx, out_len)?
+    let d = b64_encode(buffer_bytes(cx, b, at, len), url, omit_padding)
+    if d.is_empty() { return cx.empty() }
+    cx.str8(move d)
+}
+fn js_uint8array_to_hex(mut cx: Rt, this: Val) -> Val needs { Host } fails { Throw } {
+    let o = check_uint8array(mut cx, this, false)?
+    let (b, at, len) = get_uint8array_bytes(mut cx, o)?
+    if len * 2 > STR_MAX_LEN { fail cx.range_error("output too large") }
+    js_buffer_check_memory(mut cx, len * 2)?
+    let d = u8a_hex_encode(buffer_bytes(cx, b, at, len))
+    if d.is_empty() { return cx.empty() }
+    cx.str8(move d)
+}
+fn js_uint8array_from_base64(mut cx: Rt, args: Args) -> Val needs { Host } fails { Throw } {
+    let a0 = cx.arg(args, 0)
+    if !a0.is_str() { fail cx.type_error("expected string") }
+    let s = cx.text(a0)
+    let options = cx.arg(args, 1)
+    check_options_object(mut cx, options)?
+    let url = parse_alphabet_option(mut cx, options)?
+    let last_chunk = parse_last_chunk_option(mut cx, options)?
+    let r = from_base64(s, std.u64.MAX, url, last_chunk)
+    if r.err { fail cx.syntax_error("invalid base64 string") }
+    uint8_array_from_vec(mut cx, std.mem.take(mut r.data))?
+}
+fn js_uint8array_from_hex(mut cx: Rt, args: Args) -> Val fails { Throw } {
+    let a0 = cx.arg(args, 0)
+    if !a0.is_str() { fail cx.type_error("expected string") }
+    let r = u8a_hex_decode(cx.text(a0), std.u64.MAX)
+    if r.err { fail cx.syntax_error("invalid hex string") }
+    uint8_array_from_vec(mut cx, std.mem.take(mut r.data))?
+}
+/// Stores what was decoded, also before an error, and returns `{ read, written }`.
+fn store_decoded(mut cx: Rt, b: u32, at: u64, r: Decoded, msg: str) -> Val needs { Host } fails { Throw } {
+    buffer_put(mut cx, b, at, r.data)
+    if r.err { fail cx.syntax_error(msg) }
+    let obj = js_new_object(mut cx)
+    let read = cx.atom("read")
+    add_property(mut cx, obj.obj(), read, PF_C_W_E, mk_u32(r.read.to_u32()))
+    let written = cx.atom("written")
+    add_property(mut cx, obj.obj(), written, PF_C_W_E, mk_u32(r.data.len().to_u32()))
+    obj
+}
+fn js_uint8array_set_from_base64(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = check_uint8array(mut cx, this, true)?
+    let a0 = cx.arg(args, 0)
+    if !a0.is_str() { fail cx.type_error("expected string") }
+    let s = cx.text(a0)
+    let options = cx.arg(args, 1)
+    check_options_object(mut cx, options)?
+    let url = parse_alphabet_option(mut cx, options)?
+    let last_chunk = parse_last_chunk_option(mut cx, options)?
+    let (b, at, len) = get_uint8array_bytes(mut cx, o)?
+    store_decoded(mut cx, b, at, from_base64(s, len, url, last_chunk), "invalid base64 string")?
+}
+fn js_uint8array_set_from_hex(mut cx: Rt, this: Val, args: Args) -> Val needs { Host } fails { Throw } {
+    let o = check_uint8array(mut cx, this, true)?
+    let a0 = cx.arg(args, 0)
+    if !a0.is_str() { fail cx.type_error("expected string") }
+    let s = cx.text(a0)
+    let (b, at, len) = get_uint8array_bytes(mut cx, o)?
+    store_decoded(mut cx, b, at, u8a_hex_decode(s, len), "invalid hex string")?
+}
+
+/// An array of what the iterator of `obj` gives, and its length.
+fn js_array_from_iterator(mut cx: Rt, obj: Val, method: Val) -> (Val, u32) needs { Host } fails { Throw } {
+    let arr = js_new_array(mut cx)
+    let iter = js_get_iterator2(mut cx, obj, method)?
+    let next_method = js_get_property(mut cx, iter, A_next)?
+    let k: u32 = 0
+    let m = cx.mark()
+    loop {
+        let (val, done) = js_iterator_next(mut cx, iter, next_method)?
+        if done { break }
+        let _ = js_create_data_property_uint32(mut cx, arr, k.to_i64(), val, PF_THROW)?
+        k += 1
+        cx.release(m)
+    }
+    (arr, k)
+}
+
+fn js_typed_array_constructor_obj(mut cx: Rt, new_target: Val, obj: Val, class: u16) -> Val needs { Host } fails { Throw } {
+    let ret = js_create_from_constructor(mut cx, new_target, class)?
+    let iter = js_get_property(mut cx, obj, A_Symbol_iterator)?
+    let arr = obj
+    let len: u64 = 0
+    if !iter.is_nullish() {
+        let r = js_array_from_iterator(mut cx, obj, iter)?
+        arr = r.0
+        len = r.1.to_u64()
+    } else {
+        len = js_get_length64(mut cx, obj)?.to_u64()
+    }
+    let buffer = js_array_buffer_constructor2(mut cx, UNDEFINED, len << typed_array_size_log2(class).to_u64(), .None, CL_ARRAY_BUFFER)?
+    typed_array_init(mut cx, ret.obj(), buffer.obj(), 0, len, false)
+    let m = cx.mark()
+    for i in 0..len.to_u32() {
+        let v = js_get_property_uint32(mut cx, arr, i)?
+        let _ = js_set_property_uint32(mut cx, ret, i, v)?
+        cx.release(m)
+    }
+    ret
+}
+/// A copy of the first `len` elements of typed array `src_obj`.
+pub fn js_typed_array_constructor_ta(mut cx: Rt, new_target: Val, src_obj: Val, class: u16, len: u32) -> Val needs { Host } fails { Throw } {
+    let obj = js_create_from_constructor(mut cx, new_target, class)?
+    let p = src_obj.obj()
+    if typed_array_is_oob(cx, p) { fail js_throw_type_error_array_buffer_oob(mut cx) }
+    let bytes = len.to_u64() << typed_array_size_log2(class).to_u64()
+    let buffer = js_array_buffer_constructor2(mut cx, UNDEFINED, bytes, .None, CL_ARRAY_BUFFER)?
+    typed_array_init(mut cx, obj.obj(), buffer.obj(), 0, len.to_u64(), false)
+    let src_class = cx.objs[p].class
+    let sb = view_abuf(cx, p)
+    let at = ta_base(cx, p)
+    if src_class == class && at + bytes <= abuf_len(cx, sb) {
+        buffer_copy(mut cx, abuf_of(cx, buffer.obj()), 0, sb, at, bytes)
+        return obj
+    }
+    if js_typed_array_is_bigint(src_class) != js_typed_array_is_bigint(class) {
+        fail cx.type_error("Cannot mix BigInt and other types, use explicit conversions")
+    }
+    let m = cx.mark()
+    for i in 0..len {
+        let v = js_get_property_uint32(mut cx, src_obj, i)?
+        let _ = js_set_property_uint32(mut cx, obj, i, v)?
+        cx.release(m)
+    }
+    obj
+}
+/// A new typed array of class `class`. `new_target` undefined: with the intrinsic prototype.
+pub fn js_typed_array_constructor(mut cx: Rt, new_target: Val, args: [Val], class: u16) -> Val needs { Host } fails { Throw } {
+    let a0 = arg_of(args, 0)
+    let shift = typed_array_size_log2(class).to_u64()
+    if !a0.is_obj() {
+        let len = js_to_index(mut cx, a0)?
+        let obj = js_create_from_constructor(mut cx, new_target, class)?
+        let buffer = js_array_buffer_constructor2(mut cx, UNDEFINED, len << shift, .None, CL_ARRAY_BUFFER)?
+        typed_array_init(mut cx, obj.obj(), buffer.obj(), 0, len, false)
+        return obj
+    }
+    let c = cx.class_of(a0)
+    if is_typed_array_class(c) { return js_typed_array_constructor_ta(mut cx, new_target, a0, class, js_typed_array_count(cx, a0.obj()))? }
+    if c != CL_ARRAY_BUFFER && c != CL_SHARED_ARRAY_BUFFER { return js_typed_array_constructor_obj(mut cx, new_target, a0, class)? }
+
+    let obj = js_create_from_constructor(mut cx, new_target, class)?
+    let offset = js_to_index(mut cx, arg_of(args, 1))?
+    let mask = (1u64 << shift) - 1
+    if (offset & mask) != 0 { fail cx.range_error("invalid offset") }
+    let b = abuf_of(cx, a0.obj())
+    let len: u64 = 0
+    let track_rab = false
+    let a2 = arg_of(args, 2)
+    if a2.is_undef() {
+        if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+        let byte_length = abuf_len(cx, b)
+        if offset > byte_length { fail cx.range_error("invalid offset") }
+        track_rab = array_buffer_is_resizable(cx, b)
+        if !track_rab && (byte_length & mask) != 0 { fail cx.range_error("invalid length") }
+        len = (byte_length - offset) >> shift
+    } else {
+        len = js_to_index(mut cx, a2)?
+        if cx.ext.buf.bufs[b].detached { fail js_throw_type_error_detached_array_buffer(mut cx) }
+        if offset + (len << shift) > abuf_len(cx, b) { fail cx.range_error("invalid length") }
+    }
+    typed_array_init(mut cx, obj.obj(), a0.obj(), offset, len, track_rab)
+    obj
+}

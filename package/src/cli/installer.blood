@@ -1,0 +1,19 @@
+/// The program inside "NAME Installer.app". It has no window and asks nothing.
+///
+///     installer --to=/Applications
+///
+/// It only installs where the app isn't there yet: replacing an app is the updater's work.
+// The payload beside the program follows Electrobun's self-extracting bundle (package/src/extractor), MIT License.
+namespace cli.installer
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    let to = ""
+    for i in 0u64..8 { if std.sys.Env.arg(i) is .Some(a) { if a.starts_with("--to=") { to = a[5..a.len()].clone() } } }
+    try {
+        let me = std.sys.Process.self_path() ?? fail cli.Trouble { text: "Could not find this program" }
+        let folder = std.path.parent(me) ?? "/"
+        let app = cli.install("${std.path.parent(folder) ?? "/"}/Resources", to, std.sys.Env.var("HOME") ?? "")?
+        let _ = try std.sys.Stdio.write_out("Installed $app\n")
+        0
+    } catch { cli.Trouble { text } => { let _ = try std.sys.Stdio.write_err_bytes("$text\n"); 1 } }
+}

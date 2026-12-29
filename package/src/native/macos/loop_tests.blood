@@ -1,0 +1,37 @@
+namespace platform_mac
+
+pub extern service LoopTestSys {
+    fn pipe(mut fds: [i32]) -> i32 = "pipe"
+    fn write(fd: i32, @ptr data: [u8], n: std.ffi.CSize) -> i64 = "write"
+    @objc("applicationDockMenu:") fn dock_menu(d: Id, app: Id) -> Option<Id>
+}
+
+/// How long one turn took.
+priv fn turn_ms(app: Id, seconds: f64) -> u64 needs { Rt, AppSys, std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    app_turn(app, seconds)
+    (std.sys.Clock.now() - t) / 1000000
+}
+
+test "the loop waits without events, wakes for a descriptor and for posted events, and can be armed again" {
+    provide { std.sys.Host, Rt, AppSys, LoopSys, LoopTestSys, AppTestSys } {
+        let app = app_start()
+        assert LoopTestSys.dock_menu(AppTestSys.delegate(app), app) is .None
+        let fds: Vec<i32> = [0, 0]
+        assert LoopTestSys.pipe(mut fds) == 0
+        let h = watch_fd(fds[0])
+        app_turn(app, 0.0)
+        arm(h)
+        arm(h)
+        assert turn_ms(app, 0.2) >= 190
+        for _ in 0..2 {
+            assert LoopTestSys.write(fds[1], std.bytes.of_str("x"), std.ffi.CSize.from_u64(1)) == 1
+            arm(h)
+            // Without the wake this takes 5 seconds.
+            assert turn_ms(app, 5.0) < 2000
+        }
+        post("{}")
+        assert turn_ms(app, 5.0) < 2000
+        assert program_path().len() > 0
+    }
+}

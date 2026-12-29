@@ -1,0 +1,164 @@
+/// Pictures, from the app's directory or data: URLs. Decoded once and kept while there is room.
+namespace ui_mac
+
+pub extern service Img {
+    @objc_class("NSCache") fn cache_class() -> platform_mac.Class
+    @objc("new") fn new(c: platform_mac.Class) -> platform_mac.Id
+    @objc("setTotalCostLimit:") fn limit(c: platform_mac.Id, n: u64)
+    @objc("setObject:forKey:cost:") fn keep(c: platform_mac.Id, o: platform_mac.Id, key: platform_mac.Id, cost: u64)
+    @objc_class("NSNull") fn null_class() -> platform_mac.Class
+    @objc("null") fn null(c: platform_mac.Class) -> platform_mac.Id
+    @objc("isEqual:") fn same(a: platform_mac.Id, b: platform_mac.Id) -> bool
+    @objc_class("NSData") fn data_class() -> platform_mac.Class
+    @objc_class("NSURL") fn url_class() -> platform_mac.Class
+    @objc("URLWithString:") fn url(c: platform_mac.Class, s: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("dataWithContentsOfURL:") fn data_of(c: platform_mac.Class, url: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("dataWithContentsOfFile:") fn data_at(c: platform_mac.Class, path: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("stringByResolvingSymlinksInPath") fn resolved(s: platform_mac.Id) -> platform_mac.Id
+    @objc("UTF8String") fn utf8(s: platform_mac.Id) -> Option<str>
+    @objc("length") fn length(d: platform_mac.Id) -> u64
+    @objc("getBytes:length:") fn bytes(d: platform_mac.Id, @ptr mut out: [u8], n: u64)
+    fn source(d: platform_mac.Id, options: Option<platform_mac.Id>) -> Option<platform_mac.Id> = "CGImageSourceCreateWithData"
+    fn frames(s: platform_mac.Id) -> u64 = "CGImageSourceGetCount"
+    fn frame(s: platform_mac.Id, i: u64, options: platform_mac.Id) -> Option<platform_mac.Id> = "CGImageSourceCreateImageAtIndex"
+    @objc_class("NSImage") fn image_class() -> platform_mac.Class
+    @objc("initWithData:") fn from_data(o: platform_mac.Id, d: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("isValid") fn valid(o: platform_mac.Id) -> bool
+    @objc("size") fn size(o: platform_mac.Id) -> objc.CgSize
+    @objc("CGImageForProposedRect:context:hints:") fn render(o: platform_mac.Id, mut r: objc.CgRect, context: Option<platform_mac.Id>, hints: Option<platform_mac.Id>) -> Option<platform_mac.Id>
+}
+
+/// The app's directory with a slash at its end, and the pictures by source: a CGImage, or NSNull when there is none.
+pub struct Pictures { priv dir: str, priv cache: platform_mac.Id }
+pub fn Pictures.new() -> u64 needs { Img } {
+    let c = Img.new(Img.cache_class())
+    Img.limit(c, 268435456)
+    std.hot.box_new<Pictures>(Pictures { dir: "", cache: c })
+}
+
+priv fn image_data(dir: str, src: [u8]) -> Option<platform_mac.Id> needs { Ns, Img } {
+    let s = ns_text(src)
+    let text = std.text.from_utf8_lossy(src)
+    if text.starts_with("data:") {
+        let .Some(u) = Img.url(Img.url_class(), s) else { return .None }
+        return Img.data_of(Img.data_class(), u)
+    }
+    let real = Img.resolved(s)
+    if dir == "" || !(Img.utf8(real) ?? "").starts_with(dir) { return .None }
+    Img.data_at(Img.data_class(), real)
+}
+/// A CGImage to release.
+priv fn decoded(d: platform_mac.Id) -> Option<platform_mac.Id> needs { Ns, Ct, Img, std.Unsafe } {
+    if Img.source(d, .None) is .Some(s) {
+        let o = ns_dict()
+        Ns.put(o, Ns.int(Ns.number_class(), 1), constant(c"kCGImageSourceShouldCacheImmediately"))
+        let img: Option<platform_mac.Id> = if Img.frames(s) > 0 { Img.frame(s, 0, o) } else { Option.None }
+        Ct.release(s)
+        if img is .Some(i) { return .Some(i) }
+    }
+    // ImageIO doesn't read SVG, AppKit does. Drawn at three times its size, for sharp edges when it is shown larger.
+    let .Some(n) = Img.from_data(Ns.alloc(Img.image_class()), d) else { return .None }
+    let _ = Ns.autorelease(n)
+    if !Img.valid(n) { return .None }
+    let z = Img.size(n)
+    let r = objc.CgRect.new(0.0, 0.0, z.width * 3.0, z.height * 3.0)
+    match Img.render(n, mut r, .None, .None) { .Some(i) => .Some(Ct.retain(i)), .None => .None }
+}
+/// Its size in CSS pixels.
+priv fn natural(d: platform_mac.Id, img: platform_mac.Id) -> objc.CgSize needs { Cg, Img } {
+    let n = std.num.min(Img.length(d), 512)
+    let head: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { Img.bytes(d, mut head.view_of_mut(), n) }
+    let text = std.text.from_utf8_lossy(head.view_of())
+    let k = if text.contains("<svg") || text.contains("<?xml") { 3.0 } else { 1.0 }
+    objc.CgSize.new(Cg.width(img).to_f64() / k, Cg.height(img).to_f64() / k)
+}
+/// The picture of a source, autoreleased. None when there is none.
+fn picture(pictures: u64, src: [u8]) -> Option<platform_mac.Id> needs { Ns, Ct, Cg, Img, std.Unsafe } {
+    let (dir, cache) = std.hot.with_box<Pictures, (str, platform_mac.Id)>(pictures) { p => (p.dir.clone(), p.cache) }
+    let key = ns_text(src)
+    let null = Img.null(Img.null_class())
+    if Ns.at(cache, key) is .Some(known) { return if Img.same(known, null) { .None } else { .Some(known) } }
+    let img: Option<platform_mac.Id> = match image_data(dir, src) { .Some(d) => decoded(d), .None => .None }
+    match img {
+        .Some(i) => { Img.keep(cache, i, key, Cg.row_bytes(i) * Cg.height(i)); .Some(Ns.autorelease(i)) }
+        .None => { Img.keep(cache, null, key, 0); .None }
+    }
+}
+
+pub extern service Work {
+    fn queue(quality: i64, flags: u64) -> platform_mac.Id = "dispatch_get_global_queue"
+    fn run(queue: platform_mac.Id, context: platform_mac.Id, f: std.ffi.CFn<fn(platform_mac.Id) -> ()>) = "dispatch_async_f"
+    @c_symbol("dm_image_load") fn load() -> std.ffi.CFn<fn(platform_mac.Id) -> ()>
+    @c_symbol("dm_image_done") fn done() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>
+    fn add(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, Option<platform_mac.Id>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @objc("performSelectorOnMainThread:withObject:waitUntilDone:") fn on_main(o: platform_mac.Id, s: platform_mac.Sel, a: Option<platform_mac.Id>, wait: bool)
+}
+/// Carries a picture from the thread that reads it to the main one.
+priv fn load_class() -> platform_mac.Class needs { platform_mac.Rt, Work } {
+    if platform_mac.Rt.class_named(c"DmBloodLoad") is .Some(c) { return c }
+    let .Some(c) = platform_mac.Rt.allocate(platform_mac.Rt.object_class(), c"DmBloodLoad", std.ffi.CSize.from_u64(0)) else { return platform_mac.Rt.object_class() }
+    let _ = Work.add(c, platform_mac.Rt.sel(c"dmDone:"), Work.done(), c"v@:@")
+    platform_mac.Rt.register(c)
+    c
+}
+@c_fn("dm_image_load") pub fn dm_image_load(o: platform_mac.Id) {
+    provide { std.Unsafe } { provide { platform_mac.Rt, Assoc, Ns, Ct, Cg, Img, Work } {
+        let pool = Ns.pool_push()
+        let src = match attached(o, c"dm_src") { .Some(s) => Img.utf8(s) ?? "", .None => "" }
+        let dir = match attached(o, c"dm_dir") { .Some(s) => Img.utf8(s) ?? "", .None => "" }
+        if image_data(dir, std.bytes.of_str(src).view_of()) is .Some(d) {
+            if decoded(d) is .Some(img) {
+                let z = natural(d, img)
+                attach(o, c"dm_image", .Some(Ns.autorelease(img)))
+                attach(o, c"dm_w", .Some(ns_num(z.width)))
+                attach(o, c"dm_h", .Some(ns_num(z.height)))
+            }
+        }
+        Work.on_main(o, platform_mac.Rt.sel(c"dmDone:"), .None, false)
+        platform_mac.Rt.release(o)
+        Ns.pool_pop(pool)
+    } }
+}
+@c_fn("dm_image_done") pub fn dm_image_done(o: platform_mac.Id, _cmd: platform_mac.Sel, _a: Option<platform_mac.Id>) { provide { platform_mac.Rt, Assoc, Ns, Ct, Cg, Img, App } { image_done(o) } }
+priv fn image_done(o: platform_mac.Id) needs { platform_mac.Rt, Assoc, Ns, Cg, Img, App } {
+    let .Some(r) = rig() else { return }
+    let node = attached_u64(o, c"dm_node").to_f64()
+    let img = attached(o, c"dm_image")
+    // The event says which source it is about, since the image may have another by now.
+    let src: Vec<u8> = match attached(o, c"dm_src") { .Some(s) => std.bytes.of_str(Img.utf8(s) ?? ""), .None => [] }
+    if img is .Some(i) {
+        let cache = std.hot.with_box<Pictures, platform_mac.Id>(r.pictures) { p => p.cache }
+        if attached(o, c"dm_src") is .Some(s) { Img.keep(cache, i, s, Cg.row_bytes(i) * Cg.height(i)) }
+        let w = match attached(o, c"dm_w") { .Some(n) => Ns.as_double(n), .None => 0.0 }
+        let h = match attached(o, c"dm_h") { .Some(n) => Ns.as_double(n), .None => 0.0 }
+        push(r, 10, attached_u64(o, c"dm_win"), [node, w, h], src, .None)
+    } else { push(r, 11, attached_u64(o, c"dm_win"), [node, 0.0, 0.0], src, .None) }
+}
+
+pub layer MacImages(r: view Rig): ui_view.Images needs { platform_mac.Rt, Assoc, Ns, Ct, Cg, Img, Work, std.Unsafe } {
+    /// Images come from this directory and nowhere else.
+    fn root(dir: [u8]) {
+        let real = Img.utf8(Img.resolved(ns_text(dir))) ?? ""
+        std.hot.with_box_mut<Pictures, ()>(r.pictures) { mut p => p.dir = "$real/" }
+    }
+    /// Reads an image in the background. Event 10 or 11 tells when it is there.
+    fn load(win: u64, node: u64, src: [u8]) {
+        let o = platform_mac.Rt.new_of(load_class())
+        attach_u64(o, c"dm_win", win)
+        attach_u64(o, c"dm_node", node)
+        attach(o, c"dm_src", .Some(ns_text(src)))
+        attach(o, c"dm_dir", .Some(ns_str(std.hot.with_box<Pictures, str>(r.pictures) { p => p.dir.clone() })))
+        Work.run(Work.queue(25, 0), o, Work.load())
+    }
+    /// Size of a background image, read right away. 0 when there is none.
+    fn image_size(src: [u8], mut w: f64, mut h: f64) -> i32 {
+        let .Some(img) = picture(r.pictures, src) else { return 0 }
+        let dir = std.hot.with_box<Pictures, str>(r.pictures) { p => p.dir.clone() }
+        let .Some(d) = image_data(dir, src) else { return 0 }
+        let z = natural(d, img)
+        w = z.width
+        h = z.height
+        1
+    }
+}

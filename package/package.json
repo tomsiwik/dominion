@@ -1,0 +1,12 @@
+{
+  "name": "dominion",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./config": "./src/config/config.ts",
+    "./main": "./src/sdks/main/index.ts",
+    "./server": "./src/sdks/main/entries/server.ts",
+    "./view": "./src/browser/index.ts"
+  }
+}

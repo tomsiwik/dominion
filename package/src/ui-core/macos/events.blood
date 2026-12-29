@@ -1,0 +1,79 @@
+/// What the user did, in the order it happened. AppKit's callbacks put it here, and ui_view.Input hands it out.
+///
+/// Kinds of events, with their numbers n[] and text:
+///  1 down, 2 move, 3 up   x y button buttons mods clicks
+///  4 wheel                x y dx dy mods
+///  5 key down, 6 key up   mods repeat                   key NUL code
+///  7 left the window
+///  8 refresh              when, in milliseconds on CACurrentMediaTime's clock
+///  9 animation ended      node                          its name
+/// 10 image loaded         node w h
+/// 11 image failed         node
+/// 12 text changed         node start end how            the new text; how is 1 after a paste, 2 after a cut
+/// 13 Edit menu                                           c copy, x cut, v paste or a select all
+/// 14 accessibility        node, 0 press or 1 focus
+/// 15 the window became the key window, or no longer is
+/// 16 the system asks for the other kind of scroll bars
+/// 17 a text area scrolled     node y
+namespace ui_mac
+
+/// `key` is the NSEvent of a key press, retained.
+pub struct Event { kind: i32, win: u64, n: Vec<f64>, text: Vec<u8>, key: Option<platform_mac.Id> }
+pub struct Events {
+    queue: std.VecDeque<Event>
+    /// The text of the event that the core has in hand, and its key press for Field.press.
+    text: Vec<u8>
+    key: Option<platform_mac.Id>
+    asking: bool = false
+}
+pub fn Events.new() -> u64 { std.hot.box_new<Events>(Events { queue: std.VecDeque.new(), text: [], key: .None }) }
+
+pub extern service App {
+    @objc_class("NSApplication") fn class() -> platform_mac.Class
+    @objc("sharedApplication") fn shared(c: platform_mac.Class) -> platform_mac.Id
+    @objc_class("NSEvent") fn event_class() -> platform_mac.Class
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:") fn blank(c: platform_mac.Class, kind: u64, move at: objc.CgPoint, mods: u64, time: f64, win: i64, context: Option<platform_mac.Id>, sub: i16, a: i64, b: i64) -> platform_mac.Id
+    @objc("postEvent:atStart:") fn post(app: platform_mac.Id, e: platform_mac.Id, first: bool)
+    @objc("isRunning") fn running(app: platform_mac.Id) -> bool
+}
+
+/// Queues an event and ends the main loop's wait, so that the core sees it at once.
+fn push(r: Rig, kind: i32, win: u64, move n: Vec<f64>, move text: Vec<u8>, key: Option<platform_mac.Id>) needs { App } {
+    std.hot.with_box_mut<Events, ()>(r.events) { mut s => {
+        // Only the last of several moves in a row matters, and wheel steps add up.
+        let last = s.queue.pop_back()
+        if last is .Some(e) {
+            if e.win == win && e.kind == kind && kind == 4 {
+                e.n[2] += n[2]
+                e.n[3] += n[3]
+                s.queue.push_back(move e)
+                return
+            }
+            if !(e.win == win && e.kind == kind && kind == 2) { s.queue.push_back(move e) }
+        }
+        s.queue.push_back(Event { kind, win, n: move n, text: move text, key })
+    } }
+    App.post(App.shared(App.class()), App.blank(App.event_class(), 15, objc.CgPoint.zero(), 0, 0.0, 0, .None, 0i16, 0, 0), false)
+}
+
+/// The window of the oldest event, 0 without one.
+pub fn front(r: Rig) -> u64 { std.hot.with_box<Events, u64>(r.events) { s => match s.queue.front() { .Some(e) => e.win, .None => 0 } } }
+/// Whether the pages may take input now.
+pub fn ask(r: Rig, on: bool) { let _ = std.hot.with_box_mut<Events, bool>(r.events) { mut s => { s.asking = on; on } } }
+
+pub layer MacInput(r: view Rig): ui_view.Input needs { platform_mac.Rt } {
+    fn event(mut win: u64, mut n: [f64], mut text: u64) -> i32 {
+        let next = std.hot.with_box_mut<Events, Option<Event>>(r.events) { mut s => if s.queue.front() is .Some(f) && ui_view.held_back(f.win, s.asking) { Option<Event>.None } else { s.queue.pop_front() } }
+        let .Some(e) = next else { return 0 }
+        win = e.win
+        for i in 0..std.num.min(n.len(), 8) { n[i] = if i < e.n.len() { e.n[i] } else { 0.0 } }
+        text = e.text.len()
+        let kind = e.kind
+        let was = std.hot.with_box_mut<Events, Option<platform_mac.Id>>(r.events) { mut s => { let old = s.key; s.key = e.key; s.text = e.text.clone(); old } }
+        if was is .Some(k) { platform_mac.Rt.release(k) }
+        kind
+    }
+    fn event_text(mut out: [u8]) {
+        std.hot.with_box<Events, ()>(r.events) { s => { for i in 0..std.num.min(out.len(), s.text.len()) { out[i] = s.text[i] } } }
+    }
+}

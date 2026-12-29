@@ -1,0 +1,167 @@
+/// Pages in memory: the layout is ui_view's, a character is half an em wide, and input is only what a test makes. A text field has
+/// a selection, and the clipboard is a text of this program's own.
+namespace launcher.pages
+
+pub struct FakeEvent { page: u64, kind: i32, n: Vec<f64>, text: str = "" }
+/// The field with the focus. `from` and `to` are bytes of its text: what is selected, or the caret when they are the same.
+pub struct FakeFieldText { page: u64, node: u64, text: str, from: u64, to: u64 }
+/// The clipboard: empty, a text, or a text that is marked as a password manager would.
+pub enum FakeClip { Empty, Plain(str), Concealed(str) }
+pub struct FakePages {
+    held: Map<u64, u64> = Map.new()
+    queue: Vec<FakeEvent> = []
+    text: str = ""
+    field: Option<FakeFieldText> = .None
+    /// The last key that was pressed, and what was held with it.
+    key: str = ""
+    mods: u32 = 0
+    board: FakeClip = .Empty
+    /// What `board_read` or `field_picked` found, until `board_text` gives it out.
+    found: str = ""
+    asking: bool = false
+}
+
+fn put(q: view std.sync.Mutex<FakePages>, move e: FakeEvent) { q.with { mut s => s.queue.push(move e) } }
+
+pub layer FakePlace(q: view std.sync.Mutex<FakePages>, gpu: view std.sync.Mutex<platform_fake.GpuState>): Place {
+    fn mount(view: u32, page: u64) -> bool { gpu.with { g => g.views.any { v => v.id == view } } }
+    fn size(view: u32) -> Option<(f64, f64, f64)> {
+        gpu.with { g => match g.views.find_index({ v => v.id == view }) { .Some(i) => .Some((g.views[i].frame[2], g.views[i].frame[3], 2.0)), .None => .None } }
+    }
+    /// Nothing is drawn, so every page has one color.
+    fn pixel(page: u64, x: f64, y: f64) -> Option<u32> { .Some(0x0a141eff) }
+    fn front() -> u64 { q.with { s => if s.queue.is_empty() { 0 } else { s.queue[0].page } } }
+    fn ask(on: bool) { q.with { mut s => s.asking = on } }
+}
+
+pub layer FakeScreen(q: view std.sync.Mutex<FakePages>): ui_view.Screen {
+    fn open(win: u64, scale: f64, held: u64) { q.with { mut s => s.held.insert(win, held) } }
+    fn zoom(win: u64, zoom: f64) {}
+    fn held(win: u64) -> u64 { q.with { s => s.held.get(win) ?? 0 } }
+    fn close(win: u64) { q.with { mut s => { let _ = s.held.remove(win); s.queue.retain { e => e.page != win } } } }
+    fn attach(win: u64) -> i32 { 1 }
+    fn commit(win: u64, w: f64, h: f64, cmds: [f64], text: [u8]) {}
+    fn png(win: u64, path: [u8]) -> i32 { 0 }
+    fn context() {}
+    fn raf(win: u64) { put(q, FakeEvent { page: win, kind: 8, n: [0.0] }) }
+    fn tint(win: u64, dark: u32) -> u32 { 0u32 }
+    fn classic() -> u32 { 0u32 }
+    fn clock() -> f64 { 0.0 }
+    fn cursor(name: [u8]) {}
+}
+
+pub layer FakeInput(q: view std.sync.Mutex<FakePages>): ui_view.Input {
+    fn event(mut win: u64, mut n: [f64], mut text: u64) -> i32 {
+        let next = q.with { mut s => if s.queue.is_empty() || ui_view.held_back(s.queue[0].page, s.asking) { Option<FakeEvent>.None } else { s.queue.try_remove(0) } }
+        let .Some(e) = next else { return 0 }
+        win = e.page
+        for i in 0..std.num.min(n.len(), 8) { n[i] = if i < e.n.len() { e.n[i] } else { 0.0 } }
+        text = e.text.len()
+        q.with { mut s => s.text = e.text.clone() }
+        e.kind
+    }
+    fn event_text(mut out: [u8]) { let b = std.bytes.of_str(q.with { s => s.text.clone() }); for i in 0..std.num.min(out.len(), b.len()) { out[i] = b.byte(i) } }
+}
+
+pub layer FakeField(q: view std.sync.Mutex<FakePages>): ui_view.Field {
+    /// The page lays the field out again and again. Only another field or another text moves the caret, to the end.
+    fn field(win: u64, n: [f64], text: [u8]) -> i32 {
+        let t = std.text.from_utf8_lossy(text)
+        let node = n[0].to_u64()
+        q.with { mut s => {
+            let same = if s.field is .Some(f) { f.page == win && f.node == node && f.text == t } else { false }
+            if !same { let end = t.len(); s.field = .Some(FakeFieldText { page: win, node, text: t.clone(), from: end, to: end }) }
+        } }
+        1
+    }
+    fn field_picked(win: u64) -> u64 {
+        q.with { mut s => {
+            s.found = if s.field is .Some(f) && f.page == win { f.text[f.from..f.to].clone() } else { "" }
+            s.found.len()
+        } }
+    }
+    fn insert(win: u64, node: u64, text: [u8], how: u32) {
+        if q.with({ s => if s.field is .Some(f) { f.page == win && f.node == node } else { false } }) { typed(q, win, std.text.from_utf8_lossy(text), how) }
+    }
+    fn blur(win: u64) { q.with { mut s => s.field = .None } }
+    /// The last key does what it does in a field: it is typed, or with Command, A selects everything.
+    fn press(win: u64) {
+        let (key, mods) = q.with { s => (s.key.clone(), s.mods) }
+        if mods & 8u32 != 0u32 {
+            if key == "a" { q.with { mut s => if s.field is .Some(f) && f.page == win { s.field = .Some(FakeFieldText { page: f.page, node: f.node, text: f.text.clone(), from: 0, to: f.text.len() }) } } }
+            return
+        }
+        if key.len() == 1 { typed(q, win, key, 0u32) }
+    }
+    /// `from` and `to` count UTF-16 units, as AppKit does.
+    fn select(win: u64, from: u64, to: u64) {
+        q.with { mut s => if s.field is .Some(f) && f.page == win && to >= from {
+            s.field = .Some(FakeFieldText { page: f.page, node: f.node, text: f.text.clone(), from: at_unit(f.text, from), to: at_unit(f.text, to) })
+        } }
+    }
+}
+/// The byte where the UTF-16 unit `unit` of a text starts, or the text's end.
+fn at_unit(text: str, unit: u64) -> u64 {
+    let b = std.bytes.of_str(text)
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let c = b.byte(i)
+        if c & 0xc0u8 == 0x80u8 { continue }
+        if n >= unit { return i }
+        n += if c >= 0xf0u8 { 2 } else { 1 }
+    }
+    b.len()
+}
+/// How many UTF-16 units come before byte `at`.
+fn units_before(text: str, at: u64) -> u64 {
+    let b = std.bytes.of_str(text)
+    let n: u64 = 0
+    for i in 0..std.num.min(at, b.len()) { let c = b.byte(i); if c & 0xc0u8 != 0x80u8 { n += if c >= 0xf0u8 { 2 } else { 1 } } }
+    n
+}
+/// Puts text in place of what is selected, and tells the page as AppKit's text view would.
+priv fn typed(q: view std.sync.Mutex<FakePages>, win: u64, more: str, how: u32) {
+    q.with { mut s => if s.field is .Some(f) && f.page == win {
+        let text = "${f.text[0..f.from]}$more${f.text[f.to..f.text.len()]}"
+        let caret = f.from + more.len()
+        let at = units_before(text, caret).to_f64()
+        let node = f.node
+        s.field = .Some(FakeFieldText { page: win, node, text: text.clone(), from: caret, to: caret })
+        s.queue.push(FakeEvent { page: win, kind: 12, n: [node.to_f64(), at, at, how.to_f64()], text })
+    } }
+}
+
+/// A clipboard in memory. The user's own is never read or changed.
+pub layer FakeBoard(q: view std.sync.Mutex<FakePages>): ui_view.Board {
+    fn copy(text: [u8]) { let t = std.text.from_utf8_lossy(text); q.with { mut s => s.board = .Plain(t.clone()) } }
+    fn board_read(win: u64, mut size: u64) -> i32 {
+        let (kind, len) = q.with { mut s => {
+            let (kind, text) = match s.board { .Empty => (1i32, ""), .Plain(t) => (1i32, t.clone()), .Concealed(t) => (2i32, t.clone()) }
+            s.found = text
+            (kind, s.found.len())
+        } }
+        size = len
+        kind
+    }
+    fn board_text(mut out: [u8]) {
+        let b = std.bytes.of_str(q.with { mut s => std.mem.replace(mut s.found, "") })
+        for i in 0..std.num.min(out.len(), b.len()) { out[i] = b.byte(i) }
+    }
+    fn conceal_board() { q.with { mut s => if s.board is .Plain(t) { s.board = .Concealed(t.clone()) } } }
+    fn own_board() {}
+}
+
+pub layer FakeProbe(q: view std.sync.Mutex<FakePages>): ui_view.Probe {
+    fn mouse(win: u64, kind: u32, x: f64, y: f64, dx: f64, dy: f64, button: u32, clicks: u32, mods: u32) -> i32 {
+        let held = if kind == 1u32 { 1.0 } else { 0.0 }
+        put(q, FakeEvent { page: win, kind: kind.to_i32(), n: if kind == 4u32 { [x, y, dx, dy, mods.to_f64()] } else { [x, y, button.to_f64(), held, mods.to_f64(), if kind == 2u32 { 0.0 } else { clicks.to_f64() }] } })
+        1
+    }
+    fn access(win: u64, what: [u8], press: u32) -> i32 { 0 }
+    fn key(win: u64, name: [u8], mods: u32) -> i32 {
+        let key = std.text.from_utf8_lossy(name)
+        q.with { mut s => { s.key = key.clone(); s.mods = mods } }
+        for kind in [5i32, 6] { put(q, FakeEvent { page: win, kind, n: [mods.to_f64(), 0.0], text: "$key\0" }) }
+        1
+    }
+}

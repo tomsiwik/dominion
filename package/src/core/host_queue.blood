@@ -1,0 +1,121 @@
+/// Messages from pages to the main process, in order. After Electrobun's host_queue.zig (MIT).
+namespace core
+
+const MAX_BATCH: u64 = 256
+const MAX_BATCH_BYTES: u64 = 1048576
+
+struct HostMessage { webview: u32, text: str }
+
+/// Whether the app wants `hostMessageWake`. It is one value, and only `after` says what follows what.
+@derive(Copy, Eq)
+pub enum HostWake {
+    Off,
+    /// The next message that waits sends the wake.
+    Armed,
+    /// The wake was sent. It comes again only after the queue has been empty.
+    Told,
+    /// The event loop has stopped.
+    Stopped,
+}
+
+@derive(Copy, Eq)
+pub enum HostTurn { Enable(bool), Told, Emptied, Stop }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn HostWake.after(w: HostWake, t: HostTurn) -> HostWake {
+    match (w, t) {
+        (.Stopped, _) => .Stopped,
+        (_, .Stop) => .Stopped,
+        (.Off, .Enable(true)) => .Armed,
+        (.Armed, .Enable(false)) => .Off,
+        (.Told, .Enable(false)) => .Off,
+        (.Armed, .Told) => .Told,
+        (.Told, .Emptied) => .Armed,
+        (same, _) => same,
+    }
+}
+
+pub struct HostQueue {
+    priv waiting: Vec<HostMessage> = []
+    priv head: u64 = 0
+    pub enqueued: u64 = 0
+    priv wake: HostWake = .Off
+}
+
+pub fn HostQueue.pending(q: HostQueue) -> u64 { q.waiting.len() - q.head }
+
+priv fn notify_host(mut q: HostQueue) needs { platform.Events } {
+    if q.wake != .Armed || q.pending() == 0 { return }
+    q.wake = q.wake.after(.Told)
+    platform.Events.push("{\"type\":\"hostMessageWake\"}")
+}
+
+/// Queues what a page sent. The system file can also post `hostMessage {webviewId,message}`, which ends up here.
+pub fn enqueue_host_message(mut q: HostQueue, webview: u32, text: str) needs { platform.Events } {
+    q.waiting.push(HostMessage { webview, text: text.clone() })
+    q.enqueued += 1
+    notify_host(mut q)
+}
+
+priv fn consume(mut q: HostQueue, count: u64) {
+    q.head += count
+    if q.pending() == 0 { q.waiting.clear(); q.head = 0; q.wake = q.wake.after(.Emptied) }
+    // Moves at most as many as were just read, so a long burst stays linear.
+    else if q.head >= q.pending() {
+        let rest: Vec<HostMessage> = []
+        for i in q.head..q.waiting.len() { rest.push(q.waiting[i].clone()) }
+        q.waiting = rest
+        q.head = 0
+    }
+}
+
+priv fn message_json(m: HostMessage) -> str { "{\"webviewId\":${m.webview},\"message\":${quoted(m.text)}}" }
+
+pub fn stop_host_wake(mut q: HostQueue) { q.wake = q.wake.after(.Stop) }
+
+pub fn host_queue(mut q: HostQueue, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Events } fails { std.json.Bad } {
+    match name {
+        "setHostMessageWakeHandler" => {
+            let on = args.field("enabled")?.as_bool()?
+            if on && q.wake == .Stopped { return .Some(failure(.Closed, "The event loop has stopped")) }
+            q.wake = q.wake.after(.Enable(on))
+            notify_host(mut q)
+            .Some("null")
+        }
+        "popNextQueuedHostMessage" => {
+            if q.pending() == 0 { return .Some("null") }
+            let one = message_json(q.waiting[q.head])
+            consume(mut q, 1)
+            .Some(one)
+        }
+        "popQueuedHostMessageBatch" => {
+            let limit = std.num.min(std.num.min(args.u64_or("maxCount", MAX_BATCH)?, MAX_BATCH), q.pending())
+            if limit == 0 { return .Some("null") }
+            let out = "["
+            let size: u64 = 0
+            let count: u64 = 0
+            while count < limit {
+                let m: view HostMessage = q.waiting[q.head + count]
+                // The first one always goes, however large.
+                if count > 0 && size + m.text.len() > MAX_BATCH_BYTES { break }
+                if count > 0 { out.push(",") }
+                size += m.text.len()
+                out.push(message_json(m))
+                count += 1
+            }
+            consume(mut q, count)
+            out.push("]")
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+pub fn host_queue_event(mut q: HostQueue, json: str) -> Seen needs { platform.Events } {
+    if event_type(json) != "hostMessage" { return .NotMine }
+    try {
+        let c = std.json.Cursor.new(json)
+        enqueue_host_message(mut q, c.u64_or("webviewId", 0)?.to_u32(), c.str_or("message", "")?)
+    } catch { std.json.Bad { .. } => () }
+    .Drop
+}

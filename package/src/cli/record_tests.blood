@@ -1,0 +1,303 @@
+// The installer's record, read by the same function that Secrets asks. HOME is a temporary folder, and nothing reaches the keychain.
+namespace cli
+
+/// Builds and packs the sample as `id`, and installs it into `to`.
+priv fn installed_as(d: str, id: str, name: str, to: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Trouble } {
+    let (p, c) = sample(d, "1.0.0", "<p>one</p>", extractor.public_key(SEED) ?? "")?
+    c.app.identifier = id.clone()
+    c.app.name = name.clone()
+    let app = bundle_app(p, c, Identity {})?
+    let made = installer_app(app, c, p, "/usr/bin/true", Identity {})?
+    install("$made/Contents/Resources", to, home)?
+}
+
+/// What Secrets hears when the app at `app` asks who it is.
+priv fn identity_of(app: str, home: str) -> Option<(str, str)> needs { std.sys.Fs } { platform_mac.installed_identity("$app/Contents/MacOS/launcher", home) }
+
+priv fn field_of(record: str, name: str) -> str { std.json.Cursor.new(record).str_or(name, "") ?? "" }
+
+test "an installed app is known by the installer's record, and an unstarted copy, a changed record or another app's is not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-record")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        let home = "$d/home"
+        for f in ["home", "Applications", "More"] { make_folder("$d/$f")? }
+        let me: Option<(str, str)> = .Some(("dev.example.sample", "stable"))
+        let app = installed_as(d, "dev.example.sample", "Sample", "$d/Applications", home)?
+        verify_code(app)?
+        assert identity_of(app, home) == me
+
+        // Every field that Electrobun's own programs ask for.
+        let file = "$home/Library/Application Support/dev.example.sample/stable/.electrobun-uninstall.json"
+        let good = read_file(file)?
+        let nonce = field_of(good, "install_nonce")
+        assert nonce.len() == 32
+        assert field_of(good, "name") == "Sample" && field_of(good, "version") == "1.0.0" && field_of(good, "install_root_name") == "stable"
+        assert field_of(good, "app_path_token") == sha(std.bytes.of_str("$nonce|dev.example.sample|stable|$app|".replace("|", "\0")))
+        assert good.contains("\"data_path_versions\":[1]")
+
+        // The same app at another place is not the installed one.
+        copy_tree(app, "$d/More/Sample.app")?
+        verify_code("$d/More/Sample.app")?
+        assert identity_of("$d/More/Sample.app", home) is .None
+
+        // A changed record, and one that is cut off.
+        let kept: Vec<str> = []
+        for (from, to) in [("\"schema_version\":1", "\"schema_version\":2"), ("\"identifier\":\"dev.example.sample\"", "\"identifier\":\"dev.example.other\""), ("\"channel\":\"stable\"", "\"channel\":\"beta\""), ("/Applications/", "/More/"), ("}", "")] {
+            assert good.contains(from)
+            write_file(file, good.replace(from, to))?
+            if identity_of(app, home) is .Some(_) { kept.push(from.clone()) }
+        }
+        assert kept == []
+
+        // Another app of the same maker, with its own record, and with its record in this app's place.
+        let other = installed_as(d, "dev.example.other", "Other", "$d/Applications", home)?
+        assert identity_of(other, home) == .Some(("dev.example.other", "stable"))
+        let theirs = read_file("$home/Library/Application Support/dev.example.other/stable/.electrobun-uninstall.json")?
+        write_file(file, theirs)?
+        assert identity_of(app, home) is .None
+        clear(file)?
+        assert identity_of(app, home) is .None
+        write_file(file, good)?
+        assert identity_of(app, home) == me
+
+        // A folder reached through a link, or with a slash at the end: the record has the path that the running app sees.
+        let _ = run_tool("/bin/ln", ["-s", "$d/More", "$d/Link"], "/", "")?
+        clear("$d/More/Sample.app")?
+        let _ = installed_as(d, "dev.example.sample", "Sample", "$d/Link/", home)?
+        assert identity_of("$d/More/Sample.app", home) == me
+        assert identity_of(app, home) is .None
+
+        // An install that is refused leaves the record as it was.
+        let before = read_file(file)?
+        assert (try { installed_as(d, "dev.example.sample", "Sample", "$d/Applications", home)? } catch { Trouble { text } => text }).contains("there already")
+        assert read_file(file)? == before
+        // An install that can't leave its record leaves no app either.
+        write_file("$d/blocked", "")?
+        assert (try { installed_as(d, "dev.example.sample", "Third", "$d/Applications", "$d/blocked")? } catch { Trouble { text } => "refused: $text" }).starts_with("refused")
+        assert !exists("$d/Applications/Third.app")
+    }
+}
+
+test "an update keeps the record right, and gives a copied app none" {
+    let st = std.sync.Mutex.new(Seen {})
+    let wrong = ""
+    provide { std.sys.Host, Heard(st) } {
+        try {
+            let t = std.r#test.TempDir.with_prefix("dominion-refresh")?
+            let given = t.path().clone()
+            defer drop_dir(move t)
+            let d = std.sys.Fs.resolve(given)?
+            let home = "$d/home"
+            for f in ["home", "Applications", "More"] { make_folder("$d/$f")? }
+            let app = installed_as(d, "dev.example.sample", "Sample", "$d/Applications", home)?
+            let root = "$home/Library/Application Support/dev.example.sample/stable"
+            let file = "$root/.electrobun-uninstall.json"
+            let first = read_file(file)?
+            assert first.contains("\"version\":\"1.0.0\"")
+            let old = build_hash(app)?
+            copy_tree(app, "$d/More/Sample.app")?
+
+            let key = extractor.public_key(SEED) ?? ""
+            let (p, c) = sample(d, "1.1.0", "<p>two</p>", key)?
+            let next = bundle_app(p, c, Identity {})?
+            let new = build_hash(next)?
+            let tar = archive(next, "Sample.app")?
+            let m = extractor.Manifest { identifier: "dev.example.sample", channel: "stable", version: "1.1.0", hash: new.clone(), platform: "macos", arch: "arm64", file: "", tar_sha256: sha(tar.view_of()), tar_size: tar.len(), patches: [] }
+            let me: Option<(str, str)> = .Some(("dev.example.sample", "stable"))
+            let dir = updates(root)?
+
+            // The new version doesn't start, and the old one comes back with its version.
+            copy_tree(next, "$d/ready.app")?
+            st.with { mut s => s.refuse = 1 }
+            swap(Job { app: app.clone(), root: root.clone() }, dir, own(app)?, m, "$d/ready.app", .Exchanging)
+            assert build_hash(app)? == old
+            assert read_file(file)? == first && identity_of(app, home) == me
+
+            swap(Job { app: app.clone(), root: root.clone() }, dir, own(app)?, m, "$d/ready.app", .Exchanging)
+            assert build_hash(app)? == new
+            verify_code(app)?
+            assert identity_of(app, home) == me
+            assert read_file(file)? == first.replace("\"version\":\"1.0.0\"", "\"version\":\"1.1.0\"")
+            assert !exists("$file.new")
+
+            // A copy that updates itself doesn't take the record over, and doesn't get one where there is none.
+            let now = read_file(file)?
+            let copy = "$d/More/Sample.app"
+            copy_tree(next, "$d/again.app")?
+            swap(Job { app: copy.clone(), root: root.clone() }, dir, own(copy)?, m, "$d/again.app", .Exchanging)
+            assert build_hash(copy)? == new
+            assert read_file(file)? == now && identity_of(copy, home) is .None && identity_of(app, home) == me
+
+            // The swap was cut off before the record: the next launch puts it right.
+            write_file(file, first)?
+            clear("$dir/result.json")?
+            write_file("$dir/swap.json", "{\"identifier\":\"dev.example.sample\",\"channel\":\"stable\",\"version\":\"1.1.0\",\"hash\":\"$new\",\"pid\":0}")?
+            result(Job { app: app.clone(), root: root.clone() })?
+            assert read_file(file)? == now
+        } catch {
+            Trouble { text } => { wrong = text }
+            std.sys.IoError { path, .. } => { wrong = "no access to $path" }
+        }
+    }
+    let _ = st.into_inner()
+    assert wrong == ""
+}
+
+/// What the launcher does when the app at `app` starts.
+priv fn started(app: str, home: str) -> bool needs { std.sys.Fs, std.sys.Random } { platform_mac.record_app("$app/Contents/MacOS/launcher", home) }
+
+test "an app records itself when it starts, and a moved or copied one takes the record over" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-start")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        let home = "$d/home"
+        for f in ["home", "Applications", "More"] { make_folder("$d/$f")? }
+        let me: Option<(str, str)> = .Some(("dev.example.sample", "stable"))
+        let file = "$home/Library/Application Support/dev.example.sample/stable/.electrobun-uninstall.json"
+        let (p, c) = sample(d, "1.0.0", "<p>one</p>", extractor.public_key(SEED) ?? "")?
+        let made = bundle_app(p, c, Identity {})?
+
+        // Dragged into place, never installed: the first start records it.
+        let app = "$d/Applications/Sample.app"
+        copy_tree(made, app)?
+        assert identity_of(app, home) is .None
+        assert started(app, home)
+        assert identity_of(app, home) == me
+        verify_code(app)?
+        let first = read_file(file)?
+        assert field_of(first, "version") == "1.0.0" && field_of(first, "name") == "Sample" && field_of(first, "app_path_token") == sha(std.bytes.of_str("${field_of(first, "install_nonce")}\0dev.example.sample\0stable\0$app\0"))
+        // The next start changes nothing.
+        assert started(app, home)
+        assert read_file(file)? == first
+        assert std.sys.Fs.list("$home/Library/Application Support/dev.example.sample/stable")?.len() == 1
+
+        // A copy is nobody until it starts. Then it is the installed one, as in Electrobun, and the first is not until it starts again.
+        let copy = "$d/More/Sample.app"
+        copy_tree(app, copy)?
+        assert identity_of(copy, home) is .None
+        assert started(copy, home)
+        assert identity_of(copy, home) == me && identity_of(app, home) is .None
+        assert started(app, home)
+        assert identity_of(app, home) == me && identity_of(copy, home) is .None
+        // Moved, and a record that can't be read.
+        std.sys.Fs.rename(app, "$d/Applications/Renamed.app")?
+        assert started("$d/Applications/Renamed.app", home)
+        assert identity_of("$d/Applications/Renamed.app", home) == me
+        write_file(file, "{")?
+        assert started("$d/Applications/Renamed.app", home) && identity_of("$d/Applications/Renamed.app", home) == me
+        std.sys.Fs.rename("$d/Applications/Renamed.app", app)?
+
+        // Another app's record for this very path is left alone.
+        assert started(app, home)
+        let theirs = read_file(file)?.replace("\"identifier\":\"dev.example.sample\"", "\"identifier\":\"dev.example.other\"")
+        write_file(file, theirs)?
+        assert started(app, home)
+        assert read_file(file)? == theirs && identity_of(app, home) is .None
+
+        // Refused, and nothing is written: a development build, a program outside a bundle, no home.
+        let fresh = "$d/fresh"
+        make_folder(fresh)?
+        let version = "$copy/Contents/Resources/version.json"
+        let good = read_file(version)?
+        for (from, to) in [("\"channel\":\"stable\"", "\"channel\":\"dev\""), ("\"identifier\":\"dev.example.sample\"", "\"identifier\":\"../out\""), ("\"version\":\"1.0.0\"", "\"version\":\"\""), ("}", "")] {
+            assert good.contains(from)
+            write_file(version, good.replace(from, to))?
+            assert !started(copy, fresh)
+        }
+        write_file(version, good)?
+        assert !platform_mac.record_app("$copy/launcher", fresh)
+        assert !platform_mac.record_app("/usr/bin/true", fresh)
+        assert !started(copy, "")
+        assert std.sys.Fs.list(fresh)?.len() == 0
+        // An app around its own data folder.
+        assert !platform_mac.record_app("$copy/Contents/MacOS/launcher", "$copy/home")
+        // A data folder behind a link, or a file in its place, and a home that nobody may write to.
+        make_folder("$fresh/Library")?
+        make_folder("$d/elsewhere")?
+        std.sys.Fs.symlink("$d/elsewhere", "$fresh/Library/Application Support")?
+        assert !started(copy, fresh)
+        assert std.sys.Fs.list("$d/elsewhere")?.len() == 0
+        std.sys.Fs.remove("$fresh/Library/Application Support")?
+        write_file("$fresh/Library/Application Support", "")?
+        assert !started(copy, fresh)
+        make_folder("$d/locked")?
+        let _ = run_tool("/bin/chmod", ["555", "$d/locked"], "/", "")?
+        assert !started(copy, "$d/locked")
+        assert started(copy, "$d/new home")
+        assert identity_of(copy, "$d/new home") == me
+    }
+}
+
+/// A folder that says it is version `version` of the sample. Nothing in it runs.
+priv fn stand_for(app: str, version: str) needs { std.sys.Fs } fails { Trouble } {
+    make_folder("$app/Contents/Resources")?
+    write_file("$app/Contents/Resources/version.json", "{\"identifier\":\"dev.example.sample\",\"channel\":\"stable\",\"version\":\"$version\",\"hash\":\"\",\"name\":\"Sample\",\"baseUrl\":\"\",\"updatePublicKey\":\"\"}")?
+}
+
+test "a replaced app keeps its record as it is written, by whatever name the app is reached" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("dominion-keeps")?
+        let given = t.path().clone()
+        defer drop_dir(move t)
+        let d = std.sys.Fs.resolve(given)?
+        let root = "$d/root"
+        for f in ["root", "More"] { make_folder("$d/$f")? }
+        std.sys.Fs.symlink("$d/More", "$d/Link")?
+        let (real, linked) = ("$d/More/Sample.app", "$d/Link/Sample.app")
+        stand_for(real, "1.0.0")?
+        // Never installed: an update gives it no record.
+        refresh_record(root, real)?
+        assert !exists(record_file(root))
+        // Installed through a link. The record has the path without it.
+        write_record(root, linked, "ab")?
+        let first = read_file(record_file(root))?
+        assert field_of(first, "app_bundle_path") == real && field_of(first, "version") == "1.0.0"
+        // The app is the same one through the link, so its record follows it.
+        stand_for(real, "1.1.0")?
+        refresh_record(root, linked)?
+        assert read_file(record_file(root))? == first.replace("\"version\":\"1.0.0\"", "\"version\":\"1.1.0\"")
+        stand_for(real, "1.2.0")?
+        refresh_record(root, real)?
+        assert read_file(record_file(root))? == first.replace("\"version\":\"1.0.0\"", "\"version\":\"1.2.0\"")
+        // A started app wrote the path as it saw it. That path stays, or the running app would no longer be the installed one.
+        let seen = extractor.record_text("dev.example.sample", "Sample", "stable", "1.0.0", linked, "cd")
+        write_file(record_file(root), seen)?
+        refresh_record(root, linked)?
+        assert read_file(record_file(root))? == seen.replace("\"version\":\"1.0.0\"", "\"version\":\"1.2.0\"")
+        // Another bundle's record, and one that can't be read, stay as they are.
+        for (from, to) in [("\"identifier\":\"dev.example.sample\"", "\"identifier\":\"dev.example.other\""), ("\"channel\":\"stable\"", "\"channel\":\"beta\""), ("/Link/", "/Else/"), ("\"schema_version\":1", "\"schema_version\":2"), ("\"install_nonce\":\"cd\"", "\"install_nonce\":\"\""), ("{", "")] {
+            assert seen.contains(from)
+            write_file(record_file(root), seen.replace(from, to))?
+            let _ = try refresh_record(root, linked)
+            assert read_file(record_file(root))? == seen.replace(from, to)
+        }
+        assert !exists("${record_file(root)}.new")
+    }
+}
+
+priv fn says(r: Record) -> str { match r { .Missing => "missing", .Ours(nonce, at) => "ours $nonce $at", .Others => "others", .Damaged => "damaged" } }
+
+test "the record is one of four things for an app" {
+    provide { std.sys.MemFs } {
+        let me = extractor.Current { identifier: "dev.example.sample", channel: "stable", version: "2.0.0", hash: "", public_key: "" }
+        std.sys.Fs.make_dir_all("/root")?
+        assert says(record_of("/root", me, "/A/Sample.app")) == "missing"
+        let good = extractor.record_text("dev.example.sample", "Sample", "stable", "1.0.0", "/A/Sample.app", "ab")
+        std.sys.write_text(record_file("/root"), good)?
+        // The version is not what makes it ours: it is what an update writes anew.
+        assert says(record_of("/root", me, "/A/Sample.app")) == "ours ab /A/Sample.app"
+        assert says(record_of("/root", me, "/B/Sample.app")) == "others"
+        assert says(record_of("/root", extractor.Current { identifier: "dev.example.other", channel: "stable", version: "", hash: "", public_key: "" }, "/A/Sample.app")) == "others"
+        assert says(record_of("/root", extractor.Current { identifier: "dev.example.sample", channel: "beta", version: "", hash: "", public_key: "" }, "/A/Sample.app")) == "others"
+        for (from, to) in [("\"schema_version\":1", "\"schema_version\":2"), ("\"install_nonce\":\"ab\"", "\"install_nonce\":\"\""), ("\"install_nonce\":\"ab\"", "\"install_nonce\":7"), ("{", "")] {
+            assert good.contains(from)
+            std.sys.write_text(record_file("/root"), good.replace(from, to))?
+            assert says(record_of("/root", me, "/A/Sample.app")) == "damaged"
+        }
+    }
+}

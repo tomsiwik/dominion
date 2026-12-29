@@ -1,0 +1,30 @@
+/// One pixel of a page, drawn again on the CPU. No GPU and no permission is needed, and what only the compositor draws is missing: canvases,
+/// filters, blending and 3D.
+namespace ui_mac
+
+pub extern service Dot {
+    @objc("displayIfNeeded") fn show(l: platform_mac.Id)
+    @objc("renderInContext:") fn render(l: platform_mac.Id, c: platform_mac.Id)
+}
+priv fn show_layers(l: platform_mac.Id) needs { Dot, Ca, Ns } {
+    Dot.show(l)
+    if Ca.kids(l) is .Some(k) { for i in 0..Ns.count(k) { show_layers(Ns.nth(k, i)) } }
+}
+
+/// The pixel at a place in CSS pixels, as 0xRRGGBBAA with the colors multiplied by the alpha. None without a page.
+pub fn pixel(r: Rig, win: u64, x: f64, y: f64) -> Option<u32> needs { Mac, Dot, std.Unsafe } {
+    let h = sheet_of(r, win)
+    if h == 0 { return .None }
+    let (root, scale) = std.hot.with_box<Sheet, (platform_mac.Id, f64)>(h) { s => (s.root, s.scale * s.zoom) }
+    show_layers(root)
+    // In a view, the view's layer is the one that starts at the top.
+    let top = if Metal.is_flipped(root) { root } else { Metal.up(root) ?? root }
+    let .Some(c) = cg_bitmap(1, 1) else { return .None }
+    Cg.scale(c, scale, -scale) // the bitmap starts at the top
+    Cg.translate(c, -std.f64.floor(x * scale) / scale, -std.f64.floor(y * scale) / scale)
+    Dot.render(top, c)
+    let out: Option<u32> = .None
+    if Metal.pixels(c) is .Some(d) { out = .Some(d.read_at(2).to_u32() << 24 | d.read_at(1).to_u32() << 16 | d.read_at(0).to_u32() << 8 | d.read_at(3).to_u32()) }
+    Ct.release(c)
+    out
+}

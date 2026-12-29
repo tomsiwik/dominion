@@ -1,0 +1,507 @@
+/// Canvases, how they reach their layers, and images. A canvas shows its picture through IOSurfaces it cycles between.
+/// Ported from Dominion's earlier Objective-C version, gfx.m. Main thread only.
+namespace ui_gfx
+
+/// Everything there is. Its address is the private data of each function in `__dominion.gfx`.
+@derive(Copy) @repr(C) pub struct Root {
+    class: u64, observer: u64, handles: u64, dirty: u64,
+    canvases: Table, // handle to Canvas
+    windows: Table,  // JSGlobalContextRef to Window
+    space: Obj, fonts: Obj,
+    device: u64, checker: u64, // Metal's, made on first use
+    device_made: u64, limits: [f64; 8],
+}
+/// A function of `__dominion.gfx`.
+@derive(Copy) @repr(C) pub struct Function { root: u64, which: u64 }
+@derive(Copy) @repr(C) pub struct Window { id: u64, js: Js, paints: Table, gpu: u64 }
+/// What draws into it: 0 nothing yet, 1 `Draw2D`, 2 `GlCanvas`, 3 `GpuCanvas`. Also an ImageBitmap: a 2D canvas that is never attached.
+@derive(Copy) @repr(C) pub struct Canvas {
+    handle: u64, window: u64, w: u64, h: u64, opaque: bool, picture: Picture, kind: u32, source: u64,
+    layer: u64, // the address of a weak reference, apart from here so that writing this record can't bring a dead layer back
+    pool: [u64; 3], shown: u64, // IOSurfaces
+}
+
+/// Whether a canvas's layer has its newest picture. It is one value, and `drew` is the only place that changes it.
+@derive(Copy) pub enum Picture {
+    /// The layer has it, or there is nothing to show.
+    Shown,
+    /// It changed. It is shown before the main loop sleeps: `Root.dirty` counts these.
+    Drawn,
+    /// It changed while no layer showed the canvas. The next layer gets it.
+    Unseen,
+}
+
+/// What happened to a canvas's picture.
+pub enum Drew { Changed, Attached, Showing, NoLayer }
+
+/// Every way from one state to the next. A pair that is not here changes nothing.
+pub fn Picture.after(p: Picture, e: Drew) -> Picture {
+    match (p, e) {
+        (.Shown, .Changed) => .Drawn,
+        (.Shown, .Attached) => .Drawn,
+        (.Unseen, .Attached) => .Drawn,
+        (.Drawn, .Showing) => .Shown,
+        (.Drawn, .NoLayer) => .Unseen,
+        (same, _) => same,
+    }
+}
+
+/// Takes a canvas to its next state, and keeps `Root.dirty` the number of canvases that are Drawn.
+fn drew(root: u64, at: u64, e: Drew) needs { std.Unsafe } {
+    let c = get<Canvas>(at)
+    let next = c.picture.after(e)
+    let (was, now) = (c.picture is .Drawn, next is .Drawn)
+    c.picture = next
+    put(at, c)
+    if was == now { return }
+    let r = get<Root>(root)
+    if now { r.dirty += 1 } else { r.dirty -= 1 }
+    put(root, r)
+}
+
+pub bundle Plain = { Jsc, Cf, Cg, Heap, std.Unsafe }
+pub bundle All = { Jsc, Cf, Cg, Heap, std.Unsafe, Gl, Metal }
+
+pub const FLAGS: u32 = 0x2002 // premultiplied, alpha first, 32-bit little endian: BGRA
+priv const NO_ALPHA: u32 = 0x2006
+
+/// The window a context belongs to, 0 once it was dropped.
+pub fn window_of(root: u64, js: Js) -> u64 needs { Jsc, std.Unsafe } { table_get(get<Root>(root).windows, Jsc.global(js).raw) }
+
+/// The address of a script's canvas. 0 when the canvas is another window's.
+pub fn canvas_in(root: u64, js: Js, handle: f64) -> u64 needs { Jsc, std.Unsafe } {
+    if !(handle >= 1.0 && handle <= 4294967295.0) { return 0 }
+    let at = table_get(get<Root>(root).canvases, handle.to_u64())
+    if at == 0 { return 0 }
+    let w = window_of(root, js)
+    if w != 0 && get<Canvas>(at).window == w { at } else { 0 }
+}
+
+/// Larger than any browser allows, or no size at all, is an empty canvas.
+pub fn canvas_size(w: f64, h: f64) -> (u64, u64) {
+    let fine = w >= 1.0 && h >= 1.0 && w <= 32767.0 && h <= 32767.0 && w.to_u64() * h.to_u64() <= 268435456
+    if fine { (w.to_u64(), h.to_u64()) } else { (0, 0) }
+}
+
+pub fn new_canvas(root: u64, window: u64, w: f64, h: f64) -> u64 needs { Heap, std.Unsafe } {
+    let r = get<Root>(root)
+    let size = canvas_size(w, h)
+    let at = room<Canvas>()
+    if at == 0 { return 0 }
+    r.handles += 1
+    put(at, Canvas { handle: r.handles, window, w: size.0, h: size.1, opaque: false, picture: .Shown, kind: 0, source: 0, layer: Heap.calloc(1, 8), pool: [0, 0, 0], shown: 0 })
+    table_set(mut r.canvases, r.handles, at)
+    put(root, r)
+    at
+}
+
+priv fn let_go(o: u64) needs { Cf } { if o != 0 { Cf.release(Obj { raw: o }) } }
+
+/// Ends what draws into a canvas, then the canvas.
+pub fn free_canvas(root: u64, at: u64) needs { All } {
+    let c = get<Canvas>(at)
+    let r = get<Root>(root)
+    if c.picture is .Drawn { r.dirty -= 1 }
+    table_set(mut r.canvases, c.handle, 0)
+    put(root, r)
+    if c.kind == 1 { free_2d(c.source) }
+    if c.kind == 2 { free_gl(c.source) }
+    if c.kind == 3 { free_gpu_canvas(c.source) }
+    for s in c.pool { let_go(s) }
+    let_go(c.shown)
+    Cf.weak_end(c.layer)
+    Heap.free(c.layer)
+    Heap.free(at)
+}
+
+pub fn touched(root: u64, at: u64) needs { std.Unsafe } { drew(root, at, .Changed) }
+
+pub fn new_surface(w: u64, h: u64) -> u64 needs { Cf, Heap, std.Unsafe } {
+    let names = [constant(c"kIOSurfaceWidth"), constant(c"kIOSurfaceHeight"), constant(c"kIOSurfaceBytesPerElement"), constant(c"kIOSurfaceBytesPerRow"), constant(c"kIOSurfacePixelFormat")]
+    let row = Cf.surface_align(known(c"kIOSurfaceBytesPerRow"), w * 4)
+    let values = [cf_double(w.to_f64()).raw, cf_double(h.to_f64()).raw, cf_double(4.0).raw, cf_double(row.to_f64()).raw, cf_double(1111970369.0).raw] // 'BGRA'
+    let d = cf_pairs(names, values)
+    for v in values { let_go(v) }
+    let s = Cf.surface(d)
+    Cf.release(d)
+    let .Some(o) = s else { return 0 }
+    Cf.surface_set(o, known(c"kIOSurfaceColorSpace"), known(c"kCGColorSpaceSRGB"))
+    o.raw
+}
+
+/// Puts the current picture into a surface, top row first, BGRA and premultiplied.
+priv fn copy_to(root: u64, at: u64, surface: u64) needs { All } {
+    let c = get<Canvas>(at)
+    if c.kind == 1 {
+        let s = Obj { raw: surface }
+        let _ = Cf.surface_lock(s, 0, 0)
+        let row = Cf.surface_row(s)
+        let to = Cf.surface_bytes(s)
+        let px = get<Draw2D>(c.source).px
+        for y in 0..c.h { let _ = Heap.copy(to + y * row, px + y * c.w * 4, c.w * 4) }
+        let _ = Cf.surface_unlock(s, 0, 0)
+    }
+    if c.kind == 2 { gl_copy_to(root, at, surface) }
+    if c.kind == 3 { gpu_copy_to(root, at, surface) }
+}
+
+/// Where the pixels of a canvas are: its own, or in a surface that `Pixels.end` frees. `at` is 0 when there are none.
+@derive(Copy) pub struct Pixels { at: u64, row: u64, surface: u64 }
+pub fn pixels(root: u64, at: u64) -> Pixels needs { All } {
+    let none = Pixels { at: 0, row: 0, surface: 0 }
+    if at == 0 { return none }
+    let c = get<Canvas>(at)
+    if c.kind == 0 || c.w == 0 || c.h == 0 { return none }
+    if c.kind == 1 { return Pixels { at: get<Draw2D>(c.source).px, row: c.w * 4, surface: 0 } }
+    let s = new_surface(c.w, c.h)
+    if s == 0 { return none }
+    copy_to(root, at, s)
+    let o = Obj { raw: s }
+    let _ = Cf.surface_lock(o, 1, 0)
+    Pixels { at: Cf.surface_bytes(o), row: Cf.surface_row(o), surface: s }
+}
+pub fn Pixels.end(p: Pixels) needs { Cf } {
+    if p.surface == 0 { return }
+    let _ = Cf.surface_unlock(Obj { raw: p.surface }, 1, 0)
+    Cf.release(Obj { raw: p.surface })
+}
+
+/// One pixel from BGRA, premultiplied, to RGBA. `plain`: not premultiplied.
+pub fn rgba(v: u32, plain: bool) -> u32 {
+    let a = v >> 24
+    if a == 0 && plain { return 0 }
+    let out = a << 24
+    for k in 0..3 {
+        let x = (v >> (16 - k.to_u32() * 8)) & 255
+        let y = if plain && a != 255 { std.num.min(255, (x * 255 + a / 2) / a) } else { x }
+        out = out | (y << (k.to_u32() * 8))
+    }
+    out
+}
+
+/// A canvas's picture as RGBA in memory the caller frees, optionally upside down, and premultiplied or not. 0 when there is none.
+pub fn pixels_of(root: u64, at: u64, flip: bool, premultiplied: bool) -> u64 needs { All } {
+    let p = pixels(root, at)
+    if p.at == 0 { p.end(); return 0 }
+    let c = get<Canvas>(at)
+    let out = Heap.calloc(c.w * c.h, 4)
+    if out != 0 {
+        for y in 0..c.h {
+            let from = p.at + (if flip { c.h - 1 - y } else { y }) * p.row
+            for x in 0..c.w { put(out + (y * c.w + x) * 4, rgba(get<u32>(from + x * 4), !premultiplied)) }
+        }
+    }
+    p.end()
+    out
+}
+
+/// The current picture as a CGImage, which is the caller's. 0 when there is none.
+pub fn image_of(root: u64, at: u64) -> u64 needs { All } {
+    if at == 0 { return 0 }
+    let c = get<Canvas>(at)
+    if c.kind == 1 && c.w != 0 && c.h != 0 {
+        return match Cg.bitmap_image(get<Draw2D>(c.source).g) { .Some(i) => i.raw, .None => 0 }
+    }
+    let p = pixels(root, at)
+    if p.at == 0 { p.end(); return 0 }
+    let image: u64 = 0
+    if Cg.bitmap(p.at, c.w, c.h, 8, p.row, get<Root>(root).space, FLAGS) is .Some(g) {
+        if Cg.bitmap_image(g) is .Some(i) { image = i.raw } // copies
+        Cf.release(g)
+    }
+    p.end()
+    image
+}
+
+priv fn show_in(layer: Obj, c: Canvas) needs { Cf } {
+    let t = Cf.transaction()
+    Cf.begin(t)
+    Cf.no_actions(t, true)
+    Cf.set_opaque(layer, c.opaque)
+    Cf.set_contents(layer, Obj { raw: c.shown })
+    Cf.commit(t)
+}
+
+/// Which surface to draw into next: one that nothing shows.
+pub fn free_slot(pool: [u64; 3], shown: u64, used: u64 -> bool) -> u64 {
+    for i in 0..3 { if pool[i] == 0 || (pool[i] != shown && !used(pool[i])) { return i } }
+    for i in 0..3 { if pool[i] != shown { return i } }
+    0
+}
+
+priv fn show(root: u64, at: u64) needs { All } {
+    let c = get<Canvas>(at)
+    if c.kind == 0 || c.w == 0 || c.h == 0 { drew(root, at, .Showing); return }
+    // A layer that comes later must not get the picture from before this one.
+    let .Some(layer) = Cf.weak_load(c.layer) else { drew(root, at, .NoLayer); return }
+    // Before the copy, so that a change during it is shown next time.
+    drew(root, at, .Showing)
+    c = get<Canvas>(at)
+    let next: u64 = 0
+    if c.kind == 3 {
+        next = gpu_take_surface(root, at) // already retained for us
+        c = get<Canvas>(at)
+    } else {
+        let slot = free_slot(c.pool, c.shown) { s => Cf.surface_used(Obj { raw: s }) }
+        if c.pool[slot] == 0 { c.pool[slot] = new_surface(c.w, c.h); put(at, c) }
+        next = c.pool[slot]
+        if next != 0 { let _ = Cf.retain(Obj { raw: next }); copy_to(root, at, next) }
+    }
+    if next != 0 {
+        let_go(c.shown)
+        c.shown = next
+        put(at, c)
+        show_in(layer, c)
+    }
+    Cf.release(layer)
+}
+
+/// Runs before the main loop sleeps, ahead of the observer with which CoreAnimation commits (order 2000000).
+pub fn show_dirty(root: u64) needs { All } {
+    let r = get<Root>(root)
+    if r.dirty == 0 { return }
+    let pool = Cf.pool_push()
+    let all = table_all(r.canvases)
+    for c in all { if get<Canvas>(c.1).picture is .Drawn { show(root, c.1) } }
+    Cf.pool_pop(pool)
+}
+
+/// Sets a layer's contents to the canvas's picture from now on. None before the layer goes away.
+pub fn attach_to(root: u64, handle: u32, layer: Option<Obj>) needs { Cf, std.Unsafe } {
+    let at = table_get(get<Root>(root).canvases, handle.to_u64())
+    if at == 0 { return }
+    let c = get<Canvas>(at)
+    let _ = Cf.weak_store(c.layer, layer)
+    let .Some(l) = layer else { return }
+    if c.shown != 0 && c.picture is .Shown { show_in(l, c) } else if c.kind != 0 { drew(root, at, .Attached) }
+}
+
+priv fn resize(root: u64, at: u64, w: f64, h: f64) needs { All } {
+    let c = get<Canvas>(at)
+    let size = canvas_size(w, h)
+    c.w = size.0
+    c.h = size.1
+    for i in 0..3 { let_go(c.pool[i]); c.pool[i] = 0 }
+    put(at, c)
+    if c.kind == 1 { reset_2d(root, c.source) }
+    if c.kind == 2 { gl_resized(root, at) }
+    if c.kind == 3 { gpu_resized(c.source) }
+    if c.kind != 0 { touched(root, at) }
+}
+
+/// PNG or JPEG. None when the type isn't known.
+priv fn encode(root: u64, at: u64, kind: str, quality: f64) -> Option<Obj> needs { All } {
+    let jpeg = kind == "image/jpeg"
+    if at == 0 || (!jpeg && kind != "image/png") { return .None }
+    let c = get<Canvas>(at)
+    let image = image_of(root, at)
+    if image == 0 { return .None }
+    if jpeg { // on black, as browsers do
+        let .Some(g) = Cg.bitmap(0, c.w, c.h, 8, 0, get<Root>(root).space, NO_ALPHA) else { let_go(image); return .None }
+        Cg.draw_image(g, Rect { x: 0.0, y: 0.0, w: c.w.to_f64(), h: c.h.to_f64() }, Obj { raw: image })
+        let_go(image)
+        image = match Cg.bitmap_image(g) { .Some(i) => i.raw, .None => 0 }
+        Cf.release(g)
+        if image == 0 { return .None }
+    }
+    let data = Cf.data_new(0, 0)
+    let uti = cf_text(if jpeg { "public.jpeg" } else { "public.png" })
+    let q = cf_double(if quality >= 0.0 && quality <= 1.0 { quality } else { 0.92 })
+    let options = cf_pairs([constant(c"kCGImageDestinationLossyCompressionQuality")], [q.raw])
+    let done = false
+    if Cg.to_data(data, uti, 1, 0) is .Some(d) {
+        Cg.to_add(d, Obj { raw: image }, options)
+        done = Cg.to_done(d)
+        Cf.release(d)
+    }
+    Cf.release(options)
+    Cf.release(q)
+    Cf.release(uti)
+    let_go(image)
+    if done { .Some(data) } else { Cf.release(data); .None }
+}
+
+/// An image on its way through another thread.
+@derive(Copy) @repr(C) priv struct Decoding { root: u64, js: Js, done: Val, data: Obj, image: u64 }
+
+priv fn decode(root: u64, js: Js, m: Memory, done: Val) needs { Plain } {
+    let .Some(data) = Cf.data(0, m.at, m.size.to_i64()) else { return }
+    let global = Jsc.context_retain(Jsc.global(js))
+    Jsc.protect(global, done)
+    let at = room<Decoding>()
+    put(at, Decoding { root, js: global, done, data, image: 0 })
+    Cf.later(Cf.queue(25, 0), at, Cf.cb_decode())
+}
+/// The picture in the bytes of a file. The transform applies the EXIF orientation, which browsers do.
+pub fn image_from(data: Obj) -> u64 needs { Cf, Cg, std.Unsafe } {
+    let .Some(s) = Cg.from_data(data, 0) else { return 0 }
+    let yes = constant(c"kCFBooleanTrue")
+    let o = cf_pairs([constant(c"kCGImageSourceCreateThumbnailFromImageAlways"), constant(c"kCGImageSourceCreateThumbnailWithTransform"), constant(c"kCGImageSourceShouldCacheImmediately")], [yes, yes, yes])
+    let image = Cg.from_first(s, 0, o)
+    Cf.release(o)
+    Cf.release(s)
+    match image { .Some(i) => i.raw, .None => 0 }
+}
+/// A 2D canvas that holds an image, 0 when there is no room.
+pub fn canvas_from(root: u64, window: u64, image: u64) -> u64 needs { Plain } {
+    let i = Obj { raw: image }
+    let at = new_canvas(root, window, Cg.image_width(i).to_f64(), Cg.image_height(i).to_f64())
+    if at == 0 { return 0 }
+    start_2d(root, at)
+    let c = get<Canvas>(at)
+    if c.w != 0 { upright(get<Draw2D>(c.source).g, i, Rect { x: 0.0, y: 0.0, w: c.w.to_f64(), h: c.h.to_f64() }) }
+    at
+}
+
+@c_fn("dm_gfx_cb_decode") pub fn on_decode(at: u64) {
+    provide { Cf, Cg, std.Unsafe } {
+        let pool = Cf.pool_push()
+        let d = get<Decoding>(at)
+        d.image = image_from(d.data)
+        put(at, d)
+        Cf.pool_pop(pool)
+        Cf.later(Obj { raw: exported(c"_dispatch_main_q") }, at, Cf.cb_decoded())
+    }
+}
+@c_fn("dm_gfx_cb_decoded") pub fn on_decoded(at: u64) {
+    provide { Jsc, Cf, Cg, Heap, std.Unsafe } {
+        let d = get<Decoding>(at)
+        let w = window_of(d.root, d.js)
+        if w != 0 {
+            let made = if d.image == 0 { 0 } else { canvas_from(d.root, w, d.image) }
+            if made == 0 { let _ = Jsc.call(d.js, d.done, 0, 0, [], 0) }
+            else {
+                let c = get<Canvas>(made)
+                let _ = Jsc.call(d.js, d.done, 0, 3, [Jsc.number(d.js, c.handle.to_f64()), Jsc.number(d.js, c.w.to_f64()), Jsc.number(d.js, c.h.to_f64())], 0)
+            }
+        }
+        let_go(d.image)
+        Cf.release(d.data)
+        Jsc.unprotect(d.js, d.done)
+        Jsc.context_release(d.js)
+        Heap.free(at)
+    }
+}
+@c_fn("dm_gfx_cb_free") pub fn on_free(bytes: u64, info: u64) { provide { Cf } { Cf.release(Obj { raw: info }) } }
+@c_fn("dm_gfx_cb_sleep") pub fn on_sleep(o: Obj, activity: u64, root: u64) {
+    provide { std.Unsafe } { provide { Live } { show_dirty(root) } }
+}
+
+priv const NAMES: [str; 16] = ["create", "resize", "free", "encode", "decode", "start2d", "draw", "measure", "hit", "read", "write", "glStart", "glRun", "gl", "gpu", ""]
+
+/// The function that a script called, by its place in NAMES.
+pub fn dispatch(root: u64, js: Js, which: u64, a: Args) -> Val needs { All } {
+    let nothing = Jsc.undefined(js)
+    let null = Jsc.null(js)
+    match which {
+        0 => { // create(w, h): handle
+            let w = window_of(root, js)
+            if a.n < 2 || w == 0 { return null }
+            let at = new_canvas(root, w, a.num(0), a.num(1))
+            if at == 0 { null } else { Jsc.number(js, get<Canvas>(at).handle.to_f64()) }
+        }
+        1 => { // resize(canvas, w, h). Clears it too.
+            let at = if a.n < 3 { 0 } else { canvas_in(root, js, a.num(0)) }
+            if at != 0 { resize(root, at, a.num(1), a.num(2)) }
+            nothing
+        }
+        2 => { // free(canvas)
+            let at = if a.n < 1 { 0 } else { canvas_in(root, js, a.num(0)) }
+            if at != 0 { free_canvas(root, at) }
+            nothing
+        }
+        3 => { // encode(canvas, type, quality): ArrayBuffer, or null when the type isn't known
+            let at = if a.n < 3 { 0 } else { canvas_in(root, js, a.num(0)) }
+            let .Some(d) = encode(root, at, a.str(1), a.num(2)) else { return null }
+            match Jsc.buffer_over(js, Cf.data_mutable(d), Cf.data_length(d).to_u64(), Jsc.cb_free(), d.raw, 0) { .Some(v) => v, .None => null }
+        }
+        4 => { // decode(bytes, done). done gets handle, width and height, or nothing when it is no image. Decoding happens on another thread.
+            let m = a.memory(0)
+            if a.n >= 2 && m.at != 0 && Jsc.is_object(js, a.val(1)) && Jsc.is_function(js, a.val(1)) { decode(root, js, m, a.val(1)) }
+            nothing
+        }
+        5 => { // start2d(canvas, opaque)
+            let at = if a.n < 2 { 0 } else { canvas_in(root, js, a.num(0)) }
+            if at != 0 && get<Canvas>(at).kind == 0 {
+                start_2d(root, at)
+                let c = get<Canvas>(at)
+                c.opaque = a.bool(1)
+                put(at, c)
+                touched(root, at)
+            }
+            nothing
+        }
+        6 => { draw(root, js, a); nothing }
+        7 => measure(root, js, a)
+        8 => Jsc.boolean(js, hit(root, js, a))
+        9 => { read_pixels(root, js, a); nothing }
+        10 => { write_pixels(root, js, a); nothing }
+        11 => Jsc.boolean(js, gl_start(root, js, a))
+        12 => { gl_run(root, js, a); nothing }
+        13 => gl_call(root, js, a)
+        14 => gpu_call(root, js, a)
+        _ => nothing
+    }
+}
+
+pub fn called(js: Js, f: Val, n: u64, args: Option<std.ffi.Ptr<u64>>) -> Val needs { All } {
+    let private = Jsc.private(f)
+    if private == 0 { return Jsc.undefined(js) }
+    let cell = get<Function>(private)
+    let pool = Cf.pool_push()
+    let at = match args { .Some(p) => p.raw(), .None => 0 }
+    let v = dispatch(cell.root, js, cell.which, Args { js, n: if at == 0 { 0 } else { n }, at })
+    Cf.pool_pop(pool)
+    v
+}
+@c_fn("dm_gfx_cb_call") pub fn on_call(js: Js, f: Val, this: Option<Val>, n: u64, args: Option<std.ffi.Ptr<u64>>, exc: Option<std.ffi.MutPtr<u64>>) -> Val {
+    provide { std.Unsafe } { provide { Live } {
+        called(js, f, n, args)
+    } }
+}
+
+/// What the first window needs. It stays until the process ends. `call`: on_call, or a test's, which has no way to the GPU.
+pub fn new_root(call: std.ffi.CFn<fn(Js, Val, Option<Val>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.MutPtr<u64>>) -> Val>) -> u64 needs { Plain } {
+    let root = room<Root>()
+    let d = Heap.calloc(1, 128) // JSClassDefinition: version, attributes, name, parent, 12 callbacks, of which callAsFunction is the tenth
+    put(d + 96, call.raw())
+    let class = Jsc.class(d)
+    Heap.free(d)
+    let none = Table { slots: 0, size: 0, used: 0 }
+    put(root, Root { class, observer: 0, handles: 0, dirty: 0, canvases: none, windows: none, space: Cg.space(known(c"kCGColorSpaceSRGB")),
+        fonts: Cf.map(0, 0, exported(c"kCFTypeDictionaryKeyCallBacks"), exported(c"kCFTypeDictionaryValueCallBacks")),
+        device: 0, checker: 0, device_made: 0, limits: [0.0; 8] })
+    root
+}
+pub fn add_window(root: u64, id: u64, js: Js) needs { Plain } {
+    let r = get<Root>(root)
+    let global = Jsc.global(js)
+    if table_get(r.windows, global.raw) != 0 { return }
+    let at = room<Window>()
+    put(at, Window { id, js: global, paints: Table { slots: 0, size: 0, used: 0 }, gpu: 0 })
+    table_set(mut r.windows, global.raw, at)
+    put(root, r)
+    let gfx = Jsc.object(js, 0, 0)
+    for i in 0..15 {
+        let cell = room<Function>()
+        put(cell, Function { root, which: i })
+        let name = provide { std.mem.Arena } { Jsc.string_utf8(std.ffi.CStr.from_str(NAMES[i]) ?? c"") }
+        Jsc.set(js, gfx, name, Jsc.object(js, r.class, cell), 0, 0)
+        Jsc.string_release(name)
+    }
+    if js_get(js, Jsc.global_object(js), c"__dominion") is .Some(b) { if Jsc.is_object(js, b) { js_set(js, b, c"gfx", gfx) } }
+}
+pub fn drop_window(root: u64, id: u64) needs { All } {
+    for w in table_all(get<Root>(root).windows) {
+        let window = get<Window>(w.1)
+        if window.id != id { continue }
+        for c in table_all(get<Root>(root).canvases) { if get<Canvas>(c.1).window == w.1 { free_canvas(root, c.1) } }
+        for p in table_all(window.paints) { drop_paint(p.1) }
+        table_free(mut window.paints)
+        if window.gpu != 0 { free_gpu(window.gpu) }
+        let r = get<Root>(root)
+        table_set(mut r.windows, w.0, 0)
+        put(root, r)
+        Heap.free(w.1)
+    }
+}

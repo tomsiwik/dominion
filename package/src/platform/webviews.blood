@@ -1,0 +1,116 @@
+/// Web pages in windows, the sessions behind them, and the few files and sockets they need.
+///
+/// The system reports through `Events`. Every event with a `token` waits until core answers it, once:
+///
+///     {"type":"webview.navigate","id":7,"token":1,"url":"..","main":true,"download":false,"command":false,"flags":0}    allow
+///     {"type":"webview.response","id":7,"token":2,"url":"..","main":true,"showable":false}                allow
+///     {"type":"webview.scheme","id":7,"token":3,"url":"views://.."}                           serve or refuse
+///         For a scheme of the app also "method":"GET","headers":{..},"body":"base64", and begin_scheme is the answer
+///     {"type":"webview.policy","id":7,"token":4,"origin":"https://..","main":true,"private":true,"body":{..}}          reply or reject
+///     {"type":"webview.grant","id":7,"token":5,"origin":"https://..","main":true,"names":["camera"]}                  allow
+///     {"type":"webview.choose","id":7,"token":8}                                              allow
+///     {"type":"webview.load","id":7,"phase":"committed","url":"..","code":0,"reason":""}
+///     {"type":"webview.message","id":7,"bridge":"host","text":".."}
+///     {"type":"webview.popup","id":7,"url":"..","command":true,"flags":0}
+///     {"type":"webview.download","id":7,"download":1,"phase":"requested",..}
+///     {"type":"webview.output","token":9,"status":"ok"}
+///     {"type":"webview.socket","conn":1,"state":"open"}      or "data", "closed"
+namespace platform
+
+pub struct Webview {
+    pub id: u32
+    pub window: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub auto_resize: bool
+    pub sandbox: bool
+    pub partition: str
+    pub transparent: bool
+    pub passthrough: bool
+    /// Schemes of the app, for which `webview.scheme` events come. Ones that WebKit handles itself are left out.
+    pub schemes: Vec<str> = []
+}
+
+/// `allow`: 0 cancels, 1 goes ahead, 2 makes it a download or, for a `webview.grant`, asks the user.
+pub service Webviews {
+    /// An empty page in a window. False when the window is gone.
+    fn create(v: Webview, scripts: Vec<str>) -> bool
+    fn remove(id: u32)
+    /// From the top left of the window's content.
+    fn set_frame(id: u32, x: f64, y: f64, width: f64, height: f64)
+    /// Holes that show what is behind the view: x, y, width, height, corner radius each.
+    fn set_masks(id: u32, rects: Vec<f64>)
+    fn set_hidden(id: u32, on: bool)
+    fn set_transparent(id: u32, on: bool)
+    fn set_passthrough(id: u32, on: bool)
+    fn focus(id: u32)
+    fn load(id: u32, url: str)
+    fn load_html(id: u32, html: str)
+    fn can_go(id: u32, back: bool) -> bool
+    fn go(id: u32, back: bool)
+    fn reload(id: u32)
+    fn evaluate(id: u32, js: str)
+    /// Replaces the scripts that run before each main document.
+    fn set_scripts(id: u32, scripts: Vec<str>)
+    fn set_zoom(id: u32, level: f64)
+    fn zoom(id: u32) -> f64
+    fn set_spell_check(id: u32, on: bool) -> bool
+    fn devtools(id: u32, open: bool)
+    fn devtools_open(id: u32) -> bool
+    fn allow(token: u64, answer: u32)
+    fn serve(token: u64, mime: str, body: [u8])
+    fn refuse(token: u64)
+    /// An answer in parts, for a request of the app's schemes. Each is false once WebKit has stopped asking.
+    fn begin_scheme(token: u64, status: u32, headers: Vec<(str, str)>) -> bool
+    fn write_scheme(token: u64, body: [u8]) -> bool
+    /// The last part. Not `ok` ends it with an error.
+    fn end_scheme(token: u64, ok: bool) -> bool
+    /// Resolves the page's promise with a JSON value.
+    fn reply(token: u64, json: str)
+    fn reject(token: u64, why: str)
+    /// Runs one script in a world the page can't see and one in the page's own. Their messages arrive as `webview.policy`.
+    fn restrict(id: u32, hidden: str, page: str) -> bool
+    /// Runs `script` before each main document, in a world of its own that the page can't see. Only there,
+    /// `webkit.messageHandlers.dominionWorld` reaches the host. Its messages have the bridge "world".
+    fn isolate(id: u32, script: str) -> bool
+    /// As `evaluate`, in the world of `isolate`.
+    fn evaluate_isolated(id: u32, js: str)
+    /// Tells the hidden script which document it belongs to.
+    fn bootstrap(id: u32, challenge: str)
+    /// 1 print, 2 PDF, 4 PNG. `page` is empty, or width, height and the top, right, bottom and left margins in points.
+    fn output(id: u32, token: u64, kind: u32, page: Vec<f64>) -> bool
+    fn output_data(token: u64) -> Vec<u8>
+    fn cancel_output(token: u64)
+    /// 1 stores a requested download in `path`, 2 stops it.
+    fn download(id: u32, download: u32, action: u32, path: str) -> bool
+    /// The cookies of a session as a JSON array, or None when the system does not answer.
+    fn cookies(partition: str) -> Option<str>
+    /// `cookie` is a JSON object that core has checked.
+    fn set_cookie(partition: str, cookie: str) -> bool
+    fn remove_cookie(partition: str, name: str, domain: str, path: str) -> bool
+    /// Names from `clearStorageData`; "all" stands for everything.
+    fn clear_storage(partition: str, kinds: Vec<str>)
+    /// Sends a session through an http proxy. False when the system can't.
+    fn set_proxy(partition: str, host: str, port: u32) -> bool
+}
+
+pub enum Stored { Done, Exists, Failed }
+
+pub service WebviewHost {
+    /// The path without symbolic links, or None when nothing is there.
+    fn resolve(path: str) -> Option<str>
+    fn read(path: str) -> Option<Vec<u8>>
+    /// Writes a new private file. It never replaces one.
+    fn create_file(path: str, body: [u8]) -> Stored
+    fn views_folder() -> str
+    fn app_data_folder() -> str
+    fn downloads_folder() -> str
+    fn random(n: u64) -> Vec<u8>
+    /// Listens on 127.0.0.1 only.
+    fn listen(port: u32) -> bool
+    fn receive(conn: u32) -> Vec<u8>
+    fn send(conn: u32, data: [u8]) -> bool
+    fn hang_up(conn: u32)
+}

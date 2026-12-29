@@ -1,0 +1,268 @@
+/// Files dragged onto and out of a view, after Electrobun's native/macos/file_drag.h and nativeWrapper.mm. Copyright
+/// Blackboard Technologies Inc., MIT license; see NOTICE.md. Main thread only.
+///
+/// Whoever makes a view that takes files calls `add_file_drops(class)` once for its own NSView subclass, and
+/// `set_file_view(id, view)` when the view comes and goes. Drags that core doesn't take go to the class's superclass, so a
+/// WKWebView keeps the drag and drop of its page.
+namespace platform_mac
+
+pub extern service DragSys {
+    @objc_class("NSDraggingItem") fn item_class() -> Class
+    fn add_u1(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_b1(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_mask(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, i64) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_ended(c: Class, sel: Sel, f: std.ffi.CFn<fn(Id, Sel, Option<Id>, f64, f64, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn class_of(o: Id) -> Class = "object_getClass"
+    fn parent(c: Class) -> Option<Class> = "class_getSuperclass"
+    fn answers(c: Class, sel: Sel) -> bool = "class_respondsToSelector"
+    @objc_super("draggingEntered:") fn super_enter(v: Id, c: Class, info: Option<Id>) -> u64
+    @objc_super("draggingUpdated:") fn super_over(v: Id, c: Class, info: Option<Id>) -> u64
+    @objc_super("prepareForDragOperation:") fn super_prepare(v: Id, c: Class, info: Option<Id>) -> bool
+    @objc_super("performDragOperation:") fn super_drop(v: Id, c: Class, info: Option<Id>) -> bool
+    @c_symbol("dm_drag_enter") fn enter_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>
+    @c_symbol("dm_drag_over") fn over_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> u64>
+    @c_symbol("dm_drag_prepare") fn prepare_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>
+    @c_symbol("dm_drag_drop") fn drop_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>) -> bool>
+    @c_symbol("dm_drag_mask") fn mask_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, i64) -> u64>
+    @c_symbol("dm_drag_ended") fn ended_ptr() -> std.ffi.CFn<fn(Id, Sel, Option<Id>, f64, f64, u64) -> ()>
+    @objc("registerForDraggedTypes:") fn register(v: Id, types: Id)
+    @objc("unregisterDraggedTypes") fn unregister(v: Id)
+    @objc("registeredDraggedTypes") fn registered(v: Id) -> Id
+    @objc("draggingSourceOperationMask") fn offered(info: Id) -> u64
+    @objc("draggingPasteboard") fn board(info: Id) -> Id
+    @objc("draggingLocation") fn location(info: Id) -> objc.CgPoint
+    @objc("convertPoint:fromView:") fn to_view(v: Id, move p: objc.CgPoint, from: Option<Id>) -> objc.CgPoint
+    @objc("addObject:") fn add_class(a: Id, c: Class)
+    @objc("types") fn types(b: Id) -> Option<Id>
+    @objc("containsObject:") fn contains(a: Id, o: Id) -> bool
+    @objc("readObjectsForClasses:options:") fn read(b: Id, classes: Id, options: Option<Id>) -> Option<Id>
+    @objc("startAccessingSecurityScopedResource") fn open_scope(url: Id) -> bool
+    @objc("stopAccessingSecurityScopedResource") fn close_scope(url: Id)
+    @objc("window") fn window(v: Id) -> Option<Id>
+    @objc("isHiddenOrHasHiddenAncestor") fn hidden(v: Id) -> bool
+    @objc("type") fn event_type(e: Id) -> u64
+    @objc("locationInWindow") fn event_location(e: Id) -> objc.CgPoint
+    @objc("pressedMouseButtons") fn pressed(c: Class) -> u64
+    @objc("imageNamed:") fn named_image(c: Class, name: Id) -> Option<Id>
+    @objc("initWithPasteboardWriter:") fn init_item(i: Id, writer: Id) -> Id
+    @objc("setDraggingFrame:contents:") fn set_frame(i: Id, move r: objc.CgRect, contents: Option<Id>)
+    @objc("beginDraggingSessionWithItems:event:source:") fn begin(v: Id, items: Id, e: Id, source: Id) -> Option<Id>
+}
+
+/// The view that core calls `id`, or None. It is kept until it is set to None, which also ends its file access.
+pub fn set_file_view(id: u32, view: Option<Id>) needs { Rt, DeskSys, DragSys } {
+    if view is .None { if numbered("file_view", id.to_u64()) is .Some(old) { end_drops(old) } }
+    set_numbered("file_view", id.to_u64(), view)
+}
+
+/// Lets the views of this class take files. It must be a subclass of NSView of our own. Its subclasses take files too.
+pub fn add_file_drops(c: Class) needs { Rt, DragSys } {
+    if drop_class(c) is .Some(_) { return }
+    Rt.set_associated(c, Rt.sel(c"dm_takes_files"), .Some(nsstring("yes")), 1)
+    let _ = DragSys.add_u1(c, Rt.sel(c"draggingEntered:"), DragSys.enter_ptr(), c"Q@:@")
+    let _ = DragSys.add_u1(c, Rt.sel(c"draggingUpdated:"), DragSys.over_ptr(), c"Q@:@")
+    let _ = DragSys.add_b1(c, Rt.sel(c"prepareForDragOperation:"), DragSys.prepare_ptr(), c"B@:@")
+    let _ = DragSys.add_b1(c, Rt.sel(c"performDragOperation:"), DragSys.drop_ptr(), c"B@:@")
+}
+
+/// The class among `c` and its ancestors that was given to `add_file_drops`. A view's own class may be a subclass of it.
+priv fn drop_class(c: Class) -> Option<Class> needs { Rt, DragSys } {
+    let at = c
+    while Rt.associated(at, Rt.sel(c"dm_takes_files")) is .None {
+        let .Some(up) = DragSys.parent(at) else { return .None }
+        at = up
+    }
+    .Some(at)
+}
+/// The class to call super from, or None if no ancestor has the method.
+priv fn super_from(view: Id, method: Sel) -> Option<Class> needs { Rt, DragSys } {
+    let .Some(c) = drop_class(DragSys.class_of(view)) else { return .None }
+    let .Some(up) = DragSys.parent(c) else { return .None }
+    if DragSys.answers(up, method) { .Some(c) } else { .None }
+}
+
+/// What core takes, in a dictionary attached to the view: view, generation, actions, files, bytes and the open `scopes`.
+priv fn drop_state(view: Id) -> Option<Id> needs { Rt, DeskSys } { DeskSys.attached(view, Rt.sel(c"dm_file_drop")) }
+priv fn whole_in(d: Id, key: str) -> u64 needs { Rt, DeskSys } { match DeskSys.dict_get(d, nsstring(key)) { .Some(n) => DeskSys.as_whole(n), .None => 0 } }
+priv fn put_whole(d: Id, key: str, n: u64) needs { Rt, DeskSys } { DeskSys.dict_set(d, DeskSys.whole(DeskSys.number_class(), n), nsstring(key)) }
+
+/// The app may use the dropped files until its registration ends.
+priv fn end_drops(view: Id) needs { Rt, DeskSys, DragSys } {
+    let .Some(d) = drop_state(view) else { return }
+    if DeskSys.dict_get(d, nsstring("scopes")) is .Some(open) { for i in 0..Rt.array_count(open) { DragSys.close_scope(Rt.array_at(open, i)) } }
+    // The view may take other things by itself, as WebKit does.
+    let before = DeskSys.dict_get(d, nsstring("types"))
+    DragSys.unregister(view)
+    if before is .Some(types) { if Rt.array_count(types) > 0 { DragSys.register(view, types) } }
+    DeskSys.attach(view, Rt.sel(c"dm_file_drop"), .None, 1)
+}
+
+/// The operation for a drag of `offered` over the view, and with `drop` its files for core. Copy is 1 and link 2, as in
+/// NSDragOperation. 0 refuses.
+fn drag_files_over(view: Id, offered: u64, board: Id, at: objc.CgPoint, drop: bool) -> u64 needs { Rt, DeskSys, DragSys } {
+    let .Some(d) = drop_state(view) else { return 0 }
+    let both = offered & whole_in(d, "actions")
+    let action: u64 = if both & 1 != 0 { 1 } else { both & 2 }
+    let .Some(types) = DragSys.types(board) else { return 0 }
+    if action == 0 || whole_in(d, "files") == 0 || !DragSys.contains(types, nsstring("public.file-url")) { return 0 }
+    if !drop { return action }
+    let classes = DeskSys.array(Rt.array_class())
+    DragSys.add_class(classes, DeskSys.url_class())
+    let .Some(urls) = DragSys.read(board, classes, .None) else { return 0 }
+    if Rt.array_count(urls) > 64 { return 0 }
+    let open = match DeskSys.dict_get(d, nsstring("scopes")) { .Some(a) => a, .None => DeskSys.array(Rt.array_class()) }
+    DeskSys.dict_set(d, open, nsstring("scopes"))
+    let taken = 0u64
+    for i in 0..Rt.array_count(urls) {
+        let url = Rt.array_at(urls, i)
+        let files = whole_in(d, "files")
+        let bytes = whole_in(d, "bytes")
+        let spelled = match DeskSys.url_text(url) { .Some(t) => local_file_path(text_of(t)) is .Some(_), .None => false }
+        if files == 0 || !DeskSys.is_file(url) || !spelled { continue }
+        let .Some(p) = DeskSys.url_path(url) else { continue }
+        let path = text_of(p)
+        if !path.starts_with("/") || path.contains("\0") || path.len() > 131072 || path.len() > bytes { continue }
+        // Outside a sandbox there is usually nothing to open. Dropped again, a file is open already.
+        if !DragSys.contains(open, url) {
+            if DragSys.open_scope(url) {
+                if Rt.array_count(open) >= 64 { DragSys.close_scope(url); continue }
+                Rt.array_add(open, url)
+            }
+        }
+        // Core tells the view again how much it takes. Until then the view counts by itself.
+        put_whole(d, "files", files - 1)
+        put_whole(d, "bytes", bytes - path.len())
+        post("{\"type\":\"file-drop\",\"view\":${whole_in(d, "view")},\"generation\":\"${whole_in(d, "generation")}\",\"x\":${std.json.encode<f64>(at.x)},\"y\":${std.json.encode<f64>(at.y)},\"action\":$offered,\"path\":${std.json.encode<str>(path)}}")
+        taken = taken + 1
+    }
+    if taken > 0 { action } else { 0 }
+}
+
+/// The drag, if it holds files and core has told the view to take them. Any other drag belongs to the superclass.
+priv fn for_core(view: Id, info: Option<Id>) -> Option<Id> needs { Rt, DeskSys, DragSys } {
+    if drop_state(view) is .None { return .None }
+    let .Some(i) = info else { return .None }
+    let .Some(types) = DragSys.types(DragSys.board(i)) else { return .None }
+    if DragSys.contains(types, nsstring("public.file-url")) { .Some(i) } else { .None }
+}
+priv fn dragged_over(view: Id, i: Id, drop: bool) -> u64 needs { Rt, DeskSys, DragSys } {
+    drag_files_over(view, DragSys.offered(i), DragSys.board(i), DragSys.to_view(view, DragSys.location(i), .None), drop)
+}
+@c_fn("dm_drag_enter") pub fn on_drag_enter(this: Id, cmd: Sel, info: Option<Id>) -> u64 {
+    provide { Rt, DeskSys, DragSys } {
+        if for_core(this, info) is .Some(i) { return dragged_over(this, i, false) }
+        match super_from(this, cmd) { .Some(c) => DragSys.super_enter(this, c, info), .None => 0 }
+    }
+}
+@c_fn("dm_drag_over") pub fn on_drag_over(this: Id, cmd: Sel, info: Option<Id>) -> u64 {
+    provide { Rt, DeskSys, DragSys } {
+        if for_core(this, info) is .Some(i) { return dragged_over(this, i, false) }
+        match super_from(this, cmd) { .Some(c) => DragSys.super_over(this, c, info), .None => 0 }
+    }
+}
+@c_fn("dm_drag_prepare") pub fn on_drag_prepare(this: Id, cmd: Sel, info: Option<Id>) -> bool {
+    provide { Rt, DeskSys, DragSys } {
+        if for_core(this, info) is .Some(_) { return true }
+        match super_from(this, cmd) { .Some(c) => DragSys.super_prepare(this, c, info), .None => false }
+    }
+}
+@c_fn("dm_drag_drop") pub fn on_drag_drop(this: Id, cmd: Sel, info: Option<Id>) -> bool {
+    provide { Rt, DeskSys, DragSys } {
+        if for_core(this, info) is .Some(i) { return dragged_over(this, i, true) != 0 }
+        match super_from(this, cmd) { .Some(c) => DragSys.super_drop(this, c, info), .None => false }
+    }
+}
+
+/// The source of one drag. It remembers its view, the token and the offered actions.
+@c_fn("dm_drag_mask")
+pub fn on_drag_mask(this: Id, _cmd: Sel, _session: Option<Id>, _context: i64) -> u64 {
+    provide { Rt, DeskSys } { match drop_state(this) { .Some(d) => whole_in(d, "actions"), .None => 0 } }
+}
+// The end point is two numbers, which arm64 passes like two arguments.
+@c_fn("dm_drag_ended")
+pub fn on_drag_ended(this: Id, _cmd: Sel, _session: Option<Id>, _x: f64, _y: f64, operation: u64) {
+    provide { Rt, DeskSys } {
+        let .Some(d) = drop_state(this) else { return }
+        let both = operation & whole_in(d, "actions")
+        let action: u64 = if both & 1 != 0 { 1 } else { both & 2 }
+        post("{\"type\":\"file-drag\",\"token\":\"${whole_in(d, "token")}\",\"status\":${if action == 0 { 3u64 } else { 0 }},\"action\":$action}")
+        // The view may have started another drag since.
+        let view = whole_in(d, "view")
+        DeskSys.attach(this, Rt.sel(c"dm_file_drop"), .None, 1)
+        if numbered("file_source", view) is .Some(s) { if DeskSys.same(s, this) { set_numbered("file_source", view, .None) } }
+    }
+}
+
+fn new_drag_source(view: u32, actions: u32, token: u64) -> Id needs { Rt, DeskSys, DragSys } {
+    let cls = match Rt.class_named(c"DominionFileSource") {
+        .Some(c) => c
+        .None => {
+            let c = Rt.allocate(Rt.object_class(), c"DominionFileSource", std.ffi.CSize.from_u64(0)) ?? Rt.object_class()
+            let _ = DragSys.add_mask(c, Rt.sel(c"draggingSession:sourceOperationMaskForDraggingContext:"), DragSys.mask_ptr(), c"Q@:@q")
+            let _ = DragSys.add_ended(c, Rt.sel(c"draggingSession:endedAtPoint:operation:"), DragSys.ended_ptr(), c"v@:@{CGPoint=dd}Q")
+            Rt.register(c)
+            c
+        }
+    }
+    let s = DeskSys.autorelease(Rt.new_of(cls))
+    let d = DeskSys.dictionary(DeskSys.dictionary_class())
+    put_whole(d, "view", view.to_u64())
+    put_whole(d, "actions", actions.to_u64())
+    put_whole(d, "token", token)
+    DeskSys.attach(s, Rt.sel(c"dm_file_drop"), .Some(d), 1)
+    s
+}
+
+/// One item per file, with the system's icon for several documents.
+fn drag_items(paths: Vec<str>, at: objc.CgPoint) -> Id needs { Rt, DeskSys, DragSys } {
+    let items = DeskSys.array(Rt.array_class())
+    let icon = DragSys.named_image(DeskSys.image_class(), nsstring("NSMultipleDocuments"))
+    for p in paths {
+        let item = DeskSys.autorelease(DragSys.init_item(DeskSys.alloc(DragSys.item_class()), DeskSys.file_url(DeskSys.url_class(), nsstring(p))))
+        DragSys.set_frame(item, objc.CgRect.new(at.x - 4.0, at.y - 4.0, 24.0, 24.0), icon)
+        Rt.array_add(items, item)
+    }
+    items
+}
+
+pub layer FileDrag: platform.FileDrag needs { Rt, DeskSys, DragSys } {
+    fn has_view(view: u32) -> bool { numbered("file_view", view.to_u64()) is .Some(_) }
+    fn accept(view: u32, generation: u64, actions: u32, files: u64, bytes: u64) -> u32 {
+        let .Some(v) = numbered("file_view", view.to_u64()) else { return 6 }
+        let old = drop_state(v)
+        if old is .Some(d) && whole_in(d, "generation") == generation && actions != 0 {
+            put_whole(d, "files", files)
+            put_whole(d, "bytes", bytes)
+            return 0
+        }
+        end_drops(v)
+        if actions == 0 { return 0 }
+        let d = DeskSys.dictionary(DeskSys.dictionary_class())
+        for (key, n) in [("view", view.to_u64()), ("generation", generation), ("actions", actions.to_u64()), ("files", files), ("bytes", bytes)] { put_whole(d, key, n) }
+        let before = DragSys.registered(v)
+        DeskSys.dict_set(d, before, nsstring("types"))
+        DeskSys.attach(v, Rt.sel(c"dm_file_drop"), .Some(d), 1)
+        let types = DeskSys.array(Rt.array_class())
+        for i in 0..Rt.array_count(before) { Rt.array_add(types, Rt.array_at(before, i)) }
+        Rt.array_add(types, nsstring("public.file-url"))
+        DragSys.register(v, types)
+        0
+    }
+    fn start(view: u32, paths: Vec<str>, actions: u32, token: u64) -> u32 {
+        let .Some(v) = numbered("file_view", view.to_u64()) else { return 6 }
+        let .Some(w) = DragSys.window(v) else { return 9 }
+        if numbered("file_source", view.to_u64()) is .Some(_) { return 8 }
+        // AppKit starts a drag only from the press or the move that the user is making in this window right now.
+        let .Some(e) = DeskSys.current_event(DeskSys.shared(DeskSys.app_class())) else { return 2 }
+        let kind = DragSys.event_type(e)
+        if kind != 1 && kind != 6 || DragSys.pressed(DeskSys.event_class()) & 1 == 0 || DragSys.hidden(v) { return 2 }
+        let same = match DragSys.window(e) { .Some(o) => DeskSys.same(o, w), .None => false }
+        if !same { return 2 }
+        let source = new_drag_source(view, actions, token)
+        set_numbered("file_source", view.to_u64(), .Some(source))
+        let items = drag_items(paths, DragSys.to_view(v, DragSys.event_location(e), .None))
+        if DragSys.begin(v, items, e, source) is .Some(_) { return 0 }
+        set_numbered("file_source", view.to_u64(), .None)
+        4
+    }
+}

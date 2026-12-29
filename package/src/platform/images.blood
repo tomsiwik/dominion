@@ -1,0 +1,12 @@
+namespace platform
+
+/// `status` is Electrobun's code. RGBA is not premultiplied.
+pub struct Decoded { pub status: u32 = 0, pub rgba: Vec<u8> = [], pub width: u32 = 0, pub height: u32 = 0 }
+pub struct Encoded { pub status: u32 = 0, pub data: Vec<u8> = [] }
+
+pub service Images {
+    /// PNG or JPEG. `max_edge` makes a thumbnail, and 0 keeps the size.
+    fn decode(data: [u8], max_edge: u32) -> Decoded
+    /// Format 2 is PNG, 3 is JPEG with a quality of 1 to 100.
+    fn encode(rgba: [u8], width: u32, height: u32, format: u32, quality: u32) -> Encoded
+}

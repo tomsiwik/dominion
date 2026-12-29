@@ -1,0 +1,189 @@
+/// What a screen reader gets: an element for each entry of ui_view.dm_view_access. It asks again for its box, because the page may have scrolled.
+namespace ui_mac
+
+pub extern service Things {
+    @objc_class("NSAccessibilityElement") fn element_class() -> platform_mac.Class
+    @objc_class("NSJSONSerialization") fn json_class() -> platform_mac.Class
+    @objc("JSONObjectWithData:options:error:") fn json(c: platform_mac.Class, d: platform_mac.Id, options: u64, error: u64) -> Option<platform_mac.Id>
+    @objc_class("NSDictionary") fn dict_class() -> platform_mac.Class
+    @objc("allValues") fn values(d: platform_mac.Id) -> platform_mac.Id
+    @objc("intValue") fn int(o: platform_mac.Id) -> i32
+    @objc("accessibilityFrame") fn frame(o: platform_mac.Id) -> objc.CgRect
+    @objc("isAccessibilityFocused") fn focused(o: platform_mac.Id) -> bool
+    @objc("isAccessibilityEnabled") fn enabled(o: platform_mac.Id) -> bool
+    @objc("accessibilityRole") fn role(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("accessibilityLabel") fn label(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("accessibilityValue") fn value(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("accessibilityPerformPress") fn press(o: platform_mac.Id) -> bool
+    @objc("accessibilityChildren") fn kids(o: platform_mac.Id) -> Option<platform_mac.Id>
+    @objc("setAccessibilityLabel:") fn set_label(o: platform_mac.Id, s: Option<platform_mac.Id>)
+    @objc("description") fn show(o: platform_mac.Id) -> platform_mac.Id
+    fn describe(role: Option<platform_mac.Id>, subrole: Option<platform_mac.Id>) -> Option<platform_mac.Id> = "NSAccessibilityRoleDescription"
+    fn add_box(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> objc.CgRect>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_set(c: platform_mac.Class, sel: platform_mac.Sel, f: std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, bool) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @c_symbol("dm_thing_gets") fn gets() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> Option<platform_mac.Id>>
+    @c_symbol("dm_thing_is") fn is_() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> bool>
+    @c_symbol("dm_thing_focus") fn focus() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel, bool) -> ()>
+    @c_symbol("dm_thing_frame") fn box_of() -> std.ffi.CFn<fn(platform_mac.Id, platform_mac.Sel) -> objc.CgRect>
+}
+
+priv fn thing_class() -> platform_mac.Class needs { platform_mac.Rt, Things, ViewSys } {
+    if platform_mac.Rt.class_named(c"DmBloodThing") is .Some(c) { return c }
+    let .Some(c) = platform_mac.Rt.allocate(Things.element_class(), c"DmBloodThing", std.ffi.CSize.from_u64(0)) else { return Things.element_class() }
+    for s in [c"accessibilityRole", c"accessibilitySubrole", c"accessibilityRoleDescription", c"accessibilityLabel", c"accessibilityValue", c"accessibilityParent"] {
+        let _ = ViewSys.add_gets(c, platform_mac.Rt.sel(s), Things.gets(), c"@@:")
+    }
+    for s in [c"isAccessibilityExpanded", c"isAccessibilityEnabled", c"isAccessibilityFocused", c"accessibilityPerformPress"] {
+        let _ = ViewSys.add_yes(c, platform_mac.Rt.sel(s), Things.is_(), c"B@:")
+    }
+    let _ = Things.add_set(c, platform_mac.Rt.sel(c"setAccessibilityFocused:"), Things.focus(), c"v@:B")
+    let _ = Things.add_box(c, platform_mac.Rt.sel(c"accessibilityFrame"), Things.box_of(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:")
+    platform_mac.Rt.register(c)
+    c
+}
+
+/// The entry's member, as text.
+priv fn text_at(d: platform_mac.Id, key: str) -> Option<str> needs { Ns, Img, Ca, Window, Things } {
+    let .Some(o) = Ns.at(d, ns_str(key)) else { return .None }
+    if Ca.is_kind(o, Ns.string_class()) { Img.utf8(o) } else { .None }
+}
+priv fn aria(d: platform_mac.Id, key: str) -> Option<str> needs { Ns, Img, Ca, Window, Things } {
+    let .Some(a) = Ns.at(d, ns_str("aria")) else { return .None }
+    if Ca.is_kind(a, Things.dict_class()) { text_at(a, key) } else { .None }
+}
+/// AppKit's name for a role.
+fn ax_role(role: str) -> str {
+    match role {
+        "text" | "option" => "AXStaticText"
+        "button" => "AXButton"
+        "link" => "AXLink"
+        "heading" => "AXHeading"
+        "img" => "AXImage"
+        "checkbox" | "switch" => "AXCheckBox"
+        "radio" | "tab" => "AXRadioButton"
+        "menuitem" => "AXMenuItem"
+        "slider" => "AXSlider"
+        "progressbar" => "AXProgressIndicator"
+        "textbox" => "AXTextField"
+        "combobox" => "AXComboBox"
+        _ => "AXGroup"
+    }
+}
+priv fn ax_subrole(secret: bool, role: str) -> Option<str> {
+    if secret { .Some("AXSecureTextField") } else if role == "switch" { .Some("AXSwitch") } else if role == "tab" { .Some("AXTabButton") } else { .None }
+}
+priv fn enabled(d: platform_mac.Id) -> bool needs { Ns, Img, Ca, Window, Things } { Ns.at(d, ns_str("disabled")) is .None && aria(d, "disabled") != .Some("true") }
+
+@c_fn("dm_thing_gets") pub fn dm_thing_gets(t: platform_mac.Id, cmd: platform_mac.Sel) -> Option<platform_mac.Id> {
+    provide { Mac } {
+        if is_sel(cmd, c"accessibilityParent") { return match rig() { .Some(r) => view_of(r, win_of(t)), .None => .None } }
+        let .Some(d) = attached(t, c"dm_is") else { return .None }
+        let role = text_at(d, "role") ?? ""
+        let sub = ax_subrole(Ns.at(d, ns_str("secret")) is .Some(_), role)
+        if is_sel(cmd, c"accessibilityRole") { return .Some(ns_str(ax_role(role))) }
+        if is_sel(cmd, c"accessibilitySubrole") { return match sub { .Some(s) => .Some(ns_str(s)), .None => .None } }
+        if is_sel(cmd, c"accessibilityRoleDescription") { return Things.describe(.Some(ns_str(ax_role(role))), match sub { .Some(s) => Option.Some(ns_str(s)), .None => Option.None }) }
+        let name = Ns.at(d, ns_str("name"))
+        if is_sel(cmd, c"accessibilityLabel") { return if role == "text" { .None } else { name } }
+        // The value.
+        if role == "text" { return name }
+        if role == "heading" {
+            let level = std.num.parse_i64(aria(d, "level") ?? "") ?? 0
+            return .Some(Ns.int(Ns.number_class(), (if level == 0 { 2 } else { level }).to_i32()))
+        }
+        let on = aria(d, "checked") ?? aria(d, "selected") ?? aria(d, "pressed") ?? ""
+        if on != "" && role != "button" { return .Some(Ns.int(Ns.number_class(), if on == "mixed" { 2 } else if on == "true" { 1 } else { 0 })) }
+        if aria(d, "valuenow") is .Some(now) { return .Some(ns_num(std.num.parse_f64(now) ?? 0.0)) }
+        Ns.at(d, ns_str("value"))
+    }
+}
+@c_fn("dm_thing_is") pub fn dm_thing_is(t: platform_mac.Id, cmd: platform_mac.Sel) -> bool {
+    provide { Mac } {
+        let .Some(d) = attached(t, c"dm_is") else { return false }
+        if is_sel(cmd, c"isAccessibilityExpanded") { return aria(d, "expanded") == .Some("true") }
+        if is_sel(cmd, c"isAccessibilityFocused") { return Ns.at(d, ns_str("focus")) is .Some(_) }
+        if is_sel(cmd, c"isAccessibilityEnabled") { return enabled(d) }
+        // A press.
+        if text_at(d, "role") == .Some("text") || !enabled(d) { return false }
+        if rig() is .Some(r) { push(r, 14, win_of(t), [attached_u64(t, c"dm_node").to_f64(), 0.0], [], .None) }
+        true
+    }
+}
+@c_fn("dm_thing_focus") pub fn dm_thing_focus(t: platform_mac.Id, _cmd: platform_mac.Sel, on: bool) {
+    provide { Mac } { if on { if rig() is .Some(r) { push(r, 14, win_of(t), [attached_u64(t, c"dm_node").to_f64(), 1.0], [], .None) } } }
+}
+@c_fn("dm_thing_frame") pub fn dm_thing_frame(t: platform_mac.Id, _cmd: platform_mac.Sel) -> objc.CgRect {
+    provide { Mac } {
+        let zero = objc.CgRect.zero()
+        let .Some(r) = rig() else { return zero }
+        let .Some(v) = view_of(r, win_of(t)) else { return zero }
+        let .Some(w) = Window.of(v) else { return zero }
+        let .Some(d) = attached(t, c"dm_is") else { return zero }
+        let .Some(b) = Ns.at(d, ns_str("box")) else { return zero }
+        if Ns.count(b) < 4 { return zero }
+        let z = zoom_of(r, win_of(t))
+        let at = [Ns.as_double(Ns.nth(b, 0)) * z, Ns.as_double(Ns.nth(b, 1)) * z, Ns.as_double(Ns.nth(b, 2)) * z, Ns.as_double(Ns.nth(b, 3)) * z]
+        Ev.to_screen(w, Ev.rect_to(v, box(at[0], at[1], at[2], at[3]), .None))
+    }
+}
+
+/// The view's children. Built when somebody asks. The same node keeps the same element.
+priv fn elements(r: Rig, v: platform_mac.Id) -> platform_mac.Id needs { Mac, ui_view.Native, std.Unsafe } {
+    let none = ns_array()
+    let win = win_of(v)
+    let sheet = sheet_of(r, win)
+    if sheet == 0 { return none }
+    let known = attached(v, c"dm_things")
+    let json: Vec<u8> = Vec.filled(65536, 0)
+    let n = ui_view.dm_view_access(win, mut json.view_of_mut())
+    if n > json.len() { json = Vec.filled(n, 0); n = ui_view.dm_view_access(win, mut json.view_of_mut()) }
+    // 0 while the page is in use, so what was there a moment ago has to do.
+    if n == 0 { return match known { .Some(k) => Things.values(k), .None => none } }
+    json.truncate(n)
+    let list = Things.json(Things.json_class(), Ca.bytes(Img.data_class(), json.view_of(), n), 0, 0) ?? none
+    let things = ns_dict()
+    let out = ns_array()
+    let field = std.hot.with_box<Sheet, Option<platform_mac.Id>>(sheet) { s => s.field }
+    for i in 0..Ns.count(list) {
+        let d = Ns.nth(list, i)
+        let .Some(id) = Ns.at(d, ns_str("id")) else { continue }
+        let old: Option<platform_mac.Id> = match known { .Some(k) => Ns.at(k, id), .None => Option.None }
+        let t = old ?? Ns.autorelease(platform_mac.Rt.new_of(thing_class()))
+        attach_u64(t, c"dm_win", win)
+        attach_u64(t, c"dm_node", Assoc.value(id))
+        attach(t, c"dm_is", .Some(d))
+        Ns.put(things, t, id)
+        // AppKit's own field knows the caret and the selection too.
+        if Ns.at(d, ns_str("focus")) is .Some(_) && field is .Some(f) { Things.set_label(f, Ns.at(d, ns_str("name"))); Ns.add(out, f) } else { Ns.add(out, t) }
+    }
+    attach(v, c"dm_things", .Some(things))
+    std.hot.with_box_mut<Sheet, ()>(sheet) { mut s => s.heard = true }
+    out
+}
+@c_fn("dm_view_role") pub fn dm_view_role(_v: platform_mac.Id, _cmd: platform_mac.Sel) -> Option<platform_mac.Id> { provide { Ns } { .Some(ns_str("AXWebArea")) } }
+@c_fn("dm_view_kids") pub fn dm_view_kids(v: platform_mac.Id, _cmd: platform_mac.Sel) -> Option<platform_mac.Id> {
+    provide { std.Unsafe } { provide { Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let .Some(r) = rig() else { return .None }
+        provide { MacText(r.fonts), MacShapes(r.fonts), MacScreen(r), MacImages(r), MacInput(r), MacBoard(r), MacField(r), MacProbe(r) } { .Some(elements(r, v)) }
+    } }
+}
+@c_fn("dm_view_focused") pub fn dm_view_focused(v: platform_mac.Id, _cmd: platform_mac.Sel) -> Option<platform_mac.Id> {
+    provide { Ns, Things } {
+        let .Some(all) = Things.kids(v) else { return .Some(v) }
+        for i in 0..Ns.count(all) { if Things.focused(Ns.nth(all, i)) { return .Some(Ns.nth(all, i)) } }
+        .Some(v)
+    }
+}
+@c_fn("dm_view_hit") pub fn dm_view_hit(v: platform_mac.Id, _cmd: platform_mac.Sel, move p: objc.CgPoint) -> Option<platform_mac.Id> {
+    provide { Ns, Things } {
+        let .Some(all) = Things.kids(v) else { return .Some(v) }
+        let best = v
+        let size = std.f64.INFINITY
+        for i in 0..Ns.count(all) {
+            let r = Things.frame(Ns.nth(all, i))
+            let area = r.size.width * r.size.height
+            if p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height && area <= size { best = Ns.nth(all, i); size = area }
+        }
+        .Some(best)
+    }
+}

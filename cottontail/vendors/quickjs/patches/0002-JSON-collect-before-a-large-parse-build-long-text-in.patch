@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominion <noreply@localhost>
+Date: Tue, 29 Dec 2026 02:14:52 +0100
+Subject: [PATCH] JSON: collect before a large parse, build long text in one
+ block
+
+The collector ran only at loop edges, so each JSON.parse in a loop put a new
+graph beside the garbage of the last one. gc_before collects first when the
+parse would make the program due for it. StrBuf.room gives a long text one block
+instead of one of each power of two, and str_from does not copy it again. The
+mark stack grows like a pool.
+---
+ b_json.blood |  4 ++++
+ gc.blood     | 22 +++++++++++++++++-----
+ string.blood |  9 ++++++++-
+ 3 files changed, 29 insertions(+), 6 deletions(-)
+
+diff --git a/b_json.blood b/b_json.blood
+index 6b43bfc..7914689 100644
+--- a/b_json.blood
++++ b/b_json.blood
+@@ -272,6 +272,8 @@ fn put_cesu8(mut b: StrBuf, t: [u8]) {
+ 
+ fn js_json_parse(mut cx: Rt, text1: Val, reviver: Val) -> Val needs { Host } fails { Throw } {
+     let text = js_to_string(mut cx, text1)?
++    // Objects take some times the memory of their text.
++    gc_before(mut cx, cx.str_len(text).to_u64() * 5)
+     let src = sv_to_utf8(cx.sv(text), false)
+     // Make room while collecting is still possible.
+     if cx.mem_limit != 0 && cx.alloc > 0 && js_mem_left(cx) / 32 < src.len() { js_run_gc(mut cx) }
+@@ -408,6 +410,7 @@ fn js_json_object_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val: Val, le
+             js_json_to_str(mut cx, mut jsc, if v.is_undef() { NULL } else { v }, level + 1)?
+             i += 1
+             cx.release(m)
++            jsc.b.room()
+             js_poll_strbuf(mut cx, jsc.b)?
+         }
+         if len > 0 { json_new_line(mut cx, mut jsc, level)? }
+@@ -446,6 +449,7 @@ fn js_json_object_to_str(mut cx: Rt, mut jsc: JSONStringifyContext, val: Val, le
+                 has_content = true
+             }
+             cx.release(m)
++            jsc.b.room()
+             js_poll_strbuf(mut cx, jsc.b)?
+         }
+         if has_content { json_new_line(mut cx, mut jsc, level)? }
+diff --git a/gc.blood b/gc.blood
+index f9558b0..cd0d789 100644
+--- a/gc.blood
++++ b/gc.blood
+@@ -6,17 +6,22 @@ pub fn gc_mark(mut cx: Rt, v: Val) {
+     let t = v.tag()
+     if t >= TAG_OBJECT { gc_mark_slow(mut cx, v, t) }
+ }
++@inline(always)
++fn gray_push(mut cx: Rt, v: Val) {
++    if cx.gray.len() == cx.gray.cap() { pool_grow(mut cx.gray) }
++    cx.gray.push(v)
++}
+ fn gc_mark_slow(mut cx: Rt, v: Val, t: u64) {
+     let h = v.payload()
+     if t == TAG_OBJECT {
+         if !cx.objs[h].mark {
+             cx.objs[h].mark = true
+-            cx.gray.push(v)
++            gray_push(mut cx, v)
+         }
+     } else if t == TAG_STRING {
+         if !cx.strs[h].mark {
+             cx.strs[h].mark = true
+-            if cx.strs[h].depth > 0 { cx.gray.push(v) }
++            if cx.strs[h].depth > 0 { gray_push(mut cx, v) }
+         }
+     } else if t == TAG_SYMBOL {
+         gc_mark_atom(mut cx, h)
+@@ -38,21 +43,21 @@ fn gc_mark_slow(mut cx: Rt, v: Val, t: u64) {
+         } else if k == CELL_FUNCB {
+             if !cx.funcs[h].mark {
+                 cx.funcs[h].mark = true
+-                cx.gray.push(v)
++                gray_push(mut cx, v)
+             }
+         } else if k == CELL_ATOM {
+             gc_mark_atom(mut cx, h)
+         } else if k == CELL_ASYNC {
+             if !cx.ext.gen.states[h].mark {
+                 cx.ext.gen.states[h].mark = true
+-                cx.gray.push(v)
++                gray_push(mut cx, v)
+             }
+         }
+     }
+ }
+ pub fn gc_mark_atom(mut cx: Rt, a: u32) {
+     if atom_is_int(a) || a < A_END { return }
+-    if cx.ext.map.waiting_atoms.len() != 0 && !cx.atoms[a].mark { cx.gray.push(mk_symbol(a)) }
++    if cx.ext.map.waiting_atoms.len() != 0 && !cx.atoms[a].mark { gray_push(mut cx, mk_symbol(a)) }
+     cx.atoms[a].mark = true
+ }
+ fn gc_mark_shape(mut cx: Rt, s: u32) {
+@@ -429,6 +434,13 @@ fn gc_free_obj(mut cx: Rt, h: u32) {
+     cx.objs_free.push(h)
+ }
+ 
++/// For a native function about to allocate about `bytes`, where every live value is a root: collects
++/// first when the program would be due for it in the middle, so that the garbage there is now and
++/// the new values are not in memory together.
++fn gc_before(mut cx: Rt, bytes: u64) {
++    if cx.gc_stress || (cx.alloc > cx.gc_threshold / 4 && cx.alloc + bytes > cx.gc_threshold) { js_run_gc(mut cx) }
++}
++
+ /// Called at function entry and loop back-edges with the frame saved.
+ fn safepoint_gc(mut cx: Rt) {
+     if cx.gc_stress || cx.alloc > cx.gc_threshold { js_run_gc(mut cx) }
+diff --git a/string.blood b/string.blood
+index c20bce3..c43fa34 100644
+--- a/string.blood
++++ b/string.blood
+@@ -97,7 +97,8 @@ pub fn Rt.str_of(mut cx: Rt, b: [u8], wide: bool) -> Val {
+ fn str_from(mut cx: Rt, move b: std.bytes.Bytes, wide: bool) -> Val {
+     let n = b.len()
+     if n <= TEXT_LONG { return cx.str_of(b.view_of(), wide) }
+-    if n < 1048576 && b.cap() > n + n / 4 { return cx.str_of(b.view_of(), wide) }
++    // The rest of a long block that has much room is untouched memory.
++    if n < 16384 && b.cap() > n + n / 4 { return cx.str_of(b.view_of(), wide) }
+     cx.alloc += n
+     let a = text_add(mut cx, Text { b: move b, own: true })
+     cx.new_str(Str { a, len: (if wide { n / 2 } else { n }).to_u32(), wide })
+@@ -136,6 +137,12 @@ pub struct StrBuf {
+     /// Length in bytes at which `js_poll_units` looks again.
+     pub polled: u64 = 0
+ }
++/// Room for the next pieces of a text that is getting long: once, much more than it may need, and
++/// what is not touched costs nothing. Growing by doubling leaves a block of each size behind.
++@inline(always)
++pub fn StrBuf.room(mut s: StrBuf) {
++    if s.b.len() >= 16384 && s.b.cap() - s.b.len() < 4096 { s.b.reserve(s.b.len() * 31) }
++}
+ pub fn StrBuf.widen(mut s: StrBuf) {
+     if s.wide { return }
+     let w = std.bytes.Bytes.with_capacity(s.b.len() * 2 + 16)
