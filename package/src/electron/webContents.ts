@@ -484,15 +484,43 @@ export class WebContents extends EventEmitter {
 	}
 	loadFile(path: string, options?: LoadFileOptions): Promise<void> { return this.loadURL(fileAddress(appPath(), path, options)); }
 	reload(): void { const view = this.#live(); this.#step({ type: "ask", to: this.#url || true, load: null }); view.reload(); }
+	reloadIgnoringCache(): void {
+		const { id } = this.#live();
+		this.#step({ type: "ask", to: this.#url || true, load: null });
+		call("webviewReloadFromOrigin", { id });
+	}
 	focus(): void { this.#live().focus(); }
 
 	canGoBack(): boolean { return this.#live().canGoBack(); }
 	canGoForward(): boolean { return this.#live().canGoForward(); }
 	goBack(): void { if (this.canGoBack()) { this.#step({ type: "ask", to: true, load: null }); this.#live().goBack(); } }
 	goForward(): void { if (this.canGoForward()) { this.#step({ type: "ask", to: true, load: null }); this.#live().goForward(); } }
+	canGoToOffset(offset: number): boolean {
+		return Number.isSafeInteger(offset) && call("webviewCanGoToOffset", { id: this.#live().id, offset });
+	}
+	goToOffset(offset: number): void {
+		if (Number.isSafeInteger(offset) && call("webviewGoToOffset", { id: this.#live().id, offset }))
+			this.#step({ type: "ask", to: true, load: null });
+	}
+	goToIndex(index: number): void {
+		if (Number.isSafeInteger(index) && call("webviewGoToIndex", { id: this.#live().id, index }))
+			this.#step({ type: "ask", to: true, load: null });
+	}
 	#history?: object;
 	get navigationHistory(): object {
-		return (this.#history ??= complete({ canGoBack: () => this.canGoBack(), canGoForward: () => this.canGoForward(), goBack: () => this.goBack(), goForward: () => this.goForward() }, "NavigationHistory", [], false, "navigationHistory"));
+		return (this.#history ??= complete({
+			canGoBack: () => this.canGoBack(),
+			canGoForward: () => this.canGoForward(),
+			goBack: () => this.goBack(),
+			goForward: () => this.goForward(),
+			canGoToOffset: (offset: number) => this.canGoToOffset(offset),
+			goToOffset: (offset: number) => this.goToOffset(offset),
+			goToIndex: (index: number) => this.goToIndex(index),
+			getActiveIndex: () => call("webviewHistoryIndex", { id: this.#live().id }),
+			length: () => call("webviewHistoryLength", { id: this.#live().id }),
+			getEntryAtIndex: (index: number) => Number.isSafeInteger(index) ? call("webviewHistoryEntry", { id: this.#live().id, index }) : null,
+			getAllEntries: () => call("webviewHistoryEntries", { id: this.#live().id }),
+		}, "NavigationHistory", [], false, "navigationHistory"));
 	}
 
 	send(channel: string, ...args: unknown[]): void {
@@ -534,8 +562,7 @@ export class WebContents extends EventEmitter {
 	undo(): void { this.#command("undo"); }
 	redo(): void { this.#command("redo"); }
 	cut(): void { this.#command("cut"); }
-	/** Ends the load as window.stop() does. A page that hasn't begun yet can't be stopped. */
-	stop(): void { this.#live().executeJavascript("window.stop()"); }
+	stop(): void { call("webviewStopLoading", { id: this.#live().id }); }
 	#searches = 0;
 	/** WebKit marks what it finds. It doesn't count, so there is no 'found-in-page'. */
 	findInPage(text: string, options: { forward?: boolean; findNext?: boolean; matchCase?: boolean } = {}): number {
@@ -582,6 +609,7 @@ export class WebContents extends EventEmitter {
 
 	openDevTools(): void { this.#live().openDevTools(); }
 	closeDevTools(): void { this.#live().closeDevTools(); }
+	isDevToolsOpened(): boolean { return call("webviewDevToolsOpened", { id: this.#live().id }); }
 	toggleDevTools(): void { this.#live().toggleDevTools(); }
 
 	/** Writes to a new file in a folder of its own, reads it, and removes both. */

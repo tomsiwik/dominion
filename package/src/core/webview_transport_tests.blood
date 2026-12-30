@@ -26,6 +26,7 @@ priv fn ws_open(m: view platform_fake.Machine, mut c: State, conn: u32, id: u32,
 }
 priv fn ws_out(m: view platform_fake.Machine, conn: u32) -> Vec<u8> { m.webview_host.with { mut s => { for i in 0..s.conns.len() { if s.conns[i].id == conn { return std.mem.take(mut s.conns[i].sent) } }; [] } } }
 
+@tag("boundary")
 test "frames of every size survive, and broken ones are refused" {
     for n in [0u64, 125, 126, 65535, 65536] {
         let text = "x".repeat(n)
@@ -36,6 +37,33 @@ test "frames of every size survive, and broken ones are refused" {
     assert ws_read([129, 255, 0, 0, 0, 0, 255, 0, 0, 0]) is .Malformed
     assert ws_read([193, 128]) is .Malformed
     assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+@tag("boundary")
+test "a read can end partway through the next frame" {
+    let first = ws_masked(1, true, "one")
+    let next = ws_masked(1, true, "two")
+    let bytes = first.clone()
+    bytes.append_copy(next)
+    for end in first.len()..bytes.len() {
+        let .Frame { frame, consumed } = ws_read(bytes[0..end]) else { assert false; return }
+        assert frame.payload == b"one" && consumed == first.len()
+        assert ws_read(bytes[consumed..end]) is .Incomplete
+    }
+    let .Frame { frame, consumed } = ws_read(bytes[first.len()..bytes.len()]) else { assert false; return }
+    assert frame.payload == b"two" && consumed == next.len()
+}
+
+@tag("boundary")
+test "WebSocket framing rejects reserved opcodes, non-minimal lengths and invalid control frames" {
+    assert ws_read(ws_masked(3, true, "reserved")) is .Malformed
+    assert ws_read(ws_masked(11, true, "reserved")) is .Malformed
+    assert ws_read([129, 126, 0, 1, 120]) is .Malformed
+    assert ws_read([129, 127, 0, 0, 0, 0, 0, 0, 0, 1, 120]) is .Malformed
+    assert ws_read(ws_masked(9, false, "ping")) is .Malformed
+    assert ws_read(ws_masked(10, true, "x".repeat(126))) is .Malformed
+    assert ws_read(ws_masked(8, true, "x")) is .Malformed
+    assert ws_read(ws_masked(9, true, "x".repeat(125))) is .Frame { .. }
 }
 
 test "a packet opens with its own key only" {

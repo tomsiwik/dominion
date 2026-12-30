@@ -1,5 +1,5 @@
 import { complete } from "./base.ts";
-import { decode, encode, type Wire } from "./clone.ts";
+import { decode, snapshot, type Wire } from "./clone.ts";
 import EventEmitter from "./events.ts";
 
 /**
@@ -73,7 +73,7 @@ export class MessagePortMain extends EventEmitter {
 		if (new Set(transfer).size !== transfer.length) throw new Error("A port can only be transferred once");
 		if (transfer.includes(this)) throw new Error("Port at index 0 contains the source port");
 		if (transfer.some((p) => !p.#side || p.#side.hold.at === "over" || p.#side.hold.last)) throw new Error("A port that is closed or was transferred can't be transferred");
-		const wire = encode(message), to = this.#side?.other;
+		const wire = snapshot(message), to = this.#side?.other;
 		const sides = transfer.map((p) => take(p)!);
 		// Nobody will get the ports, so they are closed: their other sides must not wait for ever.
 		if (!to || to.hold.at === "over" || to.hold.last) return void sides.forEach(shut);

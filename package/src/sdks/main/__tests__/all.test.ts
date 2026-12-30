@@ -1,4 +1,4 @@
-// Every SDK test, one line each. See expect.ts for the command.
+// SDK tests that run inside Cottontail. See expect.ts for the command.
 import "../../../shared/warren/reactive.test.ts";
 import "../../../shared/warren/reactive-scheduling.test.ts";
 import "../../../shared/warren/reactive-containment.test.ts";
@@ -6,7 +6,6 @@ import "../../../shared/warren/reactive-memo.test.ts";
 import "../../../browser/ui/__tests__/dom.test.ts";
 import "./ui-document.test.ts";
 import "./ui.test.ts";
-import "./emitter.test.ts";
 import "./build-config.test.ts";
 import "../core/WindowState.test.ts";
 import "../proc/windowDisplay.test.ts";
@@ -26,12 +25,10 @@ import "../proc/systemAppearance.test.ts";
 import "../proc/systemObserver.test.ts";
 import "../proc/secrets.test.ts";
 import "../proc/globalShortcuts.test.ts";
-import "../core/notificationOptions.test.ts";
 import "./desktop.test.ts";
 import "./desktop-answers.test.ts";
 import "./webviews.test.ts";
 import "../webgpuContextKey.test.ts";
 import "../webgpuContextRegistry.test.ts";
-import "../core/beforeRemoveHooks.test.ts";
 import "./wgpu.test.ts";
 import "./server.test.ts";

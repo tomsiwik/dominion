@@ -15,6 +15,7 @@ Workspace {
         "package/src/ui-core/js"
         "package/src/ui-core/js/tests"
         "package/src/ui-core/host"
+        "package/src/ui-core/desk"
         "package/src/ui-core/program"
         "package/src/ui-core/wgpu"
         "package/src/launcher"
@@ -22,6 +23,7 @@ Workspace {
         "cottontail/src/engine"
         "cottontail/src/runtime"
         "bench/probe"
+        "bench/frames"
     ]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
 }

@@ -1,4 +1,4 @@
-// Makes the folder that goes to npm as dominion-blood: the command's four programs, the SDK's TypeScript and the templates,
+// Makes the folder that goes to npm as dmnn: the command's four programs, the SDK's TypeScript and the templates,
 // laid out as the command looks for them (package/src and templates above itself).
 //
 //     node package/release/npm.mjs PROGRAMS OUT
@@ -50,9 +50,8 @@ if (existsSync(join(own, "CHANGELOG.md"))) cpSync(join(own, "CHANGELOG.md"), joi
 writeFileSync(join(out, "package.json"), JSON.stringify({
 	name, version, description, license, type: "module",
 	repository: { type: repository.type, url: repository.url },
-	// `npx dominion-blood` runs the one named like the package. In a project that has it installed, `dominion` is there too,
-	// and `dmnn` for short.
-	bin: { dominion: "cli.js", dmnn: "cli.js", [name]: "cli.js" },
+	// `npx dmnn` runs the one named like the package. A project that has it installed can say `dominion` too.
+	bin: { [name]: "cli.js", dominion: "cli.js" },
 	os: ["darwin"], cpu: ["arm64"],
 	engines: { node: ">=22" },
 	exports: Object.fromEntries(Object.entries(sources).map(([as, file]) => [as, file.replace("./src/", "./package/src/")])),

@@ -1,5 +1,5 @@
 /// The parts of the macOS layer that need no window. Nothing here is shown.
-namespace ui_program
+namespace ui_desk
 
 test "this process isn't a release, and has an age and a path" {
     provide { Sys, platform_mac.Rt } {

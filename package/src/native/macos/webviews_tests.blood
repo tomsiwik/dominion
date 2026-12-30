@@ -36,6 +36,8 @@ priv fn site(e: str) needs { platform.Webviews } {
         "webview.response" => platform.Webviews.allow(token, 1)
         "webview.scheme" => match url {
             "views://main/index.html" => platform.Webviews.serve(token, "text/html", std.bytes.of_str("<title>t</title><p>hello<script src=\"views://main/a.js\"></script>"))
+            // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+            "views://main/add.wasm" => platform.Webviews.serve(token, "application/wasm", b"\x00asm\x01\x00\x00\x00\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\x00\x07\x07\x01\x03add\x00\x00\x0a\x09\x01\x07\x00\x20\x00\x20\x01\x6a\x0b")
             "views://main/a.js" => platform.Webviews.serve(token, "text/javascript", std.bytes.of_str("webkit.messageHandlers.eventBridge.postMessage('script ' + window.early)"))
             _ => platform.Webviews.refuse(token)
         }
@@ -45,6 +47,7 @@ priv fn site(e: str) needs { platform.Webviews } {
 
 priv fn say(id: u32, js: str) needs { platform.Webviews } { platform.Webviews.evaluate(id, "webkit.messageHandlers.eventBridge.postMessage(String($js))") }
 
+@tag("boundary")
 test "a page is served, runs JavaScript, and goes only where it may" {
     provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
         let log: Vec<str> = []
@@ -91,6 +94,52 @@ test "a page is served, runs JavaScript, and goes only where it may" {
         platform.Webviews.allow(1, 1)
         for _ in 0..20 { let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02)) }
         assert platform.Events.next() is .None
+    } }
+}
+
+@tag("boundary")
+test "a local page can stream a WebAssembly module from its own scheme" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let id: u32 = 948
+        let _ = new_webview(hidden_view(id, false), [])
+        platform.Webviews.load(id, "views://main/index.html")
+        assert until("\"finished\"", mut log)
+        platform.Webviews.evaluate(id, "WebAssembly.instantiateStreaming(fetch('./add.wasm')).then(({instance}) => instance.exports.add(19, 23), String).then(result => webkit.messageHandlers.eventBridge.postMessage('wasm ' + result))")
+        assert until("\"text\":\"wasm ", mut log)
+        assert log[log.len() - 1].contains("\"text\":\"wasm 42\"")
+        platform.Webviews.remove(id)
+    } }
+}
+
+@tag("boundary")
+test "a page can add history, move by several entries and replace the forward path" {
+    provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
+        let log: Vec<str> = []
+        let id: u32 = 947
+        let _ = new_webview(hidden_view(id, false), [])
+        let url = "views://main/index.html"
+        assert platform.Webviews.history_position(id) == (-1, 0)
+        platform.Webviews.load(id, url)
+        assert until("\"finished\"", mut log)
+        platform.Webviews.evaluate(id, "onpopstate = () => webkit.messageHandlers.eventBridge.postMessage('visited ' + location.href); history.pushState(1, '', '#one'); history.pushState(2, '', '#two')")
+        say(id, "location.href")
+        assert until("\"text\":\"$url#two\"", mut log)
+        assert platform.Webviews.history_position(id) == (2, 3)
+        assert platform.Webviews.history_entry(id, -2) == .Some((url.clone(), "t"))
+        assert platform.Webviews.history_entry(id, 1) is .None
+        assert !platform.Webviews.go_to_offset(id, -3)
+        assert platform.Webviews.go_to_offset(id, -2)
+        assert until("\"text\":\"visited $url\"", mut log)
+        assert platform.Webviews.history_position(id) == (0, 3)
+        assert platform.Webviews.go_to_offset(id, 1)
+        assert until("\"text\":\"visited $url#one\"", mut log)
+        platform.Webviews.evaluate(id, "history.pushState(3, '', '#other')")
+        say(id, "location.href")
+        assert until("\"text\":\"$url#other\"", mut log)
+        assert !platform.Webviews.can_go(id, false)
+        assert platform.Webviews.history_position(id) == (2, 3)
+        platform.Webviews.remove(id)
     } }
 }
 
@@ -190,6 +239,7 @@ test "a page becomes a PDF and a PNG, and a download lands under its name" {
     } }
 }
 
+@tag("boundary")
 test "a real symbolic link is resolved, new files never replace old ones, and the socket is local" {
     provide { std.sys.Host, Rt, WindowSys, WebSys, HttpSys, HostSys, WebTestSys, Events, WebMoreSys, WebviewHost } {
         let folder = std.sys.Fs.resolve(std.sys.Env.var("TMPDIR") ?? "/private/tmp")?
@@ -314,6 +364,7 @@ test "a page takes files when core says so, and keeps WebKit's own drags" {
     } }
 }
 
+@tag("boundary")
 test "an Electron preload script talks to the main process and paints the page in WebKit" {
     provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
         let log: Vec<str> = []

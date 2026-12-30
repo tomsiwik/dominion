@@ -1,20 +1,24 @@
 namespace platform
 
 /// What a file panel shows. No text, and `None`, leave what the system chooses. `create` lets the user make folders.
-pub struct PanelLook { pub button: str = "", pub message: str = "", pub hidden: bool = false, pub create: Option<bool> = .None }
-pub struct OpenPanel { pub folder: str = "", pub types: Vec<str> = [], pub files: bool = true, pub directories: bool = false, pub multiple: bool = false, pub look: PanelLook = PanelLook {} }
-pub struct SavePanel { pub folder: str = "", pub name: str = "", pub extensions: Vec<str> = [], pub look: PanelLook = PanelLook {} }
+pub struct PanelLook { pub button: str = "", pub message: str = "", pub hidden: bool = false, pub create: Option<bool> = .None, pub packages: bool = false }
+pub struct OpenPanel { pub folder: str = "", pub types: Vec<str> = [], pub files: bool = true, pub directories: bool = false, pub multiple: bool = false, pub aliases: bool = true, pub look: PanelLook = PanelLook {} }
+pub struct SavePanel { pub folder: str = "", pub name: str = "", pub extensions: Vec<str> = [], pub label: str = "", pub tags: bool = true, pub look: PanelLook = PanelLook {} }
 /// `level` is 0 for information, 1 warning, 2 critical. `enter` is the button for the Enter key and `escape` the one for
 /// Escape, which the system otherwise gives to a button called Cancel. An empty `checkbox` shows none.
 pub struct MessageBox { pub level: u32 = 0, pub title: str = "", pub message: str = "", pub buttons: Vec<str> = [], pub enter: u64 = 0, pub escape: Option<u64> = .None, pub checkbox: str = "", pub checked: bool = false }
+
+pub enum Panel { Open(OpenPanel), Save(SavePanel), Alert(MessageBox) }
 
 pub service Dialogs {
     /// Blocks until the user is done. Empty when cancelled.
     fn open_files(p: OpenPanel) -> Vec<str>
     /// Blocks. Answers the index of the button, and whether the checkbox is on.
     fn message(m: MessageBox) -> (i64, bool)
-    /// Opens a sheet on the window and returns. Posts `save-panel` {token, status, path}.
-    fn save(window: u32, p: SavePanel, token: u64) -> u32
+    /// Blocks. None if cancelled.
+    fn save_file(p: SavePanel) -> Option<str>
+    /// Starts a sheet or, with window 0, a standalone file panel. Posts open-panel, save-panel or alert-panel.
+    fn present(window: u32, panel: Panel, token: u64) -> u32
     /// Closes the sheet. An event may still follow.
     fn dismiss(token: u64)
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// What `npx dominion-blood` and a project's `dominion` run: the command itself is a native program beside this file.
+// What `npx dmnn` and a project's `dominion` run: the command itself is a native program beside this file.
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";

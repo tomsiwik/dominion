@@ -1,6 +1,5 @@
 // Webviews, sessions and the code that runs in pages. Imported by all.test.ts.
 import "../../../shared/rpc.test.ts";
-import "../../../shared/rpcTransport.test.ts";
 import "../../../preload/compiled.test.ts";
 import "../../../preload/dragRegions.test.ts";
 import "../../../preload/encryption.test.ts";
@@ -13,7 +12,6 @@ import "../../../preload/tagLife.test.ts";
 import "../../../preload/tags.test.ts";
 import "../../../preload/webviewTagNavigation.test.ts";
 import "../../../browser/hostSocketLimits.test.ts";
-import "../proc/navigationRules.test.ts";
 import "../proc/sessionNetwork.test.ts";
 import "../proc/webviewDownloads.test.ts";
 import "../proc/webviewLifecycle.test.ts";

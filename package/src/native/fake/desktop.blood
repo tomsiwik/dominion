@@ -182,11 +182,35 @@ pub struct DialogsState {
     pub status: u32 = 0
 }
 
-pub layer Dialogs(st: view std.sync.Mutex<DialogsState>): platform.Dialogs {
+pub layer Dialogs(st: view std.sync.Mutex<DialogsState>): platform.Dialogs needs { platform.Events } {
     fn open_files(p: platform.OpenPanel) -> Vec<str> { st.with { mut s => s.opened.push(p.clone()); s.chosen.clone() } }
     fn message(m: platform.MessageBox) -> (i64, bool) { st.with { mut s => s.boxes.push(m.clone()); (s.button, s.checked) } }
-    fn save(_window: u32, p: platform.SavePanel, token: u64) -> u32 {
-        st.with { mut s => if s.status == 0 { s.saves.push(p.clone()); s.tokens.push(token) }; s.status }
+    fn save_file(p: platform.SavePanel) -> Option<str> {
+        st.with { mut s => s.saves.push(p.clone()); if s.chosen.is_empty() { Option.None } else { Option.Some(s.chosen[0].clone()) } }
+    }
+    fn present(window: u32, panel: platform.Panel, token: u64) -> u32 {
+        let code = st.with { s => s.status }
+        if code != 0 { return code }
+        st.with { mut s => s.tokens.push(token) }
+        match panel {
+            .Open(p) => {
+                let paths = st.with { mut s => s.opened.push(p.clone()); s.chosen.clone() }
+                platform.Events.push("{\"type\":\"open-panel\",\"token\":\"$token\",\"paths\":${std.json.encode<Vec<str>>(paths)}}")
+            }
+            .Alert(m) => {
+                let (button, checked) = st.with { mut s => s.boxes.push(m.clone()); (s.button, s.checked) }
+                platform.Events.push("{\"type\":\"alert-panel\",\"token\":\"$token\",\"response\":$button,\"checked\":$checked}")
+            }
+            .Save(p) => {
+                let path = st.with { mut s => s.saves.push(p.clone()); if s.chosen.is_empty() { "" } else { s.chosen[0].clone() } }
+                // Tests deliver the outcome of an attached save panel themselves.
+                if window == 0 {
+                    let status = if path.is_empty() { 3u32 } else { 0u32 }
+                    platform.Events.push("{\"type\":\"save-panel\",\"token\":\"$token\",\"status\":$status,\"path\":${std.json.encode<str>(path)}}")
+                }
+            }
+        }
+        0
     }
     fn dismiss(token: u64) { st.with { mut s => s.dismissed.push(token) } }
 }

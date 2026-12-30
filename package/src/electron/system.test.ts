@@ -313,9 +313,9 @@ test("open and save panels", async () => {
 	expect(await dialog.showOpenDialog({ properties: ["openFile", "multiSelections"] })).toEqual({ canceled: true, filePaths: [] });
 	expect(dialog.showOpenDialogSync({})).toBeUndefined();
 	expect(await dialog.showOpenDialog({ buttonLabel: "Pick", message: "Which?", properties: ["openDirectory", "showHiddenFiles", "createDirectory"] })).toEqual({ canceled: true, filePaths: [] });
-	await fails(dialog.showOpenDialog({ properties: ["treatPackageAsDirectory"] }), no);
-	await fails(dialog.showSaveDialog({ nameFieldLabel: "x" }), no);
-	expect(() => (dialog as any).showSaveDialogSync({})).toThrow(no);
+	expect(await dialog.showOpenDialog({ properties: ["treatPackageAsDirectory", "noResolveAliases"] })).toEqual({ canceled: true, filePaths: [] });
+	expect(await dialog.showSaveDialog({ nameFieldLabel: "x", showsTagField: false })).toEqual({ canceled: true, filePath: "" });
+	expect(dialog.showSaveDialogSync({})).toBeUndefined();
 	const winId = windowRequest.createWindow({ title: "t", url: null, frame: { x: 0, y: 0, width: 100, height: 100 }, styleMask: {}, titleBarStyle: "default", transparent: false, hidden: true } as any) as number;
 	try {
 		host.windowOf = () => winId;

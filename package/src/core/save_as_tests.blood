@@ -48,10 +48,10 @@ test "a save panel needs a window, goes with it, and a refusal leaves nothing be
     assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}")) == "invalid_handle"
     m.desktop.dialogs.with { mut s => s.status = 0 }
     let t = token_in(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}"))
-    provide { platform_fake.Dialogs(m.desktop.dialogs) } { desktop_window_closed(mut c.desktop, 1) }
+    provide { platform_fake.Events(m.events), platform_fake.Dialogs(m.desktop.dialogs) } { desktop_window_closed(mut c.desktop, 1) }
     assert m.desktop.dialogs.with { s => s.dismissed.len() } == 1
     assert why(fake_call(m, mut c, "electrobunReadSaveAs", saved(t))) == "invalid_handle"
-    provide { platform_fake.Dialogs(m.desktop.dialogs) } { stop_saves(mut c.desktop.saves) }
+    provide { platform_fake.Events(m.events), platform_fake.Dialogs(m.desktop.dialogs) } { stop_saves(mut c.desktop.saves) }
     assert why(fake_call(m, mut c, "electrobunSaveAs", "{\"window\":1}")) == "closed"
     m.drop()
 }

@@ -19,6 +19,12 @@ pub extern service PanelSys {
     @objc("setMessage:") fn set_message(p: Id, s: Id)
     @objc("setShowsHiddenFiles:") fn set_hidden(p: Id, on: bool)
     @objc("setCanCreateDirectories:") fn set_create(p: Id, on: bool)
+    @objc("setResolvesAliases:") fn set_aliases(p: Id, on: bool)
+    @objc("setTreatsFilePackagesAsDirectories:") fn set_packages(p: Id, on: bool)
+    @objc("setNameFieldLabel:") fn set_name_label(p: Id, s: Id)
+    @objc("setShowsTagField:") fn set_tags(p: Id, on: bool)
+    @objc("beginWithCompletionHandler:") fn standalone(p: Id, done: objc.ObjcBlock<fn(i64) -> ()>)
+    @objc("window") fn alert_window(a: Id) -> Id
     @objc("runModal") fn run(p: Id) -> i64
     @objc("URLs") fn urls(p: Id) -> Id
     @objc("URL") fn url(p: Id) -> Option<Id>
@@ -48,6 +54,7 @@ priv fn string_array(all: Vec<str>) -> Id needs { Rt, DeskSys } {
 fn set_look(panel: Id, l: platform.PanelLook) needs { Rt, PanelSys } {
     if l.button != "" { PanelSys.set_prompt(panel, nsstring(l.button)) }
     if l.message != "" { PanelSys.set_message(panel, nsstring(l.message)) }
+    if l.packages { PanelSys.set_packages(panel, true) }
     if l.hidden { PanelSys.set_hidden(panel, true) }
     if l.create is .Some(on) { PanelSys.set_create(panel, on) }
 }
@@ -58,6 +65,7 @@ fn open_panel(p: platform.OpenPanel) -> Id needs { Rt, DeskSys, PanelSys } {
     PanelSys.set_files(panel, p.files)
     PanelSys.set_directories(panel, p.directories)
     PanelSys.set_multiple(panel, p.multiple)
+    if !p.aliases { PanelSys.set_aliases(panel, false) }
     if p.folder != "" { PanelSys.set_folder(panel, DeskSys.file_url(DeskSys.url_class(), nsstring(p.folder))) }
     if !p.types.is_empty() { PanelSys.set_types(panel, string_array(p.types)) }
     set_look(panel, p.look)
@@ -90,52 +98,96 @@ fn save_event_json(token: u64, answer: i64, path: str) -> str {
     "{\"type\":\"save-panel\",\"token\":\"$token\",\"status\":${if answer == 0 { 3u32 } else { 4u32 }}}"
 }
 
-pub layer Dialogs: platform.Dialogs needs { Rt, DeskSys, PanelSys, objc.BlockRuntime } {
+fn panel_paths(panel: Id, answer: i64) -> Vec<str> needs { Rt, PanelSys, DeskSys } {
+    let out: Vec<str> = []
+    if answer != 1 { return out }
+    let urls = PanelSys.urls(panel)
+    for i in 0..Rt.array_count(urls) {
+        if DeskSys.url_path(Rt.array_at(urls, i)) is .Some(s) { if Rt.utf8(s) is .Some(path) { out.push(path) } }
+    }
+    out
+}
+
+fn save_panel(p: platform.SavePanel) -> Id needs { Rt, PanelSys, DeskSys } {
+    let panel = PanelSys.save_panel(PanelSys.save_class())
+    if p.folder != "" { PanelSys.set_folder(panel, DeskSys.file_url(DeskSys.url_class(), nsstring(p.folder))) }
+    if !p.extensions.is_empty() {
+        // Extensions that no app has declared work too, which UTTypes wouldn't allow.
+        PanelSys.set_types(panel, string_array(p.extensions))
+        PanelSys.set_other_types(panel, false)
+    }
+    if p.name != "" { PanelSys.set_name(panel, nsstring(p.name)) }
+    if p.label != "" { PanelSys.set_name_label(panel, nsstring(p.label)) }
+    if !p.tags { PanelSys.set_tags(panel, false) }
+    set_look(panel, p.look)
+    panel
+}
+
+fn save_path(panel: Id) -> Option<str> needs { Rt, PanelSys, DeskSys } {
+    let .Some(u) = PanelSys.url(panel) else { return .None }
+    let .Some(s) = DeskSys.url_path(u) else { return .None }
+    Rt.utf8(s)
+}
+
+fn alert_checked(a: Id) -> bool needs { PanelSys } {
+    match PanelSys.checkbox(a) { .Some(c) => PanelSys.state(c) == 1, .None => false }
+}
+
+fn finish_panel(token: u64, answer: i64, open: bool) needs { Rt, DeskSys, PanelSys } {
+    if numbered("alert", token) is .Some(a) {
+        let checked = alert_checked(a)
+        set_numbered("alert", token, .None)
+        post("{\"type\":\"alert-panel\",\"token\":\"$token\",\"response\":${answer - 1000},\"checked\":$checked}")
+    } else if numbered("panel", token) is .Some(panel) {
+        let result = if open {
+            "{\"type\":\"open-panel\",\"token\":\"$token\",\"paths\":${std.json.encode<Vec<str>>(panel_paths(panel, answer))}}"
+        } else { save_event_json(token, answer, if answer == 1 { save_path(panel) ?? "" } else { "" }) }
+        set_numbered("panel", token, .None)
+        post(result)
+    }
+}
+
+pub layer Dialogs: platform.Dialogs needs { Rt, DeskSys, PanelSys, WindowSys, objc.BlockRuntime } {
     fn open_files(p: platform.OpenPanel) -> Vec<str> {
         let panel = open_panel(p)
-        let out: Vec<str> = []
-        if PanelSys.run(panel) != 1 { return out }
-        let urls = PanelSys.urls(panel)
-        for i in 0..Rt.array_count(urls) {
-            if DeskSys.url_path(Rt.array_at(urls, i)) is .Some(s) { if Rt.utf8(s) is .Some(path) { out.push(path) } }
-        }
-        out
+        panel_paths(panel, PanelSys.run(panel))
     }
-    /// The first button answers 1000.
     fn message(m: platform.MessageBox) -> (i64, bool) {
         let a = message_alert(m)
         let button = PanelSys.run(a) - 1000
-        (button, m.checkbox != "" && match PanelSys.checkbox(a) { .Some(c) => PanelSys.state(c) == 1, .None => false })
+        (button, m.checkbox != "" && alert_checked(a))
     }
-    fn save(window: u32, p: platform.SavePanel, token: u64) -> u32 {
-        let .Some(w) = window_of(window) else { return 6 }
-        if PanelSys.sheet(w) is .Some(_) { return 8 }
-        let panel = PanelSys.save_panel(PanelSys.save_class())
-        if p.folder != "" { PanelSys.set_folder(panel, DeskSys.file_url(DeskSys.url_class(), nsstring(p.folder))) }
-        if !p.extensions.is_empty() {
-            // Extensions that no app has declared work too, which UTTypes wouldn't allow.
-            PanelSys.set_types(panel, string_array(p.extensions))
-            PanelSys.set_other_types(panel, false)
+    fn save_file(p: platform.SavePanel) -> Option<str> {
+        let panel = save_panel(p)
+        if PanelSys.run(panel) == 1 { save_path(panel) } else { .None }
+    }
+    fn present(window: u32, panel: platform.Panel, token: u64) -> u32 {
+        let owner = window_of(window)
+        if owner is .Some(w) {
+            if PanelSys.sheet(w) is .Some(_) { return 8 }
+        } else if window != 0 || panel is .Alert(_) { return 6 }
+        let shown = match panel { .Open(p) => open_panel(p), .Save(p) => save_panel(p), .Alert(m) => message_alert(m) }
+        let open = panel is .Open(_)
+        set_numbered(if panel is .Alert(_) { "alert" } else { "panel" }, token, .Some(shown))
+        let b = PanelSys.done({ answer => finish_panel(token, answer, open) })
+        match owner {
+            .Some(w) => PanelSys.begin(shown, w, b)
+            .None => PanelSys.standalone(shown, b)
         }
-        if p.name != "" { PanelSys.set_name(panel, nsstring(p.name)) }
-        set_look(panel, p.look)
-        set_numbered("save", token, .Some(panel))
-        let b = PanelSys.done({ answer =>
-            // Gone when core has closed it.
-            if numbered("save", token) is .Some(shown) {
-                let path = match PanelSys.url(shown) { .Some(u) => match DeskSys.url_path(u) { .Some(s) => Rt.utf8(s) ?? "", .None => "" }, .None => "" }
-                set_numbered("save", token, .None)
-                post(save_event_json(token, answer, path))
-            }
-        })
-        PanelSys.begin(panel, w, b)
         objc.block_release(move b)
         0
     }
     fn dismiss(token: u64) {
-        let .Some(panel) = numbered("save", token) else { return }
-        let _ = DeskSys.autorelease(Rt.retain(panel))
-        set_numbered("save", token, .None)
-        PanelSys.cancel(panel, .None)
+        // Stop accepting the result before asking AppKit to end the sheet. It may call the block right away.
+        if numbered("alert", token) is .Some(alert) {
+            let _ = DeskSys.autorelease(Rt.retain(alert))
+            set_numbered("alert", token, .None)
+            let sheet = PanelSys.alert_window(alert)
+            if WindowSys.sheet_parent(sheet) is .Some(w) { WindowSys.end_sheet(w, sheet) }
+        } else if numbered("panel", token) is .Some(panel) {
+            let _ = DeskSys.autorelease(Rt.retain(panel))
+            set_numbered("panel", token, .None)
+            PanelSys.cancel(panel, .None)
+        }
     }
 }

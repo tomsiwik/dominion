@@ -129,7 +129,7 @@ pub layer WebviewHost: platform.WebviewHost needs { Rt, WindowSys, WebSys, HttpS
             if n == 0 { post("{\"type\":\"webview.socket\",\"conn\":$conn,\"state\":\"closed\"}"); return out }
             // Nothing more for now.
             if n < 0 { break }
-            out.append_copy(b.slice(0, n.to_u64()))
+            out.push_bytes(b[0..n.to_u64()])
             if out.len() >= 4194304 { break }
         }
         HostSys.enable(c, 1)

@@ -1,9 +1,9 @@
-/// Save panels, one per window. The app is told when one is done, and then reads the path.
+/// One sheet per window. Save results wait for a read. Open and alert results go straight to the caller.
 /// Ported from Electrobun (core/save_as.zig, core/main.zig). Copyright Blackboard Technologies Inc., MIT license; see
 /// NOTICE.md.
 namespace core
 
-const MAX_SAVES: u64 = 32
+const MAX_PANELS: u64 = 32
 
 /// How far one panel is. It is one value, and only `after` says what follows what.
 @derive(Eq)
@@ -36,22 +36,45 @@ pub fn Save.after(s: Save, t: SaveTurn) -> Save {
 /// The status the app reads: 8 while the panel is open, 0 with a path.
 pub fn Save.code(s: Save) -> u32 { match s { .Open => 8, .Chosen(_) => 0, .Ended(code) => code } }
 
-pub struct SaveDialog { pub token: u64, pub window: u32, pub state: Save = .Open }
+@derive(Eq)
+pub enum PendingPanel { Save(Save), Files, Button }
+pub struct SaveDialog { pub token: u64, pub window: u32, pub state: PendingPanel }
 pub struct SaveDialogs { pub list: Vec<SaveDialog> = [], pub next: u64 = 0x5341000000000001, pub closed: bool = false }
 
 pub fn save_as(mut st: SaveDialogs, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Dialogs } fails { std.json.Bad } {
     match name {
-        "electrobunSaveAs" | "electrobunSaveAsWithWake" => .Some(start_save(mut st, name, args)?)
+        "electrobunSaveAs" | "electrobunSaveAsWithWake" | "saveDialog" | "saveDialogSync" => {
+            let folder = args.str_or("folder", "")?
+            let filename = args.str_or("filename", "")?
+            let extensions = args.str_or("extensions", "")?
+            if !valid_save(folder, filename, extensions) { return .Some(failure(.InvalidArgument, "Invalid folder, name or extensions")) }
+            let p = platform.SavePanel {
+                folder, name: filename, extensions: if extensions.is_empty() { [] } else { extensions.split(",") }, look: panel_look(args)?
+                label: args.str_or("nameFieldLabel", "")?, tags: args.bool_or("showsTagField", true)?
+            }
+            if name == "saveDialogSync" { return .Some(match platform.Dialogs.save_file(p) { .Some(path) => quoted(path), .None => "null" }) }
+            .Some(start_panel(mut st, name, args, .Save(p))?)
+        }
+        "openFilePanel" => .Some(start_panel(mut st, name, args, .Open(open_panel(args)?))?)
+        "messagePanel" => .Some(start_panel(mut st, name, args, .Alert(message_box(args)?))?)
+        "cancelPanel" => {
+            let token = token_arg(args)?
+            let .Some(i) = st.list.find_index({ d => d.token == token }) else { return .Some(reply(6, name)) }
+            if st.list[i].state is .Save(_) { return .Some(reply(6, name)) }
+            let _ = st.list.try_remove(i)
+            platform.Dialogs.dismiss(token)
+            .Some("null")
+        }
         "electrobunReadSaveAs" | "electrobunCancelSaveAs" | "electrobunReleaseSaveAs" => {
             let token = token_arg(args)?
             let window = args.field("window")?.as_u64()?
             let .Some(i) = st.list.find_index({ d => d.token == token && d.window.to_u64() == window }) else { return .Some(reply(6, name)) }
-            let state = st.list[i].state.clone()
+            let .Save(state) = st.list[i].state.clone() else { return .Some(reply(6, name)) }
             .Some(match name {
                 "electrobunReadSaveAs" => match state { .Chosen(path) => "{\"path\":${quoted(path)}}", other => reply(other.code(), name) }
                 "electrobunCancelSaveAs" => {
                     if state == .Open {
-                        st.list[i].state = state.after(.Cancel)
+                        st.list[i].state = .Save(state.after(.Cancel))
                         platform.Dialogs.dismiss(token)
                     }
                     "null"
@@ -63,22 +86,31 @@ pub fn save_as(mut st: SaveDialogs, name: str, args: std.json.Cursor) -> Option<
     }
 }
 
-/// `{token}`, or a failure. Then `save-as-ready` {token} follows, except after a cancel by the app.
-priv fn start_save(mut st: SaveDialogs, name: str, args: std.json.Cursor) -> str needs { platform.Dialogs } fails { std.json.Bad } {
-    let folder = args.str_or("folder", "")?
-    let filename = args.str_or("filename", "")?
-    let extensions = args.str_or("extensions", "")?
-    if !valid_save(folder, filename, extensions) { return failure(.InvalidArgument, "Invalid folder, name or extensions") }
+priv fn start_panel(mut st: SaveDialogs, name: str, args: std.json.Cursor, panel: platform.Panel) -> str needs { platform.Dialogs } fails { std.json.Bad } {
     let .Some(window) = narrow_id(args, "window")? else { return reply(6, name) }
-    if window == 0 { return reply(6, name) }
+    if window == 0 && name != "openFilePanel" && name != "saveDialog" { return reply(6, name) }
     if st.closed { return reply(9, name) }
-    if st.list.len() >= MAX_SAVES || st.list.any({ d => d.window == window }) { return reply(8, name) }
+    if st.list.len() >= MAX_PANELS || st.list.any({ d => d.window == window }) { return reply(8, name) }
     let token = st.next
     st.next = token + 1
-    let code = platform.Dialogs.save(window, platform.SavePanel { folder, name: filename, extensions: if extensions.is_empty() { [] } else { extensions.split(",") }, look: panel_look(args)? }, token)
+    let state: PendingPanel = match panel { .Open(_) => .Files, .Save(_) => .Save(.Open), .Alert(_) => .Button }
+    let code = platform.Dialogs.present(window, panel, token)
     if code != 0 { return reply(code, name) }
-    st.list.push(SaveDialog { token, window })
+    st.list.push(SaveDialog { token, window, state })
     "{\"token\":\"$token\"}"
+}
+
+/// A late answer after cancellation, or one for a different kind of panel, cannot finish another request.
+pub fn panel_event(mut st: SaveDialogs, kind: str, e: std.json.Cursor) -> Seen fails { std.json.Bad } {
+    let token = token_arg(e)?
+    let .Some(i) = st.list.find_index({ d => d.token == token }) else { return .Drop }
+    let result = match (st.list[i].state, kind) {
+        (.Files, "open-panel") => std.json.encode<Vec<str>>(strings(e.field("paths")?)?)
+        (.Button, "alert-panel") => "{\"response\":${e.field("response")?.as_i64()?},\"checked\":${e.field("checked")?.as_bool()?}}"
+        _ => return .Drop
+    }
+    let _ = st.list.try_remove(i)
+    .Deliver("{\"type\":\"panel-ready\",\"token\":\"$token\",\"result\":$result}")
 }
 
 /// The first outcome counts.
@@ -87,18 +119,22 @@ pub fn save_event(mut st: SaveDialogs, e: std.json.Cursor) -> Seen fails { std.j
     let code = e.field("status")?.as_u64()?
     let path = e.str_or("path", "")?
     let .Some(i) = st.list.find_index({ d => d.token == token }) else { return .Drop }
-    if st.list[i].state != .Open { return .Drop }
-    st.list[i].state = st.list[i].state.after(.Outcome(code, path))
+    if st.list[i].state != .Save(.Open) { return .Drop }
+    st.list[i].state = .Save(Save.Open.after(.Outcome(code, path)))
     .Deliver("{\"type\":\"save-as-ready\",\"token\":\"$token\"}")
 }
 
+priv fn showing(p: PendingPanel) -> bool {
+    match p { .Save(s) => s == .Open, .Files | .Button => true }
+}
+
 pub fn drop_saves(mut st: SaveDialogs, window: u32) needs { platform.Dialogs } {
-    for d in st.list { if d.window == window && d.state == .Open { platform.Dialogs.dismiss(d.token) } }
+    for d in st.list { if d.window == window && showing(d.state) { platform.Dialogs.dismiss(d.token) } }
     st.list.retain({ d => d.window != window })
 }
 
 pub fn stop_saves(mut st: SaveDialogs) needs { platform.Dialogs } {
-    for d in st.list { if d.state == .Open { platform.Dialogs.dismiss(d.token) } }
+    for d in st.list { if showing(d.state) { platform.Dialogs.dismiss(d.token) } }
     st.list = []
     st.closed = true
 }

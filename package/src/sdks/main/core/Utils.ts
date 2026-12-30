@@ -9,7 +9,7 @@ export { cancelQuitApproval, quit, quitAfterApproval, relaunch, requestQuitAppro
 import { statSync } from "cottontail:fs";
 import { basename, join } from "cottontail:path";
 import { bundle } from "../proc/bundle.ts";
-import { clipboard, desktopRequest, hasNotificationCallbacks, loginItemNative, saveAs as askWhereToSave } from "../proc/desktopNative.ts";
+import { clipboard, desktopRequest, hasNotificationCallbacks, openFilePanel, loginItemNative, saveAs as askWhereToSave } from "../proc/desktopNative.ts";
 import { electrobunEventEmitter } from "../events/eventEmitter.ts";
 import {
 	normalizeNotificationOptions,
@@ -167,7 +167,7 @@ export const openFileDialog = async (
 		...opts,
 	};
 
-	return desktopRequest.openFileDialog(optsWithDefault);
+	return openFilePanel(0, optsWithDefault);
 };
 
 export type MessageBoxOptions = {

@@ -1,0 +1,42 @@
+/// Decode the same 8,192 messages each time. Compare only how we advance through one receive buffer.
+namespace frames
+
+const N: u64 = 8192
+
+fn measure(input: Vec<u8>, count: u64, copy: bool) -> u64 needs { std.sys.Clock } {
+    let sum: u64 = 0
+    let before = std.sys.Clock.now()
+    for _ in 0..(N / count) {
+        let bytes = input.clone()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let .Frame { frame, consumed } = core.ws_read(bytes[at..bytes.len()]) else { return 0 }
+            sum += frame.payload[0].to_u64()
+            if copy { bytes = bytes.slice(consumed, bytes.len()) } else { at += consumed }
+        }
+    }
+    let elapsed = std.sys.Clock.now() - before
+    if sum != N * 65 { return 0 }
+    elapsed / N
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let frame: Vec<u8> = [129, 128 | 26, 3, 5, 7, 9]
+    for j in 0..26 { frame.push(65 ^ frame[2 + j % 4]) }
+    for count in [1u64, 128, 512, 2048] {
+        let input: Vec<u8> = []
+        for _ in 0..count { input.append_copy(frame) }
+        let copies: Vec<u64> = []
+        let offsets: Vec<u64> = []
+        for i in 0..9 {
+            for copy in [i % 2 == 0, i % 2 != 0] {
+                let ns = measure(input, count, copy)
+                if ns == 0 { std.sys.Stdio.write_out("invalid frame or checksum\n")?; return }
+                if copy { copies.push(ns) } else { offsets.push(ns) }
+            }
+        }
+        copies.sort()
+        offsets.sort()
+        std.sys.Stdio.write_out("frames=$count copy_ns_per_frame=${copies[4]} offset_ns_per_frame=${offsets[4]}\n")?
+    }
+}

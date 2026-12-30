@@ -321,6 +321,7 @@ pub layer Webviews: platform.Webviews needs { Rt, WindowSys, WebSys, WebMoreSys,
         web_keep("view.$id", .None)
         set_file_view(id, .None)
         WebSys.stop(w)
+        finish_choice(w, 0, 0)
         drop_questions(id)
         let u = WebSys.controller(WebSys.config(w))
         WebSys.remove_handlers(u)
@@ -351,6 +352,25 @@ pub layer Webviews: platform.Webviews needs { Rt, WindowSys, WebSys, WebMoreSys,
     fn load_html(id: u32, html: str) { if webview(id) is .Some(w) { let _ = WebSys.load_html(w, nsstring(html), .None) } }
     fn can_go(id: u32, back: bool) -> bool { match webview(id) { .Some(w) => if back { WebSys.can_back(w) } else { WebSys.can_forward(w) }, .None => false } }
     fn go(id: u32, back: bool) { if webview(id) is .Some(w) { let _ = if back { WebSys.back(w) } else { WebSys.forward(w) } } }
+    fn history_position(id: u32) -> (i64, i64) {
+        let .Some(w) = webview(id) else { return (-1, 0) }
+        let list = WebSys.history(w)
+        if WebSys.current_item(list) is .None { return (-1, 0) }
+        let back = Rt.array_count(WebSys.back_list(list)).to_i64()
+        (back, back + 1 + Rt.array_count(WebSys.forward_list(list)).to_i64())
+    }
+    fn history_entry(id: u32, offset: i64) -> Option<(str, str)> {
+        let .Some(w) = webview(id) else { return .None }
+        let .Some(item) = WebSys.history_at(WebSys.history(w), offset) else { return .None }
+        .Some((url_text(item), match WebSys.entry_title(item) { .Some(t) => text_of(t), .None => "" }))
+    }
+    fn go_to_offset(id: u32, offset: i64) -> bool {
+        let .Some(w) = webview(id) else { return false }
+        let .Some(item) = WebSys.history_at(WebSys.history(w), offset) else { return false }
+        WebSys.go_to(w, item) is .Some(_)
+    }
+    fn stop_loading(id: u32) { if webview(id) is .Some(w) { WebSys.stop(w) } }
+    fn reload_from_origin(id: u32) { if webview(id) is .Some(w) { let _ = WebSys.reload_origin(w) } }
     fn reload(id: u32) { if webview(id) is .Some(w) { let _ = WebSys.reload(w) } }
     fn evaluate(id: u32, js: str) { if webview(id) is .Some(w) { WebSys.evaluate(w, nsstring(js), .None) } }
     fn set_scripts(id: u32, scripts: Vec<str>) { if webview(id) is .Some(w) { put_scripts(w, scripts) } }

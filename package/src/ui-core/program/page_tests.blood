@@ -3,7 +3,7 @@ namespace ui_program
 
 test "a page draws and measures without a window" {
     provide { std.sys.Host } { provide { std.Unsafe } { provide {
-        Sys, platform_mac.AppSys, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys
+        ui_desk.Sys, platform_mac.AppSys, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys
         ui_mac.Mac, ui_mac.Own, objc.BlockSys, objc.DarwinBlockRuntime
     } { provide { ui_js.Js } { provide { ui_gfx.Live, ui_gfx.Kept } { provide { ui_bridge.Live } {
         ui_js.set_sync(ui_mac.sync_address())
@@ -14,7 +14,7 @@ test "a page draws and measures without a window" {
             ui_mac.MacText(r.fonts), ui_mac.MacShapes(r.fonts), ui_mac.MacScreen(r), ui_mac.MacImages(r), ui_mac.MacInput(r), ui_mac.MacBoard(r), ui_mac.MacField(r), ui_mac.MacProbe(r)
             platform_fake.Events(m.events), platform_fake.Windows(m.windows), platform_fake.SystemAppearance(m.desktop.appearance), platform_fake.Dock(m.dock)
             platform_fake.Shell(m.desktop.shell), platform_fake.Notifications(m.desktop.notifications)
-            Desk(r)
+            ui_desk.Desk(r)
         } { try run_page(dir.path()) }
         m.drop()
         dir.close()?

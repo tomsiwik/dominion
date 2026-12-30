@@ -29,18 +29,11 @@ pub fn shell(name: str, args: std.json.Cursor) -> Option<str> needs { platform.S
             let end = if temp.len() > 1 && temp.ends_with("/") { temp.len() - 1 } else { temp.len() }
             .Some("{\"home\":${quoted(home)},\"temp\":${quoted(temp[0..end])}}")
         }
-        "openFileDialog" => {
-            let types = args.str_or("allowedFileTypes", "*")?
-            .Some(std.json.encode<Vec<str>>(platform.Dialogs.open_files(platform.OpenPanel {
-                folder: args.str_or("startingFolder", "")?, types: if types.is_empty() || types == "*" { [] } else { types.split(",") },
-                files: args.bool_or("canChooseFiles", true)?, directories: args.bool_or("canChooseDirectory", true)?,
-                multiple: args.bool_or("allowsMultipleSelection", true)?, look: panel_look(args)?,
-            })))
-        }
-        "showMessageBox" => .Some("${message_box(args)?.0}")
+        "openFileDialog" => .Some(std.json.encode<Vec<str>>(platform.Dialogs.open_files(open_panel(args)?)))
+        "showMessageBox" => .Some("${platform.Dialogs.message(message_box(args)?).0}")
         // The same for a box with a checkbox: {response, checked}.
         "messageBoxWithCheckbox" => {
-            let (response, checked) = message_box(args)?
+            let (response, checked) = platform.Dialogs.message(message_box(args)?)
             .Some("{\"response\":$response,\"checked\":$checked}")
         }
         "electrobunGetLoginItem" => .Some(login_answer(name, .None))
@@ -52,12 +45,21 @@ pub fn shell(name: str, args: std.json.Cursor) -> Option<str> needs { platform.S
 /// The optional looks of an open or a save panel.
 pub fn panel_look(args: std.json.Cursor) -> platform.PanelLook fails { std.json.Bad } {
     let create: Option<bool> = match args.opt_field("canCreateDirectories")? { .Some(c) => .Some(c.as_bool()?), .None => .None }
-    platform.PanelLook { button: args.str_or("buttonLabel", "")?, message: args.str_or("panelMessage", "")?, hidden: args.bool_or("showsHiddenFiles", false)?, create }
+    platform.PanelLook { button: args.str_or("buttonLabel", "")?, message: args.str_or("panelMessage", "")?, hidden: args.bool_or("showsHiddenFiles", false)?, create, packages: args.bool_or("treatPackageAsDirectory", false)? }
 }
 
-/// Shows a box. Buttons without a text are left out; `defaultId`, `cancelId` and the answer count the ones that are shown.
+fn open_panel(args: std.json.Cursor) -> platform.OpenPanel fails { std.json.Bad } {
+    let types = args.str_or("allowedFileTypes", "*")?
+    platform.OpenPanel {
+        folder: args.str_or("startingFolder", "")?, types: if types.is_empty() || types == "*" { [] } else { types.split(",") },
+        files: args.bool_or("canChooseFiles", true)?, directories: args.bool_or("canChooseDirectory", true)?,
+        multiple: args.bool_or("allowsMultipleSelection", true)?, aliases: !args.bool_or("noResolveAliases", false)?, look: panel_look(args)?,
+    }
+}
+
+/// Makes a box. Buttons without a text are left out; `defaultId`, `cancelId` and the answer count the ones that are shown.
 /// Electrobun ignores `detail`, `defaultId` and `cancelId` here; its own defaults, "", 0 and -1, change nothing.
-priv fn message_box(args: std.json.Cursor) -> (i64, bool) needs { platform.Dialogs } fails { std.json.Bad } {
+fn message_box(args: std.json.Cursor) -> platform.MessageBox fails { std.json.Bad } {
     let buttons: Vec<str> = []
     if args.opt_field("buttons")? is .Some(list) {
         for b in strings(list)? { let t = b.trim(); if !t.is_empty() { buttons.push(t) } }
@@ -68,12 +70,12 @@ priv fn message_box(args: std.json.Cursor) -> (i64, bool) needs { platform.Dialo
     let escape = args.i64_or("cancelId", -1)?
     let message = args.str_or("message", "")?
     let detail = args.str_or("detail", "")?
-    platform.Dialogs.message(platform.MessageBox {
+    platform.MessageBox {
         level: match args.str_or("type", "info")? { "warning" => 1, "error" | "critical" => 2, _ => 0 }, title: args.str_or("title", "")?
         message: if message.is_empty() || detail.is_empty() { "$message$detail" } else { "$message\n\n$detail" }, buttons
         enter: if enter > 0 && enter < count { enter.to_u64() } else { 0 }, escape: if escape >= 0 && escape < count { .Some(escape.to_u64()) } else { .None }
         checkbox: args.str_or("checkboxLabel", "")?, checked: args.bool_or("checkboxChecked", false)?
-    })
+    }
 }
 
 /// `{state}`, or the failure. The user can change it at any time, so it's read again after a change.

@@ -181,13 +181,45 @@ export const trayControls = createTrayControls(core);
 export const clipboard = createClipboard(core);
 export const fileDrag = createFileDrag(core);
 const saveDialogs = createSaveDialogs(core);
-export const saveAs = saveDialogs.saveAs;
+export const { saveAs, saveDialog, saveDialogSync } = saveDialogs;
+
+type OpenOptions = Parameters<typeof desktopRequest.openFileDialog>[0] & { noResolveAliases?: boolean };
+type AlertOptions = Parameters<typeof desktopRequest.showMessageBox>[0] & { checkboxLabel?: string; checkboxChecked: boolean };
+type AlertAnswer = { response: number; checked: boolean };
+const panels = new Map<string, { window: number; finish(result?: unknown): void }>();
+
+/** One token per native sheet. Its owner going away has the same result as Cancel. */
+function panel<T>(name: string, window: number, options: object, cancelled: T, signal?: AbortSignal): Promise<T> {
+	if (signal?.aborted) return Promise.resolve(cancelled);
+	if (signal && (typeof signal.addEventListener !== "function" || typeof signal.removeEventListener !== "function")) throw new TypeError("Expected an AbortSignal");
+	const { token } = call<{ token: string }>(name, { ...options, window });
+	return new Promise((resolve) => {
+		const abort = () => finish();
+		function finish(result?: unknown) {
+			if (!panels.delete(token)) return;
+			signal?.removeEventListener("abort", abort);
+			if (result === undefined) status("cancelPanel", { token });
+			resolve(result === undefined ? cancelled : result as T);
+		}
+		panels.set(token, { window, finish });
+		signal?.addEventListener("abort", abort, { once: true });
+	});
+}
+
+export const openFilePanel = (window: number, options: OpenOptions) => panel<string[]>("openFilePanel", window, options, []);
+export const messagePanel = (window: number, options: AlertOptions, signal?: AbortSignal) =>
+	panel<AlertAnswer>("messagePanel", window, options, { response: -1, checked: options.checkboxChecked }, signal);
+
+on("panel-ready", ({ token, result }) => panels.get(token)?.finish(result));
 
 on("tray-activated", trayControls.dispatch);
 on("save-as-ready", ({ token }) => saveDialogs.ready(token));
 on("file-drop-ready", ({ id }) => fileDrag.dropReady(id));
 on("drag-files-ready", ({ token }) => fileDrag.dragReady(token));
-on("windowClose", ({ id }) => saveDialogs.close(id));
+on("windowClose", ({ id }) => {
+	saveDialogs.close(id);
+	for (const panel of panels.values()) if (panel.window === id) panel.finish();
+});
 
 /** Call when a view is gone. */
 export const desktopViewClosed = (id: number): void => fileDrag.close(id);
@@ -289,6 +321,7 @@ call("setNotificationHandler", { enabled: true });
 beforeStop(() => {
 	fileDrag.stop();
 	saveDialogs.stop();
+	for (const panel of panels.values()) panel.finish();
 	power.stop();
 	appearance.stop();
 	trayControls.stop();

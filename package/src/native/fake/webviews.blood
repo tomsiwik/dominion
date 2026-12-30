@@ -75,6 +75,37 @@ pub layer Webviews(st: view std.sync.Mutex<WebviewState>): platform.Webviews {
         st.with { s => s.views.any { v => v.id == id && (if back { v.at > 0 } else { v.at + 1 < v.history.len() }) } }
     }
     fn go(id: u32, back: bool) { on(st, id) { mut v => if back && v.at > 0 { v.at = v.at - 1 } else if !back && v.at + 1 < v.history.len() { v.at = v.at + 1 } } }
+    fn history_position(id: u32) -> (i64, i64) {
+        st.with { s =>
+            let pos: (i64, i64) = (-1, 0)
+            for v in s.views { if v.id == id && !v.history.is_empty() { pos = (v.at.to_i64(), v.history.len().to_i64()) } }
+            pos
+        }
+    }
+    fn history_entry(id: u32, offset: i64) -> Option<(str, str)> {
+        st.with { s =>
+            let entry: Option<(str, str)> = .None
+            for v in s.views { if v.id == id && offset >= -v.at.to_i64() && offset < v.history.len().to_i64() - v.at.to_i64() {
+                entry = .Some((v.history[(v.at.to_i64() + offset).to_u64()].clone(), ""))
+            } }
+            entry
+        }
+    }
+    fn go_to_offset(id: u32, offset: i64) -> bool {
+        st.with { mut s =>
+            let moved = false
+            for i in 0..s.views.len() {
+                let at = s.views[i].at.to_i64()
+                if s.views[i].id == id && offset >= -at && offset < s.views[i].history.len().to_i64() - at {
+                    s.views[i].at = (at + offset).to_u64()
+                    moved = true
+                }
+            }
+            moved
+        }
+    }
+    fn stop_loading(id: u32) {}
+    fn reload_from_origin(id: u32) { on(st, id) { mut v => v.reloads = v.reloads + 1 } }
     fn reload(id: u32) { on(st, id) { mut v => v.reloads = v.reloads + 1 } }
     fn evaluate(id: u32, js: str) { on(st, id) { mut v => v.ran.push(js.clone()) } }
     fn set_scripts(id: u32, scripts: Vec<str>) { on(st, id) { mut v => v.scripts = scripts.clone() } }

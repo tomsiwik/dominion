@@ -91,7 +91,7 @@ pub extern service WebSys {
     @objc("setCanChooseDirectories:") fn allow_folders(p: Id, on: bool)
     @objc("allowsMultipleSelection") fn many(p: Id) -> bool
     @objc("allowsDirectories") fn folders(p: Id) -> bool
-    @objc("runModal") fn run_modal(p: Id) -> i64
+    @objc("beginSheetModalForWindow:completionHandler:") fn choose_files(p: Id, window: Id, done: objc.OnceBlock<fn(i64) -> ()>)
     @objc("URLs") fn urls(p: Id) -> Id
     @objc("fileURLWithPath:isDirectory:") fn file_url(c: Class, path: Id, folder: bool) -> Id
     // Views.
@@ -131,6 +131,14 @@ pub extern service WebSys {
     @objc("canGoForward") fn can_forward(w: Id) -> bool
     @objc("goBack") fn back(w: Id) -> Option<Id>
     @objc("goForward") fn forward(w: Id) -> Option<Id>
+    @objc("backForwardList") fn history(w: Id) -> Id
+    @objc("backList") fn back_list(list: Id) -> Id
+    @objc("forwardList") fn forward_list(list: Id) -> Id
+    @objc("currentItem") fn current_item(list: Id) -> Option<Id>
+    @objc("itemAtIndex:") fn history_at(list: Id, offset: i64) -> Option<Id>
+    @objc("title") fn entry_title(item: Id) -> Option<Id>
+    @objc("goToBackForwardListItem:") fn go_to(w: Id, item: Id) -> Option<Id>
+    @objc("reloadFromOrigin") fn reload_origin(w: Id) -> Option<Id>
     @objc("reload") fn reload(w: Id) -> Option<Id>
     @objc("evaluateJavaScript:completionHandler:") fn evaluate(w: Id, js: Id, done: Option<Id>)
     @objc("evaluateJavaScript:inFrame:inContentWorld:completionHandler:") fn evaluate_in(w: Id, js: Id, frame: Option<Id>, world: Id, done: Option<Id>)
@@ -275,7 +283,7 @@ priv fn takes(token: u64, told: Told) -> Option<Id> needs { Rt, WindowSys } {
     .Some(kept)
 }
 
-pub fn web_allow(token: u64, answer: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+pub fn web_allow(token: u64, answer: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys, WebMoreSys, objc.BlockRuntime } {
     let .Some(q) = takes(token, .Allow) else { return }
     let .Some(on) = get(q, "on") else { return }
     match get_number(q, "kind").to_u32() {
@@ -290,13 +298,34 @@ pub fn web_allow(token: u64, answer: u32) needs { WebCall, std.Unsafe, Rt, Windo
         6 => {
             let .Some(params) = get(q, "more") else { call_object(on, .None); return }
             if answer != 1 { call_object(on, .None); return }
+            let id = get_number(q, "view").to_u32()
+            let .Some(w) = webview(id) else { call_object(on, .None); return }
+            let .Some(window) = WebSys.window(w) else { call_object(on, .None); return }
+            if WindowSys.attached_sheet(window) is .Some(_) || noted(w, c"dm_web_choice") is .Some(_) { call_object(on, .None); return }
             let p = WebSys.open_panel(WebSys.open_panel_class())
             WebSys.allow_many(p, WebSys.many(params))
             WebSys.allow_folders(p, WebSys.folders(params))
-            call_object(on, if WebSys.run_modal(p) == 1 { Option.Some(WebSys.urls(p)) } else { Option.None })
+            put(q, "panel", p)
+            note_on(w, c"dm_web_choice", .Some(q))
+            let b = WebMoreSys.when_number { button =>
+                if webview(id) is .Some(view) { finish_choice(view, token, button) }
+            }
+            WebSys.choose_files(p, window, b)
+            objc.once_block_release(move b)
         }
         _ => {}
     }
+}
+
+/// Removing the view also finishes its pending file request. A later sheet callback must not answer twice.
+priv fn finish_choice(w: Id, token: u64, button: i64) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+    let .Some(q) = noted(w, c"dm_web_choice") else { return }
+    if token != 0 && get_number(q, "token").to_u64() != token { return }
+    let held = WindowSys.autorelease(Rt.retain(q))
+    note_on(w, c"dm_web_choice", .None)
+    let (.Some(on), .Some(panel)) = (get(held, "on"), get(held, "panel")) else { return }
+    if token == 0 { WebSys.cancel(panel, .None) }
+    call_object(on, if button == 1 { .Some(WebSys.urls(panel)) } else { .None })
 }
 
 pub fn web_serve(token: u64, mime: str, body: [u8]) needs { Rt, WindowSys, WebSys, HttpSys } {
@@ -356,7 +385,7 @@ pub fn web_reject(token: u64, why: str) needs { WebCall, std.Unsafe, Rt, WindowS
 }
 
 /// Answers all that a view still waits for.
-pub fn drop_questions(view: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys } {
+pub fn drop_questions(view: u32) needs { WebCall, std.Unsafe, Rt, WindowSys, WebSys, WebMoreSys, objc.BlockRuntime } {
     let all = box_of(c"dm_web_asked")
     let keys = WebSys.keys(all)
     for i in 0..Rt.array_count(keys) {

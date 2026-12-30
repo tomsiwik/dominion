@@ -1,5 +1,5 @@
 // From Electrobun (https://github.com/blackboardsh/electrobun), MIT. See package/NOTICE.md.
-import { expect, test } from "../sdks/main/__tests__/expect.ts";
+import { expect, test } from "vitest";
 import { resolveRpcTransport, rpcTransportFromBuildConfig } from "./rpcTransport.ts";
 
 test("RPC transport preserves the default and honors explicit native IPC", () => {

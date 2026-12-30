@@ -1,4 +1,4 @@
 [tools]
-"github:anomalyco/blood" = "0.0.25"
+"github:anomalyco/blood" = "0.0.28"
 "github:vercel-labs/zerolang" = "0.20.0"
 node = "26"

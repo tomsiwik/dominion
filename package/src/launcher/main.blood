@@ -17,8 +17,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.T
         platform_mac.AppearanceSys, platform_mac.SecretSys, platform_mac.LoginSys, platform_mac.HotKeySys, platform_mac.NoteSys, platform_mac.ShellSys, platform_mac.PanelSys
         platform_mac.HttpSys, platform_mac.TaskSys, platform_mac.WebSys, platform_mac.WebMoreSys, platform_mac.WebCall, platform_mac.HostSys
         platform_mac.GpuViewSys, platform_mac.DragSys, ui_gfx.Live, ui_gfx.Kept, ui_gfx.DoorSys, ui_wgpu.HookSys
-    } { provide { ui_program.Sys, ui_mac.Mac, ui_mac.Dot, ui_mac.Own } { provide { ui_js.Js } { provide { ui_bridge.Live } {
-        let (release, path) = ui_program.release()
+    } { provide { ui_desk.Sys, ui_mac.Mac, ui_mac.Dot, ui_mac.Own } { provide { ui_js.Js } { provide { ui_bridge.Live } {
+        let (release, path) = ui_desk.release()
         if release == .Changed {
             std.sys.Stdio.eprintln("dominion: this app was changed after it was signed")
             return 1
@@ -76,7 +76,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.T
             platform_mac.Secrets, platform_mac.AppIdentity, platform_mac.LoginItem, platform_mac.Shortcuts, platform_mac.Notifications, platform_mac.Shell
             platform_mac.Dialogs, platform_mac.FileDrag, platform_mac.GpuViews, ui_wgpu.Canvases(canvases)
             ui_mac.MacText(r.fonts), ui_mac.MacShapes(r.fonts), ui_mac.MacScreen(r), ui_mac.MacImages(r), ui_mac.MacInput(r), ui_mac.MacBoard(r), ui_mac.MacField(r), ui_mac.MacProbe(r), MacPlace(r)
-            ui_program.Desk(r)
+            ui_desk.Desk(r)
         } {
             if app is .Some(app) {
                 if alone { run_ui(app, options, !bundled && !command.background) } else { run(app, program, command, options, !bundled && !command.background) }
@@ -104,7 +104,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.T
 }
 
 /// A page lies over its GPU view and follows its size.
-layer MacPlace(r: view ui_mac.Rig): launcher.pages.Place needs { ui_mac.Mac, ui_mac.Dot, platform_mac.WindowSys, platform_mac.WebSys, ui_program.Sys, std.Unsafe } {
+layer MacPlace(r: view ui_mac.Rig): launcher.pages.Place needs { ui_mac.Mac, ui_mac.Dot, platform_mac.WindowSys, platform_mac.WebSys, ui_desk.Sys, std.Unsafe } {
     fn mount(view: u32, page: u64) -> bool {
         let .Some(under) = platform_mac.gpu_view(view) else { return false }
         let size = platform_mac.WindowSys.bounds(under).size
@@ -115,7 +115,7 @@ layer MacPlace(r: view ui_mac.Rig): launcher.pages.Place needs { ui_mac.Mac, ui_
     fn size(view: u32) -> Option<(f64, f64, f64)> {
         let .Some(v) = platform_mac.gpu_view(view) else { return .None }
         let z = platform_mac.WindowSys.bounds(v).size
-        .Some((z.width, z.height, match platform_mac.WebSys.window(v) { .Some(w) => ui_program.Sys.scale(w), .None => 2.0 }))
+        .Some((z.width, z.height, match platform_mac.WebSys.window(v) { .Some(w) => ui_desk.Sys.scale(w), .None => 2.0 }))
     }
     fn front() -> u64 { ui_mac.front(r) }
     fn ask(on: bool) { ui_mac.ask(r, on) }

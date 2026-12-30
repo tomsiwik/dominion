@@ -136,8 +136,13 @@ function dec(x: any, seen: unknown[]): any {
   }
 }
 
+/** A queued message needs an owned copy even when the value is already JSON. */
+export function snapshot(v: unknown): Wire {
+  return { x: enc(v, new Map()) }
+}
+
 export function encode(v: unknown): Wire {
-  return plain(v, new Set()) ? { a: v } : { x: enc(v, new Map()) }
+  return plain(v, new Set()) ? { a: v } : snapshot(v)
 }
 export function decode(w: Wire): any {
   return 'x' in w ? dec(w.x, []) : w.a

@@ -1,5 +1,5 @@
 // From Electrobun (https://github.com/blackboardsh/electrobun), MIT. See package/NOTICE.md.
-import { expect, test } from "../__tests__/expect.ts";
+import { expect, test } from "vitest";
 import { normalizeNavigationRules } from "./navigationRules.ts";
 
 test("initial tag arrays and public serialized policies preserve the native last-match dialect", () => {

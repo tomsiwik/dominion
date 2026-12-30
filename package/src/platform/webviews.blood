@@ -50,6 +50,13 @@ pub service Webviews {
     fn load_html(id: u32, html: str)
     fn can_go(id: u32, back: bool) -> bool
     fn go(id: u32, back: bool)
+    /// Zero-based index and count. Before the first visit these are (-1, 0).
+    fn history_position(id: u32) -> (i64, i64)
+    /// Relative to the current page. The address and title belong to the browser.
+    fn history_entry(id: u32, offset: i64) -> Option<(str, str)>
+    fn go_to_offset(id: u32, offset: i64) -> bool
+    fn stop_loading(id: u32)
+    fn reload_from_origin(id: u32)
     fn reload(id: u32)
     fn evaluate(id: u32, js: str)
     /// Replaces the scripts that run before each main document.

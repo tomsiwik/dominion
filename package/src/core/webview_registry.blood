@@ -218,11 +218,49 @@ pub fn webviews(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str
 priv fn view_function(name: str) -> bool {
     match name {
         "resizeWebview" | "loadURLInWebView" | "loadHTMLInWebView" | "setWebviewHTMLContent" | "updatePreloadScriptToWebView" | "webviewCanGoBack" | "webviewCanGoForward"
+        | "webviewHistoryIndex" | "webviewHistoryLength" | "webviewHistoryEntry" | "webviewHistoryEntries" | "webviewCanGoToOffset" | "webviewGoToOffset" | "webviewGoToIndex"
+        | "webviewReloadFromOrigin" | "webviewStopLoading" | "webviewDevToolsOpened"
         | "webviewFocus" | "webviewGoBack" | "webviewGoForward" | "webviewReload" | "webviewSetTransparent" | "webviewSetPassthrough" | "webviewSetHidden" | "webviewSetSpellCheck"
         | "setWebviewNavigationRules" | "electrobunSetWebviewNavigationGuard" | "webviewFindInPage" | "webviewStopFind" | "evaluateJavaScriptWithNoCompletion" | "dispatchHostWebviewEvent" | "isolateWebview" | "evaluateInIsolatedWorld" | "holdWebviewDecisions"
         | "sendInternalMessageToWebview" | "webviewOpenDevTools" | "webviewCloseDevTools" | "webviewToggleDevTools" | "webviewSetPageZoom" | "electrobunConfigureWebviewPolicy"
         | "electrobunReadWebviewRequest" | "electrobunReplyWebviewRequest" | "electrobunConfigureWebviewDownloads" | "electrobunReadWebviewDownload" | "electrobunControlWebviewDownload" => true
         _ => false
+    }
+}
+
+priv fn history_entry(id: u32, offset: i64) -> str needs { platform.Webviews } {
+    let .Some((url, title)) = platform.Webviews.history_entry(id, offset) else { return "null" }
+    "{\"url\":${quoted(url)},\"title\":${quoted(title)}}"
+}
+
+/// The main thread reads a single list for each request. Only getAllEntries needs the other pages' strings.
+priv fn history(id: u32, name: str, args: std.json.Cursor) -> str needs { platform.Webviews } fails { std.json.Bad } {
+    let (active, count) = platform.Webviews.history_position(id)
+    match name {
+        "webviewHistoryIndex" => "$active"
+        "webviewHistoryLength" => "$count"
+        "webviewHistoryEntries" => {
+            let entries = "["
+            for index in 0..count.to_u64() {
+                if index > 0 { entries.push(",") }
+                entries.push(history_entry(id, index.to_i64() - active))
+            }
+            entries.push("]")
+            entries
+        }
+        "webviewGoToOffset" | "webviewCanGoToOffset" => {
+            let offset = args.i64_or("offset", 0)?
+            if active < 0 || offset < -active || offset >= count - active { return "false" }
+            yes_no(name == "webviewCanGoToOffset" || platform.Webviews.go_to_offset(id, offset))
+        }
+        _ => {
+            let index = args.i64_or("index", -1)?
+            if name == "webviewHistoryEntry" {
+                if index < 0 || index >= count { "null" } else { history_entry(id, index - active) }
+            } else {
+                yes_no(index >= 0 && index < count && platform.Webviews.go_to_offset(id, index - active))
+            }
+        }
     }
 }
 
@@ -243,6 +281,10 @@ priv fn steer(mut w: Webviews, i: u64, id: u32, name: str, args: std.json.Cursor
         "webviewCanGoForward" => answer = yes_no(platform.Webviews.can_go(id, false))
         "webviewGoBack" => platform.Webviews.go(id, true)
         "webviewGoForward" => platform.Webviews.go(id, false)
+        "webviewHistoryIndex" | "webviewHistoryLength" | "webviewHistoryEntry" | "webviewHistoryEntries" | "webviewCanGoToOffset" | "webviewGoToOffset" | "webviewGoToIndex" => answer = history(id, name, args)?
+        "webviewReloadFromOrigin" => platform.Webviews.reload_from_origin(id)
+        "webviewStopLoading" => platform.Webviews.stop_loading(id)
+        "webviewDevToolsOpened" => answer = yes_no(platform.Webviews.devtools_open(id))
         "webviewReload" => platform.Webviews.reload(id)
         "webviewFocus" => platform.Webviews.focus(id)
         "webviewSetTransparent" => platform.Webviews.set_transparent(id, args.bool_or("transparent", true)?)

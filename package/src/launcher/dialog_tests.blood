@@ -1,0 +1,16 @@
+/// Exercise the app-facing requests against AppKit without creating a window or showing a panel.
+namespace launcher.host
+
+@tag("boundary")
+test "a sheet requested for a missing window fails without blocking subsequent requests" {
+    provide { platform_mac.Rt, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.PanelSys,
+        objc.BlockSys, objc.DarwinBlockRuntime, platform_mac.Dialogs } {
+        let panels = core.SaveDialogs {}
+        for name in ["openFilePanel", "messagePanel", "saveDialog", "electrobunSaveAsWithWake"] {
+            let .Some(reply) = core.save_as(mut panels, name, std.json.Cursor.new("{\"window\":4294967295}"))? else { assert false; return }
+            assert std.json.Cursor.new(reply).field("error")?.as_str()? == "invalid_handle"
+        }
+        let .Some(bad) = core.save_as(mut panels, "saveDialog", std.json.Cursor.new("{\"window\":4294967295,\"filename\":\"../other\"}"))? else { assert false; return }
+        assert std.json.Cursor.new(bad).field("error")?.as_str()? == "invalid_argument"
+    }
+}

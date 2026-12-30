@@ -1,0 +1,13 @@
+/// AppKit services shared by the standalone renderer and the desktop launcher.
+Package {
+    name: "ui_desk"
+    deps: [
+        Dep { name: "ui_host", allow_ffi: true }, Dep { name: "ui_mac", allow_ffi: true }
+        Dep { name: "ui_gfx", allow_ffi: true }, Dep { name: "ui_bridge", allow_ffi: true }
+        Dep { name: "platform" }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "QuartzCore", "Security"] }
+    }
+}

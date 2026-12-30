@@ -56,6 +56,7 @@ pub fn desktop_event(mut st: Desktop, json: str) -> Seen needs { DesktopSystem }
             "appearance" => appearance_event(mut st.appearance)
             "hot-key" => shortcut_event(st.shortcuts, e)?
             "notification-allowed" | "notification-click" => notification_event(mut st.notifications, kind, e)?
+            "open-panel" | "alert-panel" => panel_event(mut st.saves, kind, e)?
             "save-panel" => save_event(mut st.saves, e)?
             "file-drop" | "file-drag" => drag_event(mut st.drags, kind, e)?
             _ => .NotMine
@@ -63,7 +64,7 @@ pub fn desktop_event(mut st: Desktop, json: str) -> Seen needs { DesktopSystem }
     } catch { std.json.Bad { .. } => .NotMine }
 }
 
-/// Call when a window is gone. Its save panel goes with it.
+/// Call when a window is gone. Its panel goes with it.
 pub fn desktop_window_closed(mut st: Desktop, window: u32) needs { platform.Dialogs } { drop_saves(mut st.saves, window) }
 
 /// The same, from a `windowClose` event.

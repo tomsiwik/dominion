@@ -4,13 +4,11 @@ Package {
     name: "ui_program"
     entry: "ui_program.main"
     deps: [
+        Dep { name: "ui_desk", allow_ffi: true }
         Dep { name: "ui_host", allow_ffi: true }, Dep { name: "ui_view" }, Dep { name: "ui_mac", allow_ffi: true }, Dep { name: "ui_js", allow_ffi: true }
         Dep { name: "ui_gfx", allow_ffi: true }, Dep { name: "ui_bridge", allow_ffi: true }
         Dep { name: "platform" }, Dep { name: "platform_mac", allow_ffi: true }, Dep { name: "objc", allow_ffi: true }
     ]
     test_deps: [Dep { name: "platform_fake" }]
-    ffi: Ffi {
-        symbols: ["*"]
-        macos: Link { frameworks: ["AppKit", "QuartzCore", "Security"] }
-    }
+    ffi: Ffi {}
 }

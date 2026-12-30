@@ -1,5 +1,5 @@
 // Ported from Electrobun (https://github.com/blackboardsh/electrobun), MIT License. See package/NOTICE.md.
-import { describe, expect, test } from "../__tests__/expect.ts";
+import { describe, expect, test } from "vitest";
 import { EventEmitter } from "../events/emitter.ts";
 import applicationEvents from "../events/ApplicationEvents.ts";
 import {

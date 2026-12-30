@@ -1,4 +1,4 @@
-// Ports between main-process code, sockets, name lookup, and what app, windows and notifications answer about themselves.
+// Sockets, name lookup, and what app, windows and notifications answer about themselves.
 import { call as raw } from "dominion:core";
 import { existsSync, makeTempDir, remove } from "cottontail:fs";
 import { expect, test } from "../../sdks/main/__tests__/expect.ts";
@@ -6,7 +6,6 @@ import { app } from "../app.ts";
 import { Menu } from "../menu.ts";
 import { nativeTheme } from "../nativeTheme.ts";
 import { systemPreferences } from "../systemPreferences.ts";
-import { holdAfter, MessageChannelMain, MessagePortMain, type Hold } from "../messageChannel.ts";
 import { net } from "../net.ts";
 import { Notification } from "../notification.ts";
 import { resolver } from "../resolveHost.ts";
@@ -21,99 +20,6 @@ async function fails(run: Promise<unknown>, text: string): Promise<void> {
 	try { await run; } catch (error) { message = String((error as Error)?.message ?? error); }
 	expect(message).toContain(text);
 }
-
-test("a channel's messages wait for start, arrive in order as copies, and the end comes last", async () => {
-	const { port1, port2 } = new MessageChannelMain(), seen: any[] = [];
-	const sent = { a: [1, undefined, new Date(5)], map: new Map([[1, 2]]) };
-	port1.postMessage(sent);
-	port1.postMessage("two");
-	sent.a.length = 0;
-	port2.on("message", (e: any) => seen.push(e.data));
-	port2.on("close", () => seen.push("closed"));
-	port1.on("close", () => seen.push("own end"));
-	await settle();
-	expect(seen).toHaveLength(0);
-	port1.close();
-	port1.close();
-	port1.postMessage("late");
-	port2.start();
-	port2.start();
-	await settle();
-	expect([seen[0], seen[1].a.length, seen[1].a[2].getTime(), seen[1].map.get(1), seen[2], seen[3], seen.length]).toEqual(["own end", 3, 5, 2, "two", "closed", 4]);
-	expect(() => new MessageChannelMain().port1.postMessage(() => {})).toThrow("could not be cloned");
-	expect(() => new (MessagePortMain as any)()).toThrow("Illegal constructor");
-});
-
-test("a side of a channel goes from one named state to the next, and nowhere else", async () => {
-	type H = Hold<string>;
-	const moving: H = { at: "moving", last: false }, held: H = { at: "held", port: "p", last: false }, flowing: H = { at: "flowing", port: "p", last: false }, over: H = { at: "over" };
-	const all = [moving, held, flowing, over];
-	expect(all.map((h) => holdAfter(h, { type: "take", port: "p" }))).toEqual([held, held, flowing, over]);
-	expect(all.map((h) => holdAfter(h, { type: "start" }))).toEqual([moving, flowing, flowing, over]);
-	expect(all.map((h) => holdAfter(h, { type: "give" }))).toEqual([moving, moving, moving, over]);
-	expect(all.map((h) => holdAfter(h, { type: "cut" }))).toEqual([{ ...moving, last: true }, { ...held, last: true }, { ...flowing, last: true }, over]);
-	expect(all.map((h) => holdAfter(h, { type: "end" }))).toEqual([moving, over, over, over]);
-	// Steps that don't belong give the same value back, and the end of the other side is kept on the way to a new port.
-	expect([holdAfter(held, { type: "take", port: "q" }) === held, holdAfter(moving, { type: "start" }) === moving, holdAfter(moving, { type: "end" }) === moving]).toEqual([true, true, true]);
-	const cut = holdAfter(flowing, { type: "cut" });
-	expect([holdAfter(cut, { type: "cut" }) === cut, holdAfter(holdAfter(cut, { type: "give" }), { type: "take", port: "q" })]).toEqual([true, { at: "held", port: "q", last: true }]);
-
-	// A port whose other side ended can't be sent on, and one that was sent on has to be started again.
-	const a = new MessageChannelMain(), b = new MessageChannelMain(), seen: string[] = [];
-	b.port1.close();
-	await settle();
-	expect(() => a.port1.postMessage("take", [b.port2])).toThrow("closed or was transferred");
-	const c = new MessageChannelMain();
-	c.port2.start();
-	c.port2.on("message", () => seen.push("to the old port"));
-	a.port2.on("message", ({ ports }: any) => { ports[0].on("message", (e: any) => seen.push(e.data)); ports[0].on("close", () => seen.push("closed")); seen.push("arrived"); setTimeout(() => ports[0].start(), 10); });
-	a.port2.start();
-	a.port1.postMessage("take", [c.port2]);
-	c.port1.postMessage("one");
-	c.port1.close();
-	await settle(5);
-	expect(seen).toEqual(["arrived"]);
-	await settle(20);
-	expect(seen).toEqual(["arrived", "one", "closed"]);
-});
-
-test("a port that is sent to nobody is closed, so that its other side doesn't wait", async () => {
-	const outer = new MessageChannelMain(), inner = new MessageChannelMain(), seen: string[] = [];
-	inner.port1.on("close", () => seen.push("sent to a closed side"));
-	inner.port1.start();
-	outer.port2.close();
-	await settle();
-	outer.port1.postMessage("take", [inner.port2]);
-	await settle();
-	expect(seen).toEqual(["sent to a closed side"]);
-	// The same for a port in a message that nobody took before its side closed.
-	const a = new MessageChannelMain(), b = new MessageChannelMain();
-	b.port1.on("close", () => seen.push("left in a closed side"));
-	b.port1.start();
-	a.port1.postMessage("take", [b.port2]);
-	a.port2.close();
-	await settle();
-	expect(seen).toEqual(["sent to a closed side", "left in a closed side"]);
-});
-
-test("a port can be sent through another one, with what waited in it", async () => {
-	const outer = new MessageChannelMain(), inner = new MessageChannelMain(), seen: any[] = [];
-	inner.port1.postMessage("before");
-	outer.port2.on("message", ({ data, ports }: any) => {
-		seen.push(data, ports.length);
-		ports[0].on("message", (e: any) => { seen.push(e.data); ports[0].postMessage("back"); });
-		ports[0].start();
-	});
-	outer.port2.start();
-	inner.port1.on("message", (e: any) => seen.push(e.data));
-	inner.port1.start();
-	outer.port1.postMessage("take", [inner.port2]);
-	await settle();
-	expect(seen).toEqual(["take", 1, "before", "back"]);
-	expect(() => outer.port1.postMessage("x", [inner.port2])).toThrow("can't be transferred");
-	expect(() => outer.port1.postMessage("x", [outer.port1])).toThrow("source port");
-	expect(() => outer.port1.postMessage("x", [{} as any])).toThrow(TypeError);
-});
 
 test("WebSocket is Cottontail's, with ArrayBuffers", () => {
 	const socket = new WebSocket("ws://127.0.0.1:9/", { protocols: ["a"] });

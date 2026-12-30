@@ -86,7 +86,7 @@ pub layer FakeGl(move root: u64): Gl needs { Heap, std.Unsafe } {
             put(at, k)
         }
         let name = "$f".replace("G.", "")
-        let line = name
+        let line = name.clone()
         for x in a { line = if x > 4294967295 || x < -4294967295 { "$line m" } else { "$line $x" } } // an address, which differs from run to run
         if f == .TexImage2D || f == .TexSubImage2D { if a[8] > 4294967295 && a[7] == 0x1401 { line = "$line ${get<u32>(a[8].to_u64())}" } }
         note(at, line)

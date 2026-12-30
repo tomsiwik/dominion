@@ -1,0 +1,1 @@
+Package { name: "frames", deps: [Dep { name: "core" }], caps: [.Clock, .Stdio] }

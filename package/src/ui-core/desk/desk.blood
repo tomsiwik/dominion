@@ -1,5 +1,5 @@
 /// ui_host.Desk with AppKit. Main thread only.
-namespace ui_program
+namespace ui_desk
 
 /// platform_mac's part of what the desk uses.
 pub bundle Parts = { Sys, platform_mac.Rt, platform_mac.WindowSys, platform_mac.DeskSys, platform_mac.MenuSys, platform_mac.PanelSys }
@@ -197,7 +197,7 @@ pub layer Desk(rig: view ui_mac.Rig): ui_host.Desk needs { Parts, ui_mac.Mac, ui
         let picked = number_of(target(), c"dm_ui_index")
         if picked < 0.0 { .None } else { .Some(picked.to_u64()) }
     }
-    fn age_us() -> u64 { ui_program.age_us() }
+    fn age_us() -> u64 { ui_desk.age_us() }
     /// Core Animation doesn't tell when a commit reaches the screen, so the time is that of the first refresh the window server can have it
     /// ready for.
     fn trace_shown(id: u32, win: u64) {

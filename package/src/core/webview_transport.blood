@@ -69,15 +69,20 @@ pub fn ws_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
         out.push(if wide == 2 { 126 } else { 127 })
         for i in 0..wide { out.push(((n >> ((wide - 1 - i) * 8)) & 255).to_u8()) }
     }
-    out.append_copy(payload.to_vec())
+    out.push_bytes(payload)
     out
 }
 
-pub fn ws_read(b: Vec<u8>) -> WsRead {
+pub fn ws_read(b: [u8]) -> WsRead {
     if b.len() < 2 { return .Incomplete }
     if (b[0] & 112) != 0 { return .Malformed }
+    let opcode = b[0] & 15
+    let fin = (b[0] & 128) != 0
+    // RFC 6455 sections 5.2 and 5.5. This transport negotiates no extensions.
+    if (opcode > 2 && opcode < WS_CLOSE) || opcode > WS_PONG { return .Malformed }
     let masked = (b[1] & 128) != 0
     let n = (b[1] & 127).to_u64()
+    if opcode >= WS_CLOSE && (!fin || n > 125 || (opcode == WS_CLOSE && n == 1)) { return .Malformed }
     let at: u64 = 2
     let wide: u64 = if n == 126 { 2 } else if n == 127 { 8 } else { 0 }
     if wide > 0 {
@@ -85,19 +90,16 @@ pub fn ws_read(b: Vec<u8>) -> WsRead {
         if (b[2] & 128) != 0 && wide == 8 { return .Malformed }
         n = 0
         for i in 0..wide { n = n * 256 + b[2 + i].to_u64() }
+        if n < 126 || (wide == 8 && n < 65536) { return .Malformed }
         at = 2 + wide
     }
     if n > MAX_PAYLOAD { return .Malformed }
-    let mask: Vec<u8> = []
-    if masked {
-        if b.len() < at + 4 { return .Incomplete }
-        mask = b.slice(at, at + 4)
-        at = at + 4
-    }
+    let mask = at
+    if masked { at = at + 4 }
     if b.len() < at + n { return .Incomplete }
-    let payload = b.slice(at, at + n)
-    if masked { for i in 0..n { payload[i] = payload[i] ^ mask[i % 4] } }
-    .Frame { frame: WsFrame { fin: (b[0] & 128) != 0, opcode: b[0] & 15, masked, payload }, consumed: at + n }
+    let payload = b[at..at + n].to_vec()
+    if masked { for i in 0..n { payload[i] = payload[i] ^ b[mask + i % 4] } }
+    .Frame { frame: WsFrame { fin, opcode, masked, payload }, consumed: at + n }
 }
 
 pub fn accept_key(key: str) -> str {
@@ -235,7 +237,7 @@ priv fn socket_event(mut w: Webviews, conn: u32, state: str) needs { platform.We
     let .Some(c) = (w.transport.conns.find_index { c => c.id == conn }) else { return }
     w.transport.conns[c].input.append_copy(platform.WebviewHost.receive(conn))
     if w.transport.conns[c].link == .Greeting && !greet(mut w, c, conn) { return }
-    read_frames(mut w, conn)
+    read_frames(mut w, c, conn)
 }
 
 priv fn refuse_conn(mut w: Webviews, conn: u32, status: str, body: str) needs { platform.WebviewHost } {
@@ -257,11 +259,15 @@ priv fn header(head: str, name: str) -> str {
 priv fn greet(mut w: Webviews, c: u64, conn: u32) -> bool needs { platform.WebviewHost } {
     // A header is ASCII. Other bytes become `?`, so a position in the text is also one in the input.
     let ascii: Vec<u8> = []
-    for b in w.transport.conns[c].input { ascii.push(if b < 128 { b } else { 63 }) }
+    // The first read may already include frames. Only scan up to the header limit.
+    for b in w.transport.conns[c].input {
+        ascii.push(if b < 128 { b } else { 63 })
+        if ascii.len() > MAX_HEAD { break }
+    }
     let text = std.text.from_utf8_lossy(ascii)
     let end = text.find("\r\n\r\n") ?? text.len()
-    if end == text.len() {
-        if text.len() > MAX_HEAD { refuse_conn(mut w, conn, "431 Request Header Fields Too Large", "Header too large") }
+    if end == text.len() || end + 4 > MAX_HEAD {
+        if text.len() >= MAX_HEAD { refuse_conn(mut w, conn, "431 Request Header Fields Too Large", "Header too large") }
         return false
     }
     let head = text[0..end].clone()
@@ -293,24 +299,32 @@ priv fn greet(mut w: Webviews, c: u64, conn: u32) -> bool needs { platform.Webvi
     false
 }
 
-priv fn read_frames(mut w: Webviews, conn: u32) needs { platform.WebviewHost, platform.Events } {
-    loop {
-        let .Some(c) = (w.transport.conns.find_index { c => c.id == conn }) else { return }
-        let id = w.transport.conns[c].link.view()
-        match ws_read(w.transport.conns[c].input) {
-            .Incomplete => return
+/// Borrow each frame's input. Only the unfinished tail must survive the next receive.
+priv fn read_frames(mut w: Webviews, c: u64, conn: u32) needs { platform.WebviewHost, platform.Events } {
+    let id = w.transport.conns[c].link.view()
+    let end = w.transport.conns[c].input.len()
+    let at: u64 = 0
+    while at < end {
+        match ws_read(w.transport.conns[c].input[at..end]) {
+            .Incomplete => {
+                if at > 0 { w.transport.conns[c].input = w.transport.conns[c].input.slice(at, end) }
+                return
+            }
             .Malformed => { drop_conn(mut w, conn); return }
             .Frame { frame, consumed } => {
-                w.transport.conns[c].input = w.transport.conns[c].input.slice(consumed, w.transport.conns[c].input.len())
+                at = at + consumed
                 w.transport.frames_read = w.transport.frames_read + 1
-                let control = frame.opcode >= 8
-                if !frame.masked || (control && !frame.fin) { drop_conn(mut w, conn); return }
+                if !frame.masked { drop_conn(mut w, conn); return }
                 if frame.opcode == WS_CLOSE { let _ = write_frame(mut w, conn, WS_CLOSE, []); drop_conn(mut w, conn); return }
                 if frame.opcode == WS_PING { if !write_frame(mut w, conn, WS_PONG, frame.payload) { return } }
-                if control { continue }
+                if frame.opcode >= WS_CLOSE { continue }
                 let started = w.transport.conns[c].opcode != 0
                 if (frame.opcode == 0) != started { drop_conn(mut w, conn); return }
                 if w.transport.conns[c].parts.len() + frame.payload.len() > MAX_PAYLOAD { drop_conn(mut w, conn); return }
+                if !started && frame.fin {
+                    if frame.opcode == WS_TEXT { page_packet(mut w, id, std.text.from_utf8_lossy(frame.payload)) }
+                    continue
+                }
                 if !started { w.transport.conns[c].opcode = frame.opcode }
                 w.transport.conns[c].parts.append_copy(frame.payload)
                 if !frame.fin { continue }
@@ -322,6 +336,7 @@ priv fn read_frames(mut w: Webviews, conn: u32) needs { platform.WebviewHost, pl
             }
         }
     }
+    w.transport.conns[c].input = []
 }
 
 priv fn page_packet(mut w: Webviews, id: u32, packet: str) needs { platform.Events } {

@@ -1,5 +1,5 @@
 // From Electrobun (https://github.com/blackboardsh/electrobun), MIT. See package/NOTICE.md.
-import { describe, expect, test } from "../__tests__/expect.ts";
+import { describe, expect, test } from "vitest";
 import { BeforeRemoveHooks } from "./beforeRemoveHooks.ts";
 
 describe("BeforeRemoveHooks", () => {

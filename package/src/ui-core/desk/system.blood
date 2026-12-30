@@ -1,5 +1,5 @@
 /// AppKit, Security and the kernel, as far as platform_mac doesn't have them.
-namespace ui_program
+namespace ui_desk
 
 @derive(Copy) @repr(C) pub struct Clock { seconds: i64, micros: i64 }
 
