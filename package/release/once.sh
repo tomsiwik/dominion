@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Run once, by a person: puts the name dmnn on npm and lets this repository's release workflow publish it from then on.
+# Run once, by a person: puts the name create-dominion on npm and lets this repository's release workflow publish it from then on.
 #
 #     pnpm publish:once        (or: npm run publish:once)
 #
