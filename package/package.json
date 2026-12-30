@@ -1,8 +1,20 @@
 {
-  "name": "dominion",
+  "name": "dominion-blood",
   "version": "0.0.0",
-  "private": true,
+  "description": "Desktop apps with Electron's API, on a native core written in Blood",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tomsiwik/dominion.git",
+    "directory": "package"
+  },
+  "publishConfig": {
+    "directory": "dist"
+  },
+  "scripts": {
+    "prepublishOnly": "echo 'This folder is not what goes to npm: see release/npm.mjs.' && exit 1"
+  },
   "exports": {
     "./config": "./src/config/config.ts",
     "./main": "./src/sdks/main/index.ts",

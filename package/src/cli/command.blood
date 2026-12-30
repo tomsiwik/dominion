@@ -144,8 +144,9 @@ pub fn init_project(p: Place, name: str, template: str) -> str needs { std.sys.P
     let made = try {
         copy_tree("${p.templates}/$template", making)?
         for f in ["package.json", "dominion.config.ts"] { write_file("$making/$f", read_file("$making/$f")?.replace("dominion-template", name))? }
-        // Until Dominion is on npm, a project uses this copy.
-        let sdk = std.json.encode("file:${std.path.parent(p.sdk) ?? p.sdk}")
+        // A copy that came from npm says where a project gets the same version (release/npm.mjs writes it). A checkout is used as it is.
+        let from = "${std.path.parent(p.sdk) ?? p.sdk}"
+        let sdk = std.json.encode(if exists("$from/npm") { read_file("$from/npm")?.trim().clone() } else { "file:$from" })
         write_file("$making/package.json", read_file("$making/package.json")?.replace("\"dominion\": \"0.0.0\"", "\"dominion\": $sdk"))?
         io(try std.sys.Fs.rename(making, to), "make $to")?
     }

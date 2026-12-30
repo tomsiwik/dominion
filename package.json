@@ -1,3 +1,16 @@
-{ "name": "dominion-workspace", "private": true, "type": "module",
-  "scripts": { "test": "pnpm -r --no-sort --no-bail --if-present test", "test:blood": "cd package && blood test && cd ../cottontail && blood test" },
-  "devDependencies": { "typescript": "^6.0.2", "@types/node": "^22.10.2" } }
+{
+  "name": "dominion-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "pnpm -r --no-sort --no-bail --if-present test",
+    "test:blood": "cd package && blood test && cd ../cottontail && blood test",
+    "build": "package/release/build.sh build/programs && node package/release/npm.mjs build/programs package/dist",
+    "publish:once": "package/release/once.sh"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.2.0",
+    "@types/node": "^22.10.2",
+    "typescript": "^6.0.2"
+  }
+}

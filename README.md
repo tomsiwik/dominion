@@ -90,3 +90,7 @@ you need [mise](https://mise.jdx.dev) and Xcode's command line tools.
 - [licences of ported code](package/NOTICE.md)
 
 the title picture is set in [Anton](https://github.com/googlefonts/AntonFont) and [OpenMono](https://github.com/anomalyco/openmono), as outlines. both fonts are under the SIL Open Font License.
+
+## licence
+
+[MIT + No Capture (MITNC-1.1)](LICENSE). it covers this repository with its whole history, and all work on it before the first commit. ported parts keep the licences named in [package/NOTICE.md](package/NOTICE.md).
