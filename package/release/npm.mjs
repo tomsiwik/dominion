@@ -1,4 +1,4 @@
-// Makes the folder that goes to npm as create-dominion: the command's four programs, the SDK's TypeScript and the templates,
+// Makes the folder that goes to npm as dmnn: the command's four programs, the SDK's TypeScript and the templates,
 // laid out as the command looks for them (package/src and templates above itself).
 //
 //     node package/release/npm.mjs PROGRAMS OUT
@@ -39,10 +39,8 @@ cpSync(join(root, "templates"), join(out, "templates"), { recursive: true, filte
 // A project that init makes asks npm for this version.
 writeFileSync(join(out, "package/npm"), `npm:${name}@^${version}\n`);
 
-for (const script of ["cli.js", "create.js"]) {
-	cpSync(join(own, "release", script), join(out, script));
-	chmodSync(join(out, script), 0o755);
-}
+cpSync(join(own, "release/cli.js"), join(out, "cli.js"));
+chmodSync(join(out, "cli.js"), 0o755);
 cpSync(join(root, "README.md"), join(out, "README.md"));
 cpSync(join(root, "LICENSE"), join(out, "LICENSE"));
 cpSync(join(own, "NOTICE.md"), join(out, "NOTICE.md"));
@@ -52,10 +50,11 @@ if (existsSync(join(own, "CHANGELOG.md"))) cpSync(join(own, "CHANGELOG.md"), joi
 writeFileSync(join(out, "package.json"), JSON.stringify({
 	name, version, description, license, type: "module",
 	repository: { type: repository.type, url: repository.url },
-	// `npm create dominion my-app` runs the one named like the package. A project that has it installed says `dominion`.
-	bin: { [name]: "create.js", dominion: "cli.js" },
+	// `npx dmnn` runs the one named like the package. A project that has it installed can say `dominion` too.
+	bin: { [name]: "cli.js", dominion: "cli.js" },
 	os: ["darwin"], cpu: ["arm64"],
 	engines: { node: ">=22" },
-	exports: Object.fromEntries(Object.entries(sources).map(([as, file]) => [as, file.replace("./src/", "./package/src/")])),
+	// create-dominion runs cli.js.
+	exports: { ...Object.fromEntries(Object.entries(sources).map(([as, file]) => [as, file.replace("./src/", "./package/src/")])), "./cli.js": "./cli.js" },
 }, null, 2) + "\n");
 console.log(`${name}@${version} in ${out}`);

@@ -1,4 +1,4 @@
-# Releases create-dominion, as Changesets' guide sets it up for trusted publishing
+# Releases dmnn and create-dominion, as Changesets' guide sets it up for trusted publishing
 # (https://changesets.dev/guide/automating#trusted-publishing). On every push to main:
 #
 #   - While changesets wait: the "Version Packages" pull request is opened or brought up to date.

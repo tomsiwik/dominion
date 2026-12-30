@@ -1,0 +1,21 @@
+{
+  "name": "create-dominion",
+  "version": "0.0.0",
+  "description": "Start a Dominion desktop app: npm create dominion my-app",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tomsiwik/dominion.git",
+    "directory": "packages/create-dominion"
+  },
+  "bin": {
+    "create-dominion": "index.js"
+  },
+  "files": [
+    "index.js"
+  ],
+  "dependencies": {
+    "dmnn": "workspace:*"
+  }
+}

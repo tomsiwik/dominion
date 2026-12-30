@@ -185,8 +185,8 @@ test "init copies a template and refuses other names" {
         write_file("$d/templates/half/package.json", "{\"dominion\": \"0.0.0\"}")?
         let own = Place { project: d.clone(), channel: "dev", sdk: "$d/package/src", templates: "$d/templates", launcher: "", installer: "" }
         assert read_file("${init_project(own, "mine", "half")?}/package.json")? == "{\"dominion\": ${std.json.encode("file:$d/package")}}"
-        write_file("$d/package/npm", "npm:create-dominion@^1.2.3\n")?
-        assert read_file("${init_project(own, "theirs", "half")?}/package.json")? == "{\"dominion\": \"npm:create-dominion@^1.2.3\"}"
+        write_file("$d/package/npm", "npm:dmnn@^1.2.3\n")?
+        assert read_file("${init_project(own, "theirs", "half")?}/package.json")? == "{\"dominion\": \"npm:dmnn@^1.2.3\"}"
     }
 }
 
