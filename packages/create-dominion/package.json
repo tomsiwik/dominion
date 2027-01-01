@@ -1,6 +1,6 @@
 {
   "name": "create-dominion",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Start a Dominion desktop app: npm create dominion my-app",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
