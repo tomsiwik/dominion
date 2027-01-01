@@ -1,5 +1,11 @@
 # dmnn
 
+## 0.1.1
+
+### Patch Changes
+
+- 56b6b05: Include all four macOS Apple silicon programs in the npm package so `npm create dominion my-app` and `npx dmnn` work after installation.
+
 ## 0.1.0
 
 ### Minor Changes
