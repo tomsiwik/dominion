@@ -11,7 +11,11 @@ pub struct FakeWindow {
     pub full_screen: bool = false
     pub on_top: bool = false
     pub all_workspaces: bool = false
-    pub resizable: bool = false
+    pub movable: bool = true
+    pub shadow: bool = true
+    pub edited: bool = false
+    pub opacity: f64 = 1.0
+    pub represented: str = ""
     pub buttons: platform.Point = platform.Point { x: 7.0, y: 6.0 }
     pub min: platform.Point = platform.Point {}
     pub max: platform.Point = platform.Point {}
@@ -24,7 +28,7 @@ pub struct FakeWindow {
 pub struct WindowState {
     pub list: Vec<FakeWindow> = []
     pub refuse_create: bool = false
-    /// What the next set_resizable and set_parent answer.
+    /// What the next set_control and set_parent answer.
     pub outcome: platform.Outcome = .Ok
 }
 
@@ -85,13 +89,17 @@ priv fn focus(st: view std.sync.Mutex<WindowState>, id: u32) needs { platform.Ev
     platform.Events.push("{\"type\":\"windowFocus\",\"id\":$id}")
 }
 
+priv fn control_mask(control: platform.WindowControl) -> u32 {
+    match control { .Closable => 2, .Minimizable => 4, .Resizable => 8 }
+}
+
 pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs { platform.Events } {
     fn create(id: u32, spec: platform.WindowSpec) -> bool {
         st.with { mut s =>
             if s.refuse_create { false } else {
                 // `spec` has the size of the content.
                 let spec = platform.WindowSpec { rect: platform.Rect { height: spec.rect.height + bar(spec.style), ..spec.rect }, ..spec.clone() }
-                s.list.push(FakeWindow { id, spec, resizable: spec.style & 8 != 0 })
+                s.list.push(FakeWindow { id, shadow: !spec.transparent, spec })
                 true
             }
         }
@@ -109,6 +117,10 @@ pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs 
     fn hide(id: u32) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].visible = false } } } }
     fn activate(id: u32) { if st.with({ s => match at(s, id) { .Some(i) => s.list[i].visible, .None => false } }) { focus(st, id) } }
     fn set_title(id: u32, title: str) { st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].title = title.clone() } } } }
+    fn set_opacity(id: u32, opacity: f64) { st.with { mut s => if at(s, id) is .Some(i) { s.list[i].opacity = opacity } } }
+    fn opacity(id: u32) -> f64 { st.with { s => match at(s, id) { .Some(i) => s.list[i].opacity, .None => 0.0 } } }
+    fn set_represented_filename(id: u32, path: str) { st.with { mut s => if at(s, id) is .Some(i) { s.list[i].represented = path.clone() } } }
+    fn represented_filename(id: u32) -> str { st.with { s => match at(s, id) { .Some(i) => s.list[i].represented.clone(), .None => "" } } }
     fn set_flag(id: u32, f: platform.WindowFlag, on: bool) {
         st.with { mut s =>
             if at(s, id) is .Some(i) {
@@ -118,6 +130,9 @@ pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs 
                     .FullScreen => { s.list[i].full_screen = on }
                     .AlwaysOnTop => { s.list[i].on_top = on }
                     .AllWorkspaces => { s.list[i].all_workspaces = on }
+                    .Movable => s.list[i].movable = on
+                    .Shadow => s.list[i].shadow = on
+                    .DocumentEdited => s.list[i].edited = on
                     .Visible => {}
                 }
             }
@@ -132,6 +147,9 @@ pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs 
                     .FullScreen => s.list[i].full_screen
                     .AlwaysOnTop => s.list[i].on_top
                     .AllWorkspaces => s.list[i].all_workspaces
+                    .Movable => s.list[i].movable
+                    .Shadow => s.list[i].shadow
+                    .DocumentEdited => s.list[i].edited
                     .Visible => s.list[i].visible
                 }
                 .None => false
@@ -153,8 +171,18 @@ pub layer Windows(st: view std.sync.Mutex<WindowState>): platform.Windows needs 
         st.with { mut s => { if at(s, id) is .Some(i) { s.list[i].min = min; s.list[i].max = max } } }
         move_to(st, id, frame_of(st, id))
     }
-    fn set_resizable(id: u32, on: bool) -> platform.Outcome {
-        st.with { mut s => { if s.outcome == .Ok { if at(s, id) is .Some(i) { s.list[i].resizable = on } }; s.outcome } }
+    fn control(id: u32, control: platform.WindowControl) -> bool {
+        st.with { s => match at(s, id) { .Some(i) => s.list[i].spec.style & control_mask(control) != 0, .None => false } }
+    }
+    fn set_control(id: u32, control: platform.WindowControl, on: bool) -> platform.Outcome {
+        st.with { mut s =>
+            if s.outcome == .Ok && at(s, id) is .Some(i) {
+                let style = s.list[i].spec.style
+                let mask = control_mask(control)
+                s.list[i].spec.style = if on { style | mask } else { style & ~mask }
+            }
+            s.outcome
+        }
     }
     fn set_parent(id: u32, parent: u32, modal: bool) -> platform.Outcome {
         st.with { mut s => { if s.outcome == .Ok { if at(s, id) is .Some(i) { s.list[i].parent = parent; s.list[i].modal = modal } }; s.outcome } }

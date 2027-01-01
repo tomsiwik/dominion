@@ -72,14 +72,14 @@ test "window states that need no screen" {
         assert !platform.Windows.flag(511, .FullScreen) && !platform.Windows.flag(511, .Minimized)
         let w = window_of(511) ?? Rt.new_of(Rt.object_class())
         hide_buttons(w, true)
-        assert platform.Windows.set_resizable(511, false) == .Ok
-        assert WindowSys.style(w) & 8 == 0
+        assert platform.Windows.set_control(511, .Resizable, false) == .Ok
+        assert !platform.Windows.control(511, .Resizable)
         for i in 0..3 { assert match WindowSys.button(w, i) { .Some(b) => WindowSys.hidden(b), .None => false } }
-        assert platform.Windows.set_resizable(511, true) == .Ok
-        assert WindowSys.style(w) & 8 == 8
+        assert platform.Windows.set_control(511, .Resizable, true) == .Ok
+        assert platform.Windows.control(511, .Resizable)
         // A reversal during a full screen change waits for its end.
         remember_number(w, "fs_busy", 1.0)
-        assert platform.Windows.set_resizable(511, false) == .Busy
+        assert platform.Windows.set_control(511, .Resizable, false) == .Busy
         platform.Windows.set_flag(511, .FullScreen, false)
         assert recall_number(w, "fs_next") == 2.0
         WindowSys.later(window_delegate(), Rt.sel(c"dmFullScreenSettled:"), .Some(w), 0.0)

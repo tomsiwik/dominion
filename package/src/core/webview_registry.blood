@@ -418,6 +418,7 @@ priv fn scheme_name(name: str) -> bool {
 
 /// A part of an answer to a request of the app's schemes. `[1]`, or `[0]` once nobody waits for it.
 pub fn webview_bytes(mut w: Webviews, name: str, args: std.json.Cursor, data: [u8]) -> Option<Vec<u8>> needs { platform.Webviews } fails { std.json.Bad } {
+    if name == "takeWebviewOutputBytes" { return w.outputs.take(id_arg(args, "id")?, args.u64_or("token", 0)?) }
     if name != "writeWebviewScheme" { return .None }
     .Some([if answer_write(mut w, args.u64_or("token", 0)?, data) { 1 } else { 0 }])
 }

@@ -73,6 +73,14 @@ pub extern service WindowSys {
     @objc("setBackgroundColor:") fn set_background(w: Id, c: Id)
     @objc("setOpaque:") fn set_opaque(w: Id, on: bool)
     @objc("isOpaque") fn opaque(w: Id) -> bool
+    @objc("setMovable:") fn set_movable(w: Id, on: bool)
+    @objc("hasShadow") fn has_shadow(w: Id) -> bool
+    @objc("setAlphaValue:") fn set_opacity(w: Id, opacity: f64)
+    @objc("alphaValue") fn opacity(w: Id) -> f64
+    @objc("setDocumentEdited:") fn set_edited(w: Id, on: bool)
+    @objc("isDocumentEdited") fn edited(w: Id) -> bool
+    @objc("setRepresentedFilename:") fn set_represented(w: Id, path: Id)
+    @objc("representedFilename") fn represented(w: Id) -> Option<Id>
     @objc("setHasShadow:") fn set_shadow(w: Id, on: bool)
     @objc("collectionBehavior") fn behavior(w: Id) -> u64
     @objc("setCollectionBehavior:") fn set_behavior(w: Id, b: u64)

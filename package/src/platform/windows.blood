@@ -21,7 +21,11 @@ pub struct WindowSpec {
 }
 
 @derive(Copy, Eq)
-pub enum WindowFlag { Minimized, Maximized, FullScreen, AlwaysOnTop, AllWorkspaces, Visible }
+pub enum WindowFlag { Minimized, Maximized, FullScreen, AlwaysOnTop, AllWorkspaces, Movable, Shadow, DocumentEdited, Visible }
+
+/// Style changes that can be refused during a full-screen transition.
+@derive(Copy, Eq)
+pub enum WindowControl { Closable, Minimizable, Resizable }
 
 /// What the system answered to a change it can refuse.
 @derive(Copy, Eq)
@@ -42,6 +46,10 @@ pub service Windows {
     fn hide(id: u32)
     fn activate(id: u32)
     fn set_title(id: u32, title: str)
+    fn set_opacity(id: u32, opacity: f64)
+    fn opacity(id: u32) -> f64
+    fn set_represented_filename(id: u32, path: str)
+    fn represented_filename(id: u32) -> str
     /// `Visible` can only be read.
     fn set_flag(id: u32, flag: WindowFlag, on: bool)
     fn flag(id: u32, flag: WindowFlag) -> bool
@@ -54,7 +62,8 @@ pub service Windows {
     fn set_buttons(id: u32, at: Point)
     /// Zero means no maximum.
     fn set_limits(id: u32, min: Point, max: Point)
-    fn set_resizable(id: u32, on: bool) -> Outcome
+    fn set_control(id: u32, control: WindowControl, on: bool) -> Outcome
+    fn control(id: u32, control: WindowControl) -> bool
     /// `parent` 0 makes the window independent.
     fn set_parent(id: u32, parent: u32, modal: bool) -> Outcome
     /// Drags the window with the mouse press the user is making. A time (milliseconds since 1970) and a click count tie

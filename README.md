@@ -2,7 +2,7 @@
 
 **desktop apps with Electron's API**, written in [Blood](https://blood-lang.org). no Chromium and no Node in the app. the command is `dominion`.
 
-**it is young.** macOS on Apple silicon only. 662 of Electron's 1,283 API members have an implementation, the rest throw an error that names them. nobody has audited its security.
+**it is young.** macOS on Apple silicon only. see [which Electron features work and what remains](docs/ELECTROBUN.md#electron-compatibility). nobody has audited its security.
 
 ## small
 
@@ -68,6 +68,10 @@ you need [mise](https://mise.jdx.dev) and Xcode's command line tools.
     ../bin/dominion dev
 
 `dominion help` lists the other commands.
+
+## check a change
+
+Run `pnpm test:unit` for TypeScript behavior or `pnpm test:boundary` for the focused Blood and macOS tests. Neither starts the app. See [which tests to run](docs/ELECTROBUN.md#testing-a-change).
 
 ## layout
 

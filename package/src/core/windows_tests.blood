@@ -176,7 +176,6 @@ test "limits are checked, then kept" {
         assert ask_window(mut c, "setWindowSize", "{\"id\":1,\"width\":5,\"height\":5}") == "null"
         assert ask_window(mut c, "getWindowContentSize", "{\"id\":1}") == "{\"width\":350.0,\"height\":10.0}"
         assert ask_window(mut c, "electrobunSetWindowResizable", "{\"id\":1,\"enabled\":false}") == "null"
-        assert w.with { s => !s.list[0].resizable }
         w.with { mut s => s.outcome = .Busy }
         assert ask_window(mut c, "electrobunSetWindowResizable", "{\"id\":1,\"enabled\":true}").contains("would_block")
     }

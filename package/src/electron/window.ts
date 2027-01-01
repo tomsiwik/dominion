@@ -122,6 +122,7 @@ complete(WebContentsView, "WebContentsView", [], true);
 export interface WindowOptions {
 	width?: number; height?: number; x?: number; y?: number; useContentSize?: boolean; center?: boolean;
 	minWidth?: number; minHeight?: number; maxWidth?: number; maxHeight?: number;
+	movable?: boolean; hasShadow?: boolean; opacity?: number;
 	resizable?: boolean; minimizable?: boolean; closable?: boolean; alwaysOnTop?: boolean; fullscreen?: boolean;
 	title?: string; show?: boolean; frame?: boolean; parent?: BaseWindow | null; modal?: boolean; transparent?: boolean;
 	backgroundColor?: string; titleBarStyle?: "default" | "hidden" | "hiddenInset"; trafficLightPosition?: { x: number; y: number };
@@ -130,13 +131,13 @@ export interface WindowOptions {
 }
 const used = new Set([
 	"width", "height", "x", "y", "useContentSize", "center", "minWidth", "minHeight", "maxWidth", "maxHeight", "resizable", "minimizable", "closable", "alwaysOnTop",
-	"fullscreen", "title", "show", "frame", "parent", "modal", "transparent", "backgroundColor", "titleBarStyle", "trafficLightPosition", "webPreferences",
+	"movable", "hasShadow", "opacity", "fullscreen", "title", "show", "frame", "parent", "modal", "transparent", "backgroundColor", "titleBarStyle", "trafficLightPosition", "webPreferences",
 	// Electron ignores these on macOS too.
 	"icon", "autoHideMenuBar", "darkTheme", "thickFrame", "backgroundMaterial",
 ]);
 /** What is so anyway. Any other value throws. */
 const fixed: Record<string, unknown> = {
-	movable: true, maximizable: true, focusable: true, fullscreenable: true, hasShadow: true, kiosk: false, simpleFullscreen: false, skipTaskbar: false, opacity: 1,
+	maximizable: true, focusable: true, fullscreenable: true, kiosk: false, simpleFullscreen: false, skipTaskbar: false,
 	roundedCorners: true, acceptFirstMouse: false, disableAutoHideCursor: false, enableLargerThanScreen: false, paintWhenInitiallyHidden: true, hiddenInMissionControl: false, zoomToPageWidth: false,
 };
 function checkOptions(api: string, options: WindowOptions): void {
@@ -182,14 +183,9 @@ export class BaseWindow extends EventEmitter {
 	#pages = new Set<WebContents>();
 	#limits: [number, number, number, number] = [0, 0, 0, 0];
 	#background: string;
-	#resizable: boolean;
 	#modal: boolean;
-	#minimizable: boolean;
-	#closable: boolean;
 	#parent: BaseWindow | null = null;
 	#buttons: { x: number; y: number } | null = null;
-	/** With a title bar and not transparent. Whether macOS moves and shadows other windows isn't known here. */
-	#usual: boolean;
 
 	constructor(options: WindowOptions = {}, api = "BaseWindow") {
 		super();
@@ -211,11 +207,7 @@ export class BaseWindow extends EventEmitter {
 		this.#id = id;
 		this.#title = title;
 		this.#background = background;
-		this.#resizable = resizable;
-		this.#closable = closable;
-		this.#minimizable = minimizable;
 		this.#modal = !!options.modal;
-		this.#usual = !bare && !transparent;
 		this.contentView.window = this;
 		windows.set(id, this);
 		try {
@@ -227,6 +219,9 @@ export class BaseWindow extends EventEmitter {
 			if (maxWidth || maxHeight) this.setMaximumSize(maxWidth, maxHeight);
 			if (options.trafficLightPosition) this.setWindowButtonPosition(options.trafficLightPosition);
 			if (options.parent) this.setParentWindow(options.parent);
+			if (options.movable !== undefined) this.setMovable(options.movable);
+			if (options.hasShadow !== undefined) this.setHasShadow(options.hasShadow);
+			if (options.opacity !== undefined) this.setOpacity(options.opacity);
 			if (options.alwaysOnTop) this.setAlwaysOnTop(true);
 			this.#listen();
 		} catch (error) {
@@ -401,48 +396,56 @@ export class BaseWindow extends EventEmitter {
 	getTitle(): string { void this.#win; return this.#title; }
 	get title(): string { return this.getTitle(); }
 	set title(title: string) { this.setTitle(title); }
-	setResizable(on: boolean): void { windowControls.setResizable(this.#win.winId, this.#resizable = !!on); }
-	isResizable(): boolean { void this.#win; return this.#resizable; }
+	setResizable(on: boolean): void { windowControls.setResizable(this.#win.winId, !!on); }
+	isResizable(): boolean { return call("isWindowResizable", { id: this.#win.winId }); }
 	get resizable(): boolean { return this.isResizable(); }
 	set resizable(on: boolean) { this.setResizable(on); }
 	get fullScreen(): boolean { return this.isFullScreen(); }
 	set fullScreen(on: boolean) { this.setFullScreen(on); }
 	get visibleOnAllWorkspaces(): boolean { return this.isVisibleOnAllWorkspaces(); }
 	set visibleOnAllWorkspaces(on: boolean) { this.setVisibleOnAllWorkspaces(on); }
-	isMinimizable(): boolean { void this.#win; return this.#minimizable; }
-	isClosable(): boolean { void this.#win; return this.#closable; }
+	isMinimizable(): boolean { return call("isWindowMinimizable", { id: this.#win.winId }); }
+	isClosable(): boolean { return call("isWindowClosable", { id: this.#win.winId }); }
 	isModal(): boolean { void this.#win; return this.#modal; }
 	get closable(): boolean { return this.isClosable(); }
 	set closable(on: boolean) { this.setClosable(on); }
 	get minimizable(): boolean { return this.isMinimizable(); }
 	set minimizable(on: boolean) { this.setMinimizable(on); }
-	// These are always so: what would change them throws.
-	#ofUsual(api: string): true { void this.#win; return this.#usual || unsupported(api, "it isn't known for a window without a frame or a transparent one"); }
-	isMovable(): boolean { return this.#ofUsual("BaseWindow.isMovable"); }
+	isMovable(): boolean { return call("isWindowMovable", { id: this.#win.winId }); }
 	isFocusable(): boolean { void this.#win; return true; }
 	isEnabled(): boolean { void this.#win; return true; }
-	hasShadow(): boolean { return this.#ofUsual("BaseWindow.hasShadow"); }
-	getOpacity(): number { void this.#win; return 1; }
+	hasShadow(): boolean { return call("hasWindowShadow", { id: this.#win.winId }); }
+	getOpacity(): number { return call("getWindowOpacity", { id: this.#win.winId }); }
+	setOpacity(opacity: number): void {
+		if (!Number.isFinite(opacity)) throw new TypeError("Opacity must be a finite number");
+		call("setWindowOpacity", { id: this.#win.winId, opacity });
+	}
 	isKiosk(): boolean { void this.#win; return false; }
 	isSimpleFullScreen(): boolean { void this.#win; return false; }
-	isDocumentEdited(): boolean { void this.#win; return false; }
+	isDocumentEdited(): boolean { return call("isWindowDocumentEdited", { id: this.#win.winId }); }
 	isContentProtected(): boolean { void this.#win; return false; }
-	getRepresentedFilename(): string { void this.#win; return ""; }
+	getRepresentedFilename(): string { return call("getWindowRepresentedFilename", { id: this.#win.winId }); }
+	setRepresentedFilename(path: string): void {
+		if (typeof path !== "string" || path.includes("\0")) throw new TypeError("Expected a file path");
+		call("setWindowRepresentedFilename", { id: this.#win.winId, path });
+	}
+	get representedFilename(): string { return this.getRepresentedFilename(); }
+	set representedFilename(path: string) { this.setRepresentedFilename(path); }
 	isTabletMode(): boolean { return false; }
 	/** macOS only zooms a window that can be resized. */
 	isMaximizable(): boolean { return this.isResizable(); }
 	isFullScreenable(): boolean { void this.#win; return true; }
 	#same(api: string, on: boolean, now: boolean): void { if (!!on !== now) unsupported(`BaseWindow.${api}(${!!on})`); }
-	setMovable(on: boolean): void { this.#same("setMovable", on, this.isMovable()); }
-	setMinimizable(on: boolean): void { this.#same("setMinimizable", on, this.isMinimizable()); }
+	setMovable(on: boolean): void { call("setWindowMovable", { id: this.#win.winId, enabled: !!on }); }
+	setMinimizable(on: boolean): void { call("setWindowMinimizable", { id: this.#win.winId, enabled: !!on }); }
 	setMaximizable(on: boolean): void { this.#same("setMaximizable", on, this.isMaximizable()); }
-	setClosable(on: boolean): void { this.#same("setClosable", on, this.isClosable()); }
+	setClosable(on: boolean): void { call("setWindowClosable", { id: this.#win.winId, enabled: !!on }); }
 	setFullScreenable(on: boolean): void { this.#same("setFullScreenable", on, true); }
 	setFocusable(on: boolean): void { this.#same("setFocusable", on, true); }
-	setHasShadow(on: boolean): void { this.#same("setHasShadow", on, this.hasShadow()); }
+	setHasShadow(on: boolean): void { call("setWindowShadow", { id: this.#win.winId, enabled: !!on }); }
 	setKiosk(on: boolean): void { this.#same("setKiosk", on, this.isKiosk()); }
 	setSimpleFullScreen(on: boolean): void { this.#same("setSimpleFullScreen", on, this.isSimpleFullScreen()); }
-	setDocumentEdited(on: boolean): void { this.#same("setDocumentEdited", on, this.isDocumentEdited()); }
+	setDocumentEdited(on: boolean): void { call("setWindowDocumentEdited", { id: this.#win.winId, enabled: !!on }); }
 	setContentProtection(on: boolean): void { this.#same("setContentProtection", on, this.isContentProtected()); }
 	get movable(): boolean { return this.isMovable(); }
 	set movable(on: boolean) { this.setMovable(on); }
@@ -533,7 +536,7 @@ export class BrowserWindow extends BaseWindow {
 	loadFile(path: string, options?: LoadFileOptions): Promise<void> { return this.webContents.loadFile(path, options); }
 	reload(): void { this.webContents.reload(); }
 	focusOnWebView(): void { this.webContents.focus(); }
-	capturePage(rect?: object): Promise<any> { return this.webContents.capturePage(rect); }
+	capturePage(rect?: Rect): Promise<any> { return this.webContents.capturePage(rect); }
 }
 complete(BrowserWindow, "BrowserWindow", [...sent, "page-title-updated", "ready-to-show"], true);
 

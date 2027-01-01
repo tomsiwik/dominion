@@ -133,6 +133,9 @@ priv fn flag_setter(name: str, args: std.json.Cursor) -> Option<(platform.Window
         "restoreWindow" => .Some((.Minimized, false))
         "maximizeWindow" => .Some((.Maximized, true))
         "unmaximizeWindow" => .Some((.Maximized, false))
+        "setWindowMovable" => .Some((.Movable, args.field("enabled")?.as_bool()?))
+        "setWindowShadow" => .Some((.Shadow, args.field("enabled")?.as_bool()?))
+        "setWindowDocumentEdited" => .Some((.DocumentEdited, args.field("enabled")?.as_bool()?))
         "setWindowFullScreen" => .Some((.FullScreen, args.field("fullScreen")?.as_bool()?))
         "setWindowAlwaysOnTop" => .Some((.AlwaysOnTop, args.field("alwaysOnTop")?.as_bool()?))
         "setWindowVisibleOnAllWorkspaces" => .Some((.AllWorkspaces, args.field("visibleOnAllWorkspaces")?.as_bool()?))
@@ -144,6 +147,9 @@ priv fn flag_getter(name: str) -> Option<platform.WindowFlag> {
     match name {
         "isWindowMinimized" => .Some(.Minimized)
         "isWindowMaximized" => .Some(.Maximized)
+        "isWindowMovable" => .Some(.Movable)
+        "hasWindowShadow" => .Some(.Shadow)
+        "isWindowDocumentEdited" => .Some(.DocumentEdited)
         "isWindowFullScreen" => .Some(.FullScreen)
         "isWindowAlwaysOnTop" => .Some(.AlwaysOnTop)
         "isWindowVisibleOnAllWorkspaces" => .Some(.AllWorkspaces)
@@ -188,6 +194,14 @@ pub fn windows(mut st: Windows, name: str, args: std.json.Cursor) -> Option<str>
     if !window_live(st, id) { return .Some(missing(id)) }
     if flag_setter(name, args)? is .Some((flag, on)) { platform.Windows.set_flag(id, flag, on); return .Some("null") }
     match name {
+        "setWindowOpacity" => {
+            let opacity = args.field("opacity")?.as_f64()?
+            if !opacity.is_finite() { return .Some(failure(.InvalidArgument, "Opacity must be finite")) }
+            platform.Windows.set_opacity(id, std.num.clamp(opacity, 0.0, 1.0))
+        }
+        "getWindowOpacity" => return .Some("${platform.Windows.opacity(id)}")
+        "setWindowRepresentedFilename" => platform.Windows.set_represented_filename(id, args.field("path")?.as_str()?)
+        "getWindowRepresentedFilename" => return .Some(quoted(platform.Windows.represented_filename(id)))
         "setWindowTitle" => platform.Windows.set_title(id, args.field("title")?.as_str()?)
         "showWindow" => platform.Windows.show(id, args.bool_or("activate", true)?)
         "activateWindow" => platform.Windows.activate(id)
@@ -212,11 +226,17 @@ pub fn windows(mut st: Windows, name: str, args: std.json.Cursor) -> Option<str>
         "getWindowContentOrigin" => { let r = platform.Windows.frame(id); return .Some(std.json.encode(platform.Point { x: r.x, y: r.y })) }
         "setWindowButtonPosition" => platform.Windows.set_buttons(id, platform.Point { x: args.field("x")?.as_f64()?, y: args.field("y")?.as_f64()? })
         "getWindowButtonPosition" => return .Some(std.json.encode(platform.Windows.buttons(id)))
-        "electrobunSetWindowResizable" => return .Some(match platform.Windows.set_resizable(id, args.field("enabled")?.as_bool()?) {
-            .Ok => "null"
-            .Busy => failure(.WouldBlock, "Window $id is changing to or from full screen")
-            .Refused => failure(.Failed, "The system refused")
-        })
+        "isWindowResizable" => return .Some(true_or_false(platform.Windows.control(id, .Resizable)))
+        "isWindowClosable" => return .Some(true_or_false(platform.Windows.control(id, .Closable)))
+        "isWindowMinimizable" => return .Some(true_or_false(platform.Windows.control(id, .Minimizable)))
+        "electrobunSetWindowResizable" | "setWindowClosable" | "setWindowMinimizable" => {
+            let control: platform.WindowControl = match name { "setWindowClosable" => .Closable, "setWindowMinimizable" => .Minimizable, _ => .Resizable }
+            return .Some(match platform.Windows.set_control(id, control, args.field("enabled")?.as_bool()?) {
+                .Ok => "null"
+                .Busy => failure(.WouldBlock, "Window $id is changing to or from full screen")
+                .Refused => failure(.Failed, "The system refused")
+            })
+        }
         // `mouseDownTimestamp` and `clickCount` name one press; without both, the current press.
         "beginWindowMove" => {
             let press = match (args.opt_f64("mouseDownTimestamp")?, args.opt_f64("clickCount")?) {
@@ -232,7 +252,9 @@ pub fn windows(mut st: Windows, name: str, args: std.json.Cursor) -> Option<str>
 
 /// The functions that take one window, besides the ones that read a state.
 priv fn owns_window_call(name: str) -> bool {
-    let names: [str; 27] = [
+    let names: [str; 39] = [
+        "setWindowClosable", "setWindowMinimizable", "isWindowClosable", "isWindowMinimizable", "isWindowResizable",
+        "setWindowMovable", "setWindowShadow", "setWindowDocumentEdited", "setWindowOpacity", "getWindowOpacity", "setWindowRepresentedFilename", "getWindowRepresentedFilename",
         "getWindowPointer", "electrobunSetWindowContentLimits",
         "setWindowTitle", "showWindow", "activateWindow", "hideWindow", "closeWindow", "requestWindowClose", "centerWindow",
         "setWindowPosition", "setWindowSize", "setWindowFrame", "getWindowFrame", "getWindowContentSize", "getWindowContentOrigin",

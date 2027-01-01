@@ -1,0 +1,31 @@
+/// Exercise the main process API on an unshown NSWindow. Never order or activate it.
+namespace launcher.host
+
+@tag("boundary")
+test "a hidden document window reports movement, shadow, opacity and unsaved edits" {
+    provide { platform_mac.Rt, platform_mac.WindowSys, platform_mac.Windows } {
+        let windows = core.Windows {}
+        let .Some(id) = core.windows(mut windows, "createWindow", std.json.Cursor.new(r#"{"hidden":true,"activate":false,"styleMask":15}"#))? else { assert false; return }
+        let query = std.json.Cursor.new("{\"id\":$id}")
+        assert core.windows(mut windows, "isWindowVisible", query)? == .Some("false")
+        let path = "/tmp/Dominion Draft.txt"
+        let file = std.json.Cursor.new("{\"id\":$id,\"path\":\"$path\"}")
+        let _ = core.windows(mut windows, "setWindowRepresentedFilename", file)?
+        assert core.windows(mut windows, "getWindowRepresentedFilename", query)? == .Some(std.json.encode(path))
+        for (set, get) in [("setWindowMovable", "isWindowMovable"), ("setWindowShadow", "hasWindowShadow"), ("setWindowDocumentEdited", "isWindowDocumentEdited"),
+            ("setWindowClosable", "isWindowClosable"), ("setWindowMinimizable", "isWindowMinimizable"), ("electrobunSetWindowResizable", "isWindowResizable")] {
+            for on in [false, true] {
+                let _ = core.windows(mut windows, set, std.json.Cursor.new("{\"id\":$id,\"enabled\":$on}"))?
+                assert core.windows(mut windows, get, query)? == .Some("$on")
+            }
+        }
+        let opacities: [(f64, f64); 3] = [(0.5, 0.5), (-1.0, 0.0), (2.0, 1.0)]
+        for (input, expected) in opacities {
+            let _ = core.windows(mut windows, "setWindowOpacity", std.json.Cursor.new("{\"id\":$id,\"opacity\":$input}"))?
+            let .Some(value) = core.windows(mut windows, "getWindowOpacity", query)? else { assert false; return }
+            assert std.json.Cursor.new(value).as_f64()? == expected
+        }
+        assert core.windows(mut windows, "isWindowVisible", query)? == .Some("false")
+        let _ = core.windows(mut windows, "closeWindow", query)?
+    }
+}
