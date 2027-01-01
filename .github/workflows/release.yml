@@ -85,11 +85,27 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter dominion-workspace
       # The four programs, and package/dist as it goes to npm.
       - run: pnpm build
-      - run: node package/dist/cli.js --help
       - id: pack
         uses: changesets/action/pack@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
         with:
           publish-plan-artifact-id: ${{ needs.select-mode.outputs.publish-plan-artifact-id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/packed
+      - name: Install the release archives and start a project
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          npm install --prefix "$PWD" --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/packed/packages/*.tgz
+          for program in dominion launcher dominion-helper dominion-installer; do
+            test -x "node_modules/dmnn/bin/darwin-arm64/$program"
+          done
+          node_modules/.bin/dmnn --help
+          node_modules/.bin/create-dominion release-check
+          test -f release-check/src/main/index.ts
 
   publish:
     needs: pack

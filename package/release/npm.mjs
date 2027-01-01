@@ -49,6 +49,8 @@ if (existsSync(join(own, "CHANGELOG.md"))) cpSync(join(own, "CHANGELOG.md"), joi
 
 writeFileSync(join(out, "package.json"), JSON.stringify({
 	name, version, description, license, type: "module",
+	// Without an explicit list pnpm applies the repository's /bin/ ignore rule to this folder.
+	files: ["bin", "cli.js", "package", "templates", "LICENSE", "NOTICE.md", "NOTICE-cottontail.txt", "README.md", "CHANGELOG.md"],
 	repository: { type: repository.type, url: repository.url },
 	// `npx dmnn` runs the one named like the package. A project that has it installed can say `dominion` too.
 	bin: { [name]: "cli.js", dominion: "cli.js" },
