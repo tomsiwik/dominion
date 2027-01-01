@@ -1,6 +1,6 @@
 {
   "name": "dmnn",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Desktop apps with Electron's API, on a native core written in Blood",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
