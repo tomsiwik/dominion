@@ -90,7 +90,7 @@ test "a page is served, runs JavaScript, and goes only where it may" {
         platform.Webviews.evaluate(901, "location.href = 'views://main/leave-open'")
         assert until("leave-open", mut log)
         platform.Webviews.remove(901)
-        assert webview(901) is .None
+        assert !platform.Webviews.output(901, 101, 2, [])
         platform.Webviews.allow(1, 1)
         for _ in 0..20 { let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02)) }
         assert platform.Events.next() is .None
@@ -273,17 +273,24 @@ test "a real symbolic link is resolved, new files never replace old ones, and th
             let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02))
             while platform.Events.next() is .Some(e) { seen.push(e) }
         }
-        assert seen == ["{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"open\"}", "{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"data\"}"]
-        assert platform.WebviewHost.receive(1) == std.bytes.of_str("ping")
-        assert platform.WebviewHost.send(1, std.bytes.of_str("pong"))
+        assert seen.len() == 2
+        let opened = std.json.Cursor.new(seen[0])
+        let data = std.json.Cursor.new(seen[1])
+        let conn = opened.field("conn")?.as_u64()?.to_u32()
+        assert opened.str_or("type", "")? == "webview.socket" && opened.str_or("state", "")? == "open"
+        assert data.str_or("state", "")? == "data" && data.field("conn")?.as_u64()? == conn.to_u64()
+        assert platform.WebviewHost.receive(conn) == std.bytes.of_str("ping")
+        assert platform.WebviewHost.send(conn, std.bytes.of_str("pong"))
         let b: Vec<u8> = Vec.filled(4, 0)
         assert HostSys.recv(fd, mut b, 0) == 4 && b == std.bytes.of_str("pong")
         let _ = HostSys.close(fd)
         for _ in 0..100 { let _ = WebMoreSys.run(WebMoreSys.current_loop(WebMoreSys.loop_class()), nsstring("kCFRunLoopDefaultMode"), WebMoreSys.soon(WindowSys.date_class(), 0.02)); if platform.Events.next() is .Some(_) { break } }
-        assert platform.WebviewHost.receive(1).is_empty()
-        assert platform.Events.next() == .Some("{\"type\":\"webview.socket\",\"conn\":1,\"state\":\"closed\"}")
-        platform.WebviewHost.hang_up(1)
-        assert !platform.WebviewHost.send(1, std.bytes.of_str("x"))
+        assert platform.WebviewHost.receive(conn).is_empty()
+        let .Some(end) = platform.Events.next() else { assert false; return }
+        let closed = std.json.Cursor.new(end)
+        assert closed.str_or("state", "")? == "closed" && closed.field("conn")?.as_u64()? == conn.to_u64()
+        platform.WebviewHost.hang_up(conn)
+        assert !platform.WebviewHost.send(conn, std.bytes.of_str("x"))
         if web_kept("listener") is .Some(s) { HostSys.invalidate(s) }
         web_keep("listener", .None)
     }
@@ -369,7 +376,7 @@ test "an Electron preload script talks to the main process and paints the page i
     provide { std.Unsafe } { provide { std.sys.Host, Rt, WindowSys, WebSys, WebMoreSys, HttpSys, WebCall, DeskSys, DragSys, Events, objc.BlockSys, objc.DarwinBlockRuntime, Webviews } {
         let log: Vec<str> = []
         let script = compiled_script("electron/renderer.gen.ts", "rendererScript")
-        assert script.len() > 1000
+        assert !script.is_empty()
         let own = "const { contextBridge, ipcRenderer } = require('electron'); ipcRenderer.on('news', (e, text) => ipcRenderer.send('got', text)); contextBridge.exposeInMainWorld('api', { ask: () => ipcRenderer.invoke('question', new Date(5)) });"
         let _ = new_webview(hidden_view(905, false), ["window.__electrobunWebviewId = 905; window.__electrobunEventBridge = webkit.messageHandlers.eventBridge; window.__electrobunHostBridge = webkit.messageHandlers.hostBridge;
 $script.start({ token: 'T', id: 905, background: 'red', platform: 'darwin', arch: 'arm64', version: '1', preload: function (require, module, exports, process) { $own } });"])

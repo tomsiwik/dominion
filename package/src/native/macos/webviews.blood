@@ -41,6 +41,8 @@ pub extern service WebMoreSys {
     fn allow_failover(config: Id, on: bool) = "nw_proxy_config_set_failover_allowed"
     // Output.
     @objc("createPDFWithConfiguration:completionHandler:") fn pdf(w: Id, c: Option<Id>, done: objc.OnceBlock<fn(Option<Id>, Option<Id>) -> ()>)
+    @objc_class("WKSnapshotConfiguration") fn snapshot_class() -> Class
+    @objc("setRect:") fn snapshot_rect(config: Id, move rect: objc.CgRect)
     @objc("takeSnapshotWithConfiguration:completionHandler:") fn snapshot(w: Id, c: Option<Id>, done: objc.OnceBlock<fn(Option<Id>, Option<Id>) -> ()>)
     @objc("CGImageForProposedRect:context:hints:") fn pixels(image: Id, rect: Option<Id>, context: Option<Id>, hints: Option<Id>) -> Option<Id>
     fn width(image: Id) -> u64 = "CGImageGetWidth"
@@ -451,9 +453,19 @@ pub layer Webviews: platform.Webviews needs { Rt, WindowSys, WebSys, WebMoreSys,
             }
             4 => {
                 let size = WindowSys.bounds(w).size
-                if !picture_ok(size.width, size.height) { return false }
+                let config: Option<Id> = .None
+                if page.is_empty() {
+                    if !picture_ok(size.width, size.height) { return false }
+                } else {
+                    if page.len() != 4 { return false }
+                    let (x, y, width, height) = (page[0], page[1], page[2], page[3])
+                    if !picture_ok(width, height) || !(x >= 0.0 && y >= 0.0 && x + width <= size.width && y + height <= size.height) { return false }
+                    let area = WindowSys.autorelease(Rt.new_of(WebMoreSys.snapshot_class()))
+                    WebMoreSys.snapshot_rect(area, objc.CgRect.new(x, y, width, height))
+                    config = .Some(area)
+                }
                 let b = WebMoreSys.when_two { image, error => output_result(token, if error is .Some(_) { Option<Id>.None } else { png_of(image) }, 33554432) }
-                WebMoreSys.snapshot(w, .None, b)
+                WebMoreSys.snapshot(w, config, b)
                 objc.once_block_release(move b)
             }
             _ => return false

@@ -143,7 +143,13 @@ export function createWebviewOutput(
 		if (start.status !== "ok") return start;
 		const token = start.value;
 		if (!token) return { status: "failed" };
-		const status = await new Promise<Status>(resolve => {
+		const { status } = await collect(id, token, false, signal);
+		return status === "ok" && path !== undefined ? { status, path } : { status };
+	}
+
+	/** Read bytes before releasing the job. A close or a navigation settles both destinations the same way. */
+	function collect(id: number, token: number, memory: boolean, signal?: AbortSignal) {
+		return new Promise<{ status: Status; data?: Uint8Array }>(resolve => {
 			const abort = () => finish("cancelled");
 			const finish: Pending["finish"] = reason => {
 				if (pending.get(id)?.finish !== finish) return;
@@ -152,18 +158,34 @@ export function createWebviewOutput(
 				if (result === "would_block") return;
 				pending.delete(id);
 				signal?.removeEventListener("abort", abort);
-				core.status("electrobunReleaseWebviewOutput", { id, token });
-				resolve(reason && reason !== "cancelled" && result !== "ok" ? reason : result);
+				try {
+					if (result === "ok" && memory) {
+						const read = attempt(() => core.bytes("takeWebviewOutputBytes", { id, token }));
+						resolve(read.status === "ok" && read.value.length ? { status: "ok", data: read.value } : { status: "failed" });
+					} else {
+						resolve({ status: reason && reason !== "cancelled" && result !== "ok" ? reason : result });
+					}
+				} finally {
+					core.status("electrobunReleaseWebviewOutput", { id, token });
+				}
 			};
 			pending.set(id, { finish });
 			signal?.addEventListener("abort", abort, { once: true });
 			// Completion may have raced registration or happened inline.
 			finish(signal?.aborted ? "cancelled" : undefined);
 		});
-		return status === "ok" && path !== undefined ? { status, path } : { status };
 	}
 
 	return {
+		/** Electron asks for a PDF or PNG in memory. SDK exports continue to use a file destination. */
+		async bytes(view: View, kind: 2 | 4, rect?: { x: number; y: number; width: number; height: number }): Promise<Uint8Array> {
+			const { id } = view;
+			if (stopped || view.isRemoved || pending.has(id)) throw new Error("The page is closed or busy");
+			const token = core.call<number>("startWebviewOutputBytes", { id, kind, rect });
+			const { status, data } = await collect(id, token, true);
+			if (!data) throw new Error(`The page could not be saved: ${status}`);
+			return data;
+		},
 		capabilities,
 		run,
 		/** A `webviewOutput` event of core. A job that ended may not be registered yet, so the look comes later. */

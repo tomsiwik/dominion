@@ -86,7 +86,8 @@ pub service Webviews {
     fn evaluate_isolated(id: u32, js: str)
     /// Tells the hidden script which document it belongs to.
     fn bootstrap(id: u32, challenge: str)
-    /// 1 print, 2 PDF, 4 PNG. `page` is empty, or width, height and the top, right, bottom and left margins in points.
+    /// 1 print, 2 PDF, 4 PNG. An empty list uses the whole view or default paper.
+    /// For print, width, height and the four margins in points. For PNG, x, y, width, height in view points.
     fn output(id: u32, token: u64, kind: u32, page: Vec<f64>) -> bool
     fn output_data(token: u64) -> Vec<u8>
     fn cancel_output(token: u64)

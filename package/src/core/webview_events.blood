@@ -32,7 +32,7 @@ priv fn webkit_event(mut st: State, kind: str, e: std.json.Cursor) needs { platf
     let id = id_arg(e, "id")?
     let token = e.u64_or("token", 0)?
     if kind == "webview.socket" { socket_event(mut st.webviews, id_arg(e, "conn")?, e.str_or("state", "")?); return }
-    if kind == "webview.output" { output_event(mut st.webviews, token, e.str_or("status", "")?); return }
+    if kind == "webview.output" { st.webviews.outputs.complete(token, e.str_or("status", "")?); return }
     let url = e.str_or("url", "")?
     match kind {
         "webview.navigate" | "webview.response" | "webview.grant" | "webview.choose" => asked(mut st.webviews, token, id, .Decision)

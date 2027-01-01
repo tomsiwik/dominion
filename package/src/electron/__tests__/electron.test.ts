@@ -60,7 +60,7 @@ test("what Dominion lacks throws and names the API", () => {
 	const c = w.webContents as any;
 	for (const [name, run] of [
 		["app.getGPUInfo", () => (app as any).getGPUInfo("basic")], ["app.commandLine.appendArgument", () => (app.commandLine as any).appendArgument("a")],
-		["BrowserWindow.setVibrancy", () => (w as any).setVibrancy("menu")], ["BrowserWindow.setOpacity", () => (w as any).setOpacity(0.5)],
+		["BrowserWindow.setVibrancy", () => (w as any).setVibrancy("menu")],
 		["WebContents.debugger", () => c.debugger], ["WebContents.userAgent", () => { c.userAgent = "x"; }], ["WebContents.savePage", () => c.savePage("/a", "MHTML")],
 		["setPermissionCheckHandler", () => (session.defaultSession as any).setPermissionCheckHandler(null)],
 		["protocol.handle('https')", () => protocol.handle("https", () => new Response(""))], ["protocol.interceptFileProtocol", () => (protocol as any).interceptFileProtocol("a", () => {})], ["webContents.loadURL with nobody:", () => w.loadURL("nobody://x/")], ["Cookies.flushStore", () => (session.defaultSession.cookies as any).flushStore()],
@@ -803,19 +803,6 @@ test("values survive the way between the processes", () => {
 	const back: any = decode(JSON.parse(JSON.stringify(encode(cyclic))));
 	expect([Number.isNaN(back.n), "u" in back, back.big === 5n, [...back.bytes], back.date.getTime(), Object.is(back.map.get(1).a[0], -0), back.self === back]).toEqual([true, true, true, [1, 2, 255], 3, true, true]);
 	expect(() => encode(() => {})).toThrow("could not be cloned");
-});
-
-test("a PDF comes back as bytes, and its folder goes", async () => {
-	const { w, page } = open();
-	await page.load("https://a.example/");
-	let path = "";
-	w.webContents.view!.exportPDF = async (options: any) => {
-		writeFileSync(path = options.path, "%PDF");
-		return { status: "ok" } as any;
-	};
-	expect([...(await w.webContents.printToPDF())]).toEqual([37, 80, 68, 70]);
-	expect([path.includes("/dominion-output-"), existsSync(path.slice(0, path.lastIndexOf("/")))]).toEqual([true, false]);
-	w.destroy();
 });
 
 test("a scheme of the app is answered by its handler, for its own session", async () => {

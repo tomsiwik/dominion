@@ -16,6 +16,10 @@ priv fn constrained(w: Id, r: objc.CgRect) -> objc.CgRect needs { WindowSys } {
 
 priv fn with_window(id: u32) -> Option<Id> needs { Rt } { if id == 0 { .None } else { window_of(id) } }
 
+priv fn control_mask(control: platform.WindowControl) -> u64 {
+    match control { .Closable => 2, .Minimizable => 4, .Resizable => 8 }
+}
+
 pub layer Windows: platform.Windows needs { Rt, WindowSys } {
     fn create(id: u32, spec: platform.WindowSpec) -> bool {
         // Windows need the application object.
@@ -72,6 +76,13 @@ pub layer Windows: platform.Windows needs { Rt, WindowSys } {
         WindowSys.activate_app(WindowSys.shared(WindowSys.app_class()), true)
     }
     fn set_title(id: u32, title: str) { if with_window(id) is .Some(w) { WindowSys.set_title(w, nsstring(title)) } }
+    fn set_opacity(id: u32, opacity: f64) { if with_window(id) is .Some(w) { WindowSys.set_opacity(w, opacity) } }
+    fn opacity(id: u32) -> f64 { match with_window(id) { .Some(w) => WindowSys.opacity(w), .None => 0.0 } }
+    fn set_represented_filename(id: u32, path: str) { if with_window(id) is .Some(w) { WindowSys.set_represented(w, nsstring(path)) } }
+    fn represented_filename(id: u32) -> str {
+        let .Some(w) = with_window(id) else { return "" }
+        match WindowSys.represented(w) { .Some(path) => Rt.utf8(path) ?? "", .None => "" }
+    }
     fn set_flag(id: u32, f: platform.WindowFlag, on: bool) {
         let Option.Some(w) = with_window(id) else { return }
         match f {
@@ -81,6 +92,9 @@ pub layer Windows: platform.Windows needs { Rt, WindowSys } {
             .FullScreen => request_full_screen(w, on)
             .AlwaysOnTop => WindowSys.set_level(w, if on { 3 } else { 0 })
             .AllWorkspaces => { let b = WindowSys.behavior(w); WindowSys.set_behavior(w, if on { b | 1 } else { b & ~1u64 }) }
+            .Movable => WindowSys.set_movable(w, on)
+            .Shadow => WindowSys.set_shadow(w, on)
+            .DocumentEdited => WindowSys.set_edited(w, on)
             .Visible => {}
         }
     }
@@ -92,6 +106,9 @@ pub layer Windows: platform.Windows needs { Rt, WindowSys } {
             .FullScreen => WindowSys.style(w) & 16384 != 0
             .AlwaysOnTop => WindowSys.level(w) >= 3
             .AllWorkspaces => WindowSys.behavior(w) & 1 != 0
+            .Movable => WindowSys.movable(w)
+            .Shadow => WindowSys.has_shadow(w)
+            .DocumentEdited => WindowSys.edited(w)
             .Visible => WindowSys.visible(w)
         }
     }
@@ -136,17 +153,22 @@ pub layer Windows: platform.Windows needs { Rt, WindowSys } {
         let r = constrained(w, now)
         if r != now { WindowSys.set_frame(w, r, true, false) }
     }
-    fn set_resizable(id: u32, on: bool) -> platform.Outcome {
+    fn control(id: u32, control: platform.WindowControl) -> bool {
+        let .Some(w) = with_window(id) else { return false }
+        WindowSys.style(w) & control_mask(control) != 0
+    }
+    fn set_control(id: u32, control: platform.WindowControl, on: bool) -> platform.Outcome {
         let Option.Some(w) = with_window(id) else { return .Refused }
         if changing_full_screen(w) { return .Busy }
         let style = WindowSys.style(w)
-        if (style & 8 != 0) == on { return .Ok }
+        let mask = control_mask(control)
+        if (style & mask != 0) == on { return .Ok }
         if style & 16384 != 0 { return .Busy }
         // Changing the style shows hidden buttons, moves them, and can lose the focus.
         let focus = WindowSys.responder(w)
         let hidden: Vec<bool> = []
         for i in 0..3 { hidden.push(match WindowSys.button(w, i) { .Some(b) => WindowSys.hidden(b), .None => false }) }
-        WindowSys.set_style(w, style ^ 8)
+        WindowSys.set_style(w, style ^ mask)
         for i in 0..3 { if WindowSys.button(w, i) is .Some(b) { WindowSys.set_hidden(b, hidden[i]) } }
         if focus is .Some(f) {
             let kept = match WindowSys.responder(w) { .Some(now) => WindowSys.same(now, f), .None => false }

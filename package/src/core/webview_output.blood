@@ -10,7 +10,12 @@ const MAX_OUTPUT: u64 = 67108864
 
 @derive(Copy, Eq)
 pub enum OutputState { WouldBlock, Ok, Problem(Status) }
-pub struct Job { token: u64, owner: u32, kind: u32, path: str, status: OutputState = .WouldBlock }
+/// A non-print job with an empty path returns bytes to its owner instead of creating a file.
+pub struct Job {
+    token: u64, owner: u32, kind: u32, path: str
+    status: OutputState = .WouldBlock
+    data: Vec<u8> = []
+}
 pub struct Outputs { jobs: Vec<Job> = [], next: u64 = 1 }
 
 /// None when the settings are wrong. An empty list means the system's own page.
@@ -57,81 +62,108 @@ pub fn output_ok(kind: u32, b: Vec<u8>) -> bool {
 
 priv fn webview_output(mut w: Webviews, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
     let known = match name {
-        "electrobunWebviewOutputCapabilities" | "electrobunGetWebviewOutputDocument" | "electrobunStartWebviewOutput" | "electrobunStartWebviewOutputWithWake" | "electrobunStartWebviewOutputForDocument"
+        "startWebviewOutputBytes" | "electrobunWebviewOutputCapabilities" | "electrobunGetWebviewOutputDocument" | "electrobunStartWebviewOutput" | "electrobunStartWebviewOutputWithWake" | "electrobunStartWebviewOutputForDocument"
         | "electrobunStartWebviewOutputForDocumentWithWake" | "electrobunReadWebviewOutput" | "electrobunCancelWebviewOutput" | "electrobunReleaseWebviewOutput" => true
         _ => false
     }
     if !known { return .None }
     let id = id_arg(args, "id")?
     let .Some(i) = view_index(w, id) else { return .Some(missing_view(id)) }
+    let load = w.views[i].load
+    w.outputs.request(id, load, name, args)?
+}
+
+/// Output depends on the view's current document and the destination, independently of its window.
+pub fn Outputs.request(mut out: Outputs, id: u32, load: Load, name: str, args: std.json.Cursor) -> Option<str> needs { platform.Webviews, platform.WebviewHost, platform.Events } fails { std.json.Bad } {
     let token = args.u64_or("token", 0)?
     match name {
         // Printing, PDF, PNG and page settings for print.
         "electrobunWebviewOutputCapabilities" => return .Some("15")
-        "electrobunGetWebviewOutputDocument" => return .Some(match w.views[i].load { .Finished(n) => "$n", _ => status_answer(name, .Some(.WouldBlock)) })
+        "electrobunGetWebviewOutputDocument" => return .Some(match load { .Finished(n) => "$n", _ => status_answer(name, .Some(.WouldBlock)) })
         "electrobunReadWebviewOutput" | "electrobunCancelWebviewOutput" | "electrobunReleaseWebviewOutput" => {
-            let .Some(j) = (w.outputs.jobs.find_index { j => j.token == token && j.owner == id }) else { return .Some(status_answer(name, .Some(.InvalidHandle))) }
-            if name == "electrobunCancelWebviewOutput" { cancel_output(mut w, j); return .Some("null") }
-            if w.outputs.jobs[j].status == .WouldBlock { return .Some(status_answer(name, .Some(.WouldBlock))) }
-            let answer = match w.outputs.jobs[j].status { .Problem(s) if name == "electrobunReadWebviewOutput" => status_answer(name, .Some(s)), _ => "null" }
-            if name == "electrobunReleaseWebviewOutput" { let _ = try w.outputs.jobs.remove(j) }
+            let .Some(j) = (out.jobs.find_index { j => j.token == token && j.owner == id }) else { return .Some(status_answer(name, .Some(.InvalidHandle))) }
+            if name == "electrobunCancelWebviewOutput" { cancel_output(mut out, j); return .Some("null") }
+            if out.jobs[j].status == .WouldBlock { return .Some(status_answer(name, .Some(.WouldBlock))) }
+            let answer = match out.jobs[j].status { .Problem(s) if name == "electrobunReadWebviewOutput" => status_answer(name, .Some(s)), _ => "null" }
+            if name == "electrobunReleaseWebviewOutput" { let _ = try out.jobs.remove(j) }
             return .Some(answer)
         }
-        _ => {}
+        "startWebviewOutputBytes" | "electrobunStartWebviewOutput" | "electrobunStartWebviewOutputWithWake" | "electrobunStartWebviewOutputForDocument" | "electrobunStartWebviewOutputForDocumentWithWake" => {}
+        _ => return .None
     }
     let kind = id_arg(args, "kind")?
     if kind != PRINT && kind != PDF && kind != PNG { return .Some(status_answer(name, .Some(.InvalidArgument))) }
     let path = args.str_or("path", "")?
+    let memory = name == "startWebviewOutputBytes"
+    if memory && (kind == PRINT || !path.is_empty()) { return .Some(status_answer(name, .Some(.InvalidArgument))) }
     let page = match page_settings(args.str_or("options", "")?) {
-        .Some(p) if output_path_ok(kind, path) && (p.is_empty() || kind != PNG) => p
+        .Some(p) if (memory || output_path_ok(kind, path)) && (p.is_empty() || kind != PNG) => p
         _ => return .Some(status_answer(name, .Some(.InvalidArgument)))
+    }
+    if args.opt_field("rect")? is .Some(rect) {
+        if !memory || kind != PNG { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+        for key in ["x", "y", "width", "height"] {
+            let n = rect.field(key)?.as_f64()?
+            if !n.is_finite() || n.floor() != n { return .Some(status_answer(name, .Some(.InvalidArgument))) }
+            page.push(n)
+        }
+        // Electron treats an empty rectangle as the entire visible area.
+        if page[2] <= 0.0 || page[3] <= 0.0 { page.clear() }
     }
     if !page.is_empty() && kind == PDF { return .Some(status_answer(name, .Some(.Unavailable))) }
     if name == "electrobunStartWebviewOutputForDocument" || name == "electrobunStartWebviewOutputForDocumentWithWake" {
         let document = args.u64_or("document", 0)?
         if document == 0 { return .Some(status_answer(name, .Some(.InvalidArgument))) }
-        if document != w.views[i].load.document() { return .Some(status_answer(name, .Some(.Cancelled))) }
+        if document != load.document() { return .Some(status_answer(name, .Some(.Cancelled))) }
     }
-    if !w.views[i].load.shown() || w.views[i].load.loading() || w.outputs.jobs.len() >= MAX_JOBS || (w.outputs.jobs.any { j => j.owner == id }) { return .Some(status_answer(name, .Some(.WouldBlock))) }
-    if kind != PRINT {
+    if !load.shown() || load.loading() || out.jobs.len() >= MAX_JOBS || (out.jobs.any { j => j.owner == id }) { return .Some(status_answer(name, .Some(.WouldBlock))) }
+    if kind != PRINT && !memory {
         if platform.WebviewHost.resolve(path) is .Some(_) { return .Some(status_answer(name, .Some(.Denied))) }
     }
-    let job = w.outputs.next
-    w.outputs.next = job + 1
-    w.outputs.jobs.push(Job { token: job, owner: id, kind, path })
+    let job = out.next
+    out.next = job + 1
+    out.jobs.push(Job { token: job, owner: id, kind, path })
     if !platform.Webviews.output(id, job, kind, page) {
-        w.outputs.jobs.retain { j => j.token != job }
+        out.jobs.retain { j => j.token != job }
         return .Some(status_answer(name, .Some(.Unavailable)))
     }
     .Some("$job")
 }
 
-priv fn cancel_output(mut w: Webviews, j: u64) needs { platform.Webviews, platform.Events } {
-    if w.outputs.jobs[j].status != .WouldBlock { return }
-    platform.Webviews.cancel_output(w.outputs.jobs[j].token)
-    end_output(mut w, j, .Problem(.Cancelled))
+priv fn cancel_output(mut out: Outputs, j: u64) needs { platform.Webviews, platform.Events } {
+    if out.jobs[j].status != .WouldBlock { return }
+    platform.Webviews.cancel_output(out.jobs[j].token)
+    end_output(mut out, j, .Problem(.Cancelled))
 }
 
-priv fn end_output(mut w: Webviews, j: u64, s: OutputState) needs { platform.Events } {
-    w.outputs.jobs[j].status = s
-    platform.Events.push("{\"type\":\"webviewOutput\",\"id\":${w.outputs.jobs[j].owner},\"token\":${w.outputs.jobs[j].token}}")
+priv fn end_output(mut out: Outputs, j: u64, s: OutputState) needs { platform.Events } {
+    out.jobs[j].status = s
+    platform.Events.push("{\"type\":\"webviewOutput\",\"id\":${out.jobs[j].owner},\"token\":${out.jobs[j].token}}")
 }
 
 /// A navigation ends the output of the page it leaves.
 priv fn leave_document(mut w: Webviews, id: u32) needs { platform.Webviews, platform.Events } {
-    if (w.outputs.jobs.find_index { j => j.owner == id }) is .Some(j) { cancel_output(mut w, j) }
+    if (w.outputs.jobs.find_index { j => j.owner == id }) is .Some(j) { cancel_output(mut w.outputs, j) }
 }
 
-/// The system is done. The file appears only now, whole, and never over another one.
-priv fn output_event(mut w: Webviews, token: u64, status: str) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
+/// Only the owner can take a completed result, once. Release or removal also frees unread data.
+pub fn Outputs.take(mut out: Outputs, id: u32, token: u64) -> Option<Vec<u8>> {
+    let .Some(j) = (out.jobs.find_index { job => job.token == token && job.owner == id }) else { return .None }
+    if out.jobs[j].status != .Ok || out.jobs[j].data.is_empty() { return .None }
+    .Some(std.mem.take(mut out.jobs[j].data))
+}
+
+/// Validate both destinations before making the bytes available. Files never replace another file.
+pub fn Outputs.complete(mut out: Outputs, token: u64, status: str) needs { platform.Webviews, platform.WebviewHost, platform.Events } {
     let body = platform.Webviews.output_data(token)
-    let .Some(j) = (w.outputs.jobs.find_index { j => j.token == token }) else { return }
-    if w.outputs.jobs[j].status != .WouldBlock { return }
-    let kind = w.outputs.jobs[j].kind
+    let .Some(j) = (out.jobs.find_index { j => j.token == token }) else { return }
+    if out.jobs[j].status != .WouldBlock { return }
+    let kind = out.jobs[j].kind
     let s: OutputState = if status == "cancelled" { .Problem(.Cancelled) }
         else if status != "ok" { .Problem(.Failed) }
         else if kind == PRINT { .Ok }
         else if !output_ok(kind, body) { .Problem(.Failed) }
-        else { match platform.WebviewHost.create_file(w.outputs.jobs[j].path, body) { .Done => .Ok, .Exists => .Problem(.Denied), .Failed => .Problem(.Failed) } }
-    end_output(mut w, j, s)
+        else if out.jobs[j].path.is_empty() { out.jobs[j].data = move body; .Ok }
+        else { match platform.WebviewHost.create_file(out.jobs[j].path, body) { .Done => .Ok, .Exists => .Problem(.Denied), .Failed => .Problem(.Failed) } }
+    end_output(mut out, j, s)
 }

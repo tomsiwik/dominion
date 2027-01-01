@@ -1,11 +1,11 @@
 // WebContents on the SDK's BrowserView. Every page runs renderer.ts first; see there for how the two sides talk.
-import { makeTempDir, readFile, readTextSync, remove } from "cottontail:fs";
-import { isAbsolute, join } from "cottontail:path";
+import { readTextSync } from "cottontail:fs";
+import { isAbsolute } from "cottontail:path";
 import { arch, platform, version } from "cottontail:process";
 import { BrowserView } from "../sdks/main/core/BrowserView.ts";
 import { call, on as onCore } from "../sdks/main/proc/core.ts";
 import electrobunEventEmitter from "../sdks/main/events/eventEmitter.ts";
-import { webviewRequest } from "../sdks/main/proc/webviewNative.ts";
+import { webviewOutput, webviewRequest } from "../sdks/main/proc/webviewNative.ts";
 import type { WebviewDownloadEvent } from "../sdks/main/proc/webviewDownloads.ts";
 import type { WebviewLifecycleEvent } from "../sdks/main/proc/webviewLifecycle.ts";
 import { appPath } from "./place.ts";
@@ -612,28 +612,16 @@ export class WebContents extends EventEmitter {
 	isDevToolsOpened(): boolean { return call("webviewDevToolsOpened", { id: this.#live().id }); }
 	toggleDevTools(): void { this.#live().toggleDevTools(); }
 
-	/** Writes to a new file in a folder of its own, reads it, and removes both. */
-	async #output(name: string, run: (path: string) => Promise<{ status: string }>): Promise<Uint8Array> {
-		const folder = await makeTempDir("dominion-output-");
-		try {
-			const path = join(folder, name), { status } = await run(path);
-			if (status !== "ok") throw new Error(`The page could not be saved: ${status}`);
-			return await readFile(path);
-		} finally {
-			await remove(folder, { recursive: true });
-		}
-	}
 	/** The PDF's bytes. WebKit chooses the page size, so every option throws. */
 	async printToPDF(options: object = {}): Promise<Uint8Array> {
 		refuseOptions("webContents.printToPDF", options, Object.keys(options));
-		const view = this.#live();
-		return this.#output("page.pdf", (path) => view.exportPDF({ path }));
+		return webviewOutput.bytes(this.#live(), 2);
 	}
 	/** The visible part as a NativeImage. */
-	async capturePage(rect?: object): Promise<any> {
-		if (rect) unsupported("webContents.capturePage with a rectangle");
+	async capturePage(rect?: Electron.Rectangle): Promise<any> {
+		if (rect && ![rect.x, rect.y, rect.width, rect.height].every(Number.isSafeInteger)) throw new TypeError("Expected a rectangle in view coordinates");
 		const view = this.#live(), { nativeImage } = await import("./nativeImage.ts");
-		return nativeImage.createFromBuffer(await this.#output("page.png", (path) => view.capturePNG({ path })) as any);
+		return nativeImage.createFromBuffer(await webviewOutput.bytes(view, 4, rect));
 	}
 	print(options: { silent?: boolean; [option: string]: unknown } = {}, callback?: (success: boolean, reason: string) => void): void {
 		refuseOptions("webContents.print", options, Object.keys(options).filter((name) => name !== "silent" || options.silent));

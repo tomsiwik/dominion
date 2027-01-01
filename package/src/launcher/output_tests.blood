@@ -1,0 +1,70 @@
+/// A real page in a detached WKWebView. Use the same event stream and output requests as the launcher.
+namespace launcher.host
+
+@tag("boundary")
+test "the owner collects PDF and cropped PNG bytes once per request" {
+    provide { std.Unsafe } { provide {
+        std.sys.Host, platform_mac.Rt, platform_mac.WindowSys, platform_mac.WebSys, platform_mac.WebMoreSys,
+        platform_mac.HttpSys, platform_mac.WebCall, platform_mac.DeskSys, platform_mac.DragSys, platform_mac.HostSys,
+        platform_mac.Events, objc.BlockSys, objc.DarwinBlockRuntime, platform_mac.Webviews, platform_mac.WebviewHost
+    } {
+        let id: u32 = 949
+        let _ = platform_mac.new_webview(platform.Webview {
+            id, window: 0, x: 0.0, y: 0.0, width: 200.0, height: 100.0, auto_resize: false, sandbox: true,
+            partition: "dominion-test", transparent: false, passthrough: false
+        }, [])
+        let jobs = core.Outputs {}
+        let load = core.Load.Idle(false)
+        platform.Webviews.load_html(id, "<title>Invoice</title><p>42</p>")
+        let received: u32 = 0
+        let requested: u64 = 0
+        // A run-loop turn can return early. Allow ten seconds each for loading, PDF and PNG.
+        let deadline = std.sys.Clock.now() + 10000000000
+        while std.sys.Clock.now() < deadline {
+            while platform.Events.next() is .Some(event) {
+                let e = std.json.Cursor.new(event)
+                let token = e.u64_or("token", 0)?
+                match e.str_or("type", "")? {
+                    "webview.navigate" | "webview.response" => platform.Webviews.allow(token, 1)
+                    "webview.load" => {
+                        let .Some(phase) = core.Phase.from_name(e.str_or("phase", "")?) else { continue }
+                        load = load.after(phase, 1)
+                        if phase == .Finished {
+                            let .Some(start) = jobs.request(id, load, "startWebviewOutputBytes", std.json.Cursor.new("{\"kind\":2}"))? else { assert false; return }
+                            requested = std.json.Cursor.new(start).as_u64()?
+                            deadline = std.sys.Clock.now() + 10000000000
+                        }
+                    }
+                    "webview.output" => jobs.complete(token, e.str_or("status", "")?)
+                    "webviewOutput" => {
+                        assert token == requested
+                        let job = std.json.Cursor.new("{\"token\":$token}")
+                        assert jobs.request(id, load, "electrobunReadWebviewOutput", job)? == .Some("null")
+                        assert jobs.take(id + 1, token) is .None
+                        let .Some(bytes) = jobs.take(id, token) else { assert false; return }
+                        assert jobs.take(id, token) is .None
+                        assert jobs.request(id, load, "electrobunReleaseWebviewOutput", job)? == .Some("null")
+                        if received == 0 {
+                            assert bytes.len() > 5 && bytes[0..5] == b"%PDF-"
+                            let crop = std.json.Cursor.new(r#"{"kind":4,"rect":{"x":4,"y":7,"width":30,"height":10}}"#)
+                            let .Some(next) = jobs.request(id, load, "startWebviewOutputBytes", crop)? else { assert false; return }
+                            requested = std.json.Cursor.new(next).as_u64()?
+                            deadline = std.sys.Clock.now() + 10000000000
+                        } else {
+                            // PNG dimensions are in pixels. Both normal and Retina views have a 3:1 crop.
+                            assert bytes.len() > 24 && bytes[1..4] == b"PNG"
+                            let size = bytes[16..24].to_vec()
+                            assert size == [0, 0, 0, 30, 0, 0, 0, 10] || size == [0, 0, 0, 60, 0, 0, 0, 20]
+                        }
+                        received += 1
+                    }
+                    _ => {}
+                }
+            }
+            if received == 2 { break }
+            let _ = platform_mac.WebMoreSys.run(platform_mac.WebMoreSys.current_loop(platform_mac.WebMoreSys.loop_class()), platform_mac.nsstring("kCFRunLoopDefaultMode"), platform_mac.WebMoreSys.soon(platform_mac.WindowSys.date_class(), 0.02))
+        }
+        platform.Webviews.remove(id)
+        assert received == 2
+    } }
+}

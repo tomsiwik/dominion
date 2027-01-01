@@ -84,7 +84,7 @@ test("a window answers what is known about it, and refuses to pretend a change",
 		w.setMovable(true);
 		w.closable = true;
 		w.setKiosk(false);
-		for (const run of [() => w.setMovable(false), () => { w.minimizable = false; }, () => w.setHasShadow(false), () => w.setContentProtection(true), () => w.setKiosk(true), () => bare.hasShadow(), () => bare.isMovable()]) expect(run).toThrow(no);
+		for (const run of [() => w.setContentProtection(true), () => w.setKiosk(true)]) expect(run).toThrow(no);
 		expect(bare.isMaximizable()).toBe(false);
 		expect(w.getNormalBounds()).toEqual({ x: 1, y: 2, width: 300, height: 200 });
 		w.moveTop();
